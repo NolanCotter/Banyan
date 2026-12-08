@@ -919,6 +919,9 @@ fn import_command(
     if batch_size == 0 {
         return Err(anyhow!("--batch must be greater than zero"));
     }
+    // Readers for the whole batch are open simultaneously; cap the
+    // effective batch well under typical per-process fd limits.
+    let batch_size = batch_size.min(256);
     let volume = open_volume(volume_path, at)?;
     let mut files = Vec::new();
     let mut links = Vec::new();
