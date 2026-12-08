@@ -4242,3 +4242,41 @@ fn corrupt_journal_bytes_never_panic_replay() {
         std::fs::remove_dir_all(&copy_root).unwrap();
     }
 }
+
+#[test]
+fn manifest_corruption_falls_back_to_journal_replay() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a.txt", b"one".to_vec()).unwrap();
+    volume.put("main", "b.txt", b"two".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "a.txt", b"three".to_vec()).unwrap();
+    drop(volume);
+
+    let manifest = std::fs::read_dir(root.join("manifests"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .expect("checkpoint manifest");
+    let original = std::fs::read(&manifest).unwrap();
+    assert!(original.len() > 32);
+
+    for offset in [0, 8, 16, original.len() / 2, original.len() - 1] {
+        let mut bytes = original.clone();
+        bytes[offset] ^= 0xff;
+        std::fs::write(&manifest, &bytes).unwrap();
+
+        let opened = Volume::open_read_only(&root).expect("open falls back past corrupt manifest");
+        assert_eq!(
+            opened.get("main", "a.txt").unwrap(),
+            b"three",
+            "offset {offset}: head state must come from journal replay"
+        );
+        assert_eq!(opened.get("main", "b.txt").unwrap(), b"two");
+        drop(opened);
+    }
+
+    std::fs::write(&manifest, &original).unwrap();
+    let opened = Volume::open_read_only(&root).unwrap();
+    assert_eq!(opened.get("main", "a.txt").unwrap(), b"three");
+}

@@ -34,6 +34,7 @@ use crate::types::{
     WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
+use bincode::Options as _;
 use im::OrdMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -4779,7 +4780,13 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let final_path = manifest_path(&dir, tx);
     let tmp_path = dir.join(format!("{tx:016x}.manifest.tmp"));
-    let payload = bincode::serialize(manifest)?;
+    let mut payload = bincode::serialize(manifest)?;
+    // CRC32 trailer: without it, a flipped byte in e.g. `last_tx` would
+    // deserialize into a plausible-but-wrong replay base. Readers fall
+    // back to the journal when the checksum does not verify.
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&payload);
+    payload.extend_from_slice(&hasher.finalize().to_le_bytes());
     {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&payload)?;
@@ -4820,7 +4827,28 @@ fn load_encryption_keys(root: &Path) -> Vec<[u8; 32]> {
 /// from genesis instead of failing the open.
 fn try_load_manifest(path: &Path) -> Option<State> {
     let bytes = std::fs::read(path).ok()?;
-    let manifest: Manifest = bincode::deserialize(&bytes).ok()?;
+    // Current format: bincode payload + CRC32 trailer. A checksum mismatch
+    // means corruption: fall through to the legacy decode below, which
+    // rejects new-format files (trailing CRC bytes) but still accepts
+    // genuine pre-CRC manifests written by older versions.
+    if bytes.len() > 4 {
+        let (payload, crc_bytes) = bytes.split_at(bytes.len() - 4);
+        let expected = u32::from_le_bytes(crc_bytes.try_into().expect("slice len"));
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(payload);
+        if hasher.finalize() == expected {
+            if let Ok(manifest) = bincode::deserialize(payload) {
+                return state_from_manifest(manifest).ok();
+            }
+        }
+    }
+    // Legacy pre-CRC format: strict decode (reject trailing bytes) so a
+    // corrupted current-format file — payload plus CRC trailer — can
+    // never slip through this path with its damage undetected.
+    let manifest: Manifest = bincode::options()
+        .with_fixint_encoding()
+        .deserialize(&bytes)
+        .ok()?;
     state_from_manifest(manifest).ok()
 }
 
