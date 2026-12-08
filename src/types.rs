@@ -89,6 +89,29 @@ impl WorldlineBatch {
     }
 }
 
+/// One worldline's portion of an atomic streaming multi-worldline commit.
+/// File contents are consumed through streaming readers during the commit;
+/// they are never materialized as whole files in memory.
+pub struct StreamingWorldlineBatch<'a> {
+    pub worldline: String,
+    pub writes: Vec<StreamingWrite<'a>>,
+    pub deletes: Vec<String>,
+}
+
+impl<'a> StreamingWorldlineBatch<'a> {
+    pub fn new(
+        worldline: impl Into<String>,
+        writes: Vec<StreamingWrite<'a>>,
+        deletes: Vec<String>,
+    ) -> Self {
+        Self {
+            worldline: worldline.into(),
+            writes,
+            deletes,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durability {
     /// Return once bytes reach the kernel. Best for benchmarks and disposable agent workspaces.

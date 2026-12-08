@@ -2044,6 +2044,63 @@ fn exchange_prefixes_swaps_subtrees_atomically_and_replays() {
 }
 
 #[test]
+fn streaming_group_commit_is_atomic_across_worldlines() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "keep", b"before".to_vec()).unwrap();
+    volume.fork("main", "side").unwrap();
+
+    let mut a = std::io::Cursor::new(b"streamed-a".to_vec());
+    let mut b = std::io::Cursor::new(vec![b'z'; 300_000]);
+    let tx = volume
+        .commit_streaming_group_with_options(
+            vec![
+                agentfs::StreamingWorldlineBatch::new(
+                    "main",
+                    vec![agentfs::StreamingWrite::new("streamed", &mut a)],
+                    vec![],
+                ),
+                agentfs::StreamingWorldlineBatch::new(
+                    "side",
+                    vec![agentfs::StreamingWrite::new("streamed", &mut b)],
+                    vec!["keep".to_string()],
+                ),
+            ],
+            WriteOptions::default(),
+        )
+        .unwrap();
+    assert!(tx > 0);
+    assert_eq!(volume.get("main", "streamed").unwrap(), b"streamed-a");
+    assert_eq!(volume.get("side", "streamed").unwrap().len(), 300_000);
+    assert!(volume.get("side", "keep").is_err());
+
+    // A group with a missing delete target rejects atomically: the other
+    // worldline's streamed write must not become visible.
+    let mut c = std::io::Cursor::new(b"must-not-land".to_vec());
+    let result = volume.commit_streaming_group_with_options(
+        vec![
+            agentfs::StreamingWorldlineBatch::new(
+                "main",
+                vec![agentfs::StreamingWrite::new("streamed", &mut c)],
+                vec![],
+            ),
+            agentfs::StreamingWorldlineBatch::new(
+                "side",
+                vec![],
+                vec!["does-not-exist".to_string()],
+            ),
+        ],
+        WriteOptions::default(),
+    );
+    assert!(matches!(result, Err(Error::FileNotFound(_, _))));
+    assert_eq!(volume.get("main", "streamed").unwrap(), b"streamed-a");
+
+    drop(volume);
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    assert_eq!(volume.get("main", "streamed").unwrap(), b"streamed-a");
+    assert_eq!(volume.get("side", "streamed").unwrap().len(), 300_000);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
