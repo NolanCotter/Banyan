@@ -192,6 +192,21 @@ impl Volume {
             .create(true)
             .append(true)
             .open(journal_path(&root.join("journal"), 1))?;
+        // Creation durability: sync the marker file and every directory
+        // entry created above (subdirectories, VOLUME, first journal
+        // segment, and the volume root itself in its parent), so a power
+        // loss right after create() cannot lose names that later synced
+        // commits depend on.
+        File::open(root.join(VOLUME_FILE))?.sync_data()?;
+        sync_directory(root)?;
+        sync_directory(&root.join("journal"))?;
+        sync_directory(&root.join("slabs"))?;
+        sync_directory(&root.join("manifests"))?;
+        let parent = root
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory(parent)?;
         Self::open(root)
     }
 

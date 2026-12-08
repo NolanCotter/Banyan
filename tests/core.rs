@@ -3800,3 +3800,21 @@ fn backup_heals_same_size_slab_corruption() {
     );
     assert_eq!(restored.verify().unwrap().bad_chunks, 0);
 }
+
+#[test]
+fn create_writes_durable_volume_scaffold() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("nested").join("volume");
+
+    let volume = Volume::create(&root).unwrap();
+    assert!(root.join("VOLUME").exists());
+    assert!(root.join("capability.key").exists());
+    assert!(root.join("journal/0000000000000001.journal").exists());
+    assert!(root.join("slabs/0000000000000001.slab").exists());
+    assert!(volume.doctor().unwrap().capability_key_ok);
+
+    volume.put("main", "a.txt", b"durable".to_vec()).unwrap();
+    drop(volume);
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(reopened.get("main", "a.txt").unwrap(), b"durable");
+}
