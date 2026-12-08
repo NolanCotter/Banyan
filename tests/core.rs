@@ -12,6 +12,30 @@ fn new_volume() -> (TempDir, Volume) {
     (temp, volume)
 }
 
+fn copy_dir_recursive(source: &Path, destination: &Path) {
+    std::fs::create_dir(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn cloned_empty_volumes(temp: &TempDir) -> (Volume, Volume) {
+    let source_root = temp.path().join("source");
+    let replica_root = temp.path().join("replica");
+    drop(Volume::create(&source_root).unwrap());
+    copy_dir_recursive(&source_root, &replica_root);
+    (
+        Volume::open(&source_root).unwrap(),
+        Volume::open(&replica_root).unwrap(),
+    )
+}
+
 #[test]
 fn volume_identity_created_persistent_and_reported() {
     let (temp, volume) = new_volume();
@@ -4692,6 +4716,146 @@ fn state_digest_matches_exact_replica_and_detects_same_height_divergence() {
     let report = replica.doctor().unwrap();
     assert_eq!(report.state_digest, replica.state_digest());
     assert_eq!(report.last_tx, replica.head_tx());
+}
+
+#[test]
+fn state_digest_is_stable_across_fork_merge_checkpoint_prune_and_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume.put("main", "base.txt", b"base".to_vec()).unwrap();
+    volume.fork("main", "branch").unwrap();
+    volume
+        .put("branch", "base.txt", b"branch".to_vec())
+        .unwrap();
+    volume
+        .merge("branch", "main", MergePreference::Source)
+        .unwrap();
+    let token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+    volume.revoke_token(&token).unwrap();
+    let before = volume.state_digest();
+    let tx = volume.checkpoint().unwrap();
+    drop(volume);
+
+    let reopened = Volume::open_read_only(&root).unwrap();
+    assert_eq!(reopened.state_digest(), before);
+    let writable = Volume::open(&root).unwrap();
+    let removed = writable.prune_journal_before(tx).unwrap();
+    assert!(removed > 0 || tx == 0);
+    drop(writable);
+
+    let replayed = Volume::open_read_only(&root).unwrap();
+    assert_eq!(replayed.state_digest(), before);
+}
+
+#[test]
+fn logical_replication_frames_reproduce_exact_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let replica_root = temp.path().join("replica");
+    let (source, replica) = cloned_empty_volumes(&temp);
+
+    source.put("main", "base.txt", b"base".to_vec()).unwrap();
+    source.put("main", "large.bin", vec![7u8; 300_000]).unwrap();
+    source.fork("main", "branch").unwrap();
+    source
+        .put("branch", "base.txt", b"branch".to_vec())
+        .unwrap();
+    source
+        .merge("branch", "main", MergePreference::Source)
+        .unwrap();
+    let token = source
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+    source.revoke_token(&token).unwrap();
+
+    let frames = source.replication_frames_since(0, 100).unwrap();
+    assert_eq!(frames.len(), source.head_tx() as usize);
+    for frame in &frames {
+        let report = replica.apply_replication_frame(frame).unwrap();
+        assert_eq!(report.tx, frame.tx);
+        assert!(!report.duplicate_transaction);
+    }
+    assert_eq!(replica.head_tx(), source.head_tx());
+    assert_eq!(replica.state_digest(), source.state_digest());
+    assert_eq!(
+        replica.get("main", "base.txt").unwrap(),
+        source.get("main", "base.txt").unwrap()
+    );
+    assert_eq!(replica.verify().unwrap().bad_chunks, 0);
+    drop(replica);
+
+    let reopened = Volume::open_read_only(&replica_root).unwrap();
+    assert_eq!(reopened.state_digest(), source.state_digest());
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn logical_replication_duplicate_is_idempotent_and_divergence_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"source".to_vec()).unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    replica.apply_replication_frame(&frame).unwrap();
+    let duplicate = replica.apply_replication_frame(&frame).unwrap();
+    assert!(duplicate.duplicate_transaction);
+    assert_eq!(replica.head_tx(), 1);
+
+    let divergent = Volume::create(temp.path().join("divergent")).unwrap();
+    divergent
+        .put("main", "file", b"divergent".to_vec())
+        .unwrap();
+    let error = divergent.apply_replication_frame(&frame).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflicts with replica journal history"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn logical_replication_requires_exact_base_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, _exact_replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"one".to_vec()).unwrap();
+    source.put("main", "file", b"two".to_vec()).unwrap();
+    let frames = source.replication_frames_since(0, 2).unwrap();
+
+    let replica = Volume::create(temp.path().join("divergent-replica")).unwrap();
+    replica.put("main", "file", b"divergent".to_vec()).unwrap();
+    let error = replica.apply_replication_frame(&frames[1]).unwrap_err();
+    assert!(
+        error.to_string().contains("base digest mismatch"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(replica.head_tx(), 1);
+}
+
+#[test]
+fn logical_replication_authenticates_chunks_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"authentic".to_vec()).unwrap();
+    let mut frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(!frame.chunks.is_empty());
+    frame.chunks[0].payload[0] ^= 1;
+
+    assert!(replica.apply_replication_frame(&frame).is_err());
+    assert_eq!(replica.head_tx(), 0);
+    assert!(replica.get("main", "file").is_err());
 }
 
 #[test]
