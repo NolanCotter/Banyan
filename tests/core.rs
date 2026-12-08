@@ -3292,6 +3292,53 @@ fn random_corruption_never_panics_or_returns_wrong_bytes() {
 }
 
 #[test]
+fn prune_journal_before_discards_covered_segments_safely() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.put("main", "a", b"2".to_vec()).unwrap();
+    assert_eq!(volume.checkpoint().unwrap(), 2);
+    volume.put("main", "a", b"3".to_vec()).unwrap();
+    volume.put("main", "a", b"4".to_vec()).unwrap();
+    let root = _temp.path().join("volume");
+    let journal_dir = root.join("journal");
+    let segment_count =
+        |root: &std::path::Path| std::fs::read_dir(root.join("journal")).unwrap().count();
+    assert!(segment_count(&root) >= 2);
+
+    // Pruning beyond the newest checkpoint is refused.
+    assert!(matches!(
+        volume.prune_journal_before(99),
+        Err(Error::InvalidInput(_))
+    ));
+
+    let removed = volume.prune_journal_before(2).unwrap();
+    assert!(removed >= 1, "expected the tx<=2 segment to be removed");
+    assert!(segment_count(&root) < 2);
+    // Idempotent: the watermark already covers tx 2.
+    assert_eq!(volume.prune_journal_before(2).unwrap(), 0);
+    drop(volume);
+
+    // Head opens and at-or-after-watermark history keep working.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"4");
+    drop(volume);
+    assert_eq!(
+        Volume::open_at(&root, 2).unwrap().get("main", "a").unwrap(),
+        b"2"
+    );
+    assert_eq!(
+        Volume::open_at(&root, 3).unwrap().get("main", "a").unwrap(),
+        b"3"
+    );
+    // Below the watermark: loud refusal, never a wrong replay.
+    assert!(matches!(
+        Volume::open_at(&root, 1),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(journal_dir.exists());
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

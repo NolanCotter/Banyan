@@ -240,6 +240,14 @@ enum Commands {
     },
     /// Write a namespace manifest and rotate the journal.
     Checkpoint { volume: PathBuf },
+    /// Discard journal segments fully covered by a checkpoint at or before
+    /// TX. Destroys time-travel/ancestry history before TX (recorded in a
+    /// durable watermark); requires a checkpoint at or after TX.
+    PruneJournal {
+        volume: PathBuf,
+        #[arg(long)]
+        before: u64,
+    },
     /// Benchmark batch ingest, parallel reads, query, and optionally host-file baseline.
     Bench {
         volume: PathBuf,
@@ -638,6 +646,11 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&Volume::promote_replica(&source, &replica)?)?
             );
+        }
+        Commands::PruneJournal { volume, before } => {
+            let volume = open_volume(&volume, at)?;
+            let removed = volume.prune_journal_before(before)?;
+            println!("removed {removed} journal segments before tx {before}");
         }
         Commands::Checkpoint { volume } => {
             let volume = open_volume(&volume, at)?;

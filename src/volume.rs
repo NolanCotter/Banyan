@@ -7,6 +7,8 @@ use crate::index::{
 use crate::journal::{
     journal_path, journal_segment_tx_range, journal_segments, scan_journal, JournalWriter,
 };
+
+const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
     encode_entry_header, read_exact_at, scan_slabs, slab_path, ChunkRef, ENTRY_HEADER_LEN,
@@ -274,6 +276,22 @@ impl Volume {
             load_latest_manifest(&root)?.unwrap_or_else(fresh_state)
         };
         let base_tx = state.last_tx;
+        // Pruned history must never be silently mis-replayed: historical
+        // targets below the watermark are refused, and a base checkpoint
+        // older than the watermark means required events are gone.
+        let watermark = prune_watermark(&root)?;
+        if let Some(limit) = at_tx {
+            if limit < watermark {
+                return Err(Error::InvalidInput(format!(
+                    "transaction {limit} has been pruned (watermark {watermark}); earlier history is no longer retained"
+                )));
+            }
+        }
+        if watermark > base_tx {
+            return Err(Error::CorruptJournal(format!(
+                "prune watermark {watermark} is ahead of the newest usable checkpoint (tx {base_tx}); refusing to replay across pruned history"
+            )));
+        }
         let mut segments = journal_segments(&journal_dir)?;
         if segments.is_empty() {
             let path = journal_path(&journal_dir, 1);
@@ -1784,7 +1802,15 @@ impl Volume {
         if ancestor_tx == 0 {
             return Ok(Some(OrdMap::new()));
         }
-        let state = state_at_tx(&self.root, ancestor_tx)?;
+        // Ancestors at/below the prune watermark cannot be reconstructed;
+        // fall back to per-pair snapshots in the caller.
+        if ancestor_tx < prune_watermark(&self.root).unwrap_or(0) {
+            return Ok(None);
+        }
+        let state = match state_at_tx(&self.root, ancestor_tx) {
+            Ok(state) => state,
+            Err(_) => return Ok(None),
+        };
         Ok(state
             .worldlines
             .get(&ancestor_worldline)
@@ -2748,7 +2774,7 @@ impl Volume {
         let mut copied = 0usize;
         let mut unchanged = 0usize;
         let mut bytes = 0u64;
-        for file in ["VOLUME", "capability.key"] {
+        for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
             let source = self.root.join(file);
             if source.exists() {
                 copy_file_atomically(
@@ -2937,6 +2963,63 @@ impl Volume {
             verified_chunks,
             bad_chunks: 0,
         })
+    }
+
+    /// Discard journal segments fully covered by the newest checkpoint at
+    /// or before `tx`, bounding on-disk history growth for long-lived
+    /// volumes. The durable watermark is written (atomically) *before* any
+    /// segment is removed, and opens below the watermark fail loudly rather
+    /// than mis-replaying. Returns the number of segments removed.
+    ///
+    /// This intentionally destroys time-travel and merge-ancestry history
+    /// before `tx`; head state and merges with ancestors at/after `tx` are
+    /// unaffected.
+    pub fn prune_journal_before(&self, tx: u64) -> Result<usize> {
+        self.ensure_writable()?;
+        if tx <= prune_watermark(&self.root)? {
+            return Ok(0);
+        }
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
+        if newest_manifest_tx < tx {
+            return Err(Error::InvalidInput(format!(
+                "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
+            )));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        if tx <= prune_watermark(&self.root)? {
+            return Ok(0);
+        }
+
+        // 1. Durable watermark first (tmp + rename + dir sync), so a crash
+        //    mid-prune can only over-restrict history, never corrupt replay.
+        let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
+        {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(format!("{tx}\n").as_bytes())?;
+            file.sync_data()?;
+        }
+        std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
+        sync_directory(&self.root)?;
+
+        // 2. Remove covered segments (never the active writer segment).
+        let active_id = self.journal.lock().expect("journal lock poisoned").id;
+        let mut removed = 0usize;
+        for (id, path) in journal_segments(&self.root.join("journal"))? {
+            if id == active_id {
+                continue;
+            }
+            let covered = match journal_segment_tx_range(&path)? {
+                Some((_, last)) => last <= tx,
+                None => std::fs::metadata(&path)?.len() == 0,
+            };
+            if covered {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        sync_directory(&self.root.join("journal"))?;
+        Ok(removed)
     }
 
     pub fn checkpoint(&self) -> Result<u64> {
@@ -3703,6 +3786,12 @@ fn apply_commit_parts(
 /// Replay journal state at transaction `tx` (manifest-accelerated, exactly
 /// like a historical open). Used to reconstruct merge-base snapshots.
 fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
+    let watermark = prune_watermark(root)?;
+    if tx < watermark {
+        return Err(Error::InvalidInput(format!(
+            "transaction {tx} has been pruned (watermark {watermark})"
+        )));
+    }
     let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
     for (_, path) in journal_segments(&root.join("journal"))? {
         let scan = scan_journal(&path)?;
@@ -4084,6 +4173,20 @@ fn try_load_manifest(path: &Path) -> Option<State> {
     let bytes = std::fs::read(path).ok()?;
     let manifest: Manifest = bincode::deserialize(&bytes).ok()?;
     state_from_manifest(manifest).ok()
+}
+
+/// Durable prune watermark: journal segments (and therefore historical
+/// states) before this transaction have been intentionally discarded.
+/// `0` means nothing was pruned.
+fn prune_watermark(root: &Path) -> Result<u64> {
+    let path = root.join(PRUNE_WATERMARK_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<u64>().map_err(|_| {
+            Error::CorruptJournal(format!("unreadable prune watermark at {}", path.display()))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn load_manifest_at_or_before(root: &Path, limit: u64) -> Result<Option<State>> {
