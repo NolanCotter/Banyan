@@ -1899,3 +1899,93 @@ fn exchange_files_swaps_objects_atomically_and_replays() {
     assert_eq!(volume.get("main", "b").unwrap(), b"left");
     assert_eq!(volume.get("main", "a-link").unwrap(), b"left");
 }
+
+#[test]
+fn streaming_query_matches_across_read_block_boundaries() {
+    let (_temp, volume) = new_volume();
+    // 200 KiB of filler with a needle straddling the 64 KiB streaming block
+    // boundary and an identifier token split across the same boundary.
+    let mut content = vec![b'x'; 200 * 1024];
+    let needle_at = 64 * 1024 - 5;
+    content[needle_at..needle_at + 10].copy_from_slice(b"NEEDLEMARK");
+    let token = b"boundary_token_xyz";
+    let token_at = 128 * 1024 - 8;
+    content[token_at] = b' ';
+    content[token_at + 1..token_at + 1 + token.len()].copy_from_slice(token);
+    content[token_at + 1 + token.len()] = b' ';
+    volume.put("main", "big", content.clone()).unwrap();
+    volume.put("main", "runs", b"aaaaaa".to_vec()).unwrap();
+
+    let hits = volume
+        .query(
+            "main",
+            agentfs::QueryFilter {
+                contains: Some(b"NEEDLEMARK".to_vec()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "big");
+    assert_eq!(hits[0].score, 1);
+    let expected_start = needle_at - 48;
+    let expected_end = needle_at + 10 + 48;
+    assert_eq!(
+        hits[0].snippet.as_deref(),
+        Some(
+            String::from_utf8_lossy(&content[expected_start..expected_end])
+                .into_owned()
+                .as_str()
+        )
+    );
+
+    // Non-overlapping match counting is preserved (memmem find_iter semantics).
+    let hits = volume
+        .query(
+            "main",
+            agentfs::QueryFilter {
+                contains: Some(b"aa".to_vec()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "runs");
+    assert_eq!(hits[0].score, 3);
+
+    // Identifier tokens split across blocks still match exactly; a prefix of
+    // the token does not, and single-character identifiers never match.
+    let hits = volume
+        .query(
+            "main",
+            agentfs::QueryFilter {
+                identifier: Some("boundary_token_xyz".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "big");
+
+    let hits = volume
+        .query(
+            "main",
+            agentfs::QueryFilter {
+                identifier: Some("boundary_token".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(hits.iter().all(|hit| hit.path != "big"));
+
+    let hits = volume
+        .query(
+            "main",
+            agentfs::QueryFilter {
+                identifier: Some("x".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(hits.is_empty());
+}
