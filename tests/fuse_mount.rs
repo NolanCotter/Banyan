@@ -595,3 +595,71 @@ fn mount_statfs_reports_capacity() {
     assert!(host.f_bsize >= 512, "statfs block size: {}", host.f_bsize);
     assert_eq!(host.f_namemax, 255);
 }
+
+#[test]
+fn mount_copy_file_range_copies_between_files() {
+    use std::os::unix::io::AsRawFd as _;
+
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path();
+    let content: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(root.join("src.bin"), &content).unwrap();
+    File::create(root.join("dst.bin")).unwrap();
+
+    let f_in = File::open(root.join("src.bin")).unwrap();
+    let f_out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("dst.bin"))
+        .unwrap();
+    let mut off_in: libc::off64_t = 100;
+    let mut off_out: libc::off64_t = 10;
+    let copied = unsafe {
+        libc::copy_file_range(
+            f_in.as_raw_fd(),
+            &mut off_in,
+            f_out.as_raw_fd(),
+            &mut off_out,
+            1000,
+            0,
+        )
+    };
+    assert_eq!(
+        copied,
+        1000,
+        "copy_file_range failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // Short copy at EOF: only the remaining source bytes are copied.
+    let mut off_in: libc::off64_t = 4900;
+    let mut off_out: libc::off64_t = 2000;
+    let copied = unsafe {
+        libc::copy_file_range(
+            f_in.as_raw_fd(),
+            &mut off_in,
+            f_out.as_raw_fd(),
+            &mut off_out,
+            9999,
+            0,
+        )
+    };
+    assert_eq!(copied, 100);
+    drop(f_in);
+    drop(f_out);
+
+    let data = fs::read(root.join("dst.bin")).unwrap();
+    assert_eq!(data.len(), 2100);
+    assert!(data[..10].iter().all(|b| *b == 0));
+    assert_eq!(&data[10..1010], &content[100..1100]);
+    assert!(data[1010..2000].iter().all(|b| *b == 0));
+    assert_eq!(&data[2000..2100], &content[4900..5000]);
+}
