@@ -2458,6 +2458,11 @@ impl Volume {
         Ok(!too_long && token.len() >= 2 && token == id)
     }
 
+    /// Current journal transaction head replayed by this handle.
+    pub fn head_tx(&self) -> u64 {
+        self.state.read().expect("state lock poisoned").last_tx
+    }
+
     pub fn stats(&self, worldline: &str) -> Result<VolumeStats> {
         let state = self.state.read().expect("state lock poisoned");
         let world = state
@@ -3546,10 +3551,19 @@ impl Volume {
             )));
         }
         let last_tx = backup.last_tx;
+        let destination_last_tx = replica.head_tx();
+        if destination_last_tx != last_tx {
+            return Err(Error::InvalidInput(format!(
+                "replication verification failed for `{}`: destination head tx {} does not match source head tx {}",
+                destination.display(),
+                destination_last_tx,
+                last_tx
+            )));
+        }
         Ok(ReplicationReport {
             backup,
             source_last_tx: last_tx,
-            destination_last_tx: last_tx,
+            destination_last_tx,
             verified_chunks: verify.chunks_checked,
             bad_chunks: verify.bad_chunks,
             healed_files,
@@ -3585,6 +3599,7 @@ impl Volume {
             )));
         }
         let verified_chunks = verify.chunks_checked;
+        let replica_head = read_only.head_tx();
         drop(read_only);
 
         let lock_path = source.join("writer.lock");
@@ -3608,6 +3623,15 @@ impl Volume {
                 source.display()
             ))
         })?;
+
+        let source_head = Volume::open_read_only(source)?.head_tx();
+        if replica_head != source_head {
+            return Err(Error::InvalidInput(format!(
+                "replica head tx {} does not match quiesced source head tx {}; run replicate_to immediately before promotion",
+                replica_head,
+                source_head
+            )));
+        }
 
         let promoted = Volume::open(replica)?;
         let tx = promoted.checkpoint()?;
