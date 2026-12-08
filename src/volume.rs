@@ -1,7 +1,7 @@
 use crate::capability::{Capability, ScopedVolume};
 use crate::chunker::{prepare_files, PreparedChunk, StreamingChunker};
 use crate::compute_cache::ComputeCache;
-use crate::index::{contains_identifier, content_key, TrigramIndex};
+use crate::index::{content_key, TrigramIndex};
 use crate::journal::{journal_path, journal_segments, scan_journal, JournalWriter};
 use crate::slab::{
     append_vectored_at, create_slab, encode_entry_header, read_exact_at, scan_slabs, slab_path,
@@ -1787,23 +1787,16 @@ impl Volume {
                             snippet: None,
                         });
                     }
-                    let bytes = self.read_file_meta(&meta).ok()?;
-                    let matches: Vec<usize> = memchr::memmem::find_iter(&bytes, needle).collect();
-                    if matches.is_empty() {
-                        return None;
-                    }
-                    let first = matches[0];
-                    let start = first.saturating_sub(48);
-                    let end = (first + needle.len() + 48).min(bytes.len());
+                    let (score, snippet) = self.stream_query_contains(&meta, needle).ok()??;
                     Some(QueryHit {
                         path,
                         size: meta.size,
-                        score: matches.len(),
-                        snippet: Some(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
+                        score,
+                        snippet: Some(snippet),
                     })
                 } else if let Some(identifier) = &filter.identifier {
-                    let bytes = self.read_file_meta(&meta).ok()?;
-                    contains_identifier(&bytes, identifier).then_some(QueryHit {
+                    let found = self.stream_query_identifier(&meta, identifier).ok()?;
+                    found.then_some(QueryHit {
                         path,
                         size: meta.size,
                         score: 1,
@@ -1824,6 +1817,111 @@ impl Volume {
             hits.truncate(limit);
         }
         Ok(hits)
+    }
+
+    /// Streaming equivalent of counting non-overlapping `needle` matches and
+    /// capturing the ±48-byte snippet around the first match. Memory stays
+    /// bounded by one read block plus the needle, regardless of file size;
+    /// chunk/needle boundaries and the snippet semantics match the previous
+    /// whole-file implementation exactly.
+    fn stream_query_contains(
+        &self,
+        meta: &FileMeta,
+        needle: &[u8],
+    ) -> Result<Option<(usize, String)>> {
+        const SNIPPET_CONTEXT: usize = 48;
+        let mut reader = crate::reader::VolumeReader::new(self, meta.clone());
+        let mut pending: Vec<u8> = Vec::new();
+        let mut context: Vec<u8> = Vec::new();
+        let mut count = 0usize;
+        let mut snippet: Option<Vec<u8>> = None;
+        let mut snippet_after_needed = 0usize;
+        let mut block = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &block[..n];
+            if snippet_after_needed > 0 {
+                if let Some(active) = snippet.as_mut() {
+                    let take = snippet_after_needed.min(chunk.len());
+                    active.extend_from_slice(&chunk[..take]);
+                    snippet_after_needed -= take;
+                }
+            }
+            pending.extend_from_slice(chunk);
+            let mut search_from = 0usize;
+            while let Some(rel) = memchr::memmem::find(&pending[search_from..], needle) {
+                let m = search_from + rel;
+                count += 1;
+                if snippet.is_none() {
+                    let mut captured = Vec::new();
+                    if m >= SNIPPET_CONTEXT {
+                        captured.extend_from_slice(&pending[m - SNIPPET_CONTEXT..m]);
+                    } else {
+                        let mut avail = context.clone();
+                        avail.extend_from_slice(&pending[..m]);
+                        let take_from = avail.len().saturating_sub(SNIPPET_CONTEXT);
+                        captured.extend_from_slice(&avail[take_from..]);
+                    }
+                    captured.extend_from_slice(needle);
+                    let after_start = m + needle.len();
+                    let take = SNIPPET_CONTEXT.min(pending.len() - after_start);
+                    captured.extend_from_slice(&pending[after_start..after_start + take]);
+                    snippet_after_needed = SNIPPET_CONTEXT - take;
+                    snippet = Some(captured);
+                }
+                search_from = m + needle.len();
+            }
+            let retain_from =
+                search_from.max(pending.len().saturating_sub(needle.len().saturating_sub(1)));
+            if retain_from > 0 {
+                context.extend_from_slice(&pending[..retain_from]);
+                if context.len() > SNIPPET_CONTEXT {
+                    let excess = context.len() - SNIPPET_CONTEXT;
+                    context.drain(..excess);
+                }
+                pending.drain(..retain_from);
+            }
+        }
+        Ok(snippet.map(|bytes| (count, String::from_utf8_lossy(&bytes).into_owned())))
+    }
+
+    /// Streaming equivalent of `contains_identifier`: exact ASCII identifier
+    /// tokens are tracked across read-block boundaries without materializing
+    /// the file, and only tokens of at least two bytes can match.
+    fn stream_query_identifier(&self, meta: &FileMeta, identifier: &str) -> Result<bool> {
+        if identifier.len() < 2 {
+            return Ok(false);
+        }
+        let id = identifier.as_bytes();
+        let mut reader = crate::reader::VolumeReader::new(self, meta.clone());
+        let mut token: Vec<u8> = Vec::new();
+        let mut too_long = false;
+        let mut block = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            for byte in &block[..n] {
+                if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                    if token.len() <= id.len() {
+                        token.push(*byte);
+                    } else {
+                        too_long = true;
+                    }
+                } else {
+                    if !too_long && token.len() >= 2 && token == id {
+                        return Ok(true);
+                    }
+                    token.clear();
+                    too_long = false;
+                }
+            }
+        }
+        Ok(!too_long && token.len() >= 2 && token == id)
     }
 
     pub fn stats(&self, worldline: &str) -> Result<VolumeStats> {

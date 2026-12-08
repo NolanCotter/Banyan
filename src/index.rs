@@ -181,10 +181,6 @@ pub(crate) fn identifiers(bytes: &[u8]) -> BTreeSet<String> {
     out
 }
 
-pub(crate) fn contains_identifier(bytes: &[u8], identifier: &str) -> bool {
-    identifiers(bytes).contains(identifier)
-}
-
 pub(crate) fn content_key(size: u64, chunks: &[crate::types::ChunkDesc]) -> Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&size.to_le_bytes());
