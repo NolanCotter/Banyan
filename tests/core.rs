@@ -2607,6 +2607,33 @@ fn replicate_to_syncs_and_verifies_destination() {
 }
 
 #[test]
+fn corrupt_manifest_falls_back_to_journal_replay() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "a", b"2".to_vec()).unwrap();
+    drop(volume);
+
+    // Destroy every manifest: opens must fall back to journal replay (the
+    // manifest is only an accelerator) rather than failing.
+    let root = _temp.path().join("volume");
+    for entry in std::fs::read_dir(root.join("manifests")).unwrap() {
+        std::fs::write(entry.unwrap().path(), b"not a manifest").unwrap();
+    }
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"2");
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+
+    // A fresh checkpoint writes a readable manifest again.
+    drop(volume);
+    let volume = Volume::open(&root).unwrap();
+    volume.checkpoint().unwrap();
+    drop(volume);
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"2");
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
