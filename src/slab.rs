@@ -320,51 +320,6 @@ fn decode_tagged_body(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write as _;
-
-    #[test]
-    fn scan_accepts_v1_raw_and_v2_tagged_entries() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        create_slab(dir, 1).unwrap();
-        let path = slab_path(dir, 1);
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-
-        // v1 entry: raw bytes directly after a version-1 header.
-        let v1_hash = *blake3::hash(b"legacy-chunk").as_bytes();
-        let v1_header = encode_entry_header(&v1_hash, 12, ENTRY_VERSION);
-        file.write_all(&v1_header).unwrap();
-        file.write_all(b"legacy-chunk").unwrap();
-
-        // v2 entry: tagged payload (raw codec, no encryption key).
-        let v2_data = b"modern-chunk-bytes";
-        let v2_hash = *blake3::hash(v2_data).as_bytes();
-        let payload = encode_chunk_payload(v2_data, None).unwrap();
-        let v2_header = encode_entry_header(&v2_hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
-        file.write_all(&v2_header).unwrap();
-        file.write_all(&payload).unwrap();
-        drop(file);
-
-        let scan = scan_slabs(dir).unwrap();
-        let v1_ref = scan.chunks.get(&v1_hash).expect("v1 chunk indexed");
-        assert!(!v1_ref.compressed);
-        assert_eq!(v1_ref.len, 12);
-        let v2_ref = scan.chunks.get(&v2_hash).expect("v2 chunk indexed");
-        assert!(v2_ref.compressed);
-        assert_eq!(v2_ref.len as usize, payload.len());
-        assert_eq!(
-            decode_chunk_payload(&payload, 1, v2_ref.offset, None).unwrap(),
-            v2_data
-        );
-    }
-}
-
 pub(crate) fn append_vectored_at(
     file: &File,
     pieces: &[&[u8]],
@@ -449,4 +404,48 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], mut offset: u64) -> std
         offset += read as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_accepts_v1_raw_and_v2_tagged_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        create_slab(dir, 1).unwrap();
+        let path = slab_path(dir, 1);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+
+        // v1 entry: raw bytes directly after a version-1 header.
+        let v1_hash = *blake3::hash(b"legacy-chunk").as_bytes();
+        let v1_header = encode_entry_header(&v1_hash, 12, ENTRY_VERSION);
+        file.write_all(&v1_header).unwrap();
+        file.write_all(b"legacy-chunk").unwrap();
+
+        // v2 entry: tagged payload (raw codec, no encryption key).
+        let v2_data = b"modern-chunk-bytes";
+        let v2_hash = *blake3::hash(v2_data).as_bytes();
+        let payload = encode_chunk_payload(v2_data, None).unwrap();
+        let v2_header = encode_entry_header(&v2_hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
+        file.write_all(&v2_header).unwrap();
+        file.write_all(&payload).unwrap();
+        drop(file);
+
+        let scan = scan_slabs(dir).unwrap();
+        let v1_ref = scan.chunks.get(&v1_hash).expect("v1 chunk indexed");
+        assert!(!v1_ref.compressed);
+        assert_eq!(v1_ref.len, 12);
+        let v2_ref = scan.chunks.get(&v2_hash).expect("v2 chunk indexed");
+        assert!(v2_ref.compressed);
+        assert_eq!(v2_ref.len as usize, payload.len());
+        assert_eq!(
+            decode_chunk_payload(&payload, 1, v2_ref.offset, None).unwrap(),
+            v2_data
+        );
+    }
 }

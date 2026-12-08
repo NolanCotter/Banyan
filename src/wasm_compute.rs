@@ -21,17 +21,20 @@ struct HostState {
 /// `execute_wasm_transform` call that installs it (the DAG executor keeps
 /// its reader state on the stack for exactly that call), which makes this
 /// sound without forcing `'static` closures through the store.
+pub(crate) type ChunkReaderFn = fn(*mut (), &str) -> Result<Vec<u8>>;
+pub(crate) type ChunkWriterFn = fn(*mut (), &str, &[u8]) -> Result<()>;
+
 pub(crate) struct EffectsContext {
     pub allowed_paths: BTreeSet<String>,
     pub max_file_bytes: usize,
     pub max_reads: usize,
     reads_done: usize,
-    reader: fn(*mut (), &str) -> Result<Vec<u8>>,
+    reader: ChunkReaderFn,
     reader_ctx: *mut (),
     write_allowed_paths: BTreeSet<String>,
     max_write_bytes: usize,
     writes_done_bytes: usize,
-    writer: Option<fn(*mut (), &str, &[u8]) -> Result<()>>,
+    writer: Option<ChunkWriterFn>,
     writer_ctx: *mut (),
 }
 
@@ -40,7 +43,7 @@ impl EffectsContext {
         allowed_paths: BTreeSet<String>,
         max_file_bytes: u64,
         max_reads: usize,
-        reader: fn(*mut (), &str) -> Result<Vec<u8>>,
+        reader: ChunkReaderFn,
         reader_ctx: *mut (),
     ) -> Self {
         Self {
@@ -62,7 +65,7 @@ impl EffectsContext {
         mut self,
         write_allowed_paths: BTreeSet<String>,
         max_write_bytes: u64,
-        writer: fn(*mut (), &str, &[u8]) -> Result<()>,
+        writer: ChunkWriterFn,
         writer_ctx: *mut (),
     ) -> Self {
         self.write_allowed_paths = write_allowed_paths;
@@ -96,7 +99,7 @@ fn install_effects(context: EffectsContext) -> EffectsGuard {
 /// Host implementation of `agentfs.write_file(path_ptr, path_len, data_ptr,
 /// data_len) -> 0 | -1 (denied) | -2 (exceeds cumulative write budget)`.
 fn write_file_host(
-    mut caller: Caller<'_, HostState>,
+    caller: Caller<'_, HostState>,
     path_ptr: i32,
     path_len: i32,
     data_ptr: i32,
@@ -155,7 +158,7 @@ fn write_file_host(
 /// out_cap) -> bytes_written | -1 (denied/not found) | -2 (too large for
 /// the caller's buffer or the configured per-file cap)`.
 fn read_file_host(
-    mut caller: Caller<'_, HostState>,
+    caller: Caller<'_, HostState>,
     path_ptr: i32,
     path_len: i32,
     out_ptr: i32,
@@ -193,7 +196,7 @@ fn read_file_host(
                 if bytes.len() > context.max_file_bytes || bytes.len() > out_cap as usize {
                     return -2;
                 }
-                match memory.write(&mut caller, out_ptr as usize, &bytes) {
+                match memory.write(caller, out_ptr as usize, &bytes) {
                     Ok(()) => bytes.len() as i32,
                     Err(_) => -1,
                 }
