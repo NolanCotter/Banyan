@@ -2522,6 +2522,59 @@ fn chunks_compress_at_rest_and_roundtrip() {
 }
 
 #[test]
+fn chunks_are_encrypted_at_rest_and_tampering_detected() {
+    let (_temp, volume) = new_volume();
+    let secret = b"TOP-SECRET-PLAINTEXT-MARKER-0123456789".repeat(64);
+    volume.put("main", "secret", secret.clone()).unwrap();
+    assert_eq!(volume.get("main", "secret").unwrap(), secret);
+    let root = _temp.path().join("volume");
+    drop(volume);
+
+    // No plaintext bytes appear in any slab file.
+    let slab_dir = root.join("slabs");
+    let mut slab_bytes = Vec::new();
+    for entry in std::fs::read_dir(&slab_dir).unwrap() {
+        slab_bytes.extend_from_slice(&std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    assert!(
+        !slab_bytes
+            .windows(b"TOP-SECRET-PLAINTEXT-MARKER".len())
+            .any(|w| w == b"TOP-SECRET-PLAINTEXT-MARKER"),
+        "plaintext leaked into slab storage"
+    );
+
+    // Reopen decrypts transparently.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "secret").unwrap(), secret);
+    assert_eq!(
+        volume.read_range("main", "secret", 10, 20).unwrap(),
+        secret[10..30]
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    drop(volume);
+
+    // Flip one byte inside the slab payload: authentication must fail and
+    // verify must report the chunk bad rather than returning forged bytes.
+    let slab_path = std::fs::read_dir(&slab_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&slab_path).unwrap();
+    let flip_at = bytes.len() / 2;
+    bytes[flip_at] ^= 0xff;
+    std::fs::write(&slab_path, &bytes).unwrap();
+
+    let volume = Volume::open(&root).unwrap();
+    let report = volume.verify().unwrap();
+    assert!(
+        report.bad_chunks >= 1,
+        "tampered chunk not detected: {report:?}"
+    );
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

@@ -3,7 +3,7 @@ use crate::uring;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +24,11 @@ pub(crate) const ENTRY_VERSION_TAGGED: u32 = 2;
 
 const TAG_RAW: u8 = 0;
 const TAG_LZ4: u8 = 1;
+/// Tag 2 wraps a complete tag-0/tag-1 payload in XChaCha20-Poly1305:
+/// `[2][logical_len:4][nonce:24][ciphertext+tag]`.
+const TAG_ENCRYPTED: u8 = 2;
 const PAYLOAD_PREFIX_LEN: usize = 5;
+const ENCRYPTED_PREFIX_LEN: usize = 5 + 24;
 /// Chunks smaller than this are stored raw (compression cannot pay off).
 const MIN_COMPRESS_LEN: usize = 64;
 
@@ -197,28 +201,90 @@ pub(crate) fn encode_entry_header(
 
 /// Encode one logical chunk as a version-2 tagged payload: codec byte,
 /// 4-byte little-endian logical length, then raw bytes (tag 0) or an
-/// LZ4 block (tag 1) when compression shrinks the data.
-pub(crate) fn encode_chunk_payload(data: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(data.len() + PAYLOAD_PREFIX_LEN);
+/// LZ4 block (tag 1) when compression shrinks the data. When `enc_key`
+/// is present the whole tagged payload is additionally wrapped in
+/// XChaCha20-Poly1305 under a fresh random nonce (tag 2).
+pub(crate) fn encode_chunk_payload(data: &[u8], enc_key: Option<&[u8; 32]>) -> Result<Vec<u8>> {
+    let mut inner = Vec::with_capacity(data.len() + PAYLOAD_PREFIX_LEN);
     let compressed = if data.len() >= MIN_COMPRESS_LEN {
         lz4_flex::block::compress(data)
     } else {
         Vec::new()
     };
     if !compressed.is_empty() && compressed.len() + PAYLOAD_PREFIX_LEN < data.len() {
-        payload.push(TAG_LZ4);
-        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&compressed);
+        inner.push(TAG_LZ4);
+        inner.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        inner.extend_from_slice(&compressed);
     } else {
-        payload.push(TAG_RAW);
-        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        payload.extend_from_slice(data);
+        inner.push(TAG_RAW);
+        inner.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        inner.extend_from_slice(data);
     }
-    payload
+    let Some(key) = enc_key else {
+        return Ok(inner);
+    };
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    let mut nonce = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| Error::InvalidInput("chunk encryption key rejected".into()))?;
+    let ciphertext = cipher
+        .encrypt(
+            chacha20poly1305::XNonce::from_slice(&nonce),
+            inner.as_slice(),
+        )
+        .map_err(|_| Error::InvalidInput("chunk encryption failed".into()))?;
+    let mut payload = Vec::with_capacity(ENCRYPTED_PREFIX_LEN + ciphertext.len());
+    payload.push(TAG_ENCRYPTED);
+    payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(&ciphertext);
+    Ok(payload)
 }
 
 /// Decode a version-2 tagged payload back to logical chunk bytes.
-pub(crate) fn decode_chunk_payload(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8>> {
+/// `enc_key` is required only for tag-2 (encrypted) payloads.
+pub(crate) fn decode_chunk_payload(
+    stored: &[u8],
+    slab_id: u64,
+    offset: u64,
+    enc_key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>> {
+    let corrupt = |reason: String| Error::CorruptSlab {
+        slab_id,
+        offset,
+        reason,
+    };
+    if stored.len() < PAYLOAD_PREFIX_LEN {
+        return Err(corrupt("tagged payload shorter than prefix".into()));
+    }
+    if stored[0] == TAG_ENCRYPTED {
+        let Some(key) = enc_key else {
+            return Err(corrupt(
+                "encrypted chunk but volume key is unavailable".into(),
+            ));
+        };
+        if stored.len() < ENCRYPTED_PREFIX_LEN {
+            return Err(corrupt("encrypted payload shorter than nonce".into()));
+        }
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let nonce: [u8; 24] = stored[5..ENCRYPTED_PREFIX_LEN]
+            .try_into()
+            .expect("slice len");
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+            .map_err(|_| corrupt("chunk encryption key rejected".into()))?;
+        let inner = cipher
+            .decrypt(
+                chacha20poly1305::XNonce::from_slice(&nonce),
+                &stored[ENCRYPTED_PREFIX_LEN..],
+            )
+            .map_err(|_| corrupt("chunk authentication failed".into()))?;
+        return decode_tagged_body(&inner, slab_id, offset);
+    }
+    decode_tagged_body(stored, slab_id, offset)
+}
+
+fn decode_tagged_body(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8>> {
     let corrupt = |reason: String| Error::CorruptSlab {
         slab_id,
         offset,
