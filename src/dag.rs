@@ -429,6 +429,91 @@ impl Blob {
     }
 }
 
+/// Streaming blob writer that starts in memory and spills to a spool file
+/// inside the execution spool directory once output exceeds the threshold.
+struct BlobBuilder {
+    dir: PathBuf,
+    state: BlobBuilderState,
+}
+
+enum BlobBuilderState {
+    Memory(Vec<u8>),
+    Spool {
+        path: PathBuf,
+        file: std::fs::File,
+        len: u64,
+    },
+}
+
+impl BlobBuilder {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            state: BlobBuilderState::Memory(Vec::new()),
+        }
+    }
+
+    fn finish(self) -> Result<Blob> {
+        match self.state {
+            BlobBuilderState::Memory(bytes) => Ok(Blob::Memory(bytes)),
+            BlobBuilderState::Spool { path, file, len } => {
+                file.sync_data()?;
+                Ok(Blob::Spooled { path, len })
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match &self.state {
+            BlobBuilderState::Memory(bytes) => bytes.len() as u64,
+            BlobBuilderState::Spool { len, .. } => *len,
+        }
+    }
+}
+
+impl Write for BlobBuilder {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut self.state {
+            BlobBuilderState::Memory(bytes) => {
+                if bytes.len() as u64 + buf.len() as u64 > SPOOL_THRESHOLD {
+                    let path = self.dir.join(format!(
+                        "spill-{}-{}",
+                        std::process::id(),
+                        SPILL_COUNTER.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    let mut file = std::fs::File::create(&path)?;
+                    file.write_all(bytes)?;
+                    let len = bytes.len() as u64;
+                    file.write_all(buf)?;
+                    self.state = BlobBuilderState::Spool {
+                        path,
+                        file,
+                        len: len + buf.len() as u64,
+                    };
+                    Ok(buf.len())
+                } else {
+                    bytes.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+            BlobBuilderState::Spool { file, len, .. } => {
+                file.write_all(buf)?;
+                *len += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.state {
+            BlobBuilderState::Memory(_) => Ok(()),
+            BlobBuilderState::Spool { file, .. } => file.flush(),
+        }
+    }
+}
+
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug)]
 enum OpValue {
     Empty,
@@ -878,16 +963,42 @@ fn execute_pure(
             if needle.is_empty() {
                 return Err(Error::InvalidDag("replace needle cannot be empty".into()));
             }
-            let bytes = input_bytes(input, values)?;
-            let mut replaced = Vec::with_capacity(bytes.len());
-            let mut position = 0usize;
-            for hit in memchr::memmem::find_iter(&bytes, needle.as_bytes()) {
-                replaced.extend_from_slice(&bytes[position..hit]);
-                replaced.extend_from_slice(replacement.as_bytes());
-                position = hit + needle.len();
+            let blob = input_blob(input, values, spool)?;
+            let mut reader = blob.open_reader()?;
+            let needle_bytes = needle.as_bytes();
+            let mut out = BlobBuilder::new(spool.dir.path());
+            let mut pending: Vec<u8> = Vec::new();
+            let mut block = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut block)?;
+                pending.extend_from_slice(&block[..n]);
+                let mut consumed = 0usize;
+                while let Some(rel) = memchr::memmem::find(&pending[consumed..], needle_bytes) {
+                    let hit = consumed + rel;
+                    out.write_all(&pending[consumed..hit])?;
+                    out.write_all(replacement.as_bytes())?;
+                    consumed = hit + needle_bytes.len();
+                }
+                // Emit the unwritten span up to a needle-length tail that
+                // could start a match completed by the next block. Bytes
+                // before `consumed` were already emitted by the match loop.
+                let retain_from = consumed.max(
+                    pending
+                        .len()
+                        .saturating_sub(needle_bytes.len().saturating_sub(1)),
+                );
+                if retain_from > consumed {
+                    out.write_all(&pending[consumed..retain_from])?;
+                }
+                if retain_from > 0 {
+                    pending.drain(..retain_from);
+                }
+                if n == 0 {
+                    break;
+                }
             }
-            replaced.extend_from_slice(&bytes[position..]);
-            let blob = Blob::from_bytes(spool, replaced)?;
+            out.write_all(&pending)?;
+            let blob = out.finish()?;
             (
                 OpValue::Bytes(blob.clone()),
                 format!("{} bytes", blob.len()),
@@ -909,37 +1020,67 @@ fn execute_pure(
             (OpValue::Bytes(Blob::Memory(digest)), "32 bytes".to_string())
         }
         DagOp::HexEncode { input, .. } => {
-            let bytes = input_bytes(input, values)?;
+            let blob = input_blob(input, values, spool)?;
+            let mut reader = blob.open_reader()?;
             const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut encoded = Vec::with_capacity(bytes.len() * 2);
-            for byte in bytes {
-                encoded.push(HEX[(byte >> 4) as usize]);
-                encoded.push(HEX[(byte & 0x0f) as usize]);
+            let mut out = BlobBuilder::new(spool.dir.path());
+            let mut block = vec![0u8; 32 * 1024];
+            let mut encoded_block = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut block)?;
+                if n == 0 {
+                    break;
+                }
+                for (i, byte) in block[..n].iter().enumerate() {
+                    encoded_block[2 * i] = HEX[(byte >> 4) as usize];
+                    encoded_block[2 * i + 1] = HEX[(byte & 0x0f) as usize];
+                }
+                out.write_all(&encoded_block[..2 * n])?;
             }
-            let len = encoded.len();
-            (
-                OpValue::Bytes(Blob::from_bytes(spool, encoded)?),
-                format!("{len} bytes"),
-            )
+            let len = out.len();
+            let blob = out.finish()?;
+            (OpValue::Bytes(blob), format!("{len} bytes"))
         }
         DagOp::HexDecode { input, .. } => {
-            let bytes = input_bytes(input, values)?;
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| Error::InvalidDag("hex_decode input is not UTF-8".into()))?;
-            let decoded = decode_hex(text)?;
-            let len = decoded.len();
-            (
-                OpValue::Bytes(Blob::from_bytes(spool, decoded)?),
-                format!("{len} bytes"),
-            )
+            let blob = input_blob(input, values, spool)?;
+            let mut reader = blob.open_reader()?;
+            let mut out = BlobBuilder::new(spool.dir.path());
+            let mut pending_nibble: Option<u8> = None;
+            let mut block = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut block)?;
+                if n == 0 {
+                    break;
+                }
+                let mut decoded: Vec<u8> = Vec::with_capacity(n / 2 + 1);
+                for byte in &block[..n] {
+                    let digit = (*byte as char)
+                        .to_digit(16)
+                        .ok_or_else(|| Error::InvalidDag("invalid hex byte".into()))?
+                        as u8;
+                    match pending_nibble {
+                        None => pending_nibble = Some(digit),
+                        Some(high) => {
+                            decoded.push((high << 4) | digit);
+                            pending_nibble = None;
+                        }
+                    }
+                }
+                out.write_all(&decoded)?;
+            }
+            if pending_nibble.is_some() {
+                return Err(Error::InvalidDag("hex data has odd length".into()));
+            }
+            let len = out.len();
+            let blob = out.finish()?;
+            (OpValue::Bytes(blob), format!("{len} bytes"))
         }
         DagOp::Reverse { input, .. } => {
-            let mut bytes = input_bytes(input, values)?;
-            bytes.reverse();
-            let len = bytes.len();
+            let blob = input_blob(input, values, spool)?;
+            let reversed = reverse_blob(&blob, spool)?;
             (
-                OpValue::Bytes(Blob::from_bytes(spool, bytes)?),
-                format!("{len} bytes"),
+                OpValue::Bytes(reversed.clone()),
+                format!("{} bytes", reversed.len()),
             )
         }
         DagOp::Wasm {
@@ -1435,6 +1576,34 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         out.push(byte);
     }
     Ok(out)
+}
+
+/// Reverse a blob without materializing spooled inputs: read a spooled file
+/// backwards block by block, reversing each block.
+fn reverse_blob(blob: &Blob, spool: &Spool) -> Result<Blob> {
+    match blob {
+        Blob::Memory(bytes) => {
+            let mut reversed = bytes.clone();
+            reversed.reverse();
+            Blob::from_bytes(spool, reversed)
+        }
+        Blob::Spooled { path, len } => {
+            use std::io::{Read as _, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path)?;
+            let mut out = BlobBuilder::new(spool.dir.path());
+            let mut pos = *len;
+            let mut block = vec![0u8; 64 * 1024];
+            while pos > 0 {
+                let chunk = (block.len() as u64).min(pos);
+                file.seek(SeekFrom::Start(pos - chunk))?;
+                file.read_exact(&mut block[..chunk as usize])?;
+                block[..chunk as usize].reverse();
+                out.write_all(&block[..chunk as usize])?;
+                pos -= chunk;
+            }
+            out.finish()
+        }
+    }
 }
 
 fn worldline_or_main(worldline: Option<&str>) -> &str {

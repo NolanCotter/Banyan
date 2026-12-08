@@ -2163,6 +2163,94 @@ fn dag_large_values_spool_and_stream_to_writes() {
 }
 
 #[test]
+fn dag_streaming_replace_hex_and_reverse_on_large_values() {
+    let (_temp, volume) = new_volume();
+    let text = "abcd".repeat(512 * 1024);
+    volume
+        .put("main", "text", text.as_bytes().to_vec())
+        .unwrap();
+
+    let write = |id: &str, path: &str, input: &str| agentfs::DagOp::Write {
+        id: id.into(),
+        path: path.into(),
+        worldline: None,
+        input: Some(input.into()),
+        text: None,
+        hex: None,
+        attrs: Default::default(),
+        provenance: Vec::new(),
+        depends_on: Vec::new(),
+    };
+    let operations = vec![
+        agentfs::DagOp::Read {
+            id: "read-text".into(),
+            path: "text".into(),
+            worldline: None,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Replace {
+            id: "replaced".into(),
+            input: "read-text".into(),
+            needle: "abcd".into(),
+            replacement: "xy".into(),
+            depends_on: Vec::new(),
+        },
+        write("write-replaced", "replaced", "replaced"),
+        agentfs::DagOp::Slice {
+            id: "slice".into(),
+            input: "read-text".into(),
+            offset: 3,
+            len: 100_003,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::HexEncode {
+            id: "hex".into(),
+            input: "slice".into(),
+            depends_on: Vec::new(),
+        },
+        write("write-hex", "hex", "hex"),
+        agentfs::DagOp::Reverse {
+            id: "reversed".into(),
+            input: "slice".into(),
+            depends_on: Vec::new(),
+        },
+        write("write-reversed", "reversed", "reversed"),
+        agentfs::DagOp::HexDecode {
+            id: "roundtrip".into(),
+            input: "hex".into(),
+            depends_on: Vec::new(),
+        },
+        write("write-roundtrip", "roundtrip", "roundtrip"),
+    ];
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+
+    let replaced = volume.get("main", "replaced").unwrap();
+    let expected_replaced = "xy".repeat(512 * 1024).into_bytes();
+    assert_eq!(replaced.len(), expected_replaced.len(), "replaced length");
+    if let Some(at) = replaced
+        .iter()
+        .zip(expected_replaced.iter())
+        .position(|(a, b)| a != b)
+    {
+        panic!(
+            "replaced first mismatch at {at}: got {:?}, want {:?}",
+            &replaced[at.saturating_sub(8)..(at + 8).min(replaced.len())],
+            &expected_replaced[at.saturating_sub(8)..(at + 8).min(expected_replaced.len())]
+        );
+    }
+    let slice = &text.as_bytes()[3..3 + 100_003];
+    let expected_hex: Vec<u8> = slice
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect();
+    assert_eq!(volume.get("main", "hex").unwrap(), expected_hex);
+    let mut expected_reversed = slice.to_vec();
+    expected_reversed.reverse();
+    assert_eq!(volume.get("main", "reversed").unwrap(), expected_reversed);
+    assert_eq!(volume.get("main", "roundtrip").unwrap(), slice);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
