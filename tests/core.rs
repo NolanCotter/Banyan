@@ -2575,6 +2575,38 @@ fn chunks_are_encrypted_at_rest_and_tampering_detected() {
 }
 
 #[test]
+fn replicate_to_syncs_and_verifies_destination() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"alpha".to_vec()).unwrap();
+    volume.put("main", "b", vec![7u8; 100_000]).unwrap();
+    let dest = _temp.path().join("replica");
+
+    let report = volume.replicate_to(&dest).unwrap();
+    assert_eq!(report.bad_chunks, 0);
+    assert!(report.verified_chunks >= 2);
+    assert_eq!(report.source_last_tx, report.destination_last_tx);
+    assert!(report.backup.files_copied >= 3);
+
+    let replica = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(replica.get("main", "a").unwrap(), b"alpha");
+    assert_eq!(replica.get("main", "b").unwrap(), vec![7u8; 100_000]);
+    drop(replica);
+
+    // Incremental re-sync after more writes; replica promotes and serves.
+    volume.put("main", "a", b"beta".to_vec()).unwrap();
+    volume.delete_batch("main", &["b".to_string()]).unwrap();
+    let report = volume.replicate_to(&dest).unwrap();
+    assert_eq!(report.bad_chunks, 0);
+    assert!(report.destination_last_tx > report.source_last_tx - 1);
+    let replica = Volume::open(&dest).unwrap();
+    assert_eq!(replica.get("main", "a").unwrap(), b"beta");
+    assert!(replica.get("main", "b").is_err());
+    assert_eq!(replica.verify().unwrap().bad_chunks, 0);
+    replica.put("main", "c", b"promoted".to_vec()).unwrap();
+    assert_eq!(replica.get("main", "c").unwrap(), b"promoted");
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
