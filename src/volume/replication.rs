@@ -89,6 +89,111 @@ impl Volume {
         Ok(frames)
     }
 
+    /// Durably prepare one replication frame without committing it. This is
+    /// the first phase of synchronous primary-backup replication: chunk bytes
+    /// and the exact frame are stable on the replica before the primary
+    /// commits locally, but replay cannot expose the transaction yet. A crash
+    /// before the prepare rename leaves only unreferenced chunks; a crash
+    /// after it leaves a recovery record that can either be completed by
+    /// `commit_prepared_replication_frame` or explicitly reconciled during
+    /// failover.
+    pub fn prepare_replication_frame(
+        &self,
+        frame: &ReplicationFrame,
+    ) -> Result<ReplicationApplyReport> {
+        self.ensure_writable()?;
+        validate_frame_header(frame)?;
+        let event = decode_frame_event(frame)?;
+        let canonical_event = bincode::serialize(&event)?;
+        let _guard = self.mutation_guard()?;
+
+        let prepare_path = self.root.join(PREPARE_FILE);
+        if prepare_path.exists() {
+            let existing = read_prepared_frame(&prepare_path)?;
+            if &existing == frame {
+                return Ok(ReplicationApplyReport {
+                    tx: frame.tx,
+                    chunks_written: 0,
+                    chunks_already_present: frame.chunks.len(),
+                    bytes_written: 0,
+                    duplicate_transaction: true,
+                });
+            }
+            return Err(Error::InvalidInput(format!(
+                "conflicting prepared replication transaction already exists at tx {}",
+                existing.tx
+            )));
+        }
+
+        let head = self.head_tx();
+        if frame.tx <= head {
+            let existing = self.journal_event_bytes_at_tx(frame.tx)?;
+            if existing.as_ref() == Some(&canonical_event) {
+                return Ok(ReplicationApplyReport {
+                    tx: frame.tx,
+                    chunks_written: 0,
+                    chunks_already_present: frame.chunks.len(),
+                    bytes_written: 0,
+                    duplicate_transaction: true,
+                });
+            }
+            return Err(Error::InvalidInput(format!(
+                "replication frame tx {} conflicts with replica journal history",
+                frame.tx
+            )));
+        }
+        if frame.tx != head + 1 {
+            return Err(Error::InvalidInput(format!(
+                "replication frame tx {} is not contiguous after replica head {head}",
+                frame.tx
+            )));
+        }
+        let current_digest = self.state_digest();
+        if current_digest != frame.base_state_digest {
+            return Err(Error::InvalidInput(format!(
+                "replication base digest mismatch at tx {}: replica {current_digest}, frame {}",
+                frame.tx, frame.base_state_digest
+            )));
+        }
+
+        let mut report = self.ingest_replication_chunks(&frame.chunks)?;
+        report.tx = frame.tx;
+        write_prepared_frame(&self.root, frame)?;
+        Ok(report)
+    }
+
+    /// Inspect the durable prepared transaction, if one exists. Recovery and
+    /// fencing code must use this before deciding whether a replica may
+    /// complete, discard, or treat the transaction as divergent. A malformed
+    /// record fails closed instead of being ignored.
+    pub fn prepared_replication_frame(&self) -> Result<Option<ReplicationFrame>> {
+        let path = self.root.join(PREPARE_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_prepared_frame(&path).map(Some)
+    }
+
+    /// Complete the currently prepared replication transaction. The prepare
+    /// record is removed only after the journal commit and state digest are
+    /// durable/verified. If a crash happens between commit and removal, a
+    /// retry observes the identical journaled transaction as a duplicate and
+    /// then removes the stale prepare record.
+    pub fn commit_prepared_replication_frame(&self) -> Result<ReplicationApplyReport> {
+        self.ensure_writable()?;
+        let prepare_path = self.root.join(PREPARE_FILE);
+        if !prepare_path.exists() {
+            return Err(Error::InvalidInput(
+                "no prepared replication transaction exists".into(),
+            ));
+        }
+        let frame = read_prepared_frame(&prepare_path)?;
+        let report = self.apply_replication_frame(&frame)?;
+        std::fs::remove_file(&prepare_path)?;
+        sync_directory(&self.root)?;
+        Ok(report)
+    }
+
     /// Apply one logical replication frame in commit order. Chunk bytes are
     /// written and synced before the exact journal event, preserving the same
     /// power-loss ordering as an ordinary local commit. Retrying a duplicate
@@ -103,25 +208,8 @@ impl Volume {
         frame: &ReplicationFrame,
     ) -> Result<ReplicationApplyReport> {
         self.ensure_writable()?;
-        if frame.version != REPLICATION_FRAME_VERSION {
-            return Err(Error::InvalidInput(format!(
-                "unsupported replication frame version {} (expected {REPLICATION_FRAME_VERSION})",
-                frame.version
-            )));
-        }
-        if frame.tx == 0 {
-            return Err(Error::InvalidInput(
-                "replication frame tx 0 is invalid".into(),
-            ));
-        }
-        let event: Event = bincode::deserialize(&frame.event)?;
-        if event.tx() != frame.tx {
-            return Err(Error::InvalidInput(format!(
-                "replication frame tx {} does not match event tx {}",
-                frame.tx,
-                event.tx()
-            )));
-        }
+        validate_frame_header(frame)?;
+        let event = decode_frame_event(frame)?;
         let canonical_event = bincode::serialize(&event)?;
 
         let _guard = self.mutation_guard()?;
@@ -346,6 +434,85 @@ impl Volume {
             duplicate_transaction: false,
         })
     }
+}
+
+const PREPARE_FILE: &str = "replication.prepare";
+const PREPARE_TMP_FILE: &str = "replication.prepare.tmp";
+const PREPARE_MAGIC: &[u8; 8] = b"AFSPREP1";
+
+fn validate_frame_header(frame: &ReplicationFrame) -> Result<()> {
+    if frame.version != REPLICATION_FRAME_VERSION {
+        return Err(Error::InvalidInput(format!(
+            "unsupported replication frame version {} (expected {REPLICATION_FRAME_VERSION})",
+            frame.version
+        )));
+    }
+    if frame.tx == 0 {
+        return Err(Error::InvalidInput(
+            "replication frame tx 0 is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_frame_event(frame: &ReplicationFrame) -> Result<Event> {
+    let event: Event = bincode::deserialize(&frame.event)?;
+    if event.tx() != frame.tx {
+        return Err(Error::InvalidInput(format!(
+            "replication frame tx {} does not match event tx {}",
+            frame.tx,
+            event.tx()
+        )));
+    }
+    Ok(event)
+}
+
+fn write_prepared_frame(root: &Path, frame: &ReplicationFrame) -> Result<()> {
+    let payload = bincode::serialize(frame)?;
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&payload);
+    let tmp = root.join(PREPARE_TMP_FILE);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(PREPARE_MAGIC)?;
+    file.write_all(&(payload.len() as u32).to_le_bytes())?;
+    file.write_all(&crc.finalize().to_le_bytes())?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, root.join(PREPARE_FILE))?;
+    sync_directory(root)
+}
+
+fn read_prepared_frame(path: &Path) -> Result<ReplicationFrame> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 16 || &bytes[..8] != PREPARE_MAGIC {
+        return Err(Error::InvalidInput(
+            "prepared replication record is corrupt".into(),
+        ));
+    }
+    let len = u32::from_le_bytes(bytes[8..12].try_into().expect("len")) as usize;
+    let crc = u32::from_le_bytes(bytes[12..16].try_into().expect("crc"));
+    if bytes.len() != 16 + len {
+        return Err(Error::InvalidInput(
+            "prepared replication record length mismatch".into(),
+        ));
+    }
+    let payload = &bytes[16..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(payload);
+    if hasher.finalize() != crc {
+        return Err(Error::InvalidInput(
+            "prepared replication record checksum mismatch".into(),
+        ));
+    }
+    let frame: ReplicationFrame = bincode::deserialize(payload)?;
+    validate_frame_header(&frame)?;
+    decode_frame_event(&frame)?;
+    Ok(frame)
 }
 
 fn collect_event_chunk_hashes(event: &Event, hashes: &mut BTreeSet<Hash>) {
