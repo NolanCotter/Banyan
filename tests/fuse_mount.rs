@@ -356,6 +356,73 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
         .is_empty());
 }
 
+/// Killing the mount process with unsynced writeback in flight must recover
+/// to whole generations only: each file is either its previous complete
+/// contents or the new complete contents, never torn, and the volume
+/// verifies clean.
+#[test]
+fn writable_mount_unsynced_kill_recovers_whole_generations() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume_path) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(mut mount) = mount(&volume_path, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path().to_path_buf();
+    let gen1 = vec![b'1'; 256 * 1024];
+    let gen2 = vec![b'2'; 256 * 1024];
+    {
+        let mut file = File::create(root.join("a")).unwrap();
+        file.write_all(&gen1).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    // Overwrite + create without syncing, then kill immediately.
+    {
+        let mut file = OpenOptions::new().write(true).open(root.join("a")).unwrap();
+        file.write_all(&gen2).unwrap();
+    }
+    {
+        let mut file = File::create(root.join("b")).unwrap();
+        file.write_all(&gen2).unwrap();
+    }
+
+    let pid = mount.child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    let _ = mount.child.wait();
+    let _ = Command::new("fusermount")
+        .arg("-u")
+        .arg(mountpoint.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let volume = Volume::open(&volume_path).unwrap();
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    let a = volume.get("main", "a").unwrap();
+    assert!(
+        a == gen1 || a == gen2,
+        "file a recovered torn ({} bytes): {:02x?}...",
+        a.len(),
+        &a[..a.len().min(8)]
+    );
+    match volume.get("main", "b") {
+        Ok(b) => assert_eq!(b, gen2, "file b recovered torn"),
+        Err(agentfs::Error::FileNotFound(_, _)) => {}
+        Err(error) => panic!("unexpected error reading b: {error:?}"),
+    }
+    // Orphan bookkeeping from the killed mount must not wedge reopening.
+    drop(volume);
+    let volume = Volume::open(&volume_path).unwrap();
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
 #[test]
 fn writable_mount_fsync_survives_mount_process_kill() {
     if !fuse_available() {
