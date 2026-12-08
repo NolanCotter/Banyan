@@ -527,6 +527,56 @@ impl AgentFuse {
         Ok(())
     }
 
+    /// Object identity for `key`, if a node for it currently exists.
+    fn object_for_key(&self, key: &str) -> Option<u64> {
+        self.nodes
+            .iter()
+            .find(|node| node.key == key)
+            .map(|node| node.object)
+    }
+
+    /// Apply a size/tx update to every node sharing the object's identity
+    /// (hard links have distinct paths but one object), so a write or
+    /// truncate performed through one link is immediately visible through
+    /// all of them instead of leaving sibling nodes with stale sizes.
+    fn update_object_nodes(&mut self, key: &str, size: u64, modified_tx: u64) {
+        let object = self.object_for_key(key);
+        for node in &mut self.nodes {
+            let same = match object {
+                Some(object) if object != 0 => node.object == object,
+                _ => node.key == key,
+            };
+            if same {
+                node.size = size;
+                node.modified_tx = modified_tx;
+            }
+        }
+    }
+
+    /// Attr counterpart of `update_object_nodes` (chmod/chown/xattr changes
+    /// made through one hard link apply to the shared object).
+    fn update_object_attrs(&mut self, key: &str, changes: &BTreeMap<String, Option<String>>) {
+        let object = self.object_for_key(key);
+        for node in &mut self.nodes {
+            let same = match object {
+                Some(object) if object != 0 => node.object == object,
+                _ => node.key == key,
+            };
+            if same {
+                for (attr, value) in changes {
+                    match value {
+                        Some(value) => {
+                            node.attrs.insert(attr.clone(), value.clone());
+                        }
+                        None => {
+                            node.attrs.remove(attr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn flush_dirty(&mut self, key: &str) -> Result<()> {
         let Some(mut dirty) = self.dirty.remove(key) else {
             return Ok(());
@@ -559,10 +609,7 @@ impl AgentFuse {
                 }
             }
         }
-        if let Some(node) = self.nodes.iter_mut().find(|node| node.key == key) {
-            node.size = logical_size;
-            node.modified_tx = modified_tx;
-        }
+        self.update_object_nodes(key, logical_size, modified_tx);
         Ok(())
     }
 
@@ -948,19 +995,19 @@ impl Filesystem for AgentFuse {
                         reply.error(libc::EIO);
                         return;
                     }
-                    if self
-                        .volume
-                        .truncate_file_with_options(&self.worldline, &key, 0, Default::default())
-                        .is_err()
-                    {
-                        reply.error(libc::EIO);
-                        return;
-                    }
-                    if let Some(index) = self.ino_index.get(&ino).copied() {
-                        if let Some(node) = self.nodes.get_mut(index) {
-                            node.size = 0;
+                    let tx = match self.volume.truncate_file_with_options(
+                        &self.worldline,
+                        &key,
+                        0,
+                        Default::default(),
+                    ) {
+                        Ok(tx) => tx,
+                        Err(_) => {
+                            reply.error(libc::EIO);
+                            return;
                         }
-                    }
+                    };
+                    self.update_object_nodes(&key, 0, tx);
                 }
                 let fh = self.allocate_handle(key, flags);
                 reply.opened(fh, 0);
@@ -1058,24 +1105,22 @@ impl Filesystem for AgentFuse {
                 reply.error(libc::EIO);
                 return;
             }
-            if let Err(error) = self.volume.truncate_file_with_options(
+            let tx = match self.volume.truncate_file_with_options(
                 &self.worldline,
                 &key,
                 size,
                 Default::default(),
             ) {
-                reply.error(match error {
-                    crate::Error::FileNotFound(_, _) => libc::ENOENT,
-                    _ => libc::EIO,
-                });
-                return;
-            }
-            if let Some(index) = self.ino_index.get(&ino).copied() {
-                if let Some(node) = self.nodes.get_mut(index) {
-                    node.size = size;
-                    node.modified_tx = node.modified_tx.max(1);
+                Ok(tx) => tx,
+                Err(error) => {
+                    reply.error(match error {
+                        crate::Error::FileNotFound(_, _) => libc::ENOENT,
+                        _ => libc::EIO,
+                    });
+                    return;
                 }
-            }
+            };
+            self.update_object_nodes(&key, size, tx);
         }
         let mut changes = BTreeMap::new();
         if let Some(mode) = mode {
@@ -1099,20 +1144,7 @@ impl Filesystem for AgentFuse {
                 reply.error(libc::EIO);
                 return;
             }
-            if let Some(index) = self.ino_index.get(&ino).copied() {
-                if let Some(node) = self.nodes.get_mut(index) {
-                    for (attr, value) in changes {
-                        match value {
-                            Some(value) => {
-                                node.attrs.insert(attr, value);
-                            }
-                            None => {
-                                node.attrs.remove(&attr);
-                            }
-                        }
-                    }
-                }
-            }
+            self.update_object_attrs(&key, &changes);
         }
         let Some(node) = self.node(ino) else {
             reply.error(libc::ENOENT);
@@ -1800,11 +1832,10 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
-        if let Some(index) = self.ino_index.get(&ino).copied() {
-            if let Some(node) = self.nodes.get_mut(index) {
-                node.attrs.insert(storage_key, hex_encode(value));
-            }
-        }
+        self.update_object_attrs(
+            &key,
+            &BTreeMap::from([(storage_key, Some(hex_encode(value)))]),
+        );
         reply.ok();
     }
 
@@ -1886,11 +1917,7 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
-        if let Some(index) = self.ino_index.get(&ino).copied() {
-            if let Some(node) = self.nodes.get_mut(index) {
-                node.attrs.remove(&storage_key);
-            }
-        }
+        self.update_object_attrs(&key, &BTreeMap::from([(storage_key, None)]));
         reply.ok();
     }
 
