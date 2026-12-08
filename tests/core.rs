@@ -4438,3 +4438,36 @@ fn backup_heals_same_size_journal_and_manifest_corruption() {
     let restored = Volume::open_read_only(&dest).unwrap();
     assert_eq!(restored.get("main", "a.txt").unwrap(), b"one");
 }
+
+#[test]
+fn clone_file_content_shares_chunks_without_aliasing_future_writes() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "source", b"shared immutable content".to_vec())
+        .unwrap();
+    let before = volume.stats("main").unwrap().unique_chunks;
+    volume
+        .clone_file_content(
+            "main",
+            "source",
+            "copy",
+            agentfs::Durability::DataAndJournal,
+        )
+        .unwrap();
+    assert_eq!(volume.stats("main").unwrap().unique_chunks, before);
+    assert_eq!(
+        volume.get("main", "copy").unwrap(),
+        b"shared immutable content"
+    );
+
+    volume.write_range("main", "copy", 0, b"changed").unwrap();
+    assert_eq!(
+        volume.get("main", "copy").unwrap(),
+        b"changedimmutable content"
+    );
+    assert_eq!(
+        volume.get("main", "source").unwrap(),
+        b"shared immutable content"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}

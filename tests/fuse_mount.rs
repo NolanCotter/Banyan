@@ -662,6 +662,33 @@ fn mount_copy_file_range_copies_between_files() {
     assert_eq!(&data[10..1010], &content[100..1100]);
     assert!(data[1010..2000].iter().all(|b| *b == 0));
     assert_eq!(&data[2000..2100], &content[4900..5000]);
+
+    // A fresh whole-file copy exercises the immutable chunk-reference fast
+    // path rather than the byte-copy fallback.
+    fs::write(root.join("full-src.bin"), &content).unwrap();
+    File::create(root.join("full-dst.bin")).unwrap();
+    let f_in = File::open(root.join("full-src.bin")).unwrap();
+    let f_out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("full-dst.bin"))
+        .unwrap();
+    let mut off_in: libc::off64_t = 0;
+    let mut off_out: libc::off64_t = 0;
+    let copied = unsafe {
+        libc::copy_file_range(
+            f_in.as_raw_fd(),
+            &mut off_in,
+            f_out.as_raw_fd(),
+            &mut off_out,
+            content.len(),
+            0,
+        )
+    };
+    assert_eq!(copied as usize, content.len());
+    drop(f_in);
+    drop(f_out);
+    assert_eq!(fs::read(root.join("full-dst.bin")).unwrap(), content);
 }
 
 #[test]

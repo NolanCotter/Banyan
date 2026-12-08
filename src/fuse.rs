@@ -2106,8 +2106,40 @@ impl Filesystem for AgentFuse {
             return;
         }
         let src_committed = self.committed_file_size(&src_key);
+        let dst_committed = self.committed_file_size(&dst_key);
         let offset_in = offset_in as u64;
         let offset_out = offset_out as u64;
+        // The dominant kernel use is a full-file copy into a newly-created
+        // empty destination. That case can clone immutable chunk references
+        // in one namespace transaction instead of copying bytes through this
+        // process and re-chunking them. Partial/overlapping copies still use
+        // the correct byte-copy fallback below.
+        if offset_in == 0
+            && offset_out == 0
+            && dst_committed == 0
+            && len >= src_committed
+            && src_key != dst_key
+        {
+            match self.volume.clone_file_content(
+                &self.worldline,
+                &src_key,
+                &dst_key,
+                crate::Durability::DataAndJournal,
+            ) {
+                Ok(_) => {
+                    if self.refresh().is_err() {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                    reply.written(src_committed as u32);
+                    return;
+                }
+                Err(_) => {
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
+        }
         let mut copied: u64 = 0;
         while copied < len {
             let logical = self.logical_size(&src_key, src_committed);
