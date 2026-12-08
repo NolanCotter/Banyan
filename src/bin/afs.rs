@@ -98,6 +98,9 @@ enum Commands {
         prefix: String,
         #[arg(long, default_value = "main")]
         worldline: String,
+        /// Replace existing host files instead of refusing to overwrite.
+        #[arg(long)]
+        force: bool,
     },
     /// List files under a virtual prefix.
     Ls {
@@ -181,7 +184,11 @@ enum Commands {
         target: String,
     },
     /// List worldlines.
-    Worldlines { volume: PathBuf },
+    Worldlines {
+        volume: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Diff two worldlines.
     Diff {
         volume: PathBuf,
@@ -393,8 +400,9 @@ fn main() -> Result<()> {
             output,
             prefix,
             worldline,
+            force,
         } => {
-            export_command(&volume, &output, &prefix, &worldline, at)?;
+            export_command(&volume, &output, &prefix, &worldline, force, at)?;
         }
         Commands::Ls {
             volume,
@@ -532,10 +540,22 @@ fn main() -> Result<()> {
             let tx = volume.fork(&source, &target)?;
             println!("tx {tx}");
         }
-        Commands::Worldlines { volume } => {
+        Commands::Worldlines { volume, json } => {
             let volume = open_volume(&volume, at)?;
-            for worldline in volume.worldlines() {
-                println!("{worldline}");
+            let names = volume.worldlines();
+            if json {
+                let mut out = Vec::new();
+                for name in &names {
+                    out.push(serde_json::json!({
+                        "worldline": name,
+                        "stats": volume.stats(name)?,
+                    }));
+                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for name in names {
+                    println!("{name}");
+                }
             }
         }
         Commands::Diff {
@@ -968,6 +988,7 @@ fn export_command(
     output: &Path,
     prefix: &str,
     worldline: &str,
+    force: bool,
     at: Option<u64>,
 ) -> Result<()> {
     let volume = open_volume(volume_path, at)?;
@@ -977,6 +998,12 @@ fn export_command(
         .par_iter()
         .map(|info| {
             let target = output.join(&info.path);
+            if !force && fs::symlink_metadata(&target).is_ok() {
+                anyhow::bail!(
+                    "refusing to overwrite existing {} (pass --force to replace)",
+                    target.display()
+                );
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
