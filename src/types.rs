@@ -325,6 +325,14 @@ pub const REPLICATION_FRAME_VERSION: u32 = 1;
 pub trait ReplicationCoordinator: Send + Sync {
     fn prepare(&self, frame: &ReplicationFrame) -> crate::Result<()>;
     fn commit(&self, tx: u64) -> crate::Result<()>;
+    /// Extend the writer's fencing lease on the replica set. Called
+    /// periodically by the mount; returning an error means the lease could
+    /// not be maintained on a quorum and the writer must stop committing.
+    fn renew(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// Best-effort release of the writer's leases on clean shutdown.
+    fn release(&self) {}
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

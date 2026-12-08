@@ -5777,6 +5777,19 @@ impl Volume {
             .expect("replication coordinator lock poisoned") = coordinator;
     }
 
+    /// Best-effort release of the coordinator's writer leases on clean
+    /// shutdown (unmount). Crashed writers leave leases that expire.
+    pub fn release_replication_coordinator(&self) {
+        let coordinator = self
+            .replication_coordinator
+            .read()
+            .expect("replication coordinator lock poisoned")
+            .clone();
+        if let Some(coordinator) = coordinator {
+            coordinator.release();
+        }
+    }
+
     /// Journal one event after giving the synchronous replication coordinator
     /// a durable prepare opportunity. The caller supplies the state guard
     /// used to construct the event, avoiding a nested state-lock deadlock and

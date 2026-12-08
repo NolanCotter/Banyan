@@ -238,7 +238,18 @@ enum Commands {
     Verify { volume: PathBuf },
     /// Claim the next replica writer epoch for synchronous replication fencing.
     #[command(hide = true)]
-    ReplicationClaim { volume: PathBuf },
+    ReplicationClaim {
+        volume: PathBuf,
+        /// Break an active lease (operator-confirmed takeover only).
+        #[arg(long)]
+        break_lease: bool,
+    },
+    /// Renew the current replication lease (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationRenew { volume: PathBuf },
+    /// Release the current replication lease (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationRelease { volume: PathBuf },
     /// Prepare one bincode replication frame without committing it (remote protocol endpoint).
     #[command(hide = true)]
     ReplicationPrepare {
@@ -378,6 +389,10 @@ enum Commands {
         ssh_port: Option<u16>,
         #[arg(long)]
         identity_file: Option<PathBuf>,
+        /// Break an active replica lease. Only use after confirming the
+        /// previous primary is dead; otherwise wait for the lease to expire.
+        #[arg(long)]
+        break_lease: bool,
     },
     /// Inspect SSH replication health and transaction lag without mutating either side.
     StatusSsh {
@@ -575,9 +590,23 @@ fn main() -> Result<()> {
                             allow_catch_up,
                         )?);
                     }
-                    volume.set_replication_coordinator(Some(std::sync::Arc::new(
-                        SshReplicationCoordinator { replicas, quorum },
-                    )));
+                    let coordinator = std::sync::Arc::new(SshReplicationCoordinator {
+                        replicas,
+                        quorum,
+                        fenced: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    volume.set_replication_coordinator(Some(coordinator.clone()));
+                    // Keep the writer's leases alive; if renewal cannot reach a
+                    // quorum the coordinator fences itself and later writes fail
+                    // instead of writing without a fencing guarantee.
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        if coordinator.renew().is_err() {
+                            eprintln!(
+                                "agentfs: synchronous replication lease renewal failed; further writes will be refused"
+                            );
+                        }
+                    });
                 }
                 agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
@@ -851,12 +880,35 @@ fn main() -> Result<()> {
             let volume = open_read_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
-        Commands::ReplicationClaim { volume } => {
+        Commands::ReplicationClaim {
+            volume,
+            break_lease,
+        } => {
             let _probe = Volume::open_read_only_with_options(&volume, &options)?;
-            let epoch = claim_replication_epoch(&volume)?;
+            let epoch = claim_replication_epoch(&volume, break_lease)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({ "epoch": epoch }))?
+            );
+        }
+        Commands::ReplicationRenew { volume } => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            let envelope: ReplicationLeaseEnvelope = bincode::deserialize(&bytes)?;
+            renew_replication_lease(&volume, envelope.epoch)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "renewed_epoch": envelope.epoch }))?
+            );
+        }
+        Commands::ReplicationRelease { volume } => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            let envelope: ReplicationLeaseEnvelope = bincode::deserialize(&bytes)?;
+            release_replication_lease(&volume, envelope.epoch)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "released_epoch": envelope.epoch }))?
             );
         }
         Commands::ReplicationPrepare { volume, file } => {
@@ -1100,6 +1152,7 @@ fn main() -> Result<()> {
             remote_key_file,
             ssh_port,
             identity_file,
+            break_lease,
         } => {
             if at.is_some() {
                 return Err(agentfs::Error::InvalidInput(
@@ -1122,6 +1175,7 @@ fn main() -> Result<()> {
                         local_external_key: key_file.is_some(),
                     },
                     &options,
+                    break_lease,
                 )?)?
             );
         }
@@ -1619,6 +1673,11 @@ struct ReplicationAbortEnvelope {
     tx: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReplicationLeaseEnvelope {
+    epoch: u64,
+}
+
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
     let epoch_path = path.join("replication.epoch");
     match fs::symlink_metadata(&epoch_path) {
@@ -1655,9 +1714,84 @@ fn lock_replication_epoch(path: &Path, operation: rustix::fs::FlockOperation) ->
     Ok(lock)
 }
 
-fn claim_replication_epoch(path: &Path) -> Result<u64> {
+/// Lease lifetime for a claimed replication epoch. A claim cannot be
+/// superseded by another writer while its lease is valid (unless the
+/// claim explicitly breaks the lease, an operator-confirmed action).
+const REPLICATION_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplicationLease {
+    epoch: u64,
+    expires_unix_ms: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_replication_lease(path: &Path) -> Result<Option<ReplicationLease>> {
+    let lease_path = path.join("replication.lease");
+    match fs::symlink_metadata(&lease_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(anyhow!("replication lease file is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = fs::read(&lease_path)?;
+    let text = std::str::from_utf8(&bytes).context("replication lease is not UTF-8")?;
+    let mut lines = text.lines();
+    let epoch = lines
+        .next()
+        .context("replication lease is empty")?
+        .parse::<u64>()
+        .context("replication lease epoch is malformed")?;
+    let expires_unix_ms = lines
+        .next()
+        .context("replication lease has no expiry")?
+        .parse::<u64>()
+        .context("replication lease expiry is malformed")?;
+    if lines.next().is_some() {
+        return Err(anyhow!("replication lease has trailing data"));
+    }
+    Ok(Some(ReplicationLease {
+        epoch,
+        expires_unix_ms,
+    }))
+}
+
+/// Write a lease atomically; the caller must hold the epoch lock.
+fn write_replication_lease_locked(path: &Path, lease: &ReplicationLease) -> Result<()> {
+    let temporary = path.join(format!(".replication.lease.tmp-{}", std::process::id()));
+    fs::write(
+        &temporary,
+        format!("{}\n{}\n", lease.epoch, lease.expires_unix_ms),
+    )?;
+    fs::File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, path.join("replication.lease"))?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+/// Claim the next epoch, refusing while another writer's lease is valid
+/// unless `break_lease` is set (an operator-confirmed takeover).
+fn claim_replication_epoch(path: &Path, break_lease: bool) -> Result<u64> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
     let current = read_replication_epoch(path)?.unwrap_or(0);
+    if let Some(lease) = read_replication_lease(path)? {
+        let now = now_unix_ms();
+        if !break_lease && lease.epoch >= current && now < lease.expires_unix_ms {
+            return Err(anyhow!(
+                "replication lease for epoch {} is held until {} ms; wait for it to expire or use an explicit break-lease takeover",
+                lease.epoch,
+                lease.expires_unix_ms
+            ));
+        }
+    }
     let next = current
         .checked_add(1)
         .ok_or_else(|| anyhow!("replication epoch overflow"))?;
@@ -1665,8 +1799,49 @@ fn claim_replication_epoch(path: &Path) -> Result<u64> {
     fs::write(&temporary, format!("{next}\n"))?;
     fs::File::open(&temporary)?.sync_all()?;
     fs::rename(&temporary, path.join("replication.epoch"))?;
-    fs::File::open(path)?.sync_all()?;
+    write_replication_lease_locked(
+        path,
+        &ReplicationLease {
+            epoch: next,
+            expires_unix_ms: now_unix_ms() + REPLICATION_LEASE_TTL.as_millis() as u64,
+        },
+    )?;
     Ok(next)
+}
+
+/// Extend this writer's lease. Fails if the epoch was superseded or the
+/// lease was released, which is exactly when the writer must stop.
+fn renew_replication_lease(path: &Path, epoch: u64) -> Result<()> {
+    let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
+    validate_replication_epoch(path, epoch)?;
+    let lease = read_replication_lease(path)?
+        .ok_or_else(|| anyhow!("replication lease for epoch {epoch} is missing"))?;
+    if lease.epoch != epoch {
+        return Err(anyhow!(
+            "replication lease belongs to epoch {} not {epoch}",
+            lease.epoch
+        ));
+    }
+    write_replication_lease_locked(
+        path,
+        &ReplicationLease {
+            epoch,
+            expires_unix_ms: now_unix_ms() + REPLICATION_LEASE_TTL.as_millis() as u64,
+        },
+    )
+}
+
+/// Release this writer's lease (clean shutdown). The epoch is not lowered.
+fn release_replication_lease(path: &Path, epoch: u64) -> Result<()> {
+    let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
+    if read_replication_lease(path)?.is_some_and(|lease| lease.epoch == epoch) {
+        match fs::remove_file(path.join("replication.lease")) {
+            Ok(()) => fs::File::open(path)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
@@ -1735,6 +1910,16 @@ struct SshReplicationEndpoint {
 
 impl SshReplicationEndpoint {
     fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
+        Self::new_with_break(destination, config, false)
+    }
+
+    /// Claim an epoch; `break_lease` is only for an operator-confirmed
+    /// takeover of a replica whose previous writer is known to be dead.
+    fn new_with_break(
+        destination: &str,
+        config: SshRestoreConfig<'_>,
+        break_lease: bool,
+    ) -> Result<Self> {
         let remote = parse_ssh_destination(destination)?;
         let control_path = synchronous_control_path(&remote, config)?;
         let mut coordinator = Self {
@@ -1747,11 +1932,15 @@ impl SshReplicationEndpoint {
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
         };
+        let mut claim = coordinator.endpoint("replication-claim");
+        if break_lease {
+            claim.push_str(" --break-lease");
+        }
         let mut ssh = ssh_control_command(
             &coordinator.target,
             coordinator.ssh_port,
             coordinator.identity_file.as_deref(),
-            &coordinator.endpoint("replication-claim"),
+            &claim,
             &coordinator.control_path,
         );
         let output = run_output(&mut ssh, "synchronous replication epoch claim")?;
@@ -1828,6 +2017,34 @@ impl SshReplicationEndpoint {
         }
         Ok(())
     }
+
+    fn renew_inner(&self) -> Result<()> {
+        let payload = bincode::serialize(&ReplicationLeaseEnvelope { epoch: self.epoch })?;
+        let mut ssh = ssh_control_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-renew"),
+            &self.control_path,
+        );
+        run_stdin_output(&mut ssh, &payload, "remote replication lease renewal")?;
+        Ok(())
+    }
+
+    fn release_inner(&self) {
+        let Ok(payload) = bincode::serialize(&ReplicationLeaseEnvelope { epoch: self.epoch })
+        else {
+            return;
+        };
+        let mut ssh = ssh_control_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-release"),
+            &self.control_path,
+        );
+        let _ = run_stdin_output(&mut ssh, &payload, "remote replication lease release");
+    }
 }
 
 impl SshReplicationEndpoint {
@@ -1879,6 +2096,9 @@ struct SshReplicationCoordinator {
     /// replicas; a majority quorum lets minority replicas lag and catch
     /// up from journal frames at the next mount startup.
     quorum: usize,
+    /// Set when lease renewal can no longer reach a quorum: another writer
+    /// may take over, so every later prepare/commit is refused.
+    fenced: std::sync::atomic::AtomicBool,
 }
 
 /// Resolve and validate the synchronous-replication quorum. A majority is
@@ -1894,8 +2114,20 @@ fn validate_sync_quorum(replicas: usize, quorum: Option<usize>) -> Result<usize>
     Ok(quorum)
 }
 
+impl SshReplicationCoordinator {
+    fn fenced_error() -> agentfs::Error {
+        agentfs::Error::InvalidInput(
+            "synchronous replication lease lost (another writer may hold the replica set); refusing further writes"
+                .into(),
+        )
+    }
+}
+
 impl ReplicationCoordinator for SshReplicationCoordinator {
     fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
+        if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Self::fenced_error());
+        }
         let results = std::thread::scope(|scope| {
             let workers: Vec<_> = self
                 .replicas
@@ -1932,6 +2164,9 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
     }
 
     fn commit(&self, tx: u64) -> agentfs::Result<()> {
+        if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Self::fenced_error());
+        }
         let results = std::thread::scope(|scope| {
             let workers: Vec<_> = self
                 .replicas
@@ -1957,6 +2192,35 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             )));
         }
         Ok(())
+    }
+
+    fn renew(&self) -> agentfs::Result<()> {
+        if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Self::fenced_error());
+        }
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .replicas
+                .iter()
+                .map(|replica| scope.spawn(|| replica.renew_inner()))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("replication renew worker panicked"))
+                .collect::<Vec<_>>()
+        });
+        let renewed = results.iter().filter(|result| result.is_ok()).count();
+        if renewed < self.quorum {
+            self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(Self::fenced_error());
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        for replica in &self.replicas {
+            replica.release_inner();
+        }
     }
 }
 
@@ -2902,6 +3166,7 @@ fn failover_ssh_command(
     target: &Path,
     config: SshRestoreConfig<'_>,
     options: &VolumeOpenOptions,
+    break_lease: bool,
 ) -> Result<FailoverSshReport> {
     if replicas.is_empty() {
         return Err(anyhow!("failover-ssh requires at least one --replica"));
@@ -2999,7 +3264,8 @@ fn failover_ssh_command(
     let mut claimed_epochs = 0usize;
     let mut claimed: BTreeMap<String, u64> = BTreeMap::new();
     for observation in &observations {
-        match SshReplicationEndpoint::new(&observation.destination, config) {
+        match SshReplicationEndpoint::new_with_break(&observation.destination, config, break_lease)
+        {
             Ok(endpoint) => {
                 claimed.insert(observation.destination.clone(), endpoint.epoch);
                 claimed_epochs += 1;
@@ -4276,14 +4542,17 @@ fn print_bench_report(report: &BenchReport) {
 mod tests {
     use super::{
         claim_replication_epoch, generation_link, managed_generation_leaf,
-        newest_appendable_replication_files, newest_hex_managed_file, open_read_volume,
-        open_volume, parse_pruned_generation_output, parse_remote_doctor_verification,
-        parse_ssh_destination, parse_volume_inspection, read_bounded, read_replication_epoch,
-        remote_doctor_identity, remote_parent, rename_noreplace, shell_quote, shell_quote_remote,
-        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
-        ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, synchronous_control_path, validate_remote_doctor_identity,
-        validate_replication_epoch, validate_sync_quorum, Cli, Commands, SshRestoreConfig,
+        newest_appendable_replication_files, newest_hex_managed_file, now_unix_ms,
+        open_read_volume, open_volume, parse_pruned_generation_output,
+        parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
+        read_bounded, read_replication_epoch, read_replication_lease, release_replication_lease,
+        remote_doctor_identity, remote_parent, rename_noreplace, renew_replication_lease,
+        shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
+        ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
+        ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
+        synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
+        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, ReplicationLease,
+        SshRestoreConfig,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
@@ -4445,13 +4714,51 @@ mod tests {
     #[test]
     fn replication_epoch_claims_are_monotonic_and_strict() {
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(claim_replication_epoch(temp.path()).unwrap(), 1);
-        assert_eq!(claim_replication_epoch(temp.path()).unwrap(), 2);
+        assert_eq!(claim_replication_epoch(temp.path(), false).unwrap(), 1);
+        // The active lease blocks a takeover...
+        assert!(claim_replication_epoch(temp.path(), false).is_err());
+        // ...until an explicit break-lease claim supersedes it.
+        assert_eq!(claim_replication_epoch(temp.path(), true).unwrap(), 2);
         assert_eq!(read_replication_epoch(temp.path()).unwrap(), Some(2));
         validate_replication_epoch(temp.path(), 2).unwrap();
         assert!(validate_replication_epoch(temp.path(), 1).is_err());
         std::fs::write(temp.path().join("replication.epoch"), "not-an-epoch\n").unwrap();
         assert!(read_replication_epoch(temp.path()).is_err());
+    }
+
+    #[test]
+    fn replication_lease_blocks_takeover_until_renewed_or_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(claim_replication_epoch(root, false).unwrap(), 1);
+
+        // Renewal keeps the same epoch and extends its expiry.
+        let before = read_replication_lease(root).unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        renew_replication_lease(root, 1).unwrap();
+        let after = read_replication_lease(root).unwrap().unwrap();
+        assert_eq!(after.epoch, 1);
+        assert!(after.expires_unix_ms > before.expires_unix_ms);
+        assert!(claim_replication_epoch(root, false).is_err());
+
+        // Renewing a stale epoch is refused.
+        assert!(renew_replication_lease(root, 2).is_err());
+
+        // Release frees the set for the next claim without lowering epoch.
+        release_replication_lease(root, 1).unwrap();
+        assert_eq!(read_replication_lease(root).unwrap(), None);
+        assert_eq!(claim_replication_epoch(root, false).unwrap(), 2);
+
+        // An expired lease no longer blocks a claim.
+        write_replication_lease_locked(
+            root,
+            &ReplicationLease {
+                epoch: 2,
+                expires_unix_ms: now_unix_ms().saturating_sub(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(claim_replication_epoch(root, false).unwrap(), 3);
     }
 
     #[test]

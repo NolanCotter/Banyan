@@ -1065,6 +1065,9 @@ impl Filesystem for AgentFuse {
 
     fn destroy(&mut self) {
         let _ = self.flush_all_dirty();
+        // Clean unmount: hand the writer leases back so the next mount does
+        // not have to wait for them to expire.
+        self.volume.release_replication_coordinator();
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
