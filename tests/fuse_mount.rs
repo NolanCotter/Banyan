@@ -567,3 +567,31 @@ fn writable_mount_fsync_survives_mount_process_kill() {
     let volume = Volume::open(&volume).unwrap();
     assert_eq!(volume.get("main", "durable").unwrap(), expected);
 }
+
+#[test]
+fn mount_statfs_reports_capacity() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    fs::write(mountpoint.path().join("probe"), b"statfs").unwrap();
+
+    let path = path_cstring(mountpoint.path());
+    let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::statvfs(path.as_ptr(), &mut host) };
+    assert_eq!(
+        result,
+        0,
+        "statvfs failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert!(host.f_blocks > 0, "statfs must report nonzero total blocks");
+    assert!(host.f_bsize >= 512, "statfs block size: {}", host.f_bsize);
+    assert_eq!(host.f_namemax, 255);
+}
