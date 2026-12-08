@@ -351,6 +351,8 @@ pub struct DoctorReport {
     pub key_source: String,
     pub capability_key_ok: bool,
     pub previous_key_present: bool,
+    /// Persistent non-secret lineage identity; None for legacy volumes not yet adopted.
+    pub volume_identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 use agentfs::{
-    execute_dag, Capability, DagOp, Durability, MergePreference, Provenance, QueryFilter,
-    StreamingWrite, Volume, VolumeOpenOptions, WriteFile, WriteOptions,
+    execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
+    QueryFilter, StreamingWrite, Volume, VolumeOpenOptions, WriteFile, WriteOptions,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -280,6 +280,10 @@ enum Commands {
         /// omitting this option retains every generation.
         #[arg(long)]
         keep_generations: Option<usize>,
+        /// Explicitly permit one-time binding to a legacy remote generation
+        /// that has no volume.id. Never permits a conflicting volume.id.
+        #[arg(long)]
+        adopt_unidentified_replica: bool,
     },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
@@ -299,6 +303,9 @@ enum Commands {
     /// Re-encrypt every chunk under a fresh volume key (old key retired
     /// after the copy-forward rewrite; crash-safe at every step).
     RotateKey { volume: PathBuf },
+    /// Explicitly adopt a fresh persistent lineage identity for a legacy
+    /// pre-identity volume. Idempotent for already identified volumes.
+    AdoptVolumeId { volume: PathBuf },
     /// Write a namespace manifest and rotate the journal.
     Checkpoint { volume: PathBuf },
     /// Discard journal segments fully covered by a checkpoint at or before
@@ -776,6 +783,7 @@ fn main() -> Result<()> {
             ssh_port,
             identity_file,
             keep_generations,
+            adopt_unidentified_replica,
         } => {
             if at.is_some() {
                 return Err(agentfs::Error::InvalidInput(
@@ -795,6 +803,7 @@ fn main() -> Result<()> {
                         identity_file: identity_file.as_deref(),
                         local_external_key: key_file.is_some(),
                         keep_generations,
+                        adopt_unidentified_replica,
                     },
                     &options,
                 )?)?
@@ -839,6 +848,11 @@ fn main() -> Result<()> {
             let volume = open_volume(&volume, at, &options)?;
             volume.rotate_encryption_key()?;
             println!("encryption key rotated");
+        }
+        Commands::AdoptVolumeId { volume } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let identity = volume.adopt_volume_identity()?;
+            println!("volume identity {identity}");
         }
         Commands::Checkpoint { volume } => {
             let volume = open_volume(&volume, at, &options)?;
@@ -895,8 +909,9 @@ fn probe_writer_lock(path: &Path) -> Option<bool> {
     }
 }
 
-const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 9] = [
+const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 10] = [
     "--include=/VOLUME",
+    "--include=/volume.id",
     "--include=/key.meta",
     "--include=/prune.watermark",
     "--include=/journal/",
@@ -936,6 +951,7 @@ struct SshReplicationConfig<'a> {
     identity_file: Option<&'a Path>,
     local_external_key: bool,
     keep_generations: Option<usize>,
+    adopt_unidentified_replica: bool,
 }
 
 #[derive(Serialize)]
@@ -1192,6 +1208,29 @@ fn parse_remote_doctor_verification(
     })
 }
 
+fn validate_remote_doctor_identity(stdout: &[u8], expected: Option<&str>) -> Result<()> {
+    let remote: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(stdout).context("remote doctor identity output was not UTF-8")?,
+    )
+    .context("remote doctor identity output was not JSON")?;
+    let actual = remote
+        .get("volume_identity")
+        .ok_or_else(|| anyhow!("remote doctor output missing `volume_identity`"))?;
+    match (expected, actual) {
+        (Some(expected), serde_json::Value::String(actual)) if actual == expected => Ok(()),
+        (None, serde_json::Value::Null) => Ok(()),
+        (Some(_), serde_json::Value::Null) => Err(anyhow!(
+            "remote generation has no lineage identity although the source volume is identified"
+        )),
+        (None, serde_json::Value::String(_)) => Err(anyhow!(
+            "remote generation has a lineage identity although the source volume does not"
+        )),
+        _ => Err(anyhow!(
+            "remote generation lineage identity does not match the source volume"
+        )),
+    }
+}
+
 fn ssh_capability_probe_script(base: &str) -> String {
     let base = shell_quote(base);
     format!(
@@ -1263,7 +1302,14 @@ fn ssh_break_appendable_hardlinks_script(
     script
 }
 
-fn ssh_publish_script(base: &str, destination: &str, generation: &str, temp_link: &str) -> String {
+fn ssh_publish_script(
+    base: &str,
+    destination: &str,
+    generation: &str,
+    temp_link: &str,
+    expected_identity: Option<&str>,
+    allow_missing_identity: bool,
+) -> String {
     let parent = remote_parent(destination);
     format!(
         "set -e; \
@@ -1290,6 +1336,21 @@ fn ssh_publish_script(base: &str, destination: &str, generation: &str, temp_link
            current_tx=${{current_leaf%%-*}}; \
            current_seq=${{current_leaf#*-}}; \
            case \"$current_tx$current_seq\" in *[!0-9a-f]*) echo 'remote replica generation is not lowercase hex' >&2; exit 43;; esac; \
+           expected_identity={expected_identity}; \
+           remote_identity=''; \
+           identity_path=\"$current/volume.id\"; \
+           if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
+           if [ -e \"$identity_path\" ]; then \
+             if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
+             if [ $(wc -c < \"$identity_path\") -ne 86 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+             remote_identity=$(cat -- \"$identity_path\"); \
+           fi; \
+           if [ -n \"$expected_identity\" ]; then \
+             if [ -n \"$remote_identity\" ] && [ \"$remote_identity\" != \"$expected_identity\" ]; then echo 'remote replica belongs to a different volume lineage' >&2; exit 48; fi; \
+             if [ -z \"$remote_identity\" ] && [ {allow_missing_identity} != 1 ]; then echo 'remote replica has no lineage identity; pass --adopt-unidentified-replica for a one-time legacy binding' >&2; exit 48; fi; \
+           elif [ -n \"$remote_identity\" ]; then \
+             echo 'remote replica has a lineage identity but the source volume does not' >&2; exit 48; \
+           fi; \
            if [ \"$current\" \\> {generation} ]; then \
              echo 'remote replica already points at a newer generation' >&2; exit 42; \
            fi; \
@@ -1303,6 +1364,8 @@ fn ssh_publish_script(base: &str, destination: &str, generation: &str, temp_link
         generation = shell_quote(generation),
         tmp = shell_quote(temp_link),
         parent = shell_quote(parent),
+        expected_identity = shell_quote(expected_identity.unwrap_or("")),
+        allow_missing_identity = if allow_missing_identity { 1 } else { 0 },
     )
 }
 
@@ -1470,6 +1533,23 @@ fn parse_pruned_generation_output(stdout: &[u8], protected: &str) -> Result<Vec<
     Ok(pruned)
 }
 
+fn ssh_remote_identity_script(generation: &str) -> String {
+    let generation = shell_quote(generation);
+    format!(
+        "set -e; \
+         identity_path={generation}/volume.id; \
+         if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
+         if [ -e \"$identity_path\" ]; then \
+           if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
+           if [ $(wc -c < \"$identity_path\") -ne 86 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+           printf 'AFSID:'; cat -- \"$identity_path\"; \
+         else \
+           printf 'AFSID-MISSING\\n'; \
+         fi",
+        generation = generation,
+    )
+}
+
 fn replicate_ssh_command(
     volume: &Path,
     destination: &str,
@@ -1483,6 +1563,7 @@ fn replicate_ssh_command(
         identity_file,
         local_external_key,
         keep_generations,
+        adopt_unidentified_replica,
     } = ssh;
     if matches!(keep_generations, Some(0)) {
         return Err(anyhow!("--keep-generations must be at least 1"));
@@ -1500,6 +1581,8 @@ fn replicate_ssh_command(
         return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
     }
 
+    let source_identity = volume_identity_at(&volume)?;
+
     let generation_base = format!("{}.agentfs-generations", destination.path);
     let q_destination = shell_quote(&destination.path);
     let q_generation_base = shell_quote(&generation_base);
@@ -1509,7 +1592,7 @@ fn replicate_ssh_command(
     // sequence is allocated only after the source snapshot is stable, so its
     // order matches the order of quiesced source generations on this remote.
     let preflight = format!(
-        "for cmd in rsync flock readlink mv ln mkdir sync cp cat rm; do \
+        "for cmd in rsync flock readlink mv ln mkdir sync cp cat rm wc; do \
            if ! command -v \"$cmd\" >/dev/null 2>&1; then \
              echo \"missing remote command: $cmd\" >&2; exit 40; \
            fi; \
@@ -1537,6 +1620,48 @@ fn replicate_ssh_command(
         }
         Some(current)
     };
+
+    let mut allow_unidentified_remote = false;
+    if let Some(current_generation) = previous_generation.as_deref() {
+        let script = ssh_remote_identity_script(current_generation);
+        let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &script);
+        let output = run_output(&mut ssh, "remote replica lineage identity check")?;
+        let missing = b"AFSID-MISSING\n".as_slice();
+        let prefixed = b"AFSID:".as_slice();
+        let remote_matches_source = if output.stdout == missing {
+            None
+        } else if output.stdout.starts_with(prefixed) {
+            Some(&output.stdout[prefixed.len()..])
+        } else {
+            return Err(anyhow!(
+                "remote replica lineage identity output was malformed or contaminated"
+            ));
+        };
+        match (source_identity.as_deref(), remote_matches_source) {
+            (Some(source), Some(remote)) => {
+                let expected = format!("agentfs-volume-id-v1:{source}\n");
+                if remote != expected.as_bytes() {
+                    return Err(anyhow!(
+                        "remote replica lineage identity does not match the source volume (or is malformed)"
+                    ));
+                }
+            }
+            (None, Some(_)) => {
+                return Err(anyhow!(
+                    "remote replica has a lineage identity but the source volume does not; run `afs adopt-volume-id` on the source after reconciling lineage"
+                ));
+            }
+            (Some(_), None) => {
+                if !adopt_unidentified_replica {
+                    return Err(anyhow!(
+                        "remote replica has no lineage identity; pass --adopt-unidentified-replica only after verifying it is a pre-identity replica of this source"
+                    ));
+                }
+                allow_unidentified_remote = true;
+            }
+            (None, None) => {}
+        }
+    }
 
     let mkdir_base = format!("mkdir -p -- {base}", base = q_generation_base);
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &mkdir_base);
@@ -1664,13 +1789,24 @@ fn replicate_ssh_command(
         verified_chunks,
         destination_last_tx,
     } = parse_remote_doctor_verification(&output.stdout, source_head, &generation)?;
+    validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())?;
 
     // Serialize concurrent publishers on the remote host. Generation names
     // are fixed-width `<tx>-<sequence>` lowercase hex, so C-locale lexical
     // comparison is also quiesced-generation order. An older verified
     // generation can publish first, but never overwrite a newer one.
     let temp_link = format!("{}.agentfs-link.{}", destination.path, std::process::id());
-    let publish = ssh_publish_script(&generation_base, &destination.path, &generation, &temp_link);
+    let publish_identity = source_identity
+        .as_deref()
+        .map(|identity| format!("agentfs-volume-id-v1:{identity}"));
+    let publish = ssh_publish_script(
+        &generation_base,
+        &destination.path,
+        &generation,
+        &temp_link,
+        publish_identity.as_deref(),
+        allow_unidentified_remote,
+    );
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &publish);
     run_output(&mut ssh, "remote replica publication")?;
 
@@ -2268,7 +2404,7 @@ mod tests {
         parse_ssh_destination, read_bounded, remote_parent, shell_quote, shell_quote_remote,
         ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
         ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, Cli, Commands,
+        ssh_replication_rsync_rules, validate_remote_doctor_identity, Cli, Commands,
     };
     use clap::Parser as _;
 
@@ -2404,6 +2540,7 @@ mod tests {
             "capability_key_ok": true,
             "chunks_checked": 7,
             "last_tx": 42,
+            "volume_identity": null,
         });
         let valid = serde_json::to_vec(&valid_value).unwrap();
         let parsed = parse_remote_doctor_verification(&valid, 42, "/generation").unwrap();
@@ -2443,6 +2580,14 @@ mod tests {
             );
         }
         assert!(parse_remote_doctor_verification(br#"not json"#, 42, "/generation").is_err());
+        validate_remote_doctor_identity(&valid, None).unwrap();
+        let mut identified = valid_value.clone();
+        identified["volume_identity"] = serde_json::json!("abc123");
+        let identified = serde_json::to_vec(&identified).unwrap();
+        validate_remote_doctor_identity(&identified, Some("abc123")).unwrap();
+        assert!(validate_remote_doctor_identity(&identified, Some("def456")).is_err());
+        assert!(validate_remote_doctor_identity(&identified, None).is_err());
+        assert!(validate_remote_doctor_identity(&valid, Some("abc123")).is_err());
     }
 
     #[test]
@@ -2905,11 +3050,20 @@ mod tests {
             &destination,
             &missing_generation,
             &temp_link,
+            None,
+            false,
         ));
         assert_eq!(missing.status.code(), Some(45));
         assert!(!std::path::Path::new(&destination).exists());
 
-        let first = run_shell_script(&ssh_publish_script(&base, &destination, &gen1, &temp_link));
+        let first = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen1,
+            &temp_link,
+            None,
+            false,
+        ));
         assert!(
             first.status.success(),
             "first publish failed: {}",
@@ -2920,7 +3074,14 @@ mod tests {
             std::path::Path::new(&gen1)
         );
 
-        let second = run_shell_script(&ssh_publish_script(&base, &destination, &gen2, &temp_link));
+        let second = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            None,
+            false,
+        ));
         assert!(
             second.status.success(),
             "same-tx newer sequence failed: {}",
@@ -2931,23 +3092,41 @@ mod tests {
             std::path::Path::new(&gen2)
         );
 
-        let same_tx_regression =
-            run_shell_script(&ssh_publish_script(&base, &destination, &gen1, &temp_link));
+        let same_tx_regression = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen1,
+            &temp_link,
+            None,
+            false,
+        ));
         assert_eq!(same_tx_regression.status.code(), Some(42));
         assert_eq!(
             std::fs::read_link(&destination).unwrap(),
             std::path::Path::new(&gen2)
         );
 
-        let newer_tx =
-            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        let newer_tx = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen3,
+            &temp_link,
+            None,
+            false,
+        ));
         assert!(
             newer_tx.status.success(),
             "newer tx failed: {}",
             String::from_utf8_lossy(&newer_tx.stderr)
         );
-        let older_tx =
-            run_shell_script(&ssh_publish_script(&base, &destination, &gen2, &temp_link));
+        let older_tx = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            None,
+            false,
+        ));
         assert_eq!(older_tx.status.code(), Some(42));
         assert_eq!(
             std::fs::read_link(&destination).unwrap(),
@@ -2960,17 +3139,119 @@ mod tests {
             .join("outside/0000000000000001-0000000000000001");
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, &destination).unwrap();
-        let outside_result =
-            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        let outside_result = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen3,
+            &temp_link,
+            None,
+            false,
+        ));
         assert_eq!(outside_result.status.code(), Some(43));
         assert_eq!(std::fs::read_link(&destination).unwrap(), outside);
 
         std::fs::remove_file(&destination).unwrap();
         std::fs::write(&destination, b"operator data").unwrap();
-        let regular_result =
-            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        let regular_result = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen3,
+            &temp_link,
+            None,
+            false,
+        ));
         assert_eq!(regular_result.status.code(), Some(41));
         assert_eq!(std::fs::read(&destination).unwrap(), b"operator data");
+    }
+
+    #[test]
+    fn ssh_publish_lineage_identity_is_enforced_under_lock() {
+        if !shell_commands_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let base_path = temp.path().join("replica.agentfs-generations");
+        let gen1_path = base_path.join("0000000000000001-0000000000000001");
+        let gen2_path = base_path.join("0000000000000001-0000000000000002");
+        std::fs::create_dir_all(&gen1_path).unwrap();
+        std::fs::create_dir_all(&gen2_path).unwrap();
+        let destination_path = temp.path().join("replica");
+        let base = base_path.to_string_lossy().into_owned();
+        let destination = destination_path.to_string_lossy().into_owned();
+        let gen1 = gen1_path.to_string_lossy().into_owned();
+        let gen2 = gen2_path.to_string_lossy().into_owned();
+        let temp_link = format!("{destination}.agentfs-link.test");
+        let identity =
+            "agentfs-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        assert!(run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen1,
+            &temp_link,
+            Some(identity),
+            false,
+        ))
+        .status
+        .success());
+        let missing_identity = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            false,
+        ));
+        assert_eq!(missing_identity.status.code(), Some(48));
+        assert_eq!(std::fs::read_link(&destination).unwrap(), gen1_path);
+
+        let adopted = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            true,
+        ));
+        assert!(
+            adopted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&adopted.stderr)
+        );
+        std::fs::write(gen2_path.join("volume.id"), b"").unwrap();
+        let malformed = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            true,
+        ));
+        assert_eq!(malformed.status.code(), Some(48));
+        std::fs::write(gen2_path.join("volume.id"), format!("{identity}\n")).unwrap();
+        let matching = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            false,
+        ));
+        assert!(
+            matching.status.success(),
+            "{}",
+            String::from_utf8_lossy(&matching.stderr)
+        );
+        std::fs::write(gen2_path.join("volume.id"), "agentfs-volume-id-v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n").unwrap();
+        let mismatch = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            false,
+        ));
+        assert_eq!(mismatch.status.code(), Some(48));
     }
 
     #[test]
@@ -2998,6 +3279,7 @@ mod tests {
         }
         for (path, bytes) in [
             (source.join("VOLUME"), b"volume".as_slice()),
+            (source.join("volume.id"), b"identity".as_slice()),
             (source.join("key.meta"), b"binding".as_slice()),
             (source.join("prune.watermark"), b"7".as_slice()),
             (source.join("capability.key"), b"key".as_slice()),
@@ -3056,6 +3338,7 @@ mod tests {
 
         for relative in [
             "VOLUME",
+            "volume.id",
             "key.meta",
             "prune.watermark",
             "capability.key",
