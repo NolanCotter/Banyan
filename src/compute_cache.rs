@@ -64,6 +64,23 @@ impl ComputeCache {
         }
     }
 
+    /// Doctor probe: an absent cache file is healthy (lazily built); a
+    /// present file that fails to parse or has the wrong magic/version is
+    /// not. The cache is derived state, so corruption never affects truth.
+    pub(crate) fn file_is_healthy(root: &Path) -> bool {
+        let path = cache_path(root);
+        if !path.exists() {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(file): std::result::Result<CacheFile, _> = bincode::deserialize(&bytes) else {
+            return false;
+        };
+        file.magic == CACHE_MAGIC && file.version == CACHE_VERSION
+    }
+
     pub(crate) fn key(
         module_bytes: &[u8],
         input: &[u8],

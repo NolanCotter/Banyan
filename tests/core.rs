@@ -3507,3 +3507,138 @@ fn streaming_query_matches_across_read_block_boundaries() {
         .unwrap();
     assert!(hits.is_empty());
 }
+
+#[test]
+fn doctor_clean_volume_is_healthy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("a.txt", b"hello doctor".to_vec()),
+                WriteFile::new("b.txt", b"world".to_vec()),
+            ],
+        )
+        .unwrap();
+    volume.fork("main", "exp").unwrap();
+    volume.checkpoint().unwrap();
+
+    let report = volume.doctor().unwrap();
+    assert!(report.healthy, "clean volume must be healthy: {report:?}");
+    assert_eq!(report.bad_chunks, 0);
+    assert_eq!(report.missing_chunk_refs, 0);
+    assert_eq!(report.size_mismatch_files, 0);
+    assert_eq!(report.missing_slab_files, 0);
+    assert_eq!(report.journal_gaps, 0);
+    assert_eq!(report.corrupt_manifests, 0);
+    assert_eq!(report.files_checked, 4); // two in each worldline
+    assert!(report.manifests >= 1);
+    assert!(report.derived_indexes_ok);
+    assert!(report.capability_key_ok);
+    assert!(!report.previous_key_present);
+}
+
+#[test]
+fn doctor_detects_missing_slab_as_dangling_chunk_refs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    {
+        let volume = Volume::create(&root).unwrap();
+        volume
+            .put_batch("main", vec![WriteFile::new("a.txt", b"lost slab".to_vec())])
+            .unwrap();
+    }
+    for entry in std::fs::read_dir(root.join("slabs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "slab") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    let volume = Volume::open_read_only(&root).unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(
+        !report.healthy,
+        "missing slab must be unhealthy: {report:?}"
+    );
+    assert!(report.missing_chunk_refs >= 1);
+}
+
+#[test]
+fn doctor_reports_unreferenced_slab_files_without_failing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put_batch("main", vec![WriteFile::new("a.txt", b"kept".to_vec())])
+        .unwrap();
+    let source = std::fs::read_dir(root.join("slabs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let orphan = root.join("slabs").join("00000000deadbeef.slab");
+    std::fs::copy(&source, &orphan).unwrap();
+
+    let report = volume.doctor().unwrap();
+    assert_eq!(report.unreferenced_slab_files, 1);
+    assert!(report.unreferenced_slab_bytes > 0);
+    assert!(report.healthy, "orphan slab is reclaimable, not corruption");
+}
+
+#[test]
+fn doctor_detects_corrupt_derived_index_without_failing_truth() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    {
+        let volume = Volume::create(&root).unwrap();
+        volume
+            .put_batch("main", vec![WriteFile::new("a.txt", b"indexed".to_vec())])
+            .unwrap();
+    }
+    std::fs::create_dir_all(root.join("indexes")).unwrap();
+    std::fs::write(root.join("indexes/trigram.bin"), b"not an index").unwrap();
+
+    let volume = Volume::open_read_only(&root).unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(!report.derived_indexes_ok);
+    assert!(report.healthy, "derived index corruption is rebuildable");
+}
+
+#[test]
+fn doctor_checks_capability_key_mode_and_previous_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put_batch("main", vec![WriteFile::new("a.txt", b"keyed".to_vec())])
+        .unwrap();
+
+    std::fs::set_permissions(
+        root.join("capability.key"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(!report.capability_key_ok);
+    assert!(!report.healthy);
+
+    std::fs::set_permissions(
+        root.join("capability.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(root.join("capability.key.prev"), [7u8; 32]).unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(report.capability_key_ok);
+    assert!(report.previous_key_present);
+    assert!(
+        report.healthy,
+        "previous key is a transient rotation window"
+    );
+}

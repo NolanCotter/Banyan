@@ -298,6 +298,41 @@ pub struct VerifyReport {
     pub bad_chunks: usize,
 }
 
+/// Deep volume health report (`afs doctor` / `Volume::doctor`).
+///
+/// `healthy` covers stored truth only: chunk contents rehash cleanly,
+/// every namespace chunk reference resolves to an indexed chunk whose
+/// length sums to the file size, every indexed slab id has a slab file,
+/// the retained journal segment numbering has no gaps, and every
+/// checkpoint manifest parses at or below the current head. Derived
+/// state (trigram/compute indexes) and an in-progress key rotation
+/// (`capability.key.prev` present) are reported separately because they
+/// are rebuildable/transient rather than data loss.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub chunks_checked: usize,
+    pub bad_chunks: usize,
+    pub bytes_checked: u64,
+    pub last_tx: u64,
+    pub worldlines: usize,
+    pub files_checked: usize,
+    pub missing_chunk_refs: usize,
+    pub size_mismatch_files: usize,
+    pub missing_slab_files: usize,
+    pub unreferenced_slab_files: usize,
+    pub unreferenced_slab_bytes: u64,
+    pub slabs: usize,
+    pub slab_bytes: u64,
+    pub journal_segments: usize,
+    pub journal_gaps: usize,
+    pub manifests: usize,
+    pub corrupt_manifests: usize,
+    pub derived_indexes_ok: bool,
+    pub capability_key_ok: bool,
+    pub previous_key_present: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ForkPoint {
     pub source: String,

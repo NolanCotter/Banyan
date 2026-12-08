@@ -585,10 +585,14 @@ fn main() -> Result<()> {
             }
             let report = doctor_command(&volume)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.healthy {
+            if !report.inner.healthy {
                 return Err(anyhow!(
-                    "volume is unhealthy: {} bad chunks",
-                    report.bad_chunks
+                    "volume is unhealthy: {} bad chunks, {} missing chunk refs, \
+                     {} journal gaps, {} corrupt manifests",
+                    report.inner.bad_chunks,
+                    report.inner.missing_chunk_refs,
+                    report.inner.journal_gaps,
+                    report.inner.corrupt_manifests
                 ));
             }
         }
@@ -684,39 +688,21 @@ fn main() -> Result<()> {
 }
 
 #[derive(Serialize)]
-struct DoctorReport {
-    healthy: bool,
-    chunks_checked: usize,
-    bad_chunks: usize,
-    bytes_checked: u64,
-    last_tx: u64,
-    unique_chunks: usize,
-    slabs: usize,
-    slab_bytes: u64,
-    journal_segments: usize,
-    manifests: usize,
+struct DoctorCliReport {
+    #[serde(flatten)]
+    inner: agentfs::DoctorReport,
     /// Some(true) when a live writer holds the volume lock, Some(false)
     /// when the lock was free, None when it could not be probed.
     writer_locked: Option<bool>,
 }
 
-fn doctor_command(path: &Path) -> Result<DoctorReport> {
+fn doctor_command(path: &Path) -> Result<DoctorCliReport> {
     let volume = Volume::open_read_only(path)?;
-    let verify = volume.verify()?;
-    let stats = volume.stats("main")?;
+    let inner = volume.doctor()?;
     drop(volume);
     let writer_locked = probe_writer_lock(path);
-    Ok(DoctorReport {
-        healthy: verify.bad_chunks == 0,
-        chunks_checked: verify.chunks_checked,
-        bad_chunks: verify.bad_chunks,
-        bytes_checked: verify.bytes_checked,
-        last_tx: stats.last_tx,
-        unique_chunks: stats.unique_chunks,
-        slabs: stats.slabs,
-        slab_bytes: stats.slab_bytes,
-        journal_segments: stats.journal_segments,
-        manifests: stats.manifests,
+    Ok(DoctorCliReport {
+        inner,
         writer_locked,
     })
 }
