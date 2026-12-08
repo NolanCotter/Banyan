@@ -4014,3 +4014,28 @@ fn cli_worldlines_and_export_overwrite_guard() {
         b"guarded"
     );
 }
+
+#[test]
+fn dag_slice_out_of_range_errors_without_panicking() {
+    let (_temp, volume) = new_volume();
+    for (offset, len) in [(2u64, u64::MAX), (3, 1), (u64::MAX, 1)] {
+        let operations = vec![
+            agentfs::DagOp::Const {
+                id: "src".into(),
+                text: Some("abc".into()),
+                hex: None,
+            },
+            agentfs::DagOp::Slice {
+                id: "bad".into(),
+                input: "src".into(),
+                offset,
+                len,
+                depends_on: Vec::new(),
+            },
+        ];
+        assert!(
+            agentfs::execute_dag(&volume, &operations, Default::default()).is_err(),
+            "slice [{offset}, +{len}) on a 3-byte value must error, not panic"
+        );
+    }
+}

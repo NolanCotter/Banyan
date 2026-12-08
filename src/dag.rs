@@ -394,8 +394,21 @@ impl Blob {
     }
 
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let blob_len = self.len();
+        let end = offset.checked_add(len).ok_or(Error::RangeOutOfBounds {
+            offset,
+            end: u64::MAX,
+            len: blob_len,
+        })?;
+        if end > blob_len {
+            return Err(Error::RangeOutOfBounds {
+                offset,
+                end,
+                len: blob_len,
+            });
+        }
         match self {
-            Blob::Memory(bytes) => Ok(bytes[offset as usize..(offset + len) as usize].to_vec()),
+            Blob::Memory(bytes) => Ok(bytes[offset as usize..end as usize].to_vec()),
             Blob::Spooled { path, .. } => {
                 use std::io::{Read as _, Seek, SeekFrom};
                 let mut file = std::fs::File::open(path)?;
