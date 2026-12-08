@@ -13,7 +13,7 @@ blake3 = "=1.5.4"
 clap = { version = "=4.5.20", features = ["derive"] }
 crc32fast = "=1.4.2"
 diffy = "=0.5.2"
-fuser = { version = "=0.15.1", default-features = false }
+fuser = { version = "=0.15.1", default-features = false, features = ["abi-7-28"] }
 im = "=15.1.0"
 io-uring = "=0.7.17"
 libc = "=0.2.191"
