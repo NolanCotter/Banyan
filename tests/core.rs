@@ -4360,4 +4360,17 @@ fn backup_heals_same_size_journal_and_manifest_corruption() {
         "healed backup must carry a valid manifest"
     );
     assert_eq!(restored.get("main", "a.txt").unwrap(), b"one");
+    drop(restored);
+
+    // Corrupting the replica VOLUME marker (same size) must also heal:
+    // without the recopy the destination stops opening as a volume at all.
+    let marker = dest.join("VOLUME");
+    let mut bytes = std::fs::read(&marker).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&marker, &bytes).unwrap();
+    assert!(Volume::open_read_only(&dest).is_err());
+
+    volume.backup_to(&dest).unwrap();
+    let restored = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(restored.get("main", "a.txt").unwrap(), b"one");
 }
