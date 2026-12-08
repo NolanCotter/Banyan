@@ -4916,3 +4916,67 @@ fn external_rotation_resumes_postactivation_cleanup_with_stale_binding() {
     assert_eq!(volume.verify().unwrap().bad_chunks, 0);
     assert!(!key_path.with_file_name("volume.key.prev").exists());
 }
+
+#[test]
+fn internal_rotation_updates_cached_capability_master() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"internal token rotation".to_vec())
+        .unwrap();
+    let old_token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+    volume.rotate_encryption_key().unwrap();
+    assert!(volume.open_token(&old_token).is_err());
+    let new_token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+    volume.open_token(&new_token).unwrap();
+    drop(volume);
+
+    let reopened = Volume::open(&root).unwrap();
+    assert!(reopened.open_token(&old_token).is_err());
+    reopened.open_token(&new_token).unwrap();
+    assert_eq!(
+        reopened.get("main", "data.txt").unwrap(),
+        b"internal token rotation"
+    );
+}
+
+#[test]
+fn external_create_refuses_to_adopt_existing_key_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("existing.key");
+    std::fs::write(&key_path, [3u8; 32]).unwrap();
+    let error = match Volume::create_with_options(&root, &external_options(&key_path)) {
+        Ok(_) => panic!("create silently adopted an existing external key"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("already exists"));
+    assert!(!root.exists());
+}
+
+#[test]
+fn doctor_reports_external_key_source_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let volume = Volume::create_with_options(&root, &external_options(&key_path)).unwrap();
+    volume
+        .put("main", "data.txt", b"doctor external".to_vec())
+        .unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(report.healthy);
+    assert_eq!(report.key_source, "external");
+    assert!(report.capability_key_ok);
+
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let report = volume.doctor().unwrap();
+    assert!(!report.capability_key_ok);
+    assert!(!report.healthy);
+}

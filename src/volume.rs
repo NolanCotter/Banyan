@@ -252,6 +252,12 @@ impl Volume {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
+                if path.exists() {
+                    return Err(Error::InvalidInput(format!(
+                        "external key file `{}` already exists; refusing to silently share key material across volumes",
+                        path.display()
+                    )));
+                }
                 crate::capability::write_capability_key(path)?;
                 Some((
                     path.clone(),
@@ -3385,22 +3391,61 @@ impl Volume {
         }
 
         // Capability key shape (absent is a legacy plaintext volume and
-        // is not penalized; a present key must parse — bare 32-byte legacy
-        // or CRC-checked 36-byte — at mode 0600).
-        // A `.prev` key marks an in-flight/interrupted rotation window.
-        let key_path = self.root.join("capability.key");
-        let capability_key_ok = match std::fs::read(&key_path) {
-            Ok(bytes) => {
-                use std::os::unix::fs::MetadataExt as _;
-                let mode_ok = std::fs::metadata(&key_path)
-                    .map(|meta| meta.mode() & 0o077 == 0)
-                    .unwrap_or(false);
-                mode_ok && crate::capability::parse_capability_key(&bytes).is_some()
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
+        // is not penalized in internal mode; a present key must parse —
+        // bare 32-byte legacy or CRC-checked 36-byte — at mode 0600).
+        // External custody moves those checks to the operator key file and
+        // additionally validates the non-secret binding fingerprint.
+        let external_key_path = match self
+            .key_source
+            .read()
+            .expect("key source lock poisoned")
+            .clone()
+        {
+            KeySource::External(path) => Some(path),
+            KeySource::InVolume => None,
         };
-        let previous_key_present = self.root.join("capability.key.prev").exists();
+        let key_source = if external_key_path.is_some() {
+            "external".to_string()
+        } else {
+            "internal".to_string()
+        };
+        let (capability_key_ok, previous_key_present) = if let Some(key_path) = external_key_path {
+            use std::os::unix::fs::MetadataExt as _;
+            let key_ok = match crate::capability::read_capability_key_file(&key_path) {
+                Ok(key) => {
+                    let mode_ok = std::fs::metadata(&key_path)
+                        .map(|meta| meta.mode() & 0o077 == 0)
+                        .unwrap_or(false);
+                    let fingerprint = crate::capability::key_fingerprint(&key);
+                    let bound = crate::capability::read_key_binding(&self.root)
+                        .ok()
+                        .flatten()
+                        .map(|binding| {
+                            binding.external
+                                && (binding.current == fingerprint
+                                    || binding.previous == Some(fingerprint))
+                        })
+                        .unwrap_or(false);
+                    mode_ok && bound
+                }
+                Err(_) => false,
+            };
+            (key_ok, suffixed_path(&key_path, ".prev").exists())
+        } else {
+            let key_path = self.root.join("capability.key");
+            let key_ok = match std::fs::read(&key_path) {
+                Ok(bytes) => {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let mode_ok = std::fs::metadata(&key_path)
+                        .map(|meta| meta.mode() & 0o077 == 0)
+                        .unwrap_or(false);
+                    mode_ok && crate::capability::parse_capability_key(&bytes).is_some()
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            (key_ok, self.root.join("capability.key.prev").exists())
+        };
 
         let derived_indexes_ok =
             TrigramIndex::file_is_healthy(&self.root) && ComputeCache::file_is_healthy(&self.root);
@@ -3434,6 +3479,7 @@ impl Volume {
             manifests: manifests.len(),
             corrupt_manifests,
             derived_indexes_ok,
+            key_source,
             capability_key_ok,
             previous_key_present,
         })
@@ -4535,16 +4581,34 @@ impl Volume {
         };
         self.publish_rotation_rewrite(new_key, &rewrite);
 
-        // Swap key files: current -> prev, staged -> current.
-        if key_path.exists() {
-            std::fs::rename(&key_path, &prev_path)?;
+        // Preserve the current key in `.prev` before atomically replacing
+        // the canonical file. This avoids the older two-rename window in
+        // which `capability.key` was missing even though `.prev` existed;
+        // the fail-closed missing-key guard would correctly have refused a
+        // writable recovery open in that state. Renaming `.next` over an
+        // existing canonical key is atomic on Linux.
+        let current_master = *self
+            .capability_master
+            .read()
+            .expect("capability key lock poisoned");
+        if let Some(current_master) = current_master {
+            write_capability_key_overwrite(&prev_path, &current_master)?;
+        } else {
+            let _ = std::fs::remove_file(&prev_path);
         }
-        std::fs::rename(&next_path, &key_path)?;
         sync_directory(root)?;
-        *self
+
+        // Hold the cached-master write lock across activation so token
+        // issuance cannot observe the old master after the canonical file
+        // already changed.
+        let mut master_guard = self
             .capability_master
             .write()
-            .expect("capability key lock poisoned") = Some(next_bytes);
+            .expect("capability key lock poisoned");
+        std::fs::rename(&next_path, &key_path)?;
+        sync_directory(root)?;
+        *master_guard = Some(next_bytes);
+        drop(master_guard);
 
         self.retire_rotation_slabs(&rewrite.old_slab_ids)?;
         let _ = std::fs::remove_file(&prev_path);
@@ -4680,7 +4744,13 @@ impl Volume {
         if preactivation {
             // Preserve the old key before atomically replacing the canonical
             // operator file. `.next` present means pre-activation; `.prev`
-            // without `.next` means post-activation cleanup remains.
+            // without `.next` means post-activation cleanup remains. Hold the
+            // cached-master write lock across canonical activation so token
+            // issuance cannot sign with the retired key in between.
+            let mut master_guard = self
+                .capability_master
+                .write()
+                .expect("capability key lock poisoned");
             write_capability_key_overwrite(&prev_path, &main_key)?;
             sync_key_parent(&key_path)?;
             std::fs::rename(&next_path, &key_path)?;
@@ -4693,11 +4763,13 @@ impl Volume {
                     previous: Some(main_fp),
                 },
             )?;
+            *master_guard = Some(next_bytes);
+        } else {
+            *self
+                .capability_master
+                .write()
+                .expect("capability key lock poisoned") = Some(next_bytes);
         }
-        *self
-            .capability_master
-            .write()
-            .expect("capability key lock poisoned") = Some(next_bytes);
 
         self.retire_rotation_slabs(&rewrite.old_slab_ids)?;
         let _ = std::fs::remove_file(&prev_path);
