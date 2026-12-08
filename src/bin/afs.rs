@@ -71,6 +71,9 @@ enum Commands {
         /// Synchronously replicate every writable commit to direct remote replica volumes. Repeatable.
         #[arg(long)]
         sync_ssh: Vec<String>,
+        /// Acknowledge synchronous writes after this many replicas commit instead of all of them. Must be a majority of the --sync-ssh destinations; lagging replicas catch up at the next mount startup. Defaults to all destinations.
+        #[arg(long)]
+        sync_ssh_quorum: Option<usize>,
         /// Remote afs binary used by --sync-ssh.
         #[arg(long, default_value = "afs")]
         sync_remote_afs: String,
@@ -492,13 +495,14 @@ fn main() -> Result<()> {
             worldline,
             read_only,
             sync_ssh,
+            sync_ssh_quorum,
             sync_remote_afs,
             sync_remote_key_file,
             sync_ssh_port,
             sync_identity_file,
         } => {
             if read_only || at.is_some() {
-                if !sync_ssh.is_empty() {
+                if !sync_ssh.is_empty() || sync_ssh_quorum.is_some() {
                     return Err(anyhow!("--sync-ssh requires a writable mount without --at"));
                 }
                 let volume = if let Some(tx) = at {
@@ -527,16 +531,19 @@ fn main() -> Result<()> {
                             "duplicate --sync-ssh destinations do not provide replication redundancy"
                         ));
                     }
+                    let quorum = validate_sync_quorum(sync_ssh.len(), sync_ssh_quorum)?;
+                    let allow_catch_up = quorum < sync_ssh.len();
                     let mut replicas = Vec::new();
                     for destination in &sync_ssh {
                         replicas.push(open_reconciled_sync_replica(
                             &volume,
                             destination,
                             sync_config,
+                            allow_catch_up,
                         )?);
                     }
                     volume.set_replication_coordinator(Some(std::sync::Arc::new(
-                        SshReplicationCoordinator { replicas },
+                        SshReplicationCoordinator { replicas, quorum },
                     )));
                 }
                 agentfs::mount_writable(volume, worldline, &mountpoint)
@@ -1794,6 +1801,23 @@ impl Drop for SshReplicationEndpoint {
 
 struct SshReplicationCoordinator {
     replicas: Vec<SshReplicationEndpoint>,
+    /// Replica commits required to acknowledge a write. Defaults to all
+    /// replicas; a majority quorum lets minority replicas lag and catch
+    /// up from journal frames at the next mount startup.
+    quorum: usize,
+}
+
+/// Resolve and validate the synchronous-replication quorum. A majority is
+/// required so two primaries can never both acknowledge the same
+/// transaction height on disjoint replica subsets.
+fn validate_sync_quorum(replicas: usize, quorum: Option<usize>) -> Result<usize> {
+    let quorum = quorum.unwrap_or(replicas);
+    if replicas == 0 || quorum == 0 || quorum > replicas || quorum * 2 <= replicas {
+        return Err(anyhow!(
+            "--sync-ssh-quorum must be a majority of the {replicas} --sync-ssh destinations (got {quorum})"
+        ));
+    }
+    Ok(quorum)
 }
 
 impl ReplicationCoordinator for SshReplicationCoordinator {
@@ -1809,7 +1833,8 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
                 .map(|worker| worker.join().expect("replication prepare worker panicked"))
                 .collect::<Vec<_>>()
         });
-        if let Some(error) = results.into_iter().filter_map(Result::err).next() {
+        let prepared = results.iter().filter(|result| result.is_ok()).count();
+        if prepared < self.quorum {
             // The primary has not journaled this transaction yet, so every
             // replica-side prepare can safely be aborted. Abort even endpoints
             // whose prepare reply was lost: their remote state is ambiguous and
@@ -1818,8 +1843,15 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             for replica in &self.replicas {
                 let _ = replica.abort_inner(frame.tx);
             }
+            let error = results
+                .into_iter()
+                .filter_map(Result::err)
+                .next()
+                .expect("quorum failure implies at least one prepare error");
             return Err(agentfs::Error::InvalidInput(format!(
-                "SSH replication prepare failed: {error}"
+                "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {error}",
+                self.replicas.len(),
+                self.quorum
             )));
         }
         Ok(())
@@ -1837,9 +1869,17 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
                 .map(|worker| worker.join().expect("replication commit worker panicked"))
                 .collect::<Vec<_>>()
         });
-        if let Some(error) = results.into_iter().filter_map(Result::err).next() {
+        let committed = results.iter().filter(|result| result.is_ok()).count();
+        if committed < self.quorum {
+            let error = results
+                .into_iter()
+                .filter_map(Result::err)
+                .next()
+                .expect("quorum failure implies at least one commit error");
             return Err(agentfs::Error::InvalidInput(format!(
-                "SSH replication commit failed: {error}"
+                "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {error}",
+                self.replicas.len(),
+                self.quorum
             )));
         }
         Ok(())
@@ -1850,13 +1890,14 @@ fn open_reconciled_sync_replica(
     volume: &Volume,
     destination: &str,
     config: SshRestoreConfig<'_>,
+    allow_catch_up: bool,
 ) -> Result<SshReplicationEndpoint> {
     // Fence before inspecting or reconciling. Otherwise an older writer could
     // commit into the replica in the gap between validation and the epoch
     // claim. The claim itself is metadata-only; validation still decides
     // whether this replica is safe to use afterward.
     let replica = SshReplicationEndpoint::new(destination, config)?;
-    let inspection = validate_direct_sync_replica(volume, destination, config)?;
+    let inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
         if volume.head_tx() == prepared_tx
@@ -1872,10 +1913,44 @@ fn open_reconciled_sync_replica(
                 volume.state_digest()
             ));
         }
-        let reconciled = validate_direct_sync_replica(volume, destination, config)?;
+        let reconciled = validate_direct_sync_replica(volume, destination, config, false)?;
         if reconciled.prepared_replication_tx.is_some() {
             return Err(anyhow!(
                 "synchronous replica still has a prepared transaction after reconciliation"
+            ));
+        }
+    } else if inspection.last_tx < volume.head_tx() {
+        // Quorum mode: this replica lagged while the majority committed.
+        // Catch it up from exported journal frames (each frame's base
+        // digest is enforced by prepare on the replica) before accepting
+        // writes through this mount. Pruned history fails closed here.
+        if !allow_catch_up {
+            return Err(anyhow!(
+                "synchronous replica lags source (tx {} < {}); configure a quorum or resync the replica",
+                inspection.last_tx,
+                volume.head_tx()
+            ));
+        }
+        let frames = volume
+            .replication_frames_since(inspection.last_tx, usize::MAX)
+            .with_context(|| {
+                format!(
+                    "cannot export catch-up frames for lagging synchronous replica {destination}"
+                )
+            })?;
+        for frame in &frames {
+            replica.prepare_inner(frame)?;
+            replica.commit_inner(frame.tx)?;
+        }
+        let caught_up = validate_direct_sync_replica(volume, destination, config, false)?;
+        if caught_up.prepared_replication_tx.is_some()
+            || caught_up.last_tx != volume.head_tx()
+            || caught_up.state_digest != volume.state_digest()
+        {
+            return Err(anyhow!(
+                "synchronous replica did not reach source head after catch-up: replica tx {} digest {}",
+                caught_up.last_tx,
+                caught_up.state_digest
             ));
         }
     }
@@ -1890,6 +1965,7 @@ fn validate_direct_sync_replica(
     volume: &Volume,
     destination: &str,
     config: SshRestoreConfig<'_>,
+    allow_lagging: bool,
 ) -> Result<VolumeInspection> {
     if config.local_external_key != config.remote_key_file.is_some() {
         return Err(anyhow!(
@@ -1967,7 +2043,11 @@ fn validate_direct_sync_replica(
             exact_source_match && Some(prepared_tx) == volume.head_tx().checked_add(1);
         committed_but_unfinished || abortable_uncommitted_prepare
     } else {
+        // Quorum mode also accepts a self-consistent lagging replica; the
+        // caller catches it up from journal frames before writing, and
+        // frame base digests prove it sits on this source's history.
         exact_source_match
+            || (allow_lagging && replica_self_consistent && inspection.last_tx < volume.head_tx())
     };
     if !valid_position {
         return Err(anyhow!(
@@ -3774,7 +3854,7 @@ mod tests {
         ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
         ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
         ssh_replication_rsync_rules, synchronous_control_path, validate_remote_doctor_identity,
-        validate_replication_epoch, Cli, Commands, SshRestoreConfig,
+        validate_replication_epoch, validate_sync_quorum, Cli, Commands, SshRestoreConfig,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
@@ -3789,6 +3869,48 @@ mod tests {
     fn bounded_read_rejects_over_limit() {
         let result = read_bounded(std::io::Cursor::new(b"hello!"), 5);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn sync_quorum_must_be_majority() {
+        assert_eq!(validate_sync_quorum(3, None).unwrap(), 3);
+        assert_eq!(validate_sync_quorum(3, Some(2)).unwrap(), 2);
+        assert_eq!(validate_sync_quorum(2, Some(2)).unwrap(), 2);
+        assert_eq!(validate_sync_quorum(1, Some(1)).unwrap(), 1);
+        assert!(validate_sync_quorum(3, Some(1)).is_err());
+        assert!(validate_sync_quorum(2, Some(1)).is_err());
+        assert!(validate_sync_quorum(3, Some(0)).is_err());
+        assert!(validate_sync_quorum(3, Some(4)).is_err());
+        assert!(validate_sync_quorum(0, None).is_err());
+    }
+
+    #[test]
+    fn mount_sync_quorum_flag_parses() {
+        let parsed = Cli::try_parse_from([
+            "afs",
+            "mount",
+            "/volume",
+            "/mnt",
+            "--sync-ssh",
+            "a@example:/r1",
+            "--sync-ssh",
+            "b@example:/r2",
+            "--sync-ssh",
+            "c@example:/r3",
+            "--sync-ssh-quorum",
+            "2",
+        ])
+        .unwrap();
+        let Commands::Mount {
+            sync_ssh,
+            sync_ssh_quorum,
+            ..
+        } = parsed.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(sync_ssh.len(), 3);
+        assert_eq!(sync_ssh_quorum, Some(2));
     }
 
     #[test]
