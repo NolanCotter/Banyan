@@ -256,6 +256,46 @@ pub struct GcReport {
     pub slabs_after: usize,
 }
 
+/// One content-addressed chunk payload as stored in a slab. `tagged` means
+/// the payload uses the version-2 codec/encryption wrapper; false is the
+/// legacy raw representation. The payload is transported byte-for-byte so an
+/// encrypted replica never needs plaintext re-encryption merely to replicate.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicationChunk {
+    pub hash: Hash,
+    pub tagged: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Self-contained logical transaction replication unit. `event` is the exact
+/// bincode-serialized journal event. The initial format is memory-resident
+/// and intentionally conservative: it includes every chunk referenced by the
+/// event, including chunks the receiver may already have, so correctness does
+/// not depend on receiver-side missing-set negotiation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicationFrame {
+    pub version: u32,
+    pub tx: u64,
+    /// Canonical logical-state digest before this transaction. Applying
+    /// replicas must match it before the journal event may be appended.
+    pub base_state_digest: String,
+    /// Canonical logical-state digest after this transaction.
+    pub state_digest: String,
+    pub event: Vec<u8>,
+    pub chunks: Vec<ReplicationChunk>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicationApplyReport {
+    pub tx: u64,
+    pub chunks_written: usize,
+    pub chunks_already_present: usize,
+    pub bytes_written: u64,
+    pub duplicate_transaction: bool,
+}
+
+pub const REPLICATION_FRAME_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ReplicationReport {
     pub backup: BackupReport,

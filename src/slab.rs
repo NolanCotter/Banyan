@@ -16,7 +16,7 @@ const SLAB_MAGIC: u64 = u64::from_le_bytes(*b"AFSLAB01");
 const SLAB_VERSION: u64 = 1;
 const ENTRY_MAGIC: u32 = u32::from_le_bytes(*b"AFC1");
 /// Version 1 entries store raw chunk bytes directly (legacy volumes).
-const ENTRY_VERSION: u32 = 1;
+pub(crate) const ENTRY_VERSION: u32 = 1;
 /// Version 2 entries store a tagged payload: 1 codec byte, 4-byte logical
 /// length, then raw or LZ4-block bytes. New writes always use version 2;
 /// version 1 slabs remain readable and GC rewrites them forward.

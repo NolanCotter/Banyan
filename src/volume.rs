@@ -8,6 +8,8 @@ use crate::journal::{
     for_each_journal_event, journal_path, journal_segment_tx_range, journal_segments, JournalWriter,
 };
 
+mod replication;
+
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
 
 /// Journal segments rotate after exceeding this size (override for tests
@@ -24,14 +26,15 @@ fn journal_segment_max_bytes() -> u64 {
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
     encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path, slab_path, ChunkRef,
-    ENTRY_HEADER_LEN, ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
+    ENTRY_HEADER_LEN, ENTRY_VERSION, ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
 };
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
     MergePreference, MergeReport, PromotionReport, Provenance, QueryFilter, QueryHit,
-    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
-    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    ReplicationApplyReport, ReplicationChunk, ReplicationFrame, ReplicationReport,
+    StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
+    WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
 use crate::{Error, Result};
 use bincode::Options as _;
@@ -83,6 +86,7 @@ struct Worldline {
     merge_bases: BTreeMap<String, OrdMap<String, FileMeta>>,
 }
 
+#[derive(Clone)]
 struct State {
     last_tx: u64,
     next_object: u64,
