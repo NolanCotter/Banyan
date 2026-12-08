@@ -84,6 +84,7 @@ pub(crate) struct EffectsContext {
     writes_done_bytes: usize,
     writer: Option<ChunkWriterFn>,
     writer_ctx: *mut (),
+    tx: Option<u64>,
 }
 
 impl EffectsContext {
@@ -106,6 +107,7 @@ impl EffectsContext {
             writes_done_bytes: 0,
             writer: None,
             writer_ctx: std::ptr::null_mut(),
+            tx: None,
         }
     }
 
@@ -120,6 +122,11 @@ impl EffectsContext {
         self.max_write_bytes = usize::try_from(max_write_bytes).unwrap_or(usize::MAX);
         self.writer = Some(writer);
         self.writer_ctx = writer_ctx;
+        self
+    }
+
+    pub(crate) fn with_tx(mut self, tx: u64) -> Self {
+        self.tx = Some(tx);
         self
     }
 }
@@ -254,6 +261,19 @@ fn read_file_host(
     })
 }
 
+/// Host implementation of `agentfs.tx() -> i64`: the journal transaction
+/// id captured by the caller when the execution was set up. Only supplied
+/// when the caller opted in via `EffectsContext::with_tx`.
+fn tx_host() -> i64 {
+    ACTIVE_EFFECTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|context| context.tx)
+            .map(|tx| tx as i64)
+            .unwrap_or(0)
+    })
+}
+
 /// Execute one deterministic WebAssembly transform.
 ///
 /// Guest ABI v0:
@@ -325,6 +345,18 @@ pub(crate) fn execute_wasm_transform(
         if has_writer {
             linker
                 .func_wrap("agentfs", "write_file", write_file_host)
+                .map_err(|error| {
+                    Error::Compute(format!("cannot register host effects: {error}"))
+                })?;
+        }
+        let has_tx = ACTIVE_EFFECTS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|context| context.tx.is_some())
+        });
+        if has_tx {
+            linker
+                .func_wrap("agentfs", "tx", tx_host)
                 .map_err(|error| {
                     Error::Compute(format!("cannot register host effects: {error}"))
                 })?;
