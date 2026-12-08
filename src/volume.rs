@@ -3250,7 +3250,24 @@ impl Volume {
         // file against its copy (metadata is small next to slab data);
         // any mismatch force-recopies both directories and re-verifies.
         let mut metadata_mismatch = false;
+        for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+            let source = self.root.join(file);
+            if !source.exists() {
+                continue;
+            }
+            let same = matches!(
+                (file_blake3(&source), file_blake3(&destination.join(file))),
+                (Ok(source_hash), Ok(dest_hash)) if source_hash == dest_hash
+            );
+            if !same {
+                metadata_mismatch = true;
+                break;
+            }
+        }
         for directory in ["journal", "manifests"] {
+            if metadata_mismatch {
+                break;
+            }
             let source_dir = self.root.join(directory);
             if !source_dir.exists() {
                 continue;
@@ -3285,6 +3302,20 @@ impl Volume {
             || manifest_bad
             || actual.as_ref().map(|a| *a != expected).unwrap_or(true)
         {
+            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+                let source = self.root.join(file);
+                if source.exists() {
+                    let target = destination.join(file);
+                    let _ = std::fs::remove_file(&target);
+                    copy_file_atomically(
+                        &source,
+                        &target,
+                        &mut copied,
+                        &mut unchanged,
+                        &mut bytes,
+                    )?;
+                }
+            }
             for directory in ["journal", "manifests"] {
                 let source_dir = self.root.join(directory);
                 let dest_dir = destination.join(directory);
