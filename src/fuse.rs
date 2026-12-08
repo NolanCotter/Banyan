@@ -465,15 +465,22 @@ impl AgentFuse {
     }
 
     fn logical_size(&self, key: &str, committed_size: u64) -> u64 {
-        self.dirty.get(key).map_or(committed_size, |dirty| {
-            dirty
-                .writes
-                .iter()
-                .map(DirtyWrite::end)
-                .max()
-                .unwrap_or(committed_size)
-                .max(committed_size)
-        })
+        // Sibling hard links share one object: dirty writes staged through
+        // any of its paths count toward the logical size seen via all.
+        let object = self.object_for_key(key);
+        let mut size = committed_size;
+        for (dirty_key, dirty) in &self.dirty {
+            let same = match object {
+                Some(object) if object != 0 => self.object_for_key(dirty_key) == Some(object),
+                _ => dirty_key == key,
+            };
+            if same {
+                if let Some(end) = dirty.writes.iter().map(DirtyWrite::end).max() {
+                    size = size.max(end);
+                }
+            }
+        }
+        size
     }
 
     fn read_with_dirty(&self, key: &str, offset: u64, len: u64, size: u64) -> Result<Vec<u8>> {
