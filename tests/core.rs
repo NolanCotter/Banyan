@@ -3765,3 +3765,38 @@ fn replicate_heals_same_size_slab_corruption() {
     );
     assert_eq!(replica.verify().unwrap().bad_chunks, 0);
 }
+
+#[test]
+fn backup_heals_same_size_slab_corruption() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "doc.txt", b"backup heal me please".to_vec())
+        .unwrap();
+    let dest = _temp.path().join("backup");
+
+    let first = volume.backup_to(&dest).unwrap();
+    assert_eq!(first.healed_files, 0);
+
+    let slab = std::fs::read_dir(dest.join("slabs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "slab"))
+        .expect("backup slab");
+    let mut bytes = std::fs::read(&slab).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&slab, &bytes).unwrap();
+
+    let healed = volume.backup_to(&dest).unwrap();
+    assert!(
+        healed.healed_files >= 1,
+        "expected backup self-heal: {healed:?}"
+    );
+
+    let restored = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(
+        restored.get("main", "doc.txt").unwrap(),
+        b"backup heal me please"
+    );
+    assert_eq!(restored.verify().unwrap().bad_chunks, 0);
+}
