@@ -4281,3 +4281,31 @@ fn manifest_corruption_falls_back_to_journal_replay() {
     let opened = Volume::open_read_only(&root).unwrap();
     assert_eq!(opened.get("main", "a.txt").unwrap(), b"three");
 }
+
+#[test]
+fn corrupt_prune_watermark_is_rejected_loudly() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    volume.put("main", "a.txt", b"data".to_vec()).unwrap();
+    drop(volume);
+
+    let watermark = root.join("prune.watermark");
+    // Legacy single-line form still parses.
+    std::fs::write(&watermark, "0\n").unwrap();
+    assert!(Volume::open_read_only(&root).is_ok());
+
+    // CRC line that does not match the digits: rejected, not silently
+    // relaxing the prune guard.
+    std::fs::write(&watermark, "999999\ndeadbeef\n").unwrap();
+    assert!(
+        Volume::open_read_only(&root).is_err(),
+        "corrupt watermark must fail the open loudly"
+    );
+
+    // Garbage is rejected too.
+    std::fs::write(&watermark, "not-a-number\n").unwrap();
+    assert!(Volume::open_read_only(&root).is_err());
+
+    std::fs::remove_file(&watermark).unwrap();
+    assert!(Volume::open_read_only(&root).is_ok());
+}

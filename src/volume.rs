@@ -3426,7 +3426,13 @@ impl Volume {
         let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
         {
             let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(format!("{tx}\n").as_bytes())?;
+            // Second line: CRC32 of the decimal digits, so a flipped digit
+            // is detected loudly instead of silently relaxing the prune
+            // guard. Readers accept the legacy single-line form.
+            let digits = tx.to_string();
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(digits.as_bytes());
+            file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
             file.sync_data()?;
         }
         std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
@@ -4861,10 +4867,27 @@ fn try_load_manifest(path: &Path) -> Option<State> {
 /// `0` means nothing was pruned.
 fn prune_watermark(root: &Path) -> Result<u64> {
     let path = root.join(PRUNE_WATERMARK_FILE);
+    let corrupt = |root: &Path| {
+        Error::CorruptJournal(format!(
+            "unreadable prune watermark at {}",
+            root.join(PRUNE_WATERMARK_FILE).display()
+        ))
+    };
     match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim().parse::<u64>().map_err(|_| {
-            Error::CorruptJournal(format!("unreadable prune watermark at {}", path.display()))
-        }),
+        Ok(text) => {
+            let mut lines = text.lines();
+            let digits = lines.next().ok_or_else(|| corrupt(root))?;
+            let watermark: u64 = digits.trim().parse().map_err(|_| corrupt(root))?;
+            if let Some(crc_line) = lines.next() {
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(digits.trim().as_bytes());
+                let expected = format!("{:08x}", hasher.finalize());
+                if crc_line.trim() != expected {
+                    return Err(corrupt(root));
+                }
+            }
+            Ok(watermark)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error.into()),
     }
