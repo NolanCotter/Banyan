@@ -2086,7 +2086,10 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
 
     let exe = std::env::current_exe().expect("current exe");
     let mut max_generation = 0u64;
-    for round in 0..8u64 {
+    let mut round = 0u64;
+    // At least 8 rounds; under heavy host load a child may not commit within
+    // the short kill delays, so allow longer-delay retries before giving up.
+    while round < 8 || (max_generation == 0 && round < 16) {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("volume");
         {
@@ -2115,7 +2118,11 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn soak child");
-        let delay_ms = 5 + (round * 37 + 11) % 55;
+        let delay_ms = if round < 8 {
+            5 + (round * 37 + 11) % 55
+        } else {
+            250
+        };
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         child.kill().expect("sigkill soak child");
         let status = child.wait().expect("reap soak child");
@@ -2142,6 +2149,7 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             parse_soak_generation(&volume.get("main", "gen-a").expect("read gen-a again")),
             generation_a
         );
+        round += 1;
     }
     // Guard against a vacuous pass where every child died before writing.
     assert!(
