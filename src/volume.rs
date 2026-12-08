@@ -32,9 +32,9 @@ use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
     MergePreference, MergeReport, PromotionReport, Provenance, QueryFilter, QueryHit,
-    ReplicationApplyReport, ReplicationChunk, ReplicationFrame, ReplicationReport,
-    StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
-    WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
+    ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator, ReplicationFrame,
+    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
+    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
 use crate::{Error, Result};
 use bincode::Options as _;
@@ -209,6 +209,7 @@ pub struct Volume {
     /// Cached journal ancestry index keyed by head transaction, so repeated
     /// merges on a long-lived volume do not rescan the whole journal.
     ancestry_cache: Mutex<Option<(u64, Arc<AncestryIndex>)>>,
+    replication_coordinator: RwLock<Option<Arc<dyn ReplicationCoordinator>>>,
     _process_lock: Option<File>,
 }
 
@@ -848,6 +849,7 @@ impl Volume {
             capability_master: RwLock::new(capability_master),
             enc_keys: RwLock::new(enc_keys),
             ancestry_cache: Mutex::new(None),
+            replication_coordinator: RwLock::new(None),
             _process_lock: process_lock,
         })
     }
@@ -995,15 +997,15 @@ impl Volume {
     ) -> Result<u64> {
         self.ensure_writable()?;
         let _write_guard = self.mutation_guard()?;
-        let tx = self.state.read().expect("state lock poisoned").last_tx + 1;
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tx = state.last_tx + 1;
         let event = Event::DagExecution {
             tx,
             graph_hash,
             graph_json,
             transactions,
         };
-        self.append_journal(&event, durability)?;
-        let mut state = self.state.write().expect("state lock poisoned");
+        self.append_journal_replicated(&mut state, &event, durability)?;
         state.last_tx = state.last_tx.max(tx);
         Ok(tx)
     }
@@ -1019,21 +1021,15 @@ impl Volume {
     pub(crate) fn revoke_token_id(&self, token_id: u64) -> Result<u64> {
         self.ensure_writable()?;
         let _write_guard = self.mutation_guard()?;
-        if self
-            .state
-            .read()
-            .expect("state lock poisoned")
-            .revoked_tokens
-            .contains(&token_id)
-        {
+        let mut state = self.state.write().expect("state lock poisoned");
+        if state.revoked_tokens.contains(&token_id) {
             return Err(Error::InvalidCapabilityToken(
                 "token already revoked".into(),
             ));
         }
-        let tx = self.state.read().expect("state lock poisoned").last_tx + 1;
+        let tx = state.last_tx + 1;
         let event = Event::RevokeCapability { tx, token_id };
-        self.append_journal(&event, Durability::DataAndJournal)?;
-        let mut state = self.state.write().expect("state lock poisoned");
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         state.revoked_tokens.insert(token_id);
         state.last_tx = state.last_tx.max(tx);
         Ok(tx)
@@ -1242,7 +1238,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: normalized_deletes.clone(),
         };
-        self.append_journal(&event, options.durability)?;
+        self.append_journal_replicated(&mut state, &event, options.durability)?;
         apply_commit_parts(&mut state, worldline, &upserts, &normalized_deletes)?;
         state.last_tx = tx;
         state.next_object = next_object;
@@ -1295,7 +1291,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         Ok(tx)
@@ -1342,7 +1338,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         Ok(tx)
@@ -1440,7 +1436,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: deletes.clone(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
         state.last_tx = tx;
         Ok(tx)
@@ -1478,7 +1474,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: deletes.clone(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
         state.last_tx = tx;
         Ok(tx)
@@ -1528,7 +1524,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         Ok(tx)
@@ -1605,7 +1601,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: deletes.clone(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
         state.last_tx = tx;
         Ok(tx)
@@ -1696,7 +1692,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, options.durability)?;
+        self.append_journal_replicated(&mut state, &event, options.durability)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         Ok(tx)
@@ -1770,7 +1766,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, durability)?;
+        self.append_journal_replicated(&mut state, &event, durability)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         Ok(tx)
@@ -1918,7 +1914,7 @@ impl Volume {
             upserts: upserts.clone(),
             deletes: Vec::new(),
         };
-        self.append_journal(&event, options.durability)?;
+        self.append_journal_replicated(&mut state, &event, options.durability)?;
         apply_commit_parts(&mut state, worldline, &upserts, &[])?;
         state.last_tx = tx;
         state.next_object = next_object;
@@ -2184,7 +2180,7 @@ impl Volume {
         };
         let metadata_elapsed = metadata_start.elapsed();
         let journal_start = Instant::now();
-        self.append_journal(&event, options.durability)?;
+        self.append_journal_replicated(&mut state, &event, options.durability)?;
         let journal_elapsed = journal_start.elapsed();
 
         match event {
@@ -2371,7 +2367,7 @@ impl Volume {
             upserts: vec![(path, meta)],
             deletes: Vec::new(),
         };
-        self.append_journal(&event, WriteOptions::default().durability)?;
+        self.append_journal_replicated(&mut state, &event, WriteOptions::default().durability)?;
         let world = state
             .worldlines
             .get_mut(worldline)
@@ -2403,7 +2399,7 @@ impl Volume {
             source: source.into(),
             target: target.into(),
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
 
         let source_world = state
             .worldlines
@@ -2650,7 +2646,7 @@ impl Volume {
             upserts,
             deletes,
         };
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        self.append_journal_replicated(&mut state, &event, Durability::DataAndJournal)?;
         apply_event(&mut state, &event)?;
 
         Ok(MergeReport {
@@ -5655,6 +5651,53 @@ impl Volume {
             offset += ENTRY_HEADER_LEN + payloads[index].len() as u64;
         }
         Ok(())
+    }
+
+    /// Install or clear the synchronous replication coordinator. This is
+    /// protocol plumbing rather than fencing: the coordinator implementation
+    /// remains responsible for replica membership, leases, and recovery.
+    pub fn set_replication_coordinator(
+        &self,
+        coordinator: Option<Arc<dyn ReplicationCoordinator>>,
+    ) {
+        *self
+            .replication_coordinator
+            .write()
+            .expect("replication coordinator lock poisoned") = coordinator;
+    }
+
+    /// Journal one event after giving the synchronous replication coordinator
+    /// a durable prepare opportunity. The caller supplies the state guard
+    /// used to construct the event, avoiding a nested state-lock deadlock and
+    /// ensuring the frame digest describes exactly the pre-commit state.
+    fn append_journal_replicated(
+        &self,
+        state: &mut State,
+        event: &Event,
+        durability: Durability,
+    ) -> Result<()> {
+        let coordinator = self
+            .replication_coordinator
+            .read()
+            .expect("replication coordinator lock poisoned")
+            .clone();
+        if let Some(coordinator) = coordinator {
+            let frame = self.frame_for_event_in_state(state, event)?;
+            coordinator.prepare(&frame)?;
+            self.append_journal(event, durability)?;
+            if let Err(error) = coordinator.commit(event.tx()) {
+                // The local journal may already be durable. Even though the
+                // caller will see a replication error, this handle must not
+                // continue with stale in-memory state and allocate the same
+                // transaction again. Apply the committed event before
+                // surfacing the remote-commit ambiguity.
+                apply_event(state, event)?;
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            self.append_journal(event, durability)
+        }
     }
 
     fn append_journal(&self, event: &Event, durability: Durability) -> Result<()> {
