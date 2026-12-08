@@ -11,9 +11,9 @@ use crate::slab::{
 };
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
-    Event, FileInfo, FileMeta, ForkPoint, GcReport, Hash, MergePreference, MergeReport,
-    QueryFilter, QueryHit, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
-    WriteOptions, CHUNK_SIZE,
+    Event, FileInfo, FileMeta, ForkPoint, GcReport, Hash, MergePreference, MergeReport, Provenance,
+    QueryFilter, QueryHit, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
+    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
 use im::OrdMap;
@@ -30,6 +30,17 @@ const VOLUME_FILE: &str = "VOLUME";
 const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 1;
+
+/// One file's journal-ready draft inside a multi-worldline group commit:
+/// slab bytes are already durable when this exists, so only the journal
+/// append and in-memory apply remain.
+struct GroupFileDraft {
+    path: String,
+    size: u64,
+    chunks: Vec<ChunkDesc>,
+    attrs: BTreeMap<String, String>,
+    provenance: Vec<Provenance>,
+}
 
 /// Result of streaming one file into derived-index collections.
 enum IndexCollection {
@@ -1206,7 +1217,6 @@ impl Volume {
             return Err(Error::EmptyBatch);
         }
 
-        let timing = std::env::var_os("AFS_TIMING").is_some();
         let prepare_start = Instant::now();
         let mut seen_worldlines = BTreeSet::new();
         let mut prepared_batches = Vec::with_capacity(batches.len());
@@ -1277,6 +1287,46 @@ impl Volume {
         self.append_missing_chunks(&all_prepared, options.durability)?;
         let append_elapsed = append_start.elapsed();
 
+        let drafts = prepared_batches
+            .into_iter()
+            .map(|(worldline, prepared, deletes)| {
+                (
+                    worldline,
+                    prepared
+                        .into_iter()
+                        .map(|file| GroupFileDraft {
+                            path: file.path,
+                            size: file.size,
+                            attrs: file.attrs,
+                            provenance: file.provenance,
+                            chunks: file
+                                .chunks
+                                .iter()
+                                .map(|chunk| ChunkDesc {
+                                    hash: chunk.hash,
+                                    len: chunk.len,
+                                })
+                                .collect(),
+                        })
+                        .collect::<Vec<_>>(),
+                    deletes,
+                )
+            })
+            .collect::<Vec<_>>();
+        self.journal_commit_group(drafts, options, prepare_elapsed, append_elapsed)
+    }
+
+    /// Journal one validated multi-worldline group whose slab bytes are
+    /// already durable. The caller must hold the write lock and must have
+    /// validated namespace deletes and synced appended slabs.
+    fn journal_commit_group(
+        &self,
+        prepared_batches: Vec<(String, Vec<GroupFileDraft>, Vec<String>)>,
+        options: WriteOptions,
+        prepare_elapsed: std::time::Duration,
+        append_elapsed: std::time::Duration,
+    ) -> Result<u64> {
+        let timing = std::env::var_os("AFS_TIMING").is_some();
         let metadata_start = Instant::now();
         let mut state = self.state.write().expect("state lock poisoned");
         let tx = state.last_tx + 1;
@@ -1387,6 +1437,107 @@ impl Volume {
             );
         }
         Ok(tx)
+    }
+
+    /// Atomically apply a multi-worldline commit whose file contents are
+    /// streamed through CDC ingestion.
+    ///
+    /// Semantics match `commit_group_with_options` (one `CommitGroup` journal
+    /// event: replay observes every worldline or none), but readers are
+    /// consumed sequentially under the write lock and file contents are never
+    /// materialized whole in memory.
+    pub fn commit_streaming_group_with_options(
+        &self,
+        batches: Vec<StreamingWorldlineBatch<'_>>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        if batches.is_empty() {
+            return Err(Error::EmptyBatch);
+        }
+
+        // Normalize and validate every batch before touching storage.
+        let mut seen_worldlines = BTreeSet::new();
+        let mut normalized: Vec<(String, Vec<StreamingWrite<'_>>, Vec<String>)> =
+            Vec::with_capacity(batches.len());
+        for batch in batches {
+            let StreamingWorldlineBatch {
+                worldline,
+                mut writes,
+                deletes,
+            } = batch;
+            validate_worldline_name(&worldline)?;
+            if !seen_worldlines.insert(worldline.clone()) {
+                return Err(Error::InvalidName(format!(
+                    "duplicate worldline `{worldline}` in commit group"
+                )));
+            }
+            if writes.is_empty() && deletes.is_empty() {
+                return Err(Error::EmptyBatch);
+            }
+            let mut seen_paths = BTreeSet::new();
+            for write in &mut writes {
+                write.path = normalize_path(&write.path)?;
+                if !seen_paths.insert(write.path.clone()) {
+                    return Err(Error::DuplicatePath(write.path.clone()));
+                }
+            }
+            let mut normalized_deletes = Vec::with_capacity(deletes.len());
+            let mut seen_deletes = BTreeSet::new();
+            for path in deletes {
+                let path = normalize_path(&path)?;
+                if seen_paths.contains(&path) {
+                    return Err(Error::ConflictingBatchPath(path));
+                }
+                if !seen_deletes.insert(path.clone()) {
+                    return Err(Error::DuplicatePath(path));
+                }
+                normalized_deletes.push(path);
+            }
+            normalized.push((worldline, writes, normalized_deletes));
+        }
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            for (worldline, _, deletes) in &normalized {
+                let world = state
+                    .worldlines
+                    .get(worldline)
+                    .ok_or_else(|| Error::WorldlineNotFound(worldline.clone()))?;
+                for path in deletes {
+                    if !world.files.contains_key(path) {
+                        return Err(Error::FileNotFound(path.clone(), worldline.clone()));
+                    }
+                }
+            }
+        }
+
+        let ingest_start = Instant::now();
+        let mut touched_slabs = BTreeMap::new();
+        let mut drafts = Vec::with_capacity(normalized.len());
+        for (worldline, writes, deletes) in normalized {
+            let mut files = Vec::with_capacity(writes.len());
+            for write in writes {
+                let (size, chunks) =
+                    self.ingest_reader(write.reader, options.durability, &mut touched_slabs)?;
+                files.push(GroupFileDraft {
+                    path: write.path,
+                    size,
+                    chunks,
+                    attrs: write.attrs,
+                    provenance: write.provenance,
+                });
+            }
+            drafts.push((worldline, files, deletes));
+        }
+        if options.durability == Durability::DataAndJournal {
+            for file in touched_slabs.values() {
+                file.sync_data()?;
+            }
+        }
+        let ingest_elapsed = ingest_start.elapsed();
+        self.journal_commit_group(drafts, options, std::time::Duration::ZERO, ingest_elapsed)
     }
 
     pub fn delete_batch(&self, worldline: &str, paths: &[String]) -> Result<u64> {
