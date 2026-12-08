@@ -4,7 +4,9 @@ use crate::compute_cache::ComputeCache;
 use crate::index::{
     content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
 };
-use crate::journal::{journal_path, journal_segments, scan_journal, JournalWriter};
+use crate::journal::{
+    journal_path, journal_segment_tx_range, journal_segments, scan_journal, JournalWriter,
+};
 use crate::slab::{
     append_vectored_at, create_slab, encode_entry_header, read_exact_at, scan_slabs, slab_path,
     ChunkRef, ENTRY_HEADER_LEN, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
@@ -186,11 +188,16 @@ impl Volume {
                 .set_len(active_len)?;
         }
 
+        // Base replay on the newest checkpoint manifest at or before the
+        // target transaction instead of replaying from genesis. For
+        // read-only opens at the head this is simply the latest manifest.
         let mut state = if read_only {
-            fresh_state()
+            load_manifest_at_or_before(&root, at_tx.unwrap_or(u64::MAX))?
+                .unwrap_or_else(fresh_state)
         } else {
             load_latest_manifest(&root)?.unwrap_or_else(fresh_state)
         };
+        let base_tx = state.last_tx;
         let mut segments = journal_segments(&journal_dir)?;
         if segments.is_empty() {
             let path = journal_path(&journal_dir, 1);
@@ -204,6 +211,25 @@ impl Volume {
             .map(|(id, _)| *id)
             .expect("journal segment exists");
         for (id, path) in &segments {
+            // Skip segments the base manifest already covers, and (for
+            // historical read-only opens) stop at the first segment past the
+            // target. Transaction order increases monotonically with segment
+            // id, so skipping is safe. The active segment is always fully
+            // scanned in writable mode so a torn tail is still detected.
+            if *id != active_journal_id || read_only {
+                if let Some((first_tx, last_tx)) = journal_segment_tx_range(path)? {
+                    if last_tx <= base_tx {
+                        continue;
+                    }
+                    if read_only {
+                        if let Some(limit) = at_tx {
+                            if first_tx > limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let scan = scan_journal(path)?;
             for event in &scan.events {
                 let included = at_tx.is_none_or(|limit| event.tx() <= limit);
@@ -3379,6 +3405,17 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
     std::fs::rename(tmp_path, final_path)?;
     File::open(&dir)?.sync_all()?;
     Ok(())
+}
+
+fn load_manifest_at_or_before(root: &Path, limit: u64) -> Result<Option<State>> {
+    let segments = manifest_segments(&root.join("manifests"))?;
+    let Some((_, path)) = segments.iter().rev().find(|(tx, _)| *tx <= limit) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path)?;
+    let manifest: Manifest =
+        bincode::deserialize(&bytes).map_err(|err| Error::CorruptManifest(err.to_string()))?;
+    Ok(Some(state_from_manifest(manifest)?))
 }
 
 fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
