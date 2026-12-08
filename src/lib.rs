@@ -13,7 +13,7 @@ mod uring;
 mod volume;
 mod wasm_compute;
 
-pub use capability::{Capability, ScopedVolume};
+pub use capability::{Capability, KeySource, ScopedVolume, VolumeOpenOptions};
 pub use dag::{execute_dag, DagOp, DagOperationReport, DagReport};
 pub use error::{Error, Result};
 pub use fuse::{mount_readonly, mount_writable, AgentFuse};

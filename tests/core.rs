@@ -4619,3 +4619,154 @@ fn rotate_encryption_key_accepts_immediate_post_rotation_writes() {
     assert_eq!(volume.get("main", "after").unwrap(), b"after");
     assert_eq!(volume.verify().unwrap().bad_chunks, 0);
 }
+
+fn external_options(path: &Path) -> agentfs::VolumeOpenOptions {
+    agentfs::VolumeOpenOptions::external_key_file(path.to_path_buf())
+}
+
+#[test]
+fn external_key_create_open_and_wrong_key_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("keys").join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    assert!(!root.join("capability.key").exists());
+    assert!(root.join("key.meta").exists());
+    assert!(key_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            key_path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    volume
+        .put("main", "secret.txt", b"external secret".to_vec())
+        .unwrap();
+    drop(volume);
+
+    let missing = match Volume::open(&root) {
+        Ok(_) => panic!("external-bound volume opened without its key"),
+        Err(error) => error,
+    };
+    assert!(missing.to_string().contains("external key"));
+    let opened = Volume::open_with_options(&root, &options).unwrap();
+    assert_eq!(
+        opened.get("main", "secret.txt").unwrap(),
+        b"external secret"
+    );
+    drop(opened);
+
+    let wrong_path = temp.path().join("wrong.key");
+    std::fs::write(&wrong_path, [9u8; 32]).unwrap();
+    let wrong = match Volume::open_with_options(&root, &external_options(&wrong_path)) {
+        Ok(_) => panic!("wrong external key opened volume"),
+        Err(error) => error,
+    };
+    assert!(
+        wrong.to_string().contains("does not match"),
+        "unexpected wrong-key error: {wrong}"
+    );
+}
+
+#[test]
+fn external_backup_is_ciphertext_only_and_reopens_with_external_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "backup.txt", b"ciphertext backup".to_vec())
+        .unwrap();
+    let destination = temp.path().join("backup");
+    volume.backup_to(&destination).unwrap();
+
+    assert!(destination.join("key.meta").exists());
+    assert!(!destination.join("capability.key").exists());
+    assert!(!destination.join("capability.key.prev").exists());
+    let without_key = match Volume::open_read_only(&destination) {
+        Ok(_) => panic!("ciphertext backup opened without external key"),
+        Err(error) => error,
+    };
+    assert!(without_key.to_string().contains("external key"));
+    let backup = Volume::open_read_only_with_options(&destination, &options).unwrap();
+    assert_eq!(
+        backup.get("main", "backup.txt").unwrap(),
+        b"ciphertext backup"
+    );
+    assert_eq!(backup.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn external_live_replication_verifies_with_operator_supplied_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "replicated.txt", b"external replica".to_vec())
+        .unwrap();
+    let destination = temp.path().join("replica");
+    let report = Volume::replicate_live_to_with_options(&root, &destination, &options).unwrap();
+    assert_eq!(report.source_last_tx, report.destination_last_tx);
+    assert_eq!(report.bad_chunks, 0);
+    assert!(!destination.join("capability.key").exists());
+    let replica = Volume::open_read_only_with_options(&destination, &options).unwrap();
+    assert_eq!(
+        replica.get("main", "replicated.txt").unwrap(),
+        b"external replica"
+    );
+}
+
+#[test]
+fn key_migration_roundtrip_preserves_data_and_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("migrated.key");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"migration data".to_vec())
+        .unwrap();
+    let token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+    volume.migrate_key_to_external(&key_path).unwrap();
+    assert!(!root.join("capability.key").exists());
+    assert!(root.join("key.meta").exists());
+    volume.open_token(&token).unwrap();
+    drop(volume);
+
+    let options = external_options(&key_path);
+    let external = Volume::open_with_options(&root, &options).unwrap();
+    assert_eq!(external.get("main", "data.txt").unwrap(), b"migration data");
+    external.open_token(&token).unwrap();
+    external.migrate_key_to_internal().unwrap();
+    assert!(root.join("capability.key").exists());
+    drop(external);
+
+    assert!(!root.join("key.meta").exists());
+    let internal = Volume::open(&root).unwrap();
+    assert_eq!(internal.get("main", "data.txt").unwrap(), b"migration data");
+    internal.open_token(&token).unwrap();
+    // Moving back to internal custody must not poison the existing internal
+    // rotation path with stale binding metadata.
+    internal.rotate_encryption_key().unwrap();
+    assert_eq!(internal.get("main", "data.txt").unwrap(), b"migration data");
+}
+
+#[test]
+fn external_key_rotation_is_explicitly_refused_until_implemented() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let volume = Volume::create_with_options(&root, &external_options(&key_path)).unwrap();
+    let error = match volume.rotate_encryption_key() {
+        Ok(_) => panic!("external rotation unexpectedly succeeded"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("external-key rotation"));
+}
