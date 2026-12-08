@@ -106,7 +106,7 @@ pub struct Volume {
     journal: Mutex<JournalWriter>,
     write_lock: Mutex<()>,
     read_only: bool,
-    enc_key: Option<[u8; 32]>,
+    enc_keys: RwLock<Vec<[u8; 32]>>,
     _process_lock: Option<File>,
 }
 
@@ -357,7 +357,7 @@ impl Volume {
 
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
-        let enc_key = load_encryption_key(&root);
+        let enc_keys = load_encryption_keys(&root);
         Ok(Self {
             root,
             state: RwLock::new(state),
@@ -373,7 +373,7 @@ impl Volume {
             journal: Mutex::new(journal),
             write_lock: Mutex::new(()),
             read_only,
-            enc_key,
+            enc_keys: RwLock::new(enc_keys),
             _process_lock: process_lock,
         })
     }
@@ -2528,7 +2528,7 @@ impl Volume {
                 hash: *hash,
                 len: *len,
             })?;
-            let payload = encode_chunk_payload(&data, self.enc_key.as_ref())?;
+            let payload = encode_chunk_payload(&data, self.primary_enc_key().as_ref())?;
             let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
             if current_len + entry_len > MAX_SLAB_BYTES && current_len > SLAB_HEADER_LEN {
                 if let Some(file) = &current_file {
@@ -2680,7 +2680,7 @@ impl Volume {
                                 stored,
                                 chunk_ref.slab_id,
                                 chunk_ref.offset,
-                                self.enc_key.as_ref(),
+                                &self.enc_keys_snapshot(),
                             ) {
                                 Ok(decoded) => decoded,
                                 Err(_) => return (stored.len() as u64, true),
@@ -2719,7 +2719,7 @@ impl Volume {
                             &stored,
                             chunk_ref.slab_id,
                             chunk_ref.offset,
-                            self.enc_key.as_ref(),
+                            &self.enc_keys_snapshot(),
                         ) {
                             Ok(decoded) => decoded,
                             Err(_) => return Ok((stored.len() as u64, true)),
@@ -3173,6 +3173,186 @@ impl Volume {
             .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
     }
 
+    fn enc_keys_snapshot(&self) -> Vec<[u8; 32]> {
+        self.enc_keys.read().expect("enc key lock poisoned").clone()
+    }
+
+    fn primary_enc_key(&self) -> Option<[u8; 32]> {
+        self.enc_keys_snapshot().into_iter().next()
+    }
+
+    /// Rotate the volume encryption key.
+    ///
+    /// All live chunks are re-encrypted under a fresh key into new slabs
+    /// (copy-forward, old slabs untouched), then the key files are swapped
+    /// (`capability.key` → `.prev`, staged `.next` → `capability.key`) and
+    /// the old slabs and previous key are deleted. A crash before the swap
+    /// leaves the old key primary and new slabs as harmless duplicates
+    /// (reopen scan prefers the lower-id originals); a crash after the
+    /// swap but before cleanup leaves both keys readable via the
+    /// dual-key decode window.
+    pub fn rotate_encryption_key(&self) -> Result<()> {
+        self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let root = &self.root;
+        let key_path = root.join("capability.key");
+        let next_path = root.join("capability.key.next");
+        let prev_path = root.join("capability.key.prev");
+
+        // Stage the next key (overwrites a stale staged key from an
+        // interrupted earlier rotation attempt).
+        let mut next_bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut next_bytes)?;
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&next_path)?;
+            file.write_all(&next_bytes)?;
+            file.sync_data()?;
+        }
+        sync_directory(root)?;
+        let new_key = derive_encryption_key(&next_bytes);
+
+        // Live chunk inventory: hash -> logical length (deduped).
+        let mut live: std::collections::BTreeMap<Hash, u32> = std::collections::BTreeMap::new();
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            for world in state.worldlines.values() {
+                for meta in world.files.values() {
+                    for chunk in &meta.chunks {
+                        live.insert(chunk.hash, chunk.len);
+                    }
+                }
+            }
+        }
+        let old_slab_ids: Vec<u64> = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .keys()
+            .copied()
+            .collect();
+        let mut new_slab_id = old_slab_ids.iter().max().copied().unwrap_or(0) + 1;
+
+        // Rewrite every live chunk under the new key into fresh slabs.
+        let slab_dir = root.join("slabs");
+        let mut placements: HashMap<Hash, ChunkRef> = HashMap::new();
+        let mut new_files: BTreeMap<u64, Arc<File>> = BTreeMap::new();
+        let mut rewrite = |placements: &mut HashMap<Hash, ChunkRef>,
+                           new_files: &mut BTreeMap<u64, Arc<File>>|
+         -> Result<()> {
+            let mut current_file: Option<Arc<File>> = None;
+            let mut current_id = 0u64;
+            let mut current_len = SLAB_HEADER_LEN;
+            for (hash, logical_len) in &live {
+                let data = self.read_chunk(&ChunkDesc {
+                    hash: *hash,
+                    len: *logical_len,
+                })?;
+                let payload = encode_chunk_payload(&data, Some(&new_key))?;
+                let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
+                if current_file.is_none()
+                    || (current_len + entry_len > MAX_SLAB_BYTES && current_len > SLAB_HEADER_LEN)
+                {
+                    if let Some(file) = &current_file {
+                        file.sync_data()?;
+                    }
+                    current_id = new_slab_id;
+                    new_slab_id += 1;
+                    let file = create_slab(&slab_dir, current_id)?;
+                    new_files.insert(current_id, file.clone());
+                    current_file = Some(file);
+                    current_len = SLAB_HEADER_LEN;
+                }
+                let header = encode_entry_header(hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
+                let file = current_file
+                    .as_ref()
+                    .expect("destination slab created above");
+                append_vectored_at(file, &[&header, &payload[..]], current_len)?;
+                placements.insert(
+                    *hash,
+                    ChunkRef {
+                        slab_id: current_id,
+                        offset: current_len,
+                        len: payload.len() as u32,
+                        compressed: true,
+                    },
+                );
+                current_len += entry_len;
+            }
+            if let Some(file) = &current_file {
+                file.sync_data()?;
+            }
+            Ok(())
+        };
+        if let Err(error) = rewrite(&mut placements, &mut new_files) {
+            for id in new_files.keys() {
+                let _ = std::fs::remove_file(slab_path(&slab_dir, *id));
+            }
+            let _ = std::fs::remove_file(&next_path);
+            return Err(error);
+        }
+        File::open(&slab_dir)?.sync_all()?;
+
+        // Publish both keys in memory BEFORE swapping placements, so
+        // concurrent readers always have a key that decrypts whichever
+        // slab generation they resolve.
+        {
+            let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
+            let mut rotated = vec![new_key];
+            if let Ok(old) = std::fs::read(&key_path) {
+                if let Ok(old_key) = <[u8; 32]>::try_from(old.as_slice()) {
+                    rotated.push(derive_encryption_key(&old_key));
+                }
+            }
+            *keys = rotated;
+        }
+        // Swap index placements to the new slabs in memory (a crash before
+        // the key-file swap reopens onto the old slabs, still primary-keyed).
+        {
+            let mut index = self.chunks.write().expect("chunk lock poisoned");
+            for (hash, chunk_ref) in &placements {
+                index.insert(*hash, *chunk_ref);
+            }
+        }
+        {
+            let mut slabs = self.slabs.write().expect("slab lock poisoned");
+            for (id, file) in &new_files {
+                slabs.insert(*id, file.clone());
+            }
+        }
+
+        // Swap key files: current -> prev, staged -> current.
+        if key_path.exists() {
+            std::fs::rename(&key_path, &prev_path)?;
+        }
+        std::fs::rename(&next_path, &key_path)?;
+        sync_directory(root)?;
+
+        // Retire old slabs, then the previous key.
+        {
+            let mut slabs = self.slabs.write().expect("slab lock poisoned");
+            for id in &old_slab_ids {
+                slabs.remove(id);
+            }
+        }
+        for id in &old_slab_ids {
+            std::fs::remove_file(slab_path(&slab_dir, *id))?;
+        }
+        File::open(&slab_dir)?.sync_all()?;
+        let _ = std::fs::remove_file(&prev_path);
+        sync_directory(root)?;
+        {
+            let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
+            keys.truncate(1);
+        }
+        Ok(())
+    }
+
     /// Resolve a chunk hash to its current slab file and placement,
     /// re-resolving once if copy-forward GC raced the first lookup.
     fn resolve_chunk(&self, hash: &Hash) -> Result<(Arc<File>, ChunkRef)> {
@@ -3248,7 +3428,7 @@ impl Volume {
                                 stored,
                                 chunk_ref.slab_id,
                                 chunk_ref.offset,
-                                self.enc_key.as_ref(),
+                                &self.enc_keys_snapshot(),
                             )?;
                             if decoded.len() != desc.len as usize {
                                 return Err(Error::MissingChunk(format!(
@@ -3345,7 +3525,7 @@ impl Volume {
             &stored,
             chunk_ref.slab_id,
             chunk_ref.offset,
-            self.enc_key.as_ref(),
+            &self.enc_keys_snapshot(),
         )?;
         if decoded.len() != desc.len as usize {
             return Err(Error::MissingChunk(format!(
@@ -3409,7 +3589,7 @@ impl Volume {
             return Ok(ChunkDesc { hash, len });
         }
 
-        let payload = encode_chunk_payload(data, self.enc_key.as_ref())?;
+        let payload = encode_chunk_payload(data, self.primary_enc_key().as_ref())?;
         let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         if active.len + entry_len > active.max_bytes {
@@ -3470,7 +3650,9 @@ impl Volume {
         // (compressed) lengths so placements match bytes actually written.
         let payloads: Vec<Vec<u8>> = missing
             .iter()
-            .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file), self.enc_key.as_ref()))
+            .map(|(file, chunk)| {
+                encode_chunk_payload(chunk.bytes(file), self.primary_enc_key().as_ref())
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let sync_data = durability == Durability::DataAndJournal;
@@ -4179,13 +4361,23 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
 /// keys are independent. Returns `None` when no usable key file exists
 /// (legacy/plaintext volumes remain readable; encrypted chunks then fail
 /// loudly on decode instead of returning garbage).
-fn load_encryption_key(root: &Path) -> Option<[u8; 32]> {
-    let bytes = std::fs::read(root.join("capability.key")).ok()?;
-    let key: [u8; 32] = bytes.try_into().ok()?;
-    Some(blake3::derive_key(
-        "agentfs volume chunk encryption v1",
-        &key,
-    ))
+fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("agentfs volume chunk encryption v1", capability_key)
+}
+
+fn load_encryption_keys(root: &Path) -> Vec<[u8; 32]> {
+    let mut keys = Vec::new();
+    if let Ok(bytes) = std::fs::read(root.join("capability.key")) {
+        if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            keys.push(derive_encryption_key(&key));
+        }
+    }
+    if let Ok(bytes) = std::fs::read(root.join("capability.key.prev")) {
+        if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            keys.push(derive_encryption_key(&key));
+        }
+    }
+    keys
 }
 
 /// Manifests are replay accelerators, never truth: an unreadable or

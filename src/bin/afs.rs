@@ -238,6 +238,9 @@ enum Commands {
         #[arg(long)]
         source: PathBuf,
     },
+    /// Re-encrypt every chunk under a fresh volume key (old key retired
+    /// after the copy-forward rewrite; crash-safe at every step).
+    RotateKey { volume: PathBuf },
     /// Write a namespace manifest and rotate the journal.
     Checkpoint { volume: PathBuf },
     /// Discard journal segments fully covered by a checkpoint at or before
@@ -651,6 +654,11 @@ fn main() -> Result<()> {
             let volume = open_volume(&volume, at)?;
             let removed = volume.prune_journal_before(before)?;
             println!("removed {removed} journal segments before tx {before}");
+        }
+        Commands::RotateKey { volume } => {
+            let volume = open_volume(&volume, at)?;
+            volume.rotate_encryption_key()?;
+            println!("encryption key rotated");
         }
         Commands::Checkpoint { volume } => {
             let volume = open_volume(&volume, at)?;
