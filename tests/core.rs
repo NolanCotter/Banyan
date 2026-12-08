@@ -2289,6 +2289,41 @@ fn gc_defers_mostly_live_slabs_until_forced() {
 }
 
 #[test]
+fn historical_open_replays_from_nearest_checkpoint() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.put("main", "b", b"2".to_vec()).unwrap();
+    assert_eq!(volume.checkpoint().unwrap(), 2);
+    volume.put("main", "a", b"3".to_vec()).unwrap();
+    volume.put("main", "c", b"4".to_vec()).unwrap();
+    assert_eq!(volume.checkpoint().unwrap(), 4);
+    volume.put("main", "a", b"5".to_vec()).unwrap();
+    drop(volume);
+    let root = _temp.path().join("volume");
+
+    let at = |tx: u64| Volume::open_at(&root, tx).unwrap();
+    assert_eq!(at(1).get("main", "a").unwrap(), b"1");
+    assert!(at(1).get("main", "b").is_err());
+    assert_eq!(at(2).get("main", "a").unwrap(), b"1");
+    assert_eq!(at(2).get("main", "b").unwrap(), b"2");
+    assert!(at(2).get("main", "c").is_err());
+    assert_eq!(at(3).get("main", "a").unwrap(), b"3");
+    assert_eq!(at(3).get("main", "b").unwrap(), b"2");
+    assert!(at(3).get("main", "c").is_err());
+    assert_eq!(at(4).get("main", "a").unwrap(), b"3");
+    assert_eq!(at(4).get("main", "c").unwrap(), b"4");
+    assert_eq!(at(5).get("main", "a").unwrap(), b"5");
+    assert_eq!(at(5).get("main", "c").unwrap(), b"4");
+
+    // Writable reopen still sees the head state and can write.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"5");
+    volume.put("main", "a", b"6".to_vec()).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"6");
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

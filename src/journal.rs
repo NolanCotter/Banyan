@@ -75,6 +75,43 @@ pub(crate) fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     Ok(segments)
 }
 
+/// Walk frame headers only (no CRC, no deserialization) and return the
+/// `(first_tx, last_tx)` covered by a segment, stopping at the first
+/// implausible frame. Every `Event` variant serializes its `tx` field
+/// immediately after the 4-byte bincode variant discriminant, so the tx
+/// sits at payload offset 4. Used solely to skip whole segments during
+/// replay; correctness of retained segments always goes through the full
+/// CRC-checked `scan_journal`.
+pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut pos = 0u64;
+    let mut first: Option<u64> = None;
+    let mut last: Option<u64> = None;
+    loop {
+        // Need an 8-byte frame header plus discriminant (4) and tx (8).
+        if len.saturating_sub(pos) < 20 {
+            break;
+        }
+        let mut header = [0u8; 8];
+        crate::slab::read_exact_at(&file, &mut header, pos)?;
+        let frame_len = u32::from_le_bytes(header[0..4].try_into().expect("slice len")) as u64;
+        if frame_len == 0 || frame_len > MAX_FRAME_LEN as u64 || pos + 8 + frame_len > len {
+            break;
+        }
+        let mut tx_bytes = [0u8; 8];
+        crate::slab::read_exact_at(&file, &mut tx_bytes, pos + 8 + 4)?;
+        let tx = u64::from_le_bytes(tx_bytes);
+        first.get_or_insert(tx);
+        last = Some(tx);
+        pos += 8 + frame_len;
+    }
+    Ok(match (first, last) {
+        (Some(first), Some(last)) => Some((first, last)),
+        _ => None,
+    })
+}
+
 pub(crate) struct JournalScan {
     pub events: Vec<Event>,
     pub end_offset: u64,
