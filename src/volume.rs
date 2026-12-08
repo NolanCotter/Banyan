@@ -4710,6 +4710,16 @@ impl Volume {
     /// slab generation is durably retired.
     pub fn rotate_encryption_key(&self) -> Result<()> {
         self.ensure_writable()?;
+        if self
+            .replication_coordinator
+            .read()
+            .expect("replication coordinator lock poisoned")
+            .is_some()
+        {
+            return Err(Error::InvalidInput(
+                "encryption-key rotation is unavailable while synchronous replication is installed; rotate the primary and replicas together offline".into(),
+            ));
+        }
         let _write_guard = self.mutation_guard()?;
         if self.uses_external_key() {
             self.rotate_external_encryption_key()

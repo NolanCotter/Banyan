@@ -1725,8 +1725,12 @@ fn open_reconciled_sync_replica(
     destination: &str,
     config: SshRestoreConfig<'_>,
 ) -> Result<SshReplicationEndpoint> {
-    let inspection = validate_direct_sync_replica(volume, destination, config)?;
+    // Fence before inspecting or reconciling. Otherwise an older writer could
+    // commit into the replica in the gap between validation and the epoch
+    // claim. The claim itself is metadata-only; validation still decides
+    // whether this replica is safe to use afterward.
     let replica = SshReplicationEndpoint::new(destination, config)?;
+    let inspection = validate_direct_sync_replica(volume, destination, config)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
         if volume.head_tx() == prepared_tx

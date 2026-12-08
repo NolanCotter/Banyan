@@ -4957,6 +4957,20 @@ impl ReplicationCoordinator for LocalReplicaCoordinator {
 }
 
 #[test]
+fn synchronous_replication_blocks_online_key_rotation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.set_replication_coordinator(Some(std::sync::Arc::new(LocalReplicaCoordinator {
+        replica: std::sync::Arc::new(replica),
+    })));
+    let error = source.rotate_encryption_key().unwrap_err();
+    assert!(
+        error.to_string().contains("rotation is unavailable"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn synchronous_coordinator_replicates_commit_before_returning() {
     let temp = tempfile::tempdir().unwrap();
     let (source, replica) = cloned_empty_volumes(&temp);
