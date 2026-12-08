@@ -5,8 +5,7 @@ use crate::index::{
     content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
 };
 use crate::journal::{
-    for_each_journal_event, journal_path, journal_segment_tx_range, journal_segments, scan_journal,
-    JournalWriter,
+    for_each_journal_event, journal_path, journal_segment_tx_range, journal_segments, JournalWriter,
 };
 
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
@@ -358,16 +357,24 @@ impl Volume {
                     }
                 }
             }
-            let scan = scan_journal(path)?;
-            for event in &scan.events {
+            let mut apply_error: Option<Error> = None;
+            let end_offset = for_each_journal_event(path, &mut |event| {
+                if apply_error.is_some() {
+                    return;
+                }
                 let included = at_tx.is_none_or(|limit| event.tx() <= limit);
                 if included && event.tx() > state.last_tx {
-                    apply_event(&mut state, event)?;
+                    if let Err(error) = apply_event(&mut state, &event) {
+                        apply_error = Some(error);
+                    }
                 }
+            })?;
+            if let Some(error) = apply_error {
+                return Err(error);
             }
             let disk_len = std::fs::metadata(path)?.len();
-            if !read_only && *id == active_journal_id && scan.end_offset < disk_len {
-                active_journal_tail = Some(scan.end_offset);
+            if !read_only && *id == active_journal_id && end_offset < disk_len {
+                active_journal_tail = Some(end_offset);
             }
         }
 
@@ -426,8 +433,7 @@ impl Volume {
     pub fn dag_history(&self) -> Result<Vec<DagExecutionRecord>> {
         let mut records = Vec::new();
         for (_, path) in journal_segments(&self.root.join("journal"))? {
-            let scan = scan_journal(&path)?;
-            for event in scan.events {
+            for_each_journal_event(&path, &mut |event| {
                 if let Event::DagExecution {
                     tx,
                     graph_hash,
@@ -442,7 +448,7 @@ impl Volume {
                         transactions,
                     });
                 }
-            }
+            })?;
         }
         records.sort_by_key(|record| record.tx);
         Ok(records)
@@ -4377,11 +4383,19 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
     }
     let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
     for (_, path) in journal_segments(&root.join("journal"))? {
-        let scan = scan_journal(&path)?;
-        for event in &scan.events {
-            if event.tx() <= tx && event.tx() > state.last_tx {
-                apply_event(&mut state, event)?;
+        let mut apply_error: Option<Error> = None;
+        for_each_journal_event(&path, &mut |event| {
+            if apply_error.is_some() {
+                return;
             }
+            if event.tx() <= tx && event.tx() > state.last_tx {
+                if let Err(error) = apply_event(&mut state, &event) {
+                    apply_error = Some(error);
+                }
+            }
+        })?;
+        if let Some(error) = apply_error {
+            return Err(error);
         }
     }
     Ok(state)
@@ -4411,9 +4425,8 @@ fn build_ancestry(root: &Path) -> Result<AncestryIndex> {
         }
     };
     for (_, path) in journal_segments(&root.join("journal"))? {
-        let scan = scan_journal(&path)?;
-        for event in &scan.events {
-            match event {
+        for_each_journal_event(&path, &mut |event| {
+            match &event {
                 Event::CommitBatch { tx, worldline, .. } => note_tip(&mut index, worldline, *tx),
                 Event::CommitGroup { tx, batches } => {
                     for batch in batches {
@@ -4460,7 +4473,7 @@ fn build_ancestry(root: &Path) -> Result<AncestryIndex> {
                 }
                 Event::DagExecution { .. } | Event::RevokeCapability { .. } => {}
             }
-        }
+        })?;
     }
     Ok(index)
 }
