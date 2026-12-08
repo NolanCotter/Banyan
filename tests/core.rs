@@ -4530,6 +4530,110 @@ fn manifest_corruption_falls_back_to_journal_replay() {
 }
 
 #[test]
+fn repair_removes_corrupt_derived_index_and_rebuilds() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    volume
+        .put("main", "a.txt", b"indexed content here".to_vec())
+        .unwrap();
+    std::fs::create_dir_all(root.join("indexes")).unwrap();
+    std::fs::write(root.join("indexes/trigram.bin"), b"not an index").unwrap();
+    assert!(!volume.doctor().unwrap().derived_indexes_ok);
+
+    let report = volume
+        .repair_derived_state(agentfs::RepairOptions::default())
+        .unwrap();
+    assert_eq!(report.removed_index_files, vec!["indexes/trigram.bin"]);
+    assert!(volume.doctor().unwrap().derived_indexes_ok);
+    assert_eq!(
+        volume
+            .query(
+                "main",
+                agentfs::QueryFilter {
+                    contains: Some(b"indexed content".to_vec()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn repair_replaces_corrupt_manifest_with_fresh_checkpoint() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    volume.put("main", "a.txt", b"one".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    let manifest = std::fs::read_dir(root.join("manifests"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .expect("manifest");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&manifest, &bytes).unwrap();
+    assert!(volume.doctor().unwrap().corrupt_manifests >= 1);
+
+    let report = volume
+        .repair_derived_state(agentfs::RepairOptions::default())
+        .unwrap();
+    // The fresh checkpoint replaces the corrupt head manifest in place
+    // (same transaction filename), so nothing is left to remove.
+    assert!(report.checkpoint_tx.is_some());
+    assert_eq!(volume.doctor().unwrap().corrupt_manifests, 0);
+    assert_eq!(volume.get("main", "a.txt").unwrap(), b"one");
+
+    // A future-dated stray manifest cannot be replaced in place and is
+    // removed after the checkpoint.
+    std::fs::copy(
+        &manifest,
+        root.join("manifests")
+            .join(format!("{:016x}.manifest", 9999)),
+    )
+    .unwrap();
+    assert!(volume.doctor().unwrap().corrupt_manifests >= 1);
+    let report = volume
+        .repair_derived_state(agentfs::RepairOptions::default())
+        .unwrap();
+    assert!(report.removed_manifests >= 1);
+    assert_eq!(volume.doctor().unwrap().corrupt_manifests, 0);
+    assert_eq!(volume.get("main", "a.txt").unwrap(), b"one");
+}
+
+#[test]
+fn repair_reclaims_unreferenced_slabs_only_with_flag() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    volume.put("main", "a.txt", b"kept".to_vec()).unwrap();
+    let source = std::fs::read_dir(root.join("slabs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::copy(&source, root.join("slabs").join("00000000deadbeef.slab")).unwrap();
+
+    let report = volume
+        .repair_derived_state(agentfs::RepairOptions::default())
+        .unwrap();
+    assert_eq!(report.removed_slabs, 0);
+    assert!(root.join("slabs/00000000deadbeef.slab").exists());
+
+    let report = volume
+        .repair_derived_state(agentfs::RepairOptions {
+            reclaim_slabs: true,
+        })
+        .unwrap();
+    assert_eq!(report.removed_slabs, 1);
+    assert!(report.reclaimed_bytes > 0);
+    assert!(!root.join("slabs/00000000deadbeef.slab").exists());
+    assert_eq!(volume.get("main", "a.txt").unwrap(), b"kept");
+}
+
+#[test]
 fn corrupt_prune_watermark_is_rejected_loudly() {
     let (_temp, volume) = new_volume();
     let root = _temp.path().join("volume");

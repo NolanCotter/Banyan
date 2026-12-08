@@ -257,6 +257,16 @@ enum Commands {
     /// and journal inventory, writer-lock state); exits nonzero if any
     /// chunk fails verification.
     Doctor { volume: PathBuf },
+    /// Repair rebuildable state reported by doctor: removes corrupt
+    /// derived indexes and manifests (after a fresh checkpoint); with
+    /// --reclaim-slabs also removes slab files the chunk index does not
+    /// reference. Namespace truth is never rewritten.
+    Repair {
+        volume: PathBuf,
+        /// Also reclaim slab files unreferenced by the chunk index.
+        #[arg(long)]
+        reclaim_slabs: bool,
+    },
     /// Copy live chunks forward and reclaim dead slab space.
     Gc {
         volume: PathBuf,
@@ -913,6 +923,14 @@ fn main() -> Result<()> {
                     report.inner.corrupt_manifests
                 ));
             }
+        }
+        Commands::Repair {
+            volume,
+            reclaim_slabs,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let report = volume.repair_derived_state(agentfs::RepairOptions { reclaim_slabs })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Gc {
             volume,

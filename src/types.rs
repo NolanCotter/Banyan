@@ -256,6 +256,27 @@ pub struct GcReport {
     pub slabs_after: usize,
 }
 
+/// Policy for `Volume::repair_derived_state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepairOptions {
+    /// Remove slab files unreferenced by the chunk index (space
+    /// reclamation after crashes or interrupted backups).
+    pub reclaim_slabs: bool,
+}
+
+/// What `Volume::repair_derived_state` changed. Namespace truth is never
+/// rewritten: indexes are rebuilt lazily and manifests are accelerators.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RepairReport {
+    /// Transaction of the fresh checkpoint written when a corrupt or
+    /// future-dated manifest had to be replaced.
+    pub checkpoint_tx: Option<u64>,
+    pub removed_index_files: Vec<String>,
+    pub removed_manifests: usize,
+    pub removed_slabs: usize,
+    pub reclaimed_bytes: u64,
+}
+
 /// One content-addressed chunk payload as stored in a slab. `tagged` means
 /// the payload uses the version-2 codec/encryption wrapper; false is the
 /// legacy raw representation. The payload is transported byte-for-byte so an

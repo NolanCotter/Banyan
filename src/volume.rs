@@ -32,9 +32,10 @@ use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
     MergePreference, MergeReport, PromotionReport, Provenance, QueryFilter, QueryHit,
-    ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator, ReplicationFrame,
-    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
-    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
+    RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator,
+    ReplicationFrame, ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport,
+    VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE,
+    REPLICATION_FRAME_VERSION,
 };
 use crate::{Error, Result};
 use bincode::Options as _;
@@ -4431,6 +4432,106 @@ impl Volume {
         // ancestry index so the next merge rebuilds from retained segments.
         *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
         Ok(removed)
+    }
+
+    /// Repair rebuildable/derived state that `doctor` reports as damaged.
+    ///
+    /// Only safe repairs are performed: corrupt derived index files are
+    /// deleted (they rebuild lazily), corrupt or future-dated checkpoint
+    /// manifests are replaced by a fresh checkpoint and then removed, and
+    /// (with `reclaim_slabs`) slab files unreferenced by the chunk index
+    /// are reclaimed. Namespace truth is never rewritten, and missing
+    /// chunks or dangling namespace references are not "repaired" by
+    /// deleting data.
+    pub fn repair_derived_state(&self, options: RepairOptions) -> Result<RepairReport> {
+        self.ensure_writable()?;
+        let needs_checkpoint = {
+            let head = self.head_tx();
+            manifest_segments(&self.root.join("manifests"))?
+                .iter()
+                .any(|(tx, path)| *tx > head || try_load_manifest(path).is_none())
+        };
+        let checkpoint_tx = if needs_checkpoint {
+            Some(self.checkpoint()?)
+        } else {
+            None
+        };
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+
+        let mut removed_index_files = Vec::new();
+        let index_files = [
+            (
+                "indexes/trigram.bin",
+                TrigramIndex::file_is_healthy(&self.root),
+            ),
+            (
+                "indexes/compute.bin",
+                ComputeCache::file_is_healthy(&self.root),
+            ),
+        ];
+        for (name, healthy) in index_files {
+            if !healthy {
+                let path = self.root.join(name);
+                std::fs::remove_file(&path)?;
+                if let Some(parent) = path.parent() {
+                    sync_directory(parent)?;
+                }
+                removed_index_files.push(name.to_string());
+            }
+        }
+
+        let head = self.state.read().expect("state lock poisoned").last_tx;
+        let mut removed_manifests = 0usize;
+        for (tx, path) in manifest_segments(&self.root.join("manifests"))? {
+            if tx > head || try_load_manifest(&path).is_none() {
+                std::fs::remove_file(&path)?;
+                removed_manifests += 1;
+            }
+        }
+        sync_directory(&self.root.join("manifests"))?;
+
+        let mut removed_slabs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        if options.reclaim_slabs {
+            let referenced: HashSet<u64> = self
+                .chunks
+                .read()
+                .expect("chunk lock poisoned")
+                .values()
+                .map(|chunk| chunk.slab_id)
+                .collect();
+            let active_id = self.active_slab.lock().expect("slab lock poisoned").id;
+            let slab_dir = self.root.join("slabs");
+            let mut unreferenced = Vec::new();
+            for entry in std::fs::read_dir(&slab_dir)? {
+                let path = entry?.path();
+                if let Some(id) = slab_id_from_path(&path) {
+                    if !referenced.contains(&id) && id != active_id {
+                        let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                        unreferenced.push((id, path, len));
+                    }
+                }
+            }
+            {
+                let mut slabs = self.slabs.write().expect("slab lock poisoned");
+                for (id, path, len) in &unreferenced {
+                    slabs.remove(id);
+                    std::fs::remove_file(path)?;
+                    removed_slabs += 1;
+                    reclaimed_bytes += len;
+                }
+            }
+            sync_directory(&slab_dir)?;
+        }
+
+        Ok(RepairReport {
+            checkpoint_tx,
+            removed_index_files,
+            removed_manifests,
+            removed_slabs,
+            reclaimed_bytes,
+        })
     }
 
     pub fn checkpoint(&self) -> Result<u64> {
