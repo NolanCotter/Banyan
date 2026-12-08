@@ -4471,3 +4471,30 @@ fn clone_file_content_shares_chunks_without_aliasing_future_writes() {
     );
     assert_eq!(volume.verify().unwrap().bad_chunks, 0);
 }
+
+#[test]
+fn promote_replica_rejects_stale_replica_until_final_sync() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    let dest = _temp.path().join("replica");
+    volume.put("main", "a", b"one".to_vec()).unwrap();
+    volume.replicate_to(&dest).unwrap();
+
+    // The replica verifies cleanly but is stale after this source write;
+    // verification alone must not be enough to promote it.
+    volume.put("main", "a", b"two".to_vec()).unwrap();
+    drop(volume);
+    let refused = Volume::promote_replica(&root, &dest);
+    assert!(
+        matches!(refused, Err(Error::InvalidInput(ref message)) if message.contains("does not match")),
+        "{refused:?}"
+    );
+
+    let volume = Volume::open(&root).unwrap();
+    volume.replicate_to(&dest).unwrap();
+    drop(volume);
+    let report = Volume::promote_replica(&root, &dest).unwrap();
+    assert_eq!(report.bad_chunks, 0);
+    let promoted = Volume::open(&dest).unwrap();
+    assert_eq!(promoted.get("main", "a").unwrap(), b"two");
+}
