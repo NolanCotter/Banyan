@@ -232,6 +232,10 @@ enum Commands {
     Backup {
         volume: PathBuf,
         destination: PathBuf,
+        /// Coordinate with a live writer through snapshot.lock instead of
+        /// requiring the source volume to be closed.
+        #[arg(long)]
+        live: bool,
     },
     /// Synchronize a volume to a destination replica and verify every chunk.
     /// With --watch, repeat continuously (reopening the source each round so
@@ -239,6 +243,10 @@ enum Commands {
     Replicate {
         volume: PathBuf,
         destination: PathBuf,
+        /// Coordinate with a live writer through snapshot.lock instead of
+        /// requiring the source volume to be closed.
+        #[arg(long)]
+        live: bool,
         /// Seconds between sync rounds in watch mode (0 = one-shot).
         #[arg(long, default_value_t = 0)]
         watch: u64,
@@ -635,16 +643,32 @@ fn main() -> Result<()> {
         Commands::Backup {
             volume,
             destination,
+            live,
         } => {
-            let volume = open_volume(&volume, at)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&volume.backup_to(&destination)?)?
-            );
+            if live {
+                if at.is_some() {
+                    return Err(agentfs::Error::InvalidInput(
+                        "live backup does not accept --at (it snapshots the coordinated head)"
+                            .into(),
+                    )
+                    .into());
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&Volume::backup_live_to(&volume, &destination)?)?
+                );
+            } else {
+                let volume = open_volume(&volume, at)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&volume.backup_to(&destination)?)?
+                );
+            }
         }
         Commands::Replicate {
             volume,
             destination,
+            live,
             watch,
         } => {
             if at.is_some() {
@@ -654,8 +678,11 @@ fn main() -> Result<()> {
                 .into());
             }
             loop {
-                let result =
-                    Volume::open(&volume).and_then(|source| source.replicate_to(&destination));
+                let result = if live {
+                    Volume::replicate_live_to(&volume, &destination)
+                } else {
+                    Volume::open(&volume).and_then(|source| source.replicate_to(&destination))
+                };
                 match result {
                     Ok(report) => {
                         println!(

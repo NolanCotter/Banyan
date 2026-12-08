@@ -42,10 +42,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 const VOLUME_FILE: &str = "VOLUME";
+const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
 const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 2;
@@ -91,6 +92,29 @@ struct ActiveSlab {
     id: u64,
     len: u64,
     max_bytes: u64,
+}
+
+/// Shared snapshot-lock ownership for one mutation critical section. Each
+/// guard uses a separate open file description because flock ownership is
+/// not refcounted: reusing one descriptor would let one guard's unlock
+/// release another guard's shared lock.
+struct SnapshotSharedGuard {
+    file: File,
+}
+
+impl Drop for SnapshotSharedGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+/// Serializes an in-process mutation and participates in the interprocess
+/// snapshot protocol. Live backups hold the file lock exclusively; mutation
+/// critical sections hold it shared, so a backup observes the same quiesced
+/// on-disk generation that a closed-writer backup would.
+struct MutationGuard<'a> {
+    _write: MutexGuard<'a, ()>,
+    _snapshot: SnapshotSharedGuard,
 }
 
 /// An agent-native copy-on-write volume.
@@ -203,6 +227,10 @@ impl Volume {
         std::fs::create_dir_all(root.join("manifests"))?;
         std::fs::write(root.join(VOLUME_FILE), VOLUME_MAGIC)?;
         crate::capability::write_capability_key(&root.join("capability.key"))?;
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(root.join(SNAPSHOT_LOCK_FILE))?;
         create_slab(&root.join("slabs"), 1)?;
         OpenOptions::new()
             .create(true)
@@ -256,6 +284,11 @@ impl Volume {
             None
         } else {
             crate::capability::write_capability_key(&root.join("capability.key"))?;
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(root.join(SNAPSHOT_LOCK_FILE))?;
             let lock_file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -448,6 +481,22 @@ impl Volume {
         self.read_only
     }
 
+    fn mutation_guard(&self) -> Result<MutationGuard<'_>> {
+        let write = self.write_lock.lock().expect("write lock poisoned");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(SNAPSHOT_LOCK_FILE))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared)
+            .map_err(std::io::Error::from)?;
+        Ok(MutationGuard {
+            _write: write,
+            _snapshot: SnapshotSharedGuard { file },
+        })
+    }
+
     /// Return the intent-bearing DAG execution records preserved in the journal.
     ///
     /// These records are audit metadata. Namespace truth remains defined by commit,
@@ -484,7 +533,7 @@ impl Volume {
         durability: Durability,
     ) -> Result<u64> {
         self.ensure_writable()?;
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let tx = self.state.read().expect("state lock poisoned").last_tx + 1;
         let event = Event::DagExecution {
             tx,
@@ -508,7 +557,7 @@ impl Volume {
 
     pub(crate) fn revoke_token_id(&self, token_id: u64) -> Result<u64> {
         self.ensure_writable()?;
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         if self
             .state
             .read()
@@ -654,7 +703,7 @@ impl Volume {
             normalized_deletes.push(path);
         }
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
             let world = state
@@ -755,7 +804,7 @@ impl Volume {
         if changes.is_empty() {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -807,7 +856,7 @@ impl Volume {
                 "hard link target must differ from source".into(),
             ));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -870,7 +919,7 @@ impl Volume {
                 "cannot rename a prefix into itself".into(),
             ));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -946,7 +995,7 @@ impl Volume {
         if from == to {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -987,7 +1036,7 @@ impl Volume {
         if first == second {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -1044,7 +1093,7 @@ impl Volume {
                 "cannot exchange a prefix with its descendant".into(),
             ));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -1114,7 +1163,7 @@ impl Volume {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let path = normalize_path(path)?;
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let existing = {
             let state = self.state.read().expect("state lock poisoned");
             let world = state
@@ -1215,7 +1264,7 @@ impl Volume {
                 "cannot clone a file onto itself".into(),
             ));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -1287,7 +1336,7 @@ impl Volume {
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::InvalidInput("write range overflows u64".into()))?;
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let existing = {
             let state = self.state.read().expect("state lock poisoned");
             let world = state
@@ -1536,7 +1585,7 @@ impl Volume {
         }
         let prepare_elapsed = prepare_start.elapsed();
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
             for (worldline, _, deletes) in &prepared_batches {
@@ -1769,7 +1818,7 @@ impl Volume {
             normalized.push((worldline, writes, normalized_deletes));
         }
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
             for (worldline, _, deletes) in &normalized {
@@ -1839,7 +1888,7 @@ impl Volume {
         if key.is_empty() {
             return Err(Error::InvalidName(key));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -1879,7 +1928,7 @@ impl Volume {
         if source == target {
             return Err(Error::InvalidName(target.into()));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         if !state.worldlines.contains_key(source) {
             return Err(Error::WorldlineNotFound(source.into()));
@@ -1996,7 +2045,7 @@ impl Volume {
             return Err(Error::InvalidName(source.into()));
         }
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
         let source_world = state
             .worldlines
@@ -2513,7 +2562,7 @@ impl Volume {
                 "gc max_live_ratio must be between 0 and 1".into(),
             ));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
 
         // Live chunk hash -> logical (uncompressed) length from file metadata.
         // Index entries carry stored lengths, which differ for compressed chunks.
@@ -3295,6 +3344,11 @@ impl Volume {
     /// deletion during disaster recovery.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<BackupReport> {
         self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        self.backup_quiesced_to(destination)
+    }
+
+    fn backup_quiesced_to(&self, destination: impl AsRef<Path>) -> Result<BackupReport> {
         let destination = destination.as_ref();
         let source_display = self.root.display().to_string();
         let dest_display = destination.display().to_string();
@@ -3309,7 +3363,6 @@ impl Volume {
             ));
         }
 
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
         std::fs::create_dir_all(destination)?;
         for directory in ["journal", "manifests", "slabs"] {
             std::fs::create_dir_all(destination.join(directory))?;
@@ -3520,27 +3573,40 @@ impl Volume {
         })
     }
 
-    /// Replicate this volume to `destination` and verify the replica.
-    ///
-    /// Synchronization reuses the crash-safe incremental backup (changed
-    /// journal/slab/manifest files copied through synced temporaries), then
-    /// opens the destination read-only and rehashes every chunk: the report
-    /// is only produced when the destination's transaction head matches the
-    /// source and zero chunks fail verification. Sync's unchanged-file
-    /// detection is size-based, so same-size replica corruption (which the
-    /// size check cannot see) is repaired during the backup phase by a
-    /// verification-guided heal (see `heal_destination`). The
-    /// destination is a fully openable AgentFS volume (including its
-    /// `capability.key`, which must be protected like the source) that can
-    /// serve reads immediately and be promoted by opening it writable
-    /// after the source is quiesced.
-    pub fn replicate_to(&self, destination: impl AsRef<Path>) -> Result<ReplicationReport> {
-        let destination = destination.as_ref();
-        // backup_to syncs, prunes obsolete files, and verifies+heals every
-        // destination chunk; its report carries the healed-file count.
-        let backup = self.backup_to(destination)?;
-        let healed_files = backup.healed_files;
+    /// Create a backup while another current-version writer has the volume
+    /// open. The source is not quiesced by closing it: writers hold
+    /// `snapshot.lock` shared inside mutation critical sections, while this
+    /// operation holds it exclusively across the copy. Once acquired, the
+    /// on-disk generation is stable even though the writer process and FUSE
+    /// mount remain alive; new commits block until the backup finishes.
+    pub fn backup_live_to(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<BackupReport> {
+        let source = source.as_ref();
+        let volume_file = source.join(VOLUME_FILE);
+        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+            return Err(Error::NotVolume(source.display().to_string()));
+        }
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(source.join(SNAPSHOT_LOCK_FILE))?;
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)?;
+        let volume = Volume::open_read_only(source)?;
+        let report = volume.backup_quiesced_to(destination)?;
+        drop(lock_file);
+        Ok(report)
+    }
 
+    fn replication_report_from_backup(
+        destination: &Path,
+        backup: BackupReport,
+    ) -> Result<ReplicationReport> {
+        let healed_files = backup.healed_files;
         let replica = Volume::open_read_only(destination)?;
         let verify = replica.verify()?;
         if verify.bad_chunks != 0 {
@@ -3568,6 +3634,39 @@ impl Volume {
             bad_chunks: verify.bad_chunks,
             healed_files,
         })
+    }
+
+    /// Replicate a live source volume using the snapshot-lock protocol,
+    /// without requiring the source writer or mount process to close.
+    pub fn replicate_live_to(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<ReplicationReport> {
+        let destination = destination.as_ref();
+        let backup = Self::backup_live_to(source, destination)?;
+        Self::replication_report_from_backup(destination, backup)
+    }
+
+    /// Replicate this volume to `destination` and verify the replica.
+    ///
+    /// Synchronization reuses the crash-safe incremental backup (changed
+    /// journal/slab/manifest files copied through synced temporaries), then
+    /// opens the destination read-only and rehashes every chunk: the report
+    /// is only produced when the destination's transaction head matches the
+    /// source and zero chunks fail verification. Sync's unchanged-file
+    /// detection is size-based, so same-size replica corruption (which the
+    /// size check cannot see) is repaired during the backup phase by a
+    /// verification-guided heal (see `heal_destination`). The
+    /// destination is a fully openable AgentFS volume (including its
+    /// `capability.key`, which must be protected like the source) that can
+    /// serve reads immediately and be promoted by opening it writable
+    /// after the source is quiesced.
+    pub fn replicate_to(&self, destination: impl AsRef<Path>) -> Result<ReplicationReport> {
+        let destination = destination.as_ref();
+        // backup_to syncs, prunes obsolete files, and verifies+heals every
+        // destination chunk; its report carries the healed-file count.
+        let backup = self.backup_to(destination)?;
+        Self::replication_report_from_backup(destination, backup)
     }
 
     /// Promote a verified replica to be the live volume.
@@ -3663,7 +3762,7 @@ impl Volume {
                 "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
             )));
         }
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         if tx <= prune_watermark(&self.root)? {
             return Ok(0);
         }
@@ -3710,7 +3809,7 @@ impl Volume {
 
     pub fn checkpoint(&self) -> Result<u64> {
         self.ensure_writable()?;
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let (last_tx, manifest) = {
             let state = self.state.read().expect("state lock poisoned");
             (state.last_tx, manifest_from_state(&state))
@@ -3867,7 +3966,7 @@ impl Volume {
     /// dual-key decode window.
     pub fn rotate_encryption_key(&self) -> Result<()> {
         self.ensure_writable()?;
-        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let _write_guard = self.mutation_guard()?;
         let root = &self.root;
         let key_path = root.join("capability.key");
         let next_path = root.join("capability.key.next");
