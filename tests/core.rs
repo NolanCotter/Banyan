@@ -4859,6 +4859,64 @@ fn logical_replication_authenticates_chunks_before_writing() {
 }
 
 #[test]
+fn prepared_replication_commits_exactly_once_after_recovery_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"prepared".to_vec()).unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let prepared = replica.prepare_replication_frame(&frame).unwrap();
+    assert_eq!(prepared.tx, 1);
+    assert!(!prepared.duplicate_transaction);
+    assert_eq!(replica.head_tx(), 0);
+    assert!(replica.get("main", "file").is_err());
+    assert!(replica.root().join("replication.prepare").exists());
+
+    let duplicate_prepare = replica.prepare_replication_frame(&frame).unwrap();
+    assert!(duplicate_prepare.duplicate_transaction);
+    let report = replica.commit_prepared_replication_frame().unwrap();
+    assert_eq!(report.tx, 1);
+    assert_eq!(replica.head_tx(), 1);
+    assert_eq!(replica.state_digest(), source.state_digest());
+    assert!(!replica.root().join("replication.prepare").exists());
+    assert_eq!(replica.get("main", "file").unwrap(), b"prepared");
+    assert!(replica.commit_prepared_replication_frame().is_err());
+}
+
+#[test]
+fn conflicting_prepared_replication_fails_before_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"one".to_vec()).unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    replica.prepare_replication_frame(&frame).unwrap();
+
+    let mut conflicting = frame.clone();
+    conflicting.state_digest = "0".repeat(64);
+    let error = replica.prepare_replication_frame(&conflicting).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting prepared replication transaction"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(replica.head_tx(), 0);
+    let committed = replica.commit_prepared_replication_frame().unwrap();
+    assert_eq!(committed.tx, 1);
+    assert_eq!(replica.get("main", "file").unwrap(), b"one");
+}
+
+#[test]
 fn live_backup_coordinates_with_open_writer_and_concurrent_commits() {
     let (_temp, volume) = new_volume();
     volume
