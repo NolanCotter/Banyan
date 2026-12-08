@@ -348,6 +348,7 @@ pub struct DoctorReport {
     pub manifests: usize,
     pub corrupt_manifests: usize,
     pub derived_indexes_ok: bool,
+    pub key_source: String,
     pub capability_key_ok: bool,
     pub previous_key_present: bool,
 }
