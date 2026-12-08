@@ -25,4 +25,4 @@ pub use types::{
     VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE,
     MIN_CHUNK_SIZE,
 };
-pub use volume::Volume;
+pub use volume::{volume_identity_at, Volume, VOLUME_ID_FILE};

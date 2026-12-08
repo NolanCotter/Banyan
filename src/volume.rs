@@ -46,6 +46,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 const VOLUME_FILE: &str = "VOLUME";
+pub const VOLUME_ID_FILE: &str = "volume.id";
+const VOLUME_ID_PREFIX: &str = "agentfs-volume-id-v1:";
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
 const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
@@ -117,12 +119,77 @@ struct MutationGuard<'a> {
     _snapshot: SnapshotSharedGuard,
 }
 
+/// Read and strictly validate the non-secret persistent lineage identity for
+/// a volume root. Missing means a legacy pre-identity volume; malformed means
+/// fail closed rather than guessing whether two replicas belong together.
+pub fn volume_identity_at(root: impl AsRef<Path>) -> Result<Option<String>> {
+    let path = root.as_ref().join(VOLUME_ID_FILE);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(Error::InvalidInput(format!(
+            "volume identity file `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path)?;
+    parse_volume_identity_bytes(&bytes).map(Some).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "volume identity file `{}` is malformed; repair or remove it only after reconciling replica lineage manually",
+            path.display()
+        ))
+    })
+}
+
+fn parse_volume_identity_bytes(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    let hex = text.strip_prefix(VOLUME_ID_PREFIX)?;
+    if hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Some(hex.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_volume_identity(root: &Path) -> Result<String> {
+    let mut random = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let mut identity = String::with_capacity(64);
+    for byte in random {
+        use std::fmt::Write as _;
+        write!(&mut identity, "{byte:02x}").expect("writing hex to string");
+    }
+    let body = format!("{VOLUME_ID_PREFIX}{identity}\n");
+    let tmp = root.join(format!(".volume.id.tmp-{identity}"));
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp, root.join(VOLUME_ID_FILE))?;
+    sync_directory(root)?;
+    Ok(identity)
+}
+
 /// An agent-native copy-on-write volume.
 ///
 /// The type is internally synchronized. Batch writes are serialized, while reads,
 /// queries, and metadata snapshots can proceed concurrently.
 pub struct Volume {
     root: PathBuf,
+    volume_identity: RwLock<Option<String>>,
     state: RwLock<State>,
     chunks: RwLock<HashMap<Hash, ChunkRef>>,
     trigram_index: RwLock<TrigramIndex>,
@@ -270,6 +337,7 @@ impl Volume {
         std::fs::create_dir_all(root.join("journal"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         std::fs::write(root.join(VOLUME_FILE), VOLUME_MAGIC)?;
+        write_volume_identity(root)?;
         if let Some((_, key)) = &external_key {
             crate::capability::write_key_binding(
                 root,
@@ -418,6 +486,8 @@ impl Volume {
             // reaching writable open without create()'s sync pass).
             sync_directory(&root)?;
         }
+
+        let volume_identity = volume_identity_at(&root)?;
 
         let scan = scan_slabs(&slab_dir, read_only)?;
         let mut slab_files = scan.files;
@@ -674,6 +744,7 @@ impl Volume {
         let compute_cache = ComputeCache::load(&root);
         Ok(Self {
             root,
+            volume_identity: RwLock::new(volume_identity),
             state: RwLock::new(state),
             chunks: RwLock::new(chunk_index),
             trigram_index: RwLock::new(trigram_index),
@@ -697,6 +768,44 @@ impl Volume {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Non-secret persistent lineage identity, or None for a legacy volume
+    /// whose operator has not explicitly adopted one.
+    pub fn volume_identity(&self) -> Option<String> {
+        self.volume_identity
+            .read()
+            .expect("volume identity lock poisoned")
+            .clone()
+    }
+
+    /// Explicitly bind a legacy pre-identity volume to a freshly generated
+    /// lineage identity. This is idempotent for an already identified volume.
+    /// It is deliberately not implicit in writable open: two pre-identity
+    /// copies cannot prove whether they share lineage, so inventing identities
+    /// as a side effect could turn one replica family into conflicting lineages
+    /// without the operator reconciling them.
+    pub fn adopt_volume_identity(&self) -> Result<String> {
+        self.ensure_writable()?;
+        let _mutation = self.mutation_guard()?;
+        let mut current = self
+            .volume_identity
+            .write()
+            .expect("volume identity lock poisoned");
+        if let Some(existing) = current.as_ref() {
+            return Ok(existing.clone());
+        }
+        // A prior adoption may have completed the atomic rename but failed or
+        // crashed before the in-memory handle observed success. Recheck the
+        // durable file under the mutation lock rather than overwriting it with
+        // a fresh lineage.
+        if let Some(existing) = volume_identity_at(&self.root)? {
+            *current = Some(existing.clone());
+            return Ok(existing);
+        }
+        let identity = write_volume_identity(&self.root)?;
+        *current = Some(identity.clone());
+        Ok(identity)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -731,12 +840,14 @@ impl Volume {
         if self.uses_external_key() {
             vec![
                 "VOLUME",
+                VOLUME_ID_FILE,
                 crate::capability::KEY_META_FILE,
                 PRUNE_WATERMARK_FILE,
             ]
         } else {
             vec![
                 "VOLUME",
+                VOLUME_ID_FILE,
                 "capability.key",
                 "capability.key.prev",
                 "capability.key.next",
@@ -3519,6 +3630,7 @@ impl Volume {
             key_source,
             capability_key_ok,
             previous_key_present,
+            volume_identity: self.volume_identity(),
         })
     }
 
@@ -3675,6 +3787,22 @@ impl Volume {
             ));
         }
 
+        let destination_identity = volume_identity_at(destination)?;
+        let source_identity = self.volume_identity();
+        match (source_identity.as_deref(), destination_identity.as_deref()) {
+            (Some(source), Some(destination)) if source != destination => {
+                return Err(Error::InvalidInput(format!(
+                    "backup destination `{dest_display}` belongs to volume lineage {destination}, not source lineage {source}"
+                )));
+            }
+            (None, Some(destination)) => {
+                return Err(Error::InvalidInput(format!(
+                    "backup destination `{dest_display}` has lineage identity {destination}, but the source volume has no identity; run `afs adopt-volume-id` on the source after reconciling lineage before backing up"
+                )));
+            }
+            _ => {}
+        }
+
         std::fs::create_dir_all(destination)?;
         for directory in ["journal", "manifests", "slabs"] {
             std::fs::create_dir_all(destination.join(directory))?;
@@ -3722,6 +3850,7 @@ impl Volume {
         let mut files_pruned = 0usize;
         for name in [
             "VOLUME",
+            VOLUME_ID_FILE,
             "capability.key",
             "capability.key.prev",
             "capability.key.next",
@@ -4093,6 +4222,39 @@ impl Volume {
             ))
         })?;
 
+        let validate_lineage = |source_identity: Option<String>,
+                                replica_identity: Option<String>|
+         -> Result<()> {
+            match (source_identity.as_deref(), replica_identity.as_deref()) {
+                (Some(source_id), Some(replica_id)) if source_id != replica_id => {
+                    return Err(Error::InvalidInput(format!(
+                        "replica `{}` belongs to volume lineage {replica_id}, not source lineage {source_id}",
+                        replica.display()
+                    )));
+                }
+                (Some(_), None) => {
+                    return Err(Error::InvalidInput(format!(
+                        "replica `{}` has no lineage identity; run a current replicate/backup sync after adopting the source identity before promotion",
+                        replica.display()
+                    )));
+                }
+                (None, Some(replica_id)) => {
+                    return Err(Error::InvalidInput(format!(
+                        "replica `{}` has lineage identity {replica_id}, but the source volume has no identity; reconcile legacy lineage with `afs adopt-volume-id` before promotion",
+                        replica.display()
+                    )));
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
+        // Check before opening the replica writable so an obvious mismatch does
+        // not even perform recovery or rotation-resume writes. Then check the
+        // writer-locked handle after open: legacy identity adoption is a
+        // mutation, and only the post-open check is serialized against it.
+        validate_lineage(volume_identity_at(source)?, volume_identity_at(replica)?)?;
+
         let source_head = Volume::open_read_only_with_options(source, options)?.head_tx();
         if replica_head != source_head {
             return Err(Error::InvalidInput(format!(
@@ -4103,6 +4265,8 @@ impl Volume {
         }
 
         let promoted = Volume::open_with_options(replica, options)?;
+        validate_lineage(volume_identity_at(source)?, promoted.volume_identity())?;
+
         let tx = promoted.checkpoint()?;
         Ok(PromotionReport {
             tx,

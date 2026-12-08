@@ -1,4 +1,7 @@
-use agentfs::{Capability, Error, MergePreference, QueryFilter, Volume, WriteFile, WriteOptions};
+use agentfs::{
+    volume_identity_at, Capability, Error, MergePreference, QueryFilter, Volume, WriteFile,
+    WriteOptions, VOLUME_ID_FILE,
+};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -7,6 +10,108 @@ fn new_volume() -> (TempDir, Volume) {
     let root = temp.path().join("volume");
     let volume = Volume::create(&root).expect("create volume");
     (temp, volume)
+}
+
+#[test]
+fn volume_identity_created_persistent_and_reported() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    let identity = volume
+        .volume_identity()
+        .expect("new volume identity")
+        .to_string();
+    assert_eq!(identity.len(), 64);
+    assert!(identity
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!(
+        volume_identity_at(&root).unwrap().as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(
+        volume.doctor().unwrap().volume_identity.as_deref(),
+        Some(identity.as_str())
+    );
+    drop(volume);
+    let reopened = Volume::open_read_only(&root).unwrap();
+    assert_eq!(
+        reopened.volume_identity().as_deref(),
+        Some(identity.as_str())
+    );
+}
+
+#[test]
+fn malformed_volume_identity_fails_closed() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    drop(volume);
+    std::fs::write(root.join(VOLUME_ID_FILE), b"agentfs-volume-id-v1:nothex\n").unwrap();
+    assert!(Volume::open_read_only(&root).is_err());
+    assert!(volume_identity_at(&root).is_err());
+    std::fs::remove_file(root.join(VOLUME_ID_FILE)).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", root.join(VOLUME_ID_FILE)).unwrap();
+    assert!(Volume::open_read_only(&root).is_err());
+}
+
+#[test]
+fn legacy_volume_identity_requires_explicit_adoption() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    drop(volume);
+    std::fs::remove_file(root.join(VOLUME_ID_FILE)).unwrap();
+    let read_only = Volume::open_read_only(&root).unwrap();
+    assert_eq!(read_only.volume_identity(), None);
+    drop(read_only);
+    let writable = Volume::open(&root).unwrap();
+    assert_eq!(writable.volume_identity(), None);
+    let identity = writable.adopt_volume_identity().unwrap();
+    assert_eq!(writable.adopt_volume_identity().unwrap(), identity);
+    assert_eq!(
+        writable.volume_identity().as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(
+        volume_identity_at(&root).unwrap().as_deref(),
+        Some(identity.as_str())
+    );
+}
+
+#[test]
+fn backup_propagates_identity_and_refuses_cross_lineage_destination() {
+    let (temp, volume) = new_volume();
+    volume.put("main", "data.txt", b"lineage".to_vec()).unwrap();
+    let identity = volume.volume_identity().unwrap();
+    let backup = temp.path().join("backup");
+    volume.backup_to(&backup).unwrap();
+    assert_eq!(
+        volume_identity_at(&backup).unwrap().as_deref(),
+        Some(identity.as_str())
+    );
+
+    let other_root = temp.path().join("other");
+    let other = Volume::create(&other_root).unwrap();
+    assert_ne!(other.volume_identity().as_deref(), Some(identity.as_str()));
+    assert!(volume.backup_to(&other_root).is_err());
+}
+
+#[test]
+fn promotion_refuses_cross_lineage_replica() {
+    let (temp, volume) = new_volume();
+    volume.put("main", "data.txt", b"lineage".to_vec()).unwrap();
+    let replica = temp.path().join("replica");
+    volume.replicate_to(&replica).unwrap();
+    drop(volume);
+
+    let other_root = temp.path().join("other");
+    let other = Volume::create(&other_root).unwrap();
+    let other_identity = other.volume_identity().unwrap();
+    drop(other);
+    std::fs::write(
+        replica.join(VOLUME_ID_FILE),
+        format!("agentfs-volume-id-v1:{other_identity}\n"),
+    )
+    .unwrap();
+    assert!(Volume::promote_replica(temp.path().join("volume"), &replica).is_err());
 }
 
 #[test]
