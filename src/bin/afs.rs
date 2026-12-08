@@ -521,6 +521,12 @@ fn main() -> Result<()> {
                             agentfs::KeySource::External(_)
                         ),
                     };
+                    let unique: std::collections::BTreeSet<_> = sync_ssh.iter().collect();
+                    if unique.len() != sync_ssh.len() {
+                        return Err(anyhow!(
+                            "duplicate --sync-ssh destinations do not provide replication redundancy"
+                        ));
+                    }
                     let mut replicas = Vec::new();
                     for destination in &sync_ssh {
                         replicas.push(open_reconciled_sync_replica(
@@ -847,6 +853,12 @@ fn main() -> Result<()> {
                 lock_replication_epoch(&volume, rustix::fs::FlockOperation::LockShared)?;
             validate_replication_epoch(&volume, envelope.epoch)?;
             let volume = open_volume(&volume, at, &options)?;
+            if volume.prepared_replication_frame()?.map(|frame| frame.tx) != Some(envelope.tx) {
+                return Err(anyhow!(
+                    "prepared replication transaction does not match abort tx {}",
+                    envelope.tx
+                ));
+            }
             let frame = volume.abort_prepared_replication_frame()?;
             println!(
                 "{}",
@@ -1459,6 +1471,26 @@ fn ssh_command(
     identity_file: Option<&Path>,
     script: &str,
 ) -> Command {
+    ssh_command_inner(target, port, identity_file, script, None)
+}
+
+fn ssh_control_command(
+    target: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+    script: &str,
+    control_path: &Path,
+) -> Command {
+    ssh_command_inner(target, port, identity_file, script, Some(control_path))
+}
+
+fn ssh_command_inner(
+    target: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+    script: &str,
+    control_path: Option<&Path>,
+) -> Command {
     let mut command = Command::new("ssh");
     command
         .arg("-o")
@@ -1469,6 +1501,15 @@ fn ssh_command(
         .arg("ServerAliveInterval=15")
         .arg("-o")
         .arg("ServerAliveCountMax=3");
+    if let Some(control_path) = control_path {
+        command
+            .arg("-o")
+            .arg("ControlMaster=auto")
+            .arg("-o")
+            .arg("ControlPersist=10m")
+            .arg("-o")
+            .arg(format!("ControlPath={}", control_path.display()));
+    }
     if let Some(port) = port {
         command.arg("-p").arg(port.to_string());
     }
@@ -1494,6 +1535,7 @@ struct ReplicationCommitEnvelope {
 #[derive(Serialize, Deserialize)]
 struct ReplicationAbortEnvelope {
     epoch: u64,
+    tx: u64,
 }
 
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
@@ -1556,8 +1598,52 @@ fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
     Ok(())
 }
 
+fn synchronous_control_path(
+    remote: &SshDestination,
+    config: SshRestoreConfig<'_>,
+) -> Result<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let uid = unsafe { libc::geteuid() };
+    let directory = runtime.join(format!("agentfs-sync-{uid}"));
+    // The directory name is predictable, so refuse a pre-planted symlink or
+    // foreign-owned directory instead of following it into socket creation.
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = fs::symlink_metadata(&directory)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != uid {
+                return Err(anyhow!(
+                    "refusing unsafe synchronous control directory {}",
+                    directory.display()
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let key = format!(
+        "{}:{}:{}:{:?}:{:?}:{}",
+        remote.target,
+        remote.path,
+        config.remote_afs,
+        config.remote_key_file,
+        config.ssh_port,
+        std::process::id()
+    );
+    let digest = blake3::hash(key.as_bytes()).to_hex();
+    Ok(directory.join(format!("{}.sock", &digest.as_str()[..24])))
+}
+
 struct SshReplicationEndpoint {
     epoch: u64,
+    control_path: PathBuf,
     target: String,
     path: String,
     remote_afs: String,
@@ -1569,8 +1655,10 @@ struct SshReplicationEndpoint {
 impl SshReplicationEndpoint {
     fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
         let remote = parse_ssh_destination(destination)?;
+        let control_path = synchronous_control_path(&remote, config)?;
         let mut coordinator = Self {
             epoch: 0,
+            control_path,
             target: remote.target,
             path: remote.path,
             remote_afs: config.remote_afs.to_string(),
@@ -1578,11 +1666,12 @@ impl SshReplicationEndpoint {
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
         };
-        let mut ssh = ssh_command(
+        let mut ssh = ssh_control_command(
             &coordinator.target,
             coordinator.ssh_port,
             coordinator.identity_file.as_deref(),
             &coordinator.endpoint("replication-claim"),
+            &coordinator.control_path,
         );
         let output = run_output(&mut ssh, "synchronous replication epoch claim")?;
         let claim: serde_json::Value = serde_json::from_slice(&output.stdout)
@@ -1615,11 +1704,12 @@ impl SshReplicationEndpoint {
             epoch: self.epoch,
             frame: frame.clone(),
         })?;
-        let mut ssh = ssh_command(
+        let mut ssh = ssh_control_command(
             &self.target,
             self.ssh_port,
             self.identity_file.as_deref(),
             &self.endpoint("replication-prepare"),
+            &self.control_path,
         );
         let output = run_stdin_output(&mut ssh, &payload, "remote replication prepare")?;
         let report: ReplicationApplyReport = serde_json::from_slice(&output.stdout)
@@ -1635,11 +1725,12 @@ impl SshReplicationEndpoint {
     }
 
     fn commit_inner(&self, tx: u64) -> Result<()> {
-        let mut ssh = ssh_command(
+        let mut ssh = ssh_control_command(
             &self.target,
             self.ssh_port,
             self.identity_file.as_deref(),
             &self.endpoint("replication-commit"),
+            &self.control_path,
         );
         let payload = bincode::serialize(&ReplicationCommitEnvelope {
             epoch: self.epoch,
@@ -1659,13 +1750,17 @@ impl SshReplicationEndpoint {
 }
 
 impl SshReplicationEndpoint {
-    fn abort_inner(&self) -> Result<()> {
-        let payload = bincode::serialize(&ReplicationAbortEnvelope { epoch: self.epoch })?;
-        let mut ssh = ssh_command(
+    fn abort_inner(&self, tx: u64) -> Result<()> {
+        let payload = bincode::serialize(&ReplicationAbortEnvelope {
+            epoch: self.epoch,
+            tx,
+        })?;
+        let mut ssh = ssh_control_command(
             &self.target,
             self.ssh_port,
             self.identity_file.as_deref(),
             &self.endpoint("replication-abort"),
+            &self.control_path,
         );
         let output = run_stdin_output(&mut ssh, &payload, "remote replication abort")?;
         let report: serde_json::Value = serde_json::from_slice(&output.stdout)
@@ -1683,38 +1778,69 @@ impl SshReplicationEndpoint {
     }
 }
 
+impl Drop for SshReplicationEndpoint {
+    fn drop(&mut self) {
+        let mut exit = Command::new("ssh");
+        exit.arg("-o")
+            .arg(format!("ControlPath={}", self.control_path.display()))
+            .arg("-O")
+            .arg("exit")
+            .arg(&self.target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = exit.status();
+    }
+}
+
 struct SshReplicationCoordinator {
     replicas: Vec<SshReplicationEndpoint>,
 }
 
 impl ReplicationCoordinator for SshReplicationCoordinator {
     fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
-        let mut prepared: Vec<&SshReplicationEndpoint> = Vec::new();
-        for replica in &self.replicas {
-            if let Err(error) = replica.prepare_inner(frame) {
-                // The primary has not journaled this transaction yet, so every
-                // successful prepare can safely be aborted. Best-effort rollback
-                // prevents a single failed replica from needlessly poisoning the
-                // others; any abort failure remains visible as a pending prepare
-                // and is reconciled fail-closed at the next startup.
-                let _ = replica.abort_inner();
-                for prepared_replica in &prepared {
-                    let _ = prepared_replica.abort_inner();
-                }
-                return Err(agentfs::Error::InvalidInput(format!(
-                    "SSH replication prepare failed: {error}"
-                )));
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .replicas
+                .iter()
+                .map(|replica| scope.spawn(|| replica.prepare_inner(frame)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("replication prepare worker panicked"))
+                .collect::<Vec<_>>()
+        });
+        if let Some(error) = results.into_iter().filter_map(Result::err).next() {
+            // The primary has not journaled this transaction yet, so every
+            // replica-side prepare can safely be aborted. Abort even endpoints
+            // whose prepare reply was lost: their remote state is ambiguous and
+            // a no-op/abort failure is harmless. Any abort failure remains
+            // visible as a pending prepare for fail-closed startup recovery.
+            for replica in &self.replicas {
+                let _ = replica.abort_inner(frame.tx);
             }
-            prepared.push(replica);
+            return Err(agentfs::Error::InvalidInput(format!(
+                "SSH replication prepare failed: {error}"
+            )));
         }
         Ok(())
     }
 
     fn commit(&self, tx: u64) -> agentfs::Result<()> {
-        for replica in &self.replicas {
-            replica.commit_inner(tx).map_err(|error| {
-                agentfs::Error::InvalidInput(format!("SSH replication commit failed: {error}"))
-            })?;
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .replicas
+                .iter()
+                .map(|replica| scope.spawn(|| replica.commit_inner(tx)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("replication commit worker panicked"))
+                .collect::<Vec<_>>()
+        });
+        if let Some(error) = results.into_iter().filter_map(Result::err).next() {
+            return Err(agentfs::Error::InvalidInput(format!(
+                "SSH replication commit failed: {error}"
+            )));
         }
         Ok(())
     }
@@ -1738,7 +1864,7 @@ fn open_reconciled_sync_replica(
         {
             replica.commit_inner(prepared_tx)?;
         } else if volume.head_tx() + 1 == prepared_tx {
-            replica.abort_inner()?;
+            replica.abort_inner(prepared_tx)?;
         } else {
             return Err(anyhow!(
                 "cannot reconcile prepared synchronous transaction {prepared_tx}: source head {} digest {}",
@@ -3647,8 +3773,8 @@ mod tests {
         remote_doctor_identity, remote_parent, rename_noreplace, shell_quote, shell_quote_remote,
         ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
         ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, validate_remote_doctor_identity, validate_replication_epoch,
-        Cli, Commands,
+        ssh_replication_rsync_rules, synchronous_control_path, validate_remote_doctor_identity,
+        validate_replication_epoch, Cli, Commands, SshRestoreConfig,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
@@ -3676,6 +3802,36 @@ mod tests {
         assert!(parse_ssh_destination("-host:/replica").is_err());
         assert!(parse_ssh_destination("bad host:/replica").is_err());
         assert!(parse_ssh_destination("host:/replica\n").is_err());
+    }
+
+    #[test]
+    fn synchronous_control_path_rejects_symlinked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let directory = runtime.join(format!("agentfs-sync-{uid}"));
+        std::os::unix::fs::symlink(temp.path(), &directory).unwrap();
+        let previous = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+
+        let remote = parse_ssh_destination("user@example:/srv/replica").unwrap();
+        let config = SshRestoreConfig {
+            remote_afs: "afs",
+            remote_key_file: None,
+            ssh_port: None,
+            identity_file: None,
+            local_external_key: false,
+        };
+        let result = synchronous_control_path(&remote, config);
+        match previous {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        assert!(
+            result.is_err(),
+            "symlinked control directory must be refused"
+        );
     }
 
     #[test]
