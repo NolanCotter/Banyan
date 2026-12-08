@@ -488,8 +488,19 @@ impl AgentFuse {
                 .read_range(&self.worldline, key, offset, committed_len)?;
             output[..base.len()].copy_from_slice(&base);
         }
-        if let Some(dirty) = self.dirty.get(key) {
-            let read_end = offset + len;
+        // Overlay unflushed writes from every path of this object, not
+        // just `key`: a write staged through one hard link must be visible
+        // to reads through another link even before flush.
+        let object = self.object_for_key(key);
+        let read_end = offset + len;
+        for (dirty_key, dirty) in &self.dirty {
+            let same = match object {
+                Some(object) if object != 0 => self.object_for_key(dirty_key) == Some(object),
+                _ => dirty_key == key,
+            };
+            if !same {
+                continue;
+            }
             for write in &dirty.writes {
                 let write_end = write.end();
                 let start = offset.max(write.offset);
