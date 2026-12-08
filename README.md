@@ -86,6 +86,7 @@ JSON
 ./target/release/afs fork "$VOL" main experiment
 printf 'experimental\n' | ./target/release/afs put "$VOL" notes/hello.txt --worldline experiment
 ./target/release/afs diff "$VOL" main experiment
+./target/release/afs worldlines "$VOL"
 
 # Merge strict, choose a side, or use line-oriented text merging.
 ./target/release/afs merge "$VOL" experiment main --prefer text
@@ -97,7 +98,7 @@ TOKEN=$(./target/release/afs issue-token "$VOL" experiment --read-only --expires
 # Read-only historical view at transaction 1.
 ./target/release/afs --at 1 get "$VOL" notes/hello.txt
 
-# Bulk operations.
+# Bulk operations. Export refuses to overwrite existing host files unless --force is given.
 ./target/release/afs import "$VOL" ./some-directory --prefix corpus --batch 512
 ./target/release/afs export "$VOL" ./restored --prefix corpus
 
@@ -228,4 +229,4 @@ cd ~/work/agentfs
 ./target/release/afs bench /tmp/<fresh-volume> --files 10000 --size 4096 --baseline
 ```
 
-Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **111 tests passed** (10 unit tests, 96 core integration tests with 1 ignored long-running soak, and 5 FUSE-mount tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, a SIGKILL soak that kills a writer mid-batch at varied delays and always reopens to one complete atomic generation with zero bad chunks, incremental backup/restore verification, crash/corruption recovery, streaming IO, DAG execution, capability revocation, GC, doctor health checks, and index behavior. The benchmark output above came from the release binary.
+Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **112 tests passed** (10 unit tests, 97 core integration tests with 1 ignored long-running soak, and 5 FUSE-mount tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, a SIGKILL soak that kills a writer mid-batch at varied delays and always reopens to one complete atomic generation with zero bad chunks, incremental backup/restore verification, crash/corruption recovery, streaming IO, DAG execution, capability revocation, GC, doctor health checks, and index behavior. The benchmark output above came from the release binary.

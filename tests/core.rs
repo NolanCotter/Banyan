@@ -3937,3 +3937,80 @@ fn read_only_open_tolerates_missing_scaffold_files() {
 
     set_tree_read_only(&root, false);
 }
+
+#[test]
+fn cli_worldlines_and_export_overwrite_guard() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("file.txt"), b"guarded").unwrap();
+
+    let volume = temp.path().join("volume");
+    let output = temp.path().join("out");
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_afs"))
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .expect("run afs");
+        assert!(
+            result.status.success(),
+            "afs {args:?} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8_lossy(&result.stdout).into_owned()
+    };
+
+    run(&["init", volume.to_str().unwrap()]);
+    run(&[
+        "import",
+        volume.to_str().unwrap(),
+        source.to_str().unwrap(),
+        "--prefix",
+        "imp",
+    ]);
+    run(&["fork", volume.to_str().unwrap(), "main", "exp"]);
+
+    let listed = run(&["worldlines", volume.to_str().unwrap()]);
+    assert!(listed.contains("main\n"), "worldlines output: {listed}");
+    assert!(listed.contains("exp\n"), "worldlines output: {listed}");
+    let listed_json = run(&["worldlines", volume.to_str().unwrap(), "--json"]);
+    assert!(listed_json.contains("\"exp\""), "json output: {listed_json}");
+
+    run(&[
+        "export",
+        volume.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--prefix",
+        "imp",
+    ]);
+    let again = Command::new(env!("CARGO_BIN_EXE_afs"))
+        .args([
+            "export",
+            volume.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--prefix",
+            "imp",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .expect("run afs export again");
+    assert!(
+        !again.status.success(),
+        "export must refuse to overwrite without --force"
+    );
+    run(&[
+        "export",
+        volume.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--prefix",
+        "imp",
+        "--force",
+    ]);
+    assert_eq!(
+        std::fs::read(output.join("imp/file.txt")).unwrap(),
+        b"guarded"
+    );
+}
