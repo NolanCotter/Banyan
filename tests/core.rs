@@ -3871,3 +3871,69 @@ fn import_export_round_trips_symlinks() {
         b"real"
     );
 }
+
+fn set_tree_read_only(root: &Path, read_only: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (file_mode, dir_mode) = if read_only {
+        (0o400, 0o500)
+    } else {
+        (0o600, 0o700)
+    };
+    let metadata = std::fs::symlink_metadata(root).unwrap();
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(root).unwrap() {
+            set_tree_read_only(&entry.unwrap().path(), read_only);
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    } else {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(file_mode)).unwrap();
+    }
+}
+
+#[test]
+fn read_only_open_works_on_read_only_media() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a.txt", b"one".to_vec()).unwrap();
+    volume.put("main", "a.txt", b"two".to_vec()).unwrap();
+    drop(volume);
+    set_tree_read_only(&root, true);
+
+    let current = Volume::open_read_only(&root).expect("ro open on readonly media");
+    assert_eq!(current.get("main", "a.txt").unwrap(), b"two");
+    assert!(current.doctor().unwrap().healthy);
+    drop(current);
+
+    let historical = Volume::open_at(&root, 1).expect("historical ro open");
+    assert_eq!(historical.get("main", "a.txt").unwrap(), b"one");
+    drop(historical);
+
+    set_tree_read_only(&root, false);
+}
+
+#[test]
+fn read_only_open_tolerates_missing_scaffold_files() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a.txt", b"data".to_vec()).unwrap();
+    drop(volume);
+    for dir in ["slabs", "journal"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+    }
+    set_tree_read_only(&root, true);
+
+    let volume = Volume::open_read_only(&root).expect("ro open without slab/journal scaffold");
+    let report = volume.doctor().unwrap();
+    // With every journal segment gone the replayed namespace is empty,
+    // and the read-only open must not have recreated any scaffold files.
+    assert_eq!(report.files_checked, 0);
+    assert_eq!(report.slabs, 0);
+    assert!(report.healthy);
+    drop(volume);
+    assert_eq!(std::fs::read_dir(root.join("slabs")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(root.join("journal")).unwrap().count(), 0);
+
+    set_tree_read_only(&root, false);
+}

@@ -60,8 +60,13 @@ pub(crate) fn slab_id_from_path(path: &Path) -> Option<u64> {
     u64::from_str_radix(stem, 16).ok()
 }
 
-fn open_slab(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).append(true).open(path)
+fn open_slab(path: &Path, read_only: bool) -> std::io::Result<File> {
+    if read_only {
+        // O_RDONLY so read-only opens work on read-only media.
+        OpenOptions::new().read(true).open(path)
+    } else {
+        OpenOptions::new().read(true).append(true).open(path)
+    }
 }
 
 pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
@@ -88,7 +93,7 @@ pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
     Ok(Arc::new(file))
 }
 
-pub(crate) fn scan_slabs(dir: &Path) -> Result<SlabScan> {
+pub(crate) fn scan_slabs(dir: &Path, read_only: bool) -> Result<SlabScan> {
     let mut ids = Vec::new();
     if dir.exists() {
         for entry in std::fs::read_dir(dir)? {
@@ -106,7 +111,7 @@ pub(crate) fn scan_slabs(dir: &Path) -> Result<SlabScan> {
 
     for id in ids {
         let path = slab_path(dir, id);
-        let file = open_slab(&path)?;
+        let file = open_slab(&path, read_only)?;
         let end = scan_slab_file(id, &file, &mut chunks)?;
         end_offsets.insert(id, end);
         files.insert(id, Arc::new(file));
@@ -443,7 +448,7 @@ mod tests {
         file.write_all(&payload).unwrap();
         drop(file);
 
-        let scan = scan_slabs(dir).unwrap();
+        let scan = scan_slabs(dir, false).unwrap();
         let v1_ref = scan.chunks.get(&v1_hash).expect("v1 chunk indexed");
         assert!(!v1_ref.compressed);
         assert_eq!(v1_ref.len, 12);

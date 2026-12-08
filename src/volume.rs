@@ -269,29 +269,30 @@ impl Volume {
         };
         let slab_dir = root.join("slabs");
         let journal_dir = root.join("journal");
-        std::fs::create_dir_all(&slab_dir)?;
-        std::fs::create_dir_all(&journal_dir)?;
-        std::fs::create_dir_all(root.join("manifests"))?;
+        if !read_only {
+            std::fs::create_dir_all(&slab_dir)?;
+            std::fs::create_dir_all(&journal_dir)?;
+            std::fs::create_dir_all(root.join("manifests"))?;
+        }
 
-        let scan = scan_slabs(&slab_dir)?;
+        let scan = scan_slabs(&slab_dir, read_only)?;
         let mut slab_files = scan.files;
         let mut end_offsets = scan.end_offsets;
         let chunk_index = scan.chunks;
-        if slab_files.is_empty() {
+        if slab_files.is_empty() && !read_only {
             let file = create_slab(&slab_dir, 1)?;
             slab_files.insert(1, file);
             end_offsets.insert(1, SLAB_HEADER_LEN);
         }
 
-        let active_id = *slab_files
-            .keys()
-            .next_back()
-            .expect("slab map is not empty");
+        // A read-only open of a slab-less volume keeps an empty slab map
+        // (active id 0); every write path is rejected by `ensure_writable`.
+        let active_id = slab_files.keys().next_back().copied().unwrap_or(0);
         let active_file_len = slab_files
             .get(&active_id)
-            .expect("active slab exists")
-            .metadata()?
-            .len();
+            .map(|file| file.metadata().map(|meta| meta.len()))
+            .transpose()?
+            .unwrap_or(0);
         let active_len = *end_offsets.get(&active_id).unwrap_or(&SLAB_HEADER_LEN);
         if active_len < active_file_len && !read_only {
             // Incomplete trailing appends were never journal-committed. Remove them before reuse.
@@ -328,17 +329,14 @@ impl Volume {
             )));
         }
         let mut segments = journal_segments(&journal_dir)?;
-        if segments.is_empty() {
+        if segments.is_empty() && !read_only {
             let path = journal_path(&journal_dir, 1);
             OpenOptions::new().create(true).append(true).open(&path)?;
             segments = journal_segments(&journal_dir)?;
         }
 
         let mut active_journal_tail = None;
-        let active_journal_id = segments
-            .last()
-            .map(|(id, _)| *id)
-            .expect("journal segment exists");
+        let active_journal_id = segments.last().map(|(id, _)| *id).unwrap_or(0);
         for (id, path) in &segments {
             // Skip segments the base manifest already covers, and (for
             // historical read-only opens) stop at the first segment past the
@@ -372,11 +370,22 @@ impl Volume {
             }
         }
 
-        let (_, active_journal_path) = segments.last().expect("journal segment exists").clone();
-        let journal = JournalWriter::open(active_journal_id, active_journal_path)?;
-        if let Some(end) = active_journal_tail {
-            journal.truncate(end)?;
-        }
+        let journal = if read_only {
+            // Never create or request write access on a read-only open, so
+            // snapshots on read-only media open cleanly. With no segments
+            // the journal directory itself is the placeholder handle.
+            match segments.last() {
+                Some((id, path)) => JournalWriter::open_readonly(*id, path.clone())?,
+                None => JournalWriter::open_readonly(0, journal_dir.clone())?,
+            }
+        } else {
+            let (_, active_journal_path) = segments.last().expect("journal segment exists").clone();
+            let journal = JournalWriter::open(active_journal_id, active_journal_path)?;
+            if let Some(end) = active_journal_tail {
+                journal.truncate(end)?;
+            }
+            journal
+        };
 
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
