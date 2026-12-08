@@ -20,7 +20,7 @@ pub use fuse::{mount_readonly, mount_writable, AgentFuse};
 pub use reader::VolumeReader;
 pub use types::{
     BackupReport, ChunkDesc, DagExecutionRecord, DiffEntry, DiffKind, Durability, FileInfo,
-    FileMeta, GcReport, MergePreference, MergeReport, Provenance, QueryFilter, QueryHit,
+    FileMeta, GcOptions, GcReport, MergePreference, MergeReport, Provenance, QueryFilter, QueryHit,
     StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
     WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
 };

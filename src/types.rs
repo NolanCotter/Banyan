@@ -234,10 +234,35 @@ pub struct GcReport {
     pub live_chunks: usize,
     pub copied_chunks: usize,
     pub copied_bytes: u64,
+    /// Dead chunks reclaimed by this collection (in victim slabs).
     pub dead_chunks: usize,
     pub dead_bytes: u64,
+    /// Dead chunks left in place because their slabs are mostly live.
+    pub deferred_chunks: usize,
+    pub deferred_bytes: u64,
+    pub slabs_deferred: usize,
     pub slabs_before: usize,
     pub slabs_after: usize,
+}
+
+/// Fragmentation-aware garbage-collection policy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GcOptions {
+    /// A slab is a victim only when its live-byte ratio is at most this
+    /// value; mostly-live slabs keep their dead chunks until they degrade
+    /// or a forced collection runs.
+    pub max_live_ratio: f64,
+    /// Rewrite every slab containing dead chunks, ignoring the ratio.
+    pub force: bool,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            max_live_ratio: 0.75,
+            force: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
