@@ -4309,3 +4309,55 @@ fn corrupt_prune_watermark_is_rejected_loudly() {
     std::fs::remove_file(&watermark).unwrap();
     assert!(Volume::open_read_only(&root).is_ok());
 }
+
+#[test]
+fn backup_heals_same_size_journal_and_manifest_corruption() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a.txt", b"one".to_vec()).unwrap();
+    volume.put("main", "b.txt", b"two".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    let dest = _temp.path().join("backup");
+    volume.backup_to(&dest).unwrap();
+
+    // Corrupt one journal payload byte in the replica (same size).
+    let journal = std::fs::read_dir(dest.join("journal"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .max_by_key(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .expect("replica journal segment");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    bytes[10] ^= 0xff;
+    std::fs::write(&journal, &bytes).unwrap();
+
+    let healed = volume.backup_to(&dest).unwrap();
+    assert!(
+        healed.files_copied >= 1,
+        "expected journal recopy: {healed:?}"
+    );
+    let restored = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(restored.get("main", "a.txt").unwrap(), b"one");
+    assert_eq!(restored.get("main", "b.txt").unwrap(), b"two");
+    drop(restored);
+
+    // Corrupt the replica manifest payload (same size): the next backup
+    // must recopy it rather than leaving a permanently bypassed manifest.
+    let manifest = std::fs::read_dir(dest.join("manifests"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .expect("replica manifest");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&manifest, &bytes).unwrap();
+
+    volume.backup_to(&dest).unwrap();
+    let restored = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(
+        restored.doctor().unwrap().corrupt_manifests,
+        0,
+        "healed backup must carry a valid manifest"
+    );
+    assert_eq!(restored.get("main", "a.txt").unwrap(), b"one");
+}

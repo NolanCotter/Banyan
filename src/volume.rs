@@ -3230,23 +3230,95 @@ impl Volume {
                     .sum::<usize>(),
             )
         };
-        let backup = Volume::open_read_only(destination)?;
-        let actual = {
+        let verify_destination = |destination: &Path| -> Result<(u64, usize)> {
+            let backup = Volume::open_read_only(destination)?;
             let state = backup.state.read().expect("state lock poisoned");
-            (
+            Ok((
                 state.last_tx,
                 state
                     .worldlines
                     .values()
                     .map(|world| world.files.len())
                     .sum::<usize>(),
-            )
+            ))
         };
-        if actual != expected {
-            return Err(Error::InvalidInput(format!(
-                "backup verification failed for `{dest_display}` from `{source_display}`: source tx/files {expected:?}, backup {actual:?}"
-            )));
+        let mut actual = verify_destination(destination);
+        // Same-size corruption in destination journal/manifest files is
+        // invisible to the size-based sync: a torn journal replays short
+        // (tx/files mismatch) and a corrupt manifest is silently bypassed
+        // by replay fallback. Byte-compare every source journal/manifest
+        // file against its copy (metadata is small next to slab data);
+        // any mismatch force-recopies both directories and re-verifies.
+        let mut metadata_mismatch = false;
+        for directory in ["journal", "manifests"] {
+            let source_dir = self.root.join(directory);
+            if !source_dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&source_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let dest_path = destination.join(directory).join(entry.file_name());
+                let same = matches!(
+                    (file_blake3(&entry.path()), file_blake3(&dest_path)),
+                    (Ok(source_hash), Ok(dest_hash)) if source_hash == dest_hash
+                );
+                if !same {
+                    metadata_mismatch = true;
+                    break;
+                }
+            }
+            if metadata_mismatch {
+                break;
+            }
         }
+        let manifest_bad = manifest_segments(&destination.join("manifests"))
+            .map(|segments| {
+                segments
+                    .iter()
+                    .any(|(_, path)| try_load_manifest(path).is_none())
+            })
+            .unwrap_or(false);
+        if metadata_mismatch
+            || manifest_bad
+            || actual.as_ref().map(|a| *a != expected).unwrap_or(true)
+        {
+            for directory in ["journal", "manifests"] {
+                let source_dir = self.root.join(directory);
+                let dest_dir = destination.join(directory);
+                if !source_dir.exists() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(&source_dir)? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    let target = dest_dir.join(entry.file_name());
+                    let _ = std::fs::remove_file(&target);
+                    copy_file_atomically(
+                        &entry.path(),
+                        &target,
+                        &mut copied,
+                        &mut unchanged,
+                        &mut bytes,
+                    )?;
+                }
+                sync_directory(&dest_dir)?;
+            }
+            actual = verify_destination(destination);
+        }
+        let actual = match actual {
+            Ok(actual) if actual == expected => actual,
+            Ok(actual) => {
+                return Err(Error::InvalidInput(format!(
+                    "backup verification failed for `{dest_display}` from `{source_display}`: source tx/files {expected:?}, backup {actual:?}"
+                )))
+            }
+            Err(error) => return Err(error),
+        };
 
         // The destination now mirrors the source generation exactly and the
         // source writer is still quiesced, so obsolete destination files
@@ -4310,6 +4382,13 @@ fn copy_flat_directory(
     }
     sync_directory(destination)?;
     Ok(())
+}
+
+fn file_blake3(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    Ok(*hasher.finalize().as_bytes())
 }
 
 fn copy_file_atomically(
