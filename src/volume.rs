@@ -1738,6 +1738,44 @@ impl Volume {
         Ok(tx)
     }
 
+    /// Best common-ancestor snapshot of two worldlines from the journal
+    /// parent graph (fork/merge edges). Transaction ids are a global
+    /// logical clock respecting ancestry order, so the highest-tx common
+    /// node is a best common ancestor. Returns `None` when the histories
+    /// share no ancestor (callers fall back to fork/merge snapshots).
+    fn merge_base_snapshot(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> Result<Option<OrdMap<String, FileMeta>>> {
+        let index = build_ancestry(&self.root)?;
+        let tip_now = |worldline: &str| {
+            index
+                .tips
+                .get(worldline)
+                .and_then(|tips| tips.last())
+                .copied()
+                .unwrap_or(0)
+        };
+        let from_source = ancestry_reachable(&index, (source.to_string(), tip_now(source)));
+        let from_target = ancestry_reachable(&index, (target.to_string(), tip_now(target)));
+        let Some((ancestor_worldline, ancestor_tx)) = from_source
+            .intersection(&from_target)
+            .max_by_key(|(_, tx)| *tx)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if ancestor_tx == 0 {
+            return Ok(Some(OrdMap::new()));
+        }
+        let state = state_at_tx(&self.root, ancestor_tx)?;
+        Ok(state
+            .worldlines
+            .get(&ancestor_worldline)
+            .map(|world| world.files.clone()))
+    }
+
     pub fn merge(
         &self,
         source: &str,
@@ -1764,12 +1802,16 @@ impl Volume {
             .ok_or_else(|| Error::WorldlineNotFound(target.into()))?
             .clone();
 
-        // Common ancestor: the source snapshot recorded at the last merge
-        // into this target, or the fork snapshot if they never merged.
-        let base_map = source_world
-            .merge_bases
-            .get(target)
-            .unwrap_or(&source_world.base);
+        // Common ancestor: best node in the journal parent graph when the
+        // histories share one; otherwise the source snapshot recorded at
+        // the last merge into this target, or the fork snapshot.
+        let dag_base = self.merge_base_snapshot(source, target)?;
+        let base_map = dag_base.as_ref().unwrap_or_else(|| {
+            source_world
+                .merge_bases
+                .get(target)
+                .unwrap_or(&source_world.base)
+        });
         let mut keys = BTreeSet::new();
         for key in source_world.files.iter().map(|(key, _)| key.clone()) {
             keys.insert(key);
@@ -3593,6 +3635,122 @@ fn apply_commit_parts(
     world.files = files;
     world.generation += 1;
     Ok(())
+}
+
+/// Replay journal state at transaction `tx` (manifest-accelerated, exactly
+/// like a historical open). Used to reconstruct merge-base snapshots.
+fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
+    let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
+    for (_, path) in journal_segments(&root.join("journal"))? {
+        let scan = scan_journal(&path)?;
+        for event in &scan.events {
+            if event.tx() <= tx && event.tx() > state.last_tx {
+                apply_event(&mut state, event)?;
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// Parent/tip index derived from one journal scan. Nodes are
+/// `(worldline, tx)` snapshots; edges are same-worldline tip chains plus
+/// fork/merge parent edges recorded by the events themselves.
+struct AncestryIndex {
+    tips: BTreeMap<String, Vec<u64>>,
+    parents: BTreeMap<(String, u64), Vec<(String, u64)>>,
+}
+
+fn tip_at_or_before(tips: &[u64], tx: u64) -> Option<u64> {
+    tips.iter().rev().find(|t| **t <= tx).copied()
+}
+
+fn build_ancestry(root: &Path) -> Result<AncestryIndex> {
+    let mut index = AncestryIndex {
+        tips: BTreeMap::new(),
+        parents: BTreeMap::new(),
+    };
+    let note_tip = |index: &mut AncestryIndex, worldline: &str, tx: u64| {
+        let tips = index.tips.entry(worldline.to_string()).or_default();
+        if tips.last() != Some(&tx) {
+            tips.push(tx);
+        }
+    };
+    for (_, path) in journal_segments(&root.join("journal"))? {
+        let scan = scan_journal(&path)?;
+        for event in &scan.events {
+            match event {
+                Event::CommitBatch { tx, worldline, .. } => note_tip(&mut index, worldline, *tx),
+                Event::CommitGroup { tx, batches } => {
+                    for batch in batches {
+                        note_tip(&mut index, &batch.worldline, *tx);
+                    }
+                }
+                Event::Fork { tx, source, target } => {
+                    note_tip(&mut index, target, *tx);
+                    if let Some(source_tip) = tip_at_or_before(
+                        index.tips.get(source).map(Vec::as_slice).unwrap_or(&[]),
+                        *tx,
+                    ) {
+                        index
+                            .parents
+                            .entry((target.clone(), *tx))
+                            .or_default()
+                            .push((source.clone(), source_tip));
+                    }
+                }
+                Event::MergeCommit {
+                    tx, source, target, ..
+                } => {
+                    // Source tip strictly before this merge transaction.
+                    let source_tip = tip_at_or_before(
+                        index.tips.get(source).map(Vec::as_slice).unwrap_or(&[]),
+                        tx - 1,
+                    );
+                    note_tip(&mut index, target, *tx);
+                    note_tip(&mut index, source, *tx);
+                    if let Some(source_tip) = source_tip {
+                        index
+                            .parents
+                            .entry((target.clone(), *tx))
+                            .or_default()
+                            .push((source.clone(), source_tip));
+                        // Sync edge: the source at this transaction has
+                        // converged with the target post-merge snapshot.
+                        index
+                            .parents
+                            .entry((source.clone(), *tx))
+                            .or_default()
+                            .push((target.clone(), *tx));
+                    }
+                }
+                Event::DagExecution { .. } | Event::RevokeCapability { .. } => {}
+            }
+        }
+    }
+    Ok(index)
+}
+
+fn ancestry_reachable(index: &AncestryIndex, start: (String, u64)) -> HashSet<(String, u64)> {
+    let mut visited: HashSet<(String, u64)> = HashSet::new();
+    let mut stack = vec![start];
+    while let Some((worldline, tx)) = stack.pop() {
+        if !visited.insert((worldline.clone(), tx)) {
+            continue;
+        }
+        if let Some(tips) = index.tips.get(&worldline) {
+            if tx > 0 {
+                if let Some(prev) = tips.iter().rev().find(|t| **t < tx) {
+                    stack.push((worldline.clone(), *prev));
+                }
+            }
+        }
+        if let Some(parents) = index.parents.get(&(worldline, tx)) {
+            for parent in parents {
+                stack.push(parent.clone());
+            }
+        }
+    }
+    visited
 }
 
 fn apply_event(state: &mut State, event: &Event) -> Result<()> {

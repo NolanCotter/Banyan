@@ -2879,6 +2879,41 @@ fn promote_replica_requires_quiesced_source_and_clean_replica() {
 }
 
 #[test]
+fn merge_uses_dag_common_ancestor_across_interleaved_merges() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "x", b"1".to_vec()).unwrap();
+    volume.put("main", "y", b"1".to_vec()).unwrap();
+    volume.fork("main", "branch").unwrap();
+
+    // branch -> main, then main -> branch: both histories converge.
+    volume.put("branch", "x", b"2".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(report.conflicts.is_empty());
+    volume.put("main", "y", b"2".to_vec()).unwrap();
+    let report = volume
+        .merge("main", "branch", MergePreference::Strict)
+        .unwrap();
+    assert!(report.conflicts.is_empty());
+
+    // Only branch edits y after the interleave. The stale per-pair base
+    // (branch snapshot at the first merge, y=1) would conflict here; the
+    // DAG common ancestor (main at the second merge, y=2) merges cleanly.
+    volume.put("branch", "y", b"3".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(
+        report.conflicts.is_empty(),
+        "conflicts: {:?}",
+        report.conflicts
+    );
+    assert_eq!(volume.get("main", "y").unwrap(), b"3");
+    assert_eq!(volume.get("main", "x").unwrap(), b"2");
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
