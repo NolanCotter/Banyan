@@ -26,7 +26,7 @@ const TAG_RAW: u8 = 0;
 const TAG_LZ4: u8 = 1;
 /// Tag 2 wraps a complete tag-0/tag-1 payload in XChaCha20-Poly1305:
 /// `[2][logical_len:4][nonce:24][ciphertext+tag]`.
-const TAG_ENCRYPTED: u8 = 2;
+pub(crate) const TAG_ENCRYPTED: u8 = 2;
 const PAYLOAD_PREFIX_LEN: usize = 5;
 const ENCRYPTED_PREFIX_LEN: usize = 5 + 24;
 /// Chunks smaller than this are stored raw (compression cannot pay off).

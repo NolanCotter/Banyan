@@ -283,7 +283,6 @@ impl Volume {
         let process_lock = if read_only {
             None
         } else {
-            crate::capability::write_capability_key(&root.join("capability.key"))?;
             OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -336,6 +335,34 @@ impl Volume {
             let file = create_slab(&slab_dir, 1)?;
             slab_files.insert(1, file);
             end_offsets.insert(1, SLAB_HEADER_LEN);
+        }
+
+        if !read_only {
+            // Never silently replace or bypass the volume key. If encrypted
+            // chunks exist and the key is gone, generating a fresh key would
+            // orphan them; if the key file is corrupt, continuing would write
+            // new plaintext chunks into an encrypted volume. Legacy plaintext
+            // volumes are the only case allowed to mint a key here.
+            let key_path = root.join("capability.key");
+            let key_valid = std::fs::read(&key_path)
+                .ok()
+                .and_then(|bytes| crate::capability::parse_capability_key(&bytes))
+                .is_some();
+            if !key_valid {
+                if key_path.exists() {
+                    return Err(Error::InvalidInput(format!(
+                        "capability key at `{}` is corrupt; restore it before writable open",
+                        key_path.display()
+                    )));
+                }
+                if encrypted_chunks_present(&slab_files, &chunk_index)? {
+                    return Err(Error::InvalidInput(format!(
+                        "capability key at `{}` is missing but encrypted chunks exist; restore the key instead of generating a new one",
+                        key_path.display()
+                    )));
+                }
+                crate::capability::write_capability_key(&key_path)?;
+            }
         }
 
         // A read-only open of a slab-less volume keeps an empty slab map
@@ -5166,6 +5193,23 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
 /// keys are independent. Returns `None` when no usable key file exists
 /// (legacy/plaintext volumes remain readable; encrypted chunks then fail
 /// loudly on decode instead of returning garbage).
+fn encrypted_chunks_present(
+    slab_files: &BTreeMap<u64, Arc<File>>,
+    chunks: &HashMap<Hash, ChunkRef>,
+) -> Result<bool> {
+    for chunk in chunks.values().filter(|chunk| chunk.compressed) {
+        let Some(file) = slab_files.get(&chunk.slab_id) else {
+            continue;
+        };
+        let mut tag = [0u8; 1];
+        read_exact_at(file, &mut tag, chunk.offset + ENTRY_HEADER_LEN)?;
+        if tag[0] == crate::slab::TAG_ENCRYPTED {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("agentfs volume chunk encryption v1", capability_key)
 }

@@ -4549,3 +4549,41 @@ fn live_replication_uses_open_writer_snapshot_lock() {
         b"replicated"
     );
 }
+
+#[test]
+fn writable_open_refuses_to_regenerate_missing_key_for_encrypted_volume() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "encrypted.txt", b"encrypted".to_vec())
+        .unwrap();
+    let root = volume.root().to_path_buf();
+    drop(volume);
+    std::fs::remove_file(root.join("capability.key")).unwrap();
+
+    let error = match Volume::open(&root) {
+        Ok(_) => panic!("missing key must not be regenerated"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("encrypted chunks exist"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn writable_open_refuses_corrupt_capability_key() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "data", b"data".to_vec()).unwrap();
+    let root = volume.root().to_path_buf();
+    drop(volume);
+    std::fs::write(root.join("capability.key"), b"corrupt").unwrap();
+
+    let error = match Volume::open(&root) {
+        Ok(_) => panic!("corrupt key must fail writable open"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("capability key") && error.to_string().contains("corrupt"),
+        "unexpected error: {error}"
+    );
+}
