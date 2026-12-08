@@ -1,0 +1,279 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Read;
+
+/// Target average chunk size. Small files stay whole; large files use content-defined boundaries.
+pub const CHUNK_SIZE: usize = 256 * 1024;
+pub const MIN_CHUNK_SIZE: usize = 64 * 1024;
+pub const MAX_CHUNK_SIZE: usize = 1024 * 1024;
+
+pub type Hash = [u8; 32];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkDesc {
+    pub hash: Hash,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Provenance {
+    pub kind: String,
+    pub reference: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileMeta {
+    pub object: u64,
+    pub size: u64,
+    pub chunks: Vec<ChunkDesc>,
+    pub attrs: BTreeMap<String, String>,
+    pub provenance: Vec<Provenance>,
+    pub created_tx: u64,
+    pub modified_tx: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct WriteFile {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub attrs: BTreeMap<String, String>,
+    pub provenance: Vec<Provenance>,
+}
+
+impl WriteFile {
+    pub fn new(path: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            path: path.into(),
+            data,
+            attrs: BTreeMap::new(),
+            provenance: Vec::new(),
+        }
+    }
+}
+
+/// One file in a streaming batch. The reader is consumed incrementally; unlike
+/// `WriteFile`, the complete file is never materialized by the storage engine.
+pub struct StreamingWrite<'a> {
+    pub path: String,
+    pub reader: &'a mut dyn Read,
+    pub attrs: BTreeMap<String, String>,
+    pub provenance: Vec<Provenance>,
+}
+
+impl<'a> StreamingWrite<'a> {
+    pub fn new(path: impl Into<String>, reader: &'a mut dyn Read) -> Self {
+        Self {
+            path: path.into(),
+            reader,
+            attrs: BTreeMap::new(),
+            provenance: Vec::new(),
+        }
+    }
+}
+
+/// One worldline's portion of an atomic multi-worldline commit.
+#[derive(Clone, Debug)]
+pub struct WorldlineBatch {
+    pub worldline: String,
+    pub writes: Vec<WriteFile>,
+    pub deletes: Vec<String>,
+}
+
+impl WorldlineBatch {
+    pub fn new(worldline: impl Into<String>, writes: Vec<WriteFile>, deletes: Vec<String>) -> Self {
+        Self {
+            worldline: worldline.into(),
+            writes,
+            deletes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    /// Return once bytes reach the kernel. Best for benchmarks and disposable agent workspaces.
+    Relaxed,
+    /// Force chunk slabs before the journal commit. This is the safe default.
+    DataAndJournal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteOptions {
+    pub durability: Durability,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            durability: Durability::DataAndJournal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileInfo {
+    pub path: String,
+    pub size: u64,
+    pub chunk_count: usize,
+    pub attrs: BTreeMap<String, String>,
+    pub provenance: Vec<Provenance>,
+    pub created_tx: u64,
+    pub modified_tx: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct BackupReport {
+    pub last_tx: u64,
+    pub files_copied: usize,
+    pub files_unchanged: usize,
+    pub bytes_copied: u64,
+    pub verified_files: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VolumeStats {
+    pub worldlines: usize,
+    pub files_in_worldline: usize,
+    pub logical_bytes_in_worldline: u64,
+    pub unique_chunks: usize,
+    pub slabs: usize,
+    pub slab_bytes: u64,
+    pub journal_segments: usize,
+    pub manifests: usize,
+    pub last_tx: u64,
+    pub next_object: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub path: String,
+    pub kind: DiffKind,
+    pub left_size: Option<u64>,
+    pub right_size: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePreference {
+    Strict,
+    Source,
+    Target,
+    /// Resolve file-level conflicts with a line-oriented three-way text merge when possible.
+    /// Conflicting hunks remain conflicts; non-conflicting regions combine automatically.
+    Text,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MergeReport {
+    pub tx: Option<u64>,
+    pub conflicts: Vec<String>,
+    pub upserts: usize,
+    pub deletes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QueryFilter {
+    pub path_contains: Option<String>,
+    pub tag_key: Option<String>,
+    pub tag_value: Option<String>,
+    pub contains: Option<Vec<u8>>,
+    /// Exact ASCII identifier token, primarily for source and symbol lookup.
+    pub identifier: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct QueryHit {
+    pub path: String,
+    pub size: u64,
+    pub score: usize,
+    pub snippet: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DagExecutionRecord {
+    pub tx: u64,
+    pub graph_hash: String,
+    pub graph_json: String,
+    pub transactions: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct GcReport {
+    pub live_chunks: usize,
+    pub copied_chunks: usize,
+    pub copied_bytes: u64,
+    pub dead_chunks: usize,
+    pub dead_bytes: u64,
+    pub slabs_before: usize,
+    pub slabs_after: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub chunks_checked: usize,
+    pub bytes_checked: u64,
+    pub files_checked: usize,
+    pub bad_chunks: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ForkPoint {
+    pub source: String,
+    pub tx: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CommitBatchData {
+    pub worldline: String,
+    pub upserts: Vec<(String, FileMeta)>,
+    pub deletes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Event {
+    CommitBatch {
+        tx: u64,
+        worldline: String,
+        upserts: Vec<(String, FileMeta)>,
+        deletes: Vec<String>,
+    },
+    CommitGroup {
+        tx: u64,
+        batches: Vec<CommitBatchData>,
+    },
+    Fork {
+        tx: u64,
+        source: String,
+        target: String,
+    },
+    DagExecution {
+        tx: u64,
+        graph_hash: String,
+        graph_json: String,
+        transactions: Vec<(String, u64)>,
+    },
+    RevokeCapability {
+        tx: u64,
+        token_id: u64,
+    },
+}
+
+impl Event {
+    pub(crate) fn tx(&self) -> u64 {
+        match self {
+            Event::CommitBatch { tx, .. } => *tx,
+            Event::CommitGroup { tx, .. } => *tx,
+            Event::Fork { tx, .. } => *tx,
+            Event::DagExecution { tx, .. } => *tx,
+            Event::RevokeCapability { tx, .. } => *tx,
+        }
+    }
+}

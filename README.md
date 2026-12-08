@@ -1,0 +1,231 @@
+# AgentFS
+
+AgentFS is a from-scratch, Linux-first implementation of an **agent-native filesystem core**. It is not a POSIX clone; its kernel-compatibility path is a writable Linux FUSE projection over the atomic object core. At its center is a working storage engine plus CLI built around a different claim:
+
+> The truth should not be a mutable tree of files. The truth should be immutable content, an append-only transaction log, and cheap temporal namespaces projected over that content.
+
+That matters for agents because agent workloads are not editor workloads. Agents ingest thousands of small files, fork workspaces for speculative attempts, rewrite generated artifacts, scan large corpora in parallel, need provenance, and often abandon or merge branches of work. POSIX makes those operations look like slow, fragile sequences of mutable path operations.
+
+## What is implemented
+
+- **Immutable content cells**: file data is split into chunks, hashed with BLAKE3, deduplicated, and appended to slabs.
+- **Content-defined chunking**: files over 1 MiB use rolling content-defined boundaries, so inserting bytes near the front of a large file does not invalidate every later chunk. BLAKE3 remains the identity layer; the rolling hash only chooses boundaries.
+- **Vectored slab appends with an io_uring data-plane prototype**: one batch commit writes many chunks with vectored I/O instead of one syscall per file. On Linux kernels supporting `WRITEV`, appends go through a synchronous io_uring submission path with automatic fallback to portable `writev`; set `AGENTFS_DISABLE_IO_URING=1` to force the fallback.
+- **Worldlines**: namespaces are persistent copy-on-write maps. `fork` creates an isolated branch without copying file data or cloning the whole namespace tree.
+- **Atomic mixed batch commits**: many file upserts and deletes become one journal transaction rather than thousands of independent half-visible operations.
+- **Operation-DAG execution**: an agent can submit a dependency-aware graph of reads, deterministic byte computations, overlay-aware queries, writes, deletes, forks, and merges. Pure operations in each topological level run in parallel; mutations are staged through a logical overlay and flushed through atomic cross-worldline commit groups.
+- **Object capabilities and bearer tokens**: library users can hand an agent a `ScopedVolume` restricted to one worldline and explicit read/write/query/fork/merge authority. Signed bearer tokens make those capabilities portable across processes; they support expiration and journaled per-token revocation.
+- **Incremental copy-forward garbage collection**: `gc` copies live immutable chunks out of slabs that actually contain dead chunks, synchronizes replacement slabs, then reclaims victim slab files. Clean slabs are not rewritten; a crash can leave duplicates but not dangling content.
+- **Bounded persistent derived indexes**: exact byte-substring queries use a rebuildable trigram index keyed by immutable content identity. Source-oriented exact ASCII identifier lookup uses the same derived-index plane. Index memory/disk growth is capped; high-entropy binary or over-budget content is marked as skipped and falls back to exact verification scans. Candidates are always verified against real file bytes, so indexes can be discarded without affecting correctness.
+- **Streaming ingestion and reads**: `put_reader` and streaming mixed batches ingest arbitrarily large input through incremental content-defined chunking with memory bounded by one maximum-size chunk. `VolumeReader`, CLI `get`, CLI `put --file`, stdin import, and bulk import/export stream file contents rather than materializing whole artifacts.
+- **Time travel**: the journal is replayable. `--at TX` opens a read-only historical view at or before a transaction.
+- **Three-way merge**: branches remember their fork base and can merge non-conflicting changes, with strict/source/target file-level behavior plus line-oriented text merging for non-overlapping edits.
+- **First-class metadata**: arbitrary string attributes and provenance records live in file metadata rather than sidecar files.
+- **Parallel reads and content query**: reconstruction and search fan out across cores.
+- **Crash-conscious write ordering**: chunk slabs are written before namespace commits. `DataAndJournal` is the default durability mode; `Relaxed` exists for disposable agent workspaces and benchmarks.
+- **Verification and checkpointing**: `verify` rehashes every unique chunk; `checkpoint` writes a namespace manifest and rotates the journal.
+- **Sandboxed computation**: DAG `wasm` operations execute importless WebAssembly modules with fuel and memory limits. Modules live in the volume, and successful deterministic transforms are memoized in a persistent derived content-addressed cache.
+- **Intent-bearing journal**: successful DAG executions are journaled as `DagExecution` records containing the canonical graph JSON, graph hash, and resulting transaction IDs; `dag-history` exposes that audit trail.
+- **Cross-process writer exclusion**: writable opens take an advisory exclusive `flock` on `writer.lock`, preventing cooperating processes from corrupting the single-writer journal. Lock-free read-only opens expose the newest consistently replayed journal prefix without truncating recovery tails.
+- **Writable POSIX/FUSE projection**: `afs mount` projects one worldline into a hierarchical writable filesystem. Slash-separated object keys become directories. File data uses bounded writeback caching (64 MiB) and flush/fsync/release commits through copy-on-write atomic journal transactions. Namespace mutations commit synchronously. Recursive directory rewrites are one prefix transaction; open-unlinked files and replaced open rename targets preserve correct handle semantics through hidden orphan objects. Stable inodes, sparse range writes, truncation, chmod/chown metadata, binary `user.*` xattrs, and mmap writeback are supported. Impossible POSIX file/directory path collisions are deterministically omitted instead of silently aliased.
+
+## Storage layout
+
+```text
+volume/
+  VOLUME                    format marker
+  slabs/0000000000000001.slab
+    slab header
+    repeated entries: entry header + content bytes
+  journal/0000000000000001.journal
+    repeated frames: length + crc32c + bincode event
+  manifests/00000000000000xx.manifest
+    optional namespace checkpoints
+  indexes/trigram.bin, indexes/compute.bin
+    derived indexes and deterministic-compute memo cache
+  capability.key
+    local key for signed bearer capability tokens (mode 0600)
+  writer.lock
+    advisory writable-process lock
+```
+
+Slab chunks are immutable. Journal events are immutable. Manifests are derived state, not the source of truth. Deleting or rewriting a file changes namespace metadata; it never edits bytes in place.
+
+## CLI quick start
+
+```sh
+# Build. On Nolan's machines prefer Forge.
+forge build --release
+# or: cargo build --release
+
+VOL=/tmp/agentfs-demo
+./target/release/afs init "$VOL"
+
+printf 'hello agents\n' | ./target/release/afs put "$VOL" notes/hello.txt
+./target/release/afs get "$VOL" notes/hello.txt
+./target/release/afs tag "$VOL" notes/hello.txt kind note
+./target/release/afs query "$VOL" --contains hello --tag kind=note
+
+# Submit a whole dependency-aware workspace transformation as one graph.
+cat >/tmp/agentfs-dag.json <<'JSON'
+[
+  {"op":"const","id":"hello","text":"hello "},
+  {"op":"const","id":"world","text":"world"},
+  {"op":"write","id":"write-a","path":"scratch/a.txt","input":"hello"},
+  {"op":"write","id":"write-b","path":"scratch/b.txt","input":"world"},
+  {"op":"read","id":"read-a","path":"scratch/a.txt","depends_on":["write-a"]},
+  {"op":"read","id":"read-b","path":"scratch/b.txt","depends_on":["write-b"]},
+  {"op":"concat","id":"combined","inputs":["read-a","read-b"]},
+  {"op":"write","id":"write-output","path":"out.txt","input":"combined"},
+  {"op":"delete","id":"delete-b","path":"scratch/b.txt","depends_on":["read-b"]}
+]
+JSON
+./target/release/afs dag "$VOL" --file /tmp/agentfs-dag.json
+
+# Cheap speculative branch.
+./target/release/afs fork "$VOL" main experiment
+printf 'experimental\n' | ./target/release/afs put "$VOL" notes/hello.txt --worldline experiment
+./target/release/afs diff "$VOL" main experiment
+
+# Merge strict, choose a side, or use line-oriented text merging.
+./target/release/afs merge "$VOL" experiment main --prefer text
+
+# Issue, use, and revoke portable worldline capabilities. Tokens are secrets.
+TOKEN=$(./target/release/afs issue-token "$VOL" experiment --read-only --expires-in-seconds 3600)
+./target/release/afs revoke-token "$VOL" "$TOKEN"
+
+# Read-only historical view at transaction 1.
+./target/release/afs --at 1 get "$VOL" notes/hello.txt
+
+# Bulk operations.
+./target/release/afs import "$VOL" ./some-directory --prefix corpus --batch 512
+./target/release/afs export "$VOL" ./restored --prefix corpus
+
+# Blocking read-only POSIX snapshot; unmount with fusermount -u /tmp/agentfs-mnt.
+mkdir -p /tmp/agentfs-mnt
+./target/release/afs mount "$VOL" /tmp/agentfs-mnt
+
+./target/release/afs stats "$VOL"
+./target/release/afs verify "$VOL"
+./target/release/afs checkpoint "$VOL"
+./target/release/afs backup "$VOL" /mnt/backups/agentfs-volume
+```
+
+Run `./target/release/afs --help` or a subcommand with `--help` for exact flags.
+
+
+## Operation DAGs
+
+The DAG plane is the first implementation of the core AgentFS thesis: agents should submit workspace transformations, not emulate thousands of tiny filesystem syscalls. A graph is a JSON list of operations. Every operation has a unique `id`; `input`, `inputs`, and `depends_on` define data and ordering dependencies.
+
+Implemented operations:
+
+- `const`: literal bytes from UTF-8 `text` or `hex`
+- `read`: read a file, including writes staged by earlier dependency levels
+- `slice`: byte-slice an operation output
+- `concat`: concatenate operation outputs
+- `replace`: replace every occurrence of a byte string
+- `hash`: produce a raw BLAKE3 digest
+- `hex_encode` / `hex_decode`: transform bytes to and from hexadecimal text
+- `reverse`: reverse byte order
+- `wasm`: execute an importless, fuel- and memory-metered WebAssembly transform stored as volume content
+- `query`: parallel logical overlay-aware query; outputs newline-separated paths when consumed as bytes
+- `write`: stage a file write, with optional attrs/provenance
+- `delete`: stage a file delete
+- `fork`: flush pending writes, then fork a worldline
+- `merge`: flush pending writes, then merge a worldline
+
+Execution semantics:
+
+1. The graph is validated for duplicate ids, missing dependencies, cycles, unordered reads/writes/deletes to the same `(worldline, path)`, and unordered mutations affecting worldlines used by fork/merge barriers.
+2. Pure operations (`const`, `read`, `slice`, `concat`, `replace`, `hash`, `hex_encode`, `hex_decode`, `reverse`, `wasm`, `query`) in the same topological level execute in parallel.
+3. Writes and deletes do not commit immediately. They enter a logical overlay, so dependent reads see the graph's intended future state.
+4. `fork` and `merge` are barriers: pending overlay state is flushed first, so branches are created from the graph-visible state.
+5. Each flush is one atomic mixed upsert/delete journal transaction across every affected worldline. Writes then deletes of a newly-created uncommitted file collapse to a no-op; overwrite-then-delete of a committed file remains a delete.
+6. Writes produced by a DAG automatically carry `agentfs.operation` and `agentfs.derived_from` provenance records in addition to caller-supplied provenance.
+
+The CLI accepts the same operation enum as JSON:
+
+```sh
+./target/release/afs dag /tmp/agentfs-demo --file plan.json
+# or stdin
+cat plan.json | ./target/release/afs dag /tmp/agentfs-demo
+```
+
+The output report lists executed operations and the worldline transactions created by overlay flushes, forks, and merges. A successful execution also writes a journaled `DagExecution` intent record; inspect it with `afs dag-history VOLUME`.
+
+### WebAssembly transform ABI v0
+
+`wasm` modules are data in the volume, not host paths. A module must export linear memory as `memory`, `alloc(len: i32) -> i32`, and `transform(ptr: i32, len: i32) -> i64`. The host writes input at the allocated pointer. The transform result packs the output pointer into the high 32 bits and output length into the low 32 bits. No imports are supplied: guest code cannot perform I/O, read clocks, or access host randomness. Fuel, memory, module size, and output size are bounded. Successful `(module hash, input hash, resource parameters)` executions are memoized in the derived persistent compute cache; deleting `indexes/compute.bin` only loses reuse, never correctness.
+
+## Benchmark evidence
+
+Benchmarks were run on `nolan@10.0.0.9` (8 QEMU vCPUs, ext4, shared host with variable load) using the release binary. Workload: 10,000 unique synthetic files of 4 KiB each, 39.06 MiB total. AgentFS ingest used `Durability::Relaxed`; the host baseline wrote the same files sequentially with normal host filesystem calls on the same disk. Reads were warm-cache parallel reads. The synthetic payload is deliberately high-entropy, so the content query exercises the bounded-index exact-scan fallback. These are microbenchmarks, not a universal throughput guarantee.
+
+| operation | AgentFS observed | host-file baseline | approximate result |
+|---|---:|---:|---:|
+| batch ingest | 67,295 files/s, 262.9 MiB/s | 5,844 files/s, 22.8 MiB/s | ~11.5x files/s |
+| parallel readback | 273,413 files/s, 1.04 GiB/s | 41,240 files/s, 161 MiB/s | ~6.6x files/s |
+| exact content query | 103,393 files/s, 39 MiB in 96.7 ms | not measured | parallel exact verification |
+
+The important part is not the exact number. It is the shape of the design: bulk ingestion avoids per-file namespace commits and per-file write syscalls, while reads and search are naturally parallel because chunks are immutable.
+
+## Library sketch
+
+```rust
+use agentfs::{Volume, WriteFile};
+
+let volume = Volume::create("/tmp/agentfs-vol")?;
+volume.put_batch("main", vec![
+    WriteFile::new("notes/a.txt", b"hello".to_vec()),
+    WriteFile::new("notes/b.txt", b"world".to_vec()),
+])?;
+volume.fork("main", "experiment")?;
+let bytes = volume.get("experiment", "notes/a.txt")?;
+# assert_eq!(bytes, b"hello");
+```
+
+## Explicit production boundary
+
+The storage-core invariant set is implemented and tested, but AgentFS should still be treated as a young storage system. Do not deploy it as the only copy of irreplaceable data without independent backup, disaster-recovery testing, and a threat-model review.
+
+- **POSIX support is real but not exhaustive**: writable mounts support lookup, directory listing, attributes, open/create, bounded reads, sparse copy-on-write writes, truncation, mkdir/rmdir, unlink, recursive rename, stable inodes, open-unlinked-file semantics, mmap writeback, chmod/chown metadata, and binary `user.*` xattrs. They do not support hard links, symbolic links, POSIX byte-range locks, rename exchange, exact POSIX ownership policy for every deployment, or live invalidation from a second writer (the volume is single-writer). Implicit directories created by flat object keys are not independently chmod-able. Flat object keys that cannot form a legal POSIX tree are omitted rather than aliased.
+- **Single writer, no distributed consensus**: writable opens use advisory `flock` exclusion, but this is not a multi-writer protocol, distributed lease, or consensus system. Network partitions and non-cooperating writers are outside the model.
+- **Backup/DR path exists; replication does not**: `afs backup SOURCE DEST` creates or incrementally updates a directly openable raw backup volume while cooperating writers are quiesced. Changed append-only journal/slab files are copied through synced temporary files and atomic renames, so interruption leaves the prior backup generation usable. Obsolete slabs are retained in backups rather than destructively deleted. The backup copies `capability.key`, so backup media must receive the same confidentiality controls as the source. This is backup, not synchronous replication, erasure coding, or multi-site failover.
+- **Garbage collection is incremental by slab, not yet locality-aware**: victim slabs are rewritten, while clean slabs are retained. There is no fragmentation score, partial-slab reuse, or access-locality repacking yet.
+- **Memory-resident paths remain**: `WriteFile`, memory-resident DAG writes, final query verification, and `read_file_meta` still materialize file bytes. Streaming ingestion/export/read paths exist, but not every internal consumer is streaming.
+- **Derived indexing is deliberately bounded**: text-like content is indexed lazily; high-entropy binary and over-budget content correctly fall back to exact scans. Short needles scan, identifiers are lexical rather than semantic symbols, and there is no structural or embedding index.
+- **Journal replay cost**: checkpoints speed normal opens, but historical opens replay retained journal segments from the beginning.
+- **Linux-first**: slab reads use Unix positioned I/O, vectored writes, `flock`, optional io_uring, and Linux FUSE.
+- **Merge ancestry is shallow and structured merge is narrow**: merges use the source worldline's fork base, correct for direct experiment branches but not a full multi-merge DAG. `Text` merge is line-oriented; JSON, lockfiles, and language-aware merges are not implemented.
+- **Compute sandbox is deliberately narrow**: WASM guests are importless and metered. There is no WASI capability API, host-effect broker, or compiled-module cache. The memo cache is bounded at 256 MiB with least-recently-used eviction.
+- **Compression/encryption format decision**: v1 chunks are deliberately uncompressed and plaintext so hash identity, incremental backup, CDC deduplication, and crash recovery remain simple and auditable. Production confidentiality must currently come from encrypted storage beneath the volume (for example LUKS/dm-crypt or an encrypted cloud volume), not from ad-hoc per-file encryption. Compression and authenticated encryption remain separate future format versions with explicit migration and threat-model documentation. Bearer capability tokens are signed, but signing is not volume encryption.
+- **io_uring is a write-path prototype**: submission is synchronous and per append batch. Registered files, linked fsync chains, batched reads, parallel slab stripes, and measurable kernel-bypass amortization remain future work.
+
+## Delusional roadmap
+
+The useful kind of delusion is the one with an implementation path.
+
+1. **Deeper io_uring data plane**: batch slab reads, registered slab files, linked write/fsync chains, and parallel slab stripes.
+2. **POSIX completion**: hard links, symbolic links, byte-range locks, rename exchange, richer ownership policy, and collision-safe projection controls.
+3. **Locality-aware GC**: grade fragmentation, avoid rewriting mostly-live slabs, and repack chunks by observed agent access locality rather than hash order.
+4. **Richer derived indexes**: structural syntax, true symbol definitions/references, and embeddings as replayable derived state. If an index is corrupt or obsolete, discard and rebuild it; the journal remains truth.
+5. **Streaming everywhere**: move memory-resident DAG write ingestion and exact verification paths onto streaming readers without losing atomicity or small-file throughput.
+6. **Merge-aware structured types**: language-aware source merge plus JSON, lockfile, and generated-artifact merge operators.
+7. **Capability-mediated WASI effects**: explicit deterministic host capabilities instead of today's importless-only sandbox, plus compiled-module caching.
+8. **Replicated worldlines**: synchronous content-addressed replication with erasure coding, selective materialization, and multi-site failover beyond the implemented incremental backup path.
+9. **Distributed writers**: leases or consensus for shared multi-node writers rather than advisory single-writer exclusion.
+
+## Verification
+
+On the remote build host, the final validation was:
+
+```sh
+cd ~/work/agentfs
+~/.forge/bin/forge test
+~/.forge/bin/forge clippy --all-targets -- -D warnings
+~/.forge/bin/forge build --release
+./target/release/afs bench /tmp/<fresh-volume> --files 10000 --size 4096 --baseline
+```
+
+Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **63 tests passed** (7 unit tests plus 56 integration tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, incremental backup/restore verification, crash/corruption recovery, streaming IO, DAG execution, capability revocation, GC, and index behavior. The benchmark output above came from the release binary.
