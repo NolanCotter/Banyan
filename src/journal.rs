@@ -99,7 +99,7 @@ pub(crate) fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
 /// immediately after the 4-byte bincode variant discriminant, so the tx
 /// sits at payload offset 4. Used solely to skip whole segments during
 /// replay; correctness of retained segments always goes through the full
-/// CRC-checked `scan_journal`.
+/// CRC-checked `for_each_journal_event` scan.
 pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -130,15 +130,10 @@ pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>
     })
 }
 
-pub(crate) struct JournalScan {
-    pub events: Vec<Event>,
-    pub end_offset: u64,
-}
-
 /// Stream one journal segment frame-by-frame, invoking `f` per valid
 /// event without materializing the whole segment (or all events) in
-/// memory. Stops at the first torn/implausible frame, exactly like
-/// `scan_journal`. Returns the committed byte offset.
+/// memory. Stops at the first torn/implausible frame. Returns the
+/// committed byte offset.
 pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) -> Result<u64> {
     let file = File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
@@ -170,10 +165,4 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
         committed_end += 8 + len as u64;
     }
     Ok(committed_end)
-}
-
-pub(crate) fn scan_journal(path: &Path) -> Result<JournalScan> {
-    let mut events = Vec::new();
-    let end_offset = for_each_journal_event(path, &mut |event| events.push(event))?;
-    Ok(JournalScan { events, end_offset })
 }
