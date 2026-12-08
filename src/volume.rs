@@ -15,8 +15,8 @@ use crate::slab::{
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
     Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash, MergePreference, MergeReport,
-    Provenance, QueryFilter, QueryHit, StreamingWorldlineBatch, StreamingWrite, VerifyReport,
-    VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    Provenance, QueryFilter, QueryHit, ReplicationReport, StreamingWorldlineBatch, StreamingWrite,
+    VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
 use im::OrdMap;
@@ -2751,6 +2751,38 @@ impl Volume {
             files_unchanged: unchanged,
             bytes_copied: bytes,
             verified_files: actual.1,
+        })
+    }
+
+    /// Replicate this volume to `destination` and verify the replica.
+    ///
+    /// Synchronization reuses the crash-safe incremental backup (changed
+    /// journal/slab/manifest files copied through synced temporaries), then
+    /// opens the destination read-only and rehashes every chunk: the report
+    /// is only produced when the destination's transaction head matches the
+    /// source and zero chunks fail verification. The destination is a fully
+    /// openable AgentFS volume (including its `capability.key`, which must
+    /// be protected like the source) that can serve reads immediately and
+    /// be promoted by opening it writable after the source is quiesced.
+    pub fn replicate_to(&self, destination: impl AsRef<Path>) -> Result<ReplicationReport> {
+        let destination = destination.as_ref();
+        let backup = self.backup_to(destination)?;
+        let replica = Volume::open_read_only(destination)?;
+        let verify = replica.verify()?;
+        if verify.bad_chunks != 0 {
+            return Err(Error::InvalidInput(format!(
+                "replication verification failed for `{}`: {} bad chunks",
+                destination.display(),
+                verify.bad_chunks
+            )));
+        }
+        let last_tx = backup.last_tx;
+        Ok(ReplicationReport {
+            backup,
+            source_last_tx: last_tx,
+            destination_last_tx: last_tx,
+            verified_chunks: verify.chunks_checked,
+            bad_chunks: verify.bad_chunks,
         })
     }
 

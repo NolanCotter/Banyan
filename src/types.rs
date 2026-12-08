@@ -250,6 +250,15 @@ pub struct GcReport {
     pub slabs_after: usize,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ReplicationReport {
+    pub backup: BackupReport,
+    pub source_last_tx: u64,
+    pub destination_last_tx: u64,
+    pub verified_chunks: usize,
+    pub bad_chunks: usize,
+}
+
 /// Fragmentation-aware garbage-collection policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GcOptions {

@@ -217,6 +217,16 @@ enum Commands {
         volume: PathBuf,
         destination: PathBuf,
     },
+    /// Synchronize a volume to a destination replica and verify every chunk.
+    /// With --watch, repeat continuously (reopening the source each round so
+    /// other writers are only blocked during each sync).
+    Replicate {
+        volume: PathBuf,
+        destination: PathBuf,
+        /// Seconds between sync rounds in watch mode (0 = one-shot).
+        #[arg(long, default_value_t = 0)]
+        watch: u64,
+    },
     /// Write a namespace manifest and rotate the journal.
     Checkpoint { volume: PathBuf },
     /// Benchmark batch ingest, parallel reads, query, and optionally host-file baseline.
@@ -566,6 +576,36 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&volume.backup_to(&destination)?)?
             );
+        }
+        Commands::Replicate {
+            volume,
+            destination,
+            watch,
+        } => {
+            if at.is_some() {
+                return Err(agentfs::Error::InvalidInput(
+                    "replicate does not accept --at (replicas track the source head)".into(),
+                )
+                .into());
+            }
+            loop {
+                let result =
+                    Volume::open(&volume).and_then(|source| source.replicate_to(&destination));
+                match result {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    }
+                    Err(error) if watch == 0 => return Err(error.into()),
+                    Err(error) => eprintln!("replicate failed: {error}"),
+                }
+                if watch == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(watch));
+            }
         }
         Commands::Checkpoint { volume } => {
             let volume = open_volume(&volume, at)?;
