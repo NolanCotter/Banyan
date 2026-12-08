@@ -1,5 +1,6 @@
 use crate::types::Hash;
 use crate::Result;
+use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,6 +10,35 @@ const INDEX_VERSION: u64 = 3;
 const MAX_INDEXED_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_POSTING_REFERENCES: usize = 1_000_000;
 pub(crate) const MAX_INDEXED_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Serialize with a CRC32 trailer (see `deserialize_with_crc`).
+pub(crate) fn serialize_with_crc<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut bytes = bincode::serialize(value)?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&bytes);
+    bytes.extend_from_slice(&hasher.finalize().to_le_bytes());
+    Ok(bytes)
+}
+
+/// Inverse of `serialize_with_crc`. A checksum mismatch falls back to a
+/// strict legacy decode (exact-consume, fixint) so pre-CRC files written
+/// by older versions still load, while corrupted current-format files —
+/// whose trailing CRC bytes strict decoding rejects — yield `None`.
+pub(crate) fn deserialize_with_crc<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() > 4 {
+        let (payload, crc_bytes) = bytes.split_at(bytes.len() - 4);
+        let expected = u32::from_le_bytes(crc_bytes.try_into().expect("slice len"));
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(payload);
+        if hasher.finalize() == expected {
+            return bincode::deserialize(payload).ok();
+        }
+    }
+    bincode::options()
+        .with_fixint_encoding()
+        .deserialize(bytes)
+        .ok()
+}
 
 #[derive(Default)]
 pub(crate) struct TrigramIndex {
@@ -37,7 +67,7 @@ impl TrigramIndex {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
-        let Ok(file): std::result::Result<IndexFile, _> = bincode::deserialize(&bytes) else {
+        let Some(file) = deserialize_with_crc::<IndexFile>(&bytes) else {
             return Self::default();
         };
         if file.magic != INDEX_MAGIC || file.version != INDEX_VERSION {
@@ -67,7 +97,7 @@ impl TrigramIndex {
         let Ok(bytes) = std::fs::read(&path) else {
             return false;
         };
-        let Ok(file): std::result::Result<IndexFile, _> = bincode::deserialize(&bytes) else {
+        let Some(file) = deserialize_with_crc::<IndexFile>(&bytes) else {
             return false;
         };
         file.magic == INDEX_MAGIC && file.version == INDEX_VERSION
@@ -85,7 +115,7 @@ impl TrigramIndex {
             skipped: self.skipped.clone(),
             indexed_bytes: self.indexed_bytes,
         };
-        let bytes = bincode::serialize(&file)?;
+        let bytes = serialize_with_crc(&file)?;
         let tmp = dir.join("trigram.tmp");
         let final_path = index_path(root);
         std::fs::write(&tmp, bytes)?;
@@ -231,4 +261,34 @@ pub(crate) fn should_index(bytes: &[u8]) -> bool {
         .filter(|byte| byte.is_ascii_graphic() || byte.is_ascii_whitespace())
         .count();
     text_like * 100 >= sample_len * 70
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deserialize_with_crc, serialize_with_crc};
+
+    #[test]
+    fn crc_checked_roundtrip_and_corruption() {
+        let value = vec!["alpha".to_string(), "beta".to_string()];
+        let bytes = serialize_with_crc(&value).unwrap();
+        let decoded: Option<Vec<String>> = deserialize_with_crc(&bytes);
+        assert_eq!(decoded, Some(value.clone()));
+
+        // Any single-byte flip in payload or trailer must be rejected
+        // (legacy strict decode also rejects the CRC-trailing form).
+        for offset in [0usize, bytes.len() / 2, bytes.len() - 1] {
+            let mut corrupt = bytes.clone();
+            corrupt[offset] ^= 0xff;
+            let decoded: Option<Vec<String>> = deserialize_with_crc(&corrupt);
+            assert_eq!(decoded, None, "offset {offset} must not decode");
+        }
+    }
+
+    #[test]
+    fn legacy_plain_bincode_still_decodes() {
+        let value = vec!["legacy".to_string()];
+        let bytes = bincode::serialize(&value).unwrap();
+        let decoded: Option<Vec<String>> = deserialize_with_crc(&bytes);
+        assert_eq!(decoded, Some(value));
+    }
 }

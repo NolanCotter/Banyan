@@ -46,7 +46,7 @@ impl ComputeCache {
         let Ok(bytes) = std::fs::read(cache_path(root)) else {
             return Self::default();
         };
-        let Ok(file): std::result::Result<CacheFile, _> = bincode::deserialize(&bytes) else {
+        let Some(file) = crate::index::deserialize_with_crc::<CacheFile>(&bytes) else {
             return Self::default();
         };
         if file.magic != CACHE_MAGIC || file.version != CACHE_VERSION {
@@ -75,7 +75,7 @@ impl ComputeCache {
         let Ok(bytes) = std::fs::read(&path) else {
             return false;
         };
-        let Ok(file): std::result::Result<CacheFile, _> = bincode::deserialize(&bytes) else {
+        let Some(file) = crate::index::deserialize_with_crc::<CacheFile>(&bytes) else {
             return false;
         };
         file.magic == CACHE_MAGIC && file.version == CACHE_VERSION
@@ -157,7 +157,7 @@ impl ComputeCache {
             entries: self.entries.clone(),
             clock: self.clock,
         };
-        let bytes = bincode::serialize(&file)?;
+        let bytes = crate::index::serialize_with_crc(&file)?;
         let tmp = dir.join("compute.tmp");
         let final_path = cache_path(root);
         std::fs::write(&tmp, bytes)?;
