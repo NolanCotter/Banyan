@@ -1932,6 +1932,78 @@ impl Filesystem for AgentFuse {
         reply.ok();
     }
 
+    fn copy_file_range(
+        &mut self,
+        _req: &Request<'_>,
+        ino_in: u64,
+        fh_in: u64,
+        offset_in: i64,
+        ino_out: u64,
+        fh_out: u64,
+        offset_out: i64,
+        len: u64,
+        flags: u32,
+        reply: ReplyWrite,
+    ) {
+        // File-position form (negative offsets) and nonzero flags fall
+        // back to the kernel's generic read/write copy via ENOSYS.
+        if offset_in < 0 || offset_out < 0 || flags != 0 {
+            reply.error(libc::ENOSYS);
+            return;
+        }
+        let (Some(src_key), Some(dst_key)) = (
+            self.handle_key(ino_in, fh_in),
+            self.handle_key(ino_out, fh_out),
+        ) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let kinds_ok = [ino_in, ino_out].iter().all(|ino| {
+            self.node(*ino)
+                .is_some_and(|node| node.kind == NodeKind::File)
+        });
+        if !kinds_ok {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        if self.flush_dirty(&src_key).is_err() || self.flush_dirty(&dst_key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let src_committed = self.committed_file_size(&src_key);
+        let offset_in = offset_in as u64;
+        let offset_out = offset_out as u64;
+        let mut copied: u64 = 0;
+        while copied < len {
+            let logical = self.logical_size(&src_key, src_committed);
+            let avail = logical.saturating_sub(offset_in + copied);
+            if avail == 0 {
+                break;
+            }
+            let want = (len - copied).min(1024 * 1024).min(avail);
+            let data = match self.read_with_dirty(&src_key, offset_in + copied, want, src_committed)
+            {
+                Ok(data) => data,
+                Err(_) => {
+                    reply.error(libc::EIO);
+                    return;
+                }
+            };
+            if data.is_empty() {
+                break;
+            }
+            if self
+                .queue_write(dst_key.clone(), offset_out + copied, &data)
+                .is_err()
+            {
+                reply.error(libc::EIO);
+                return;
+            }
+            copied += data.len() as u64;
+        }
+        reply.written(copied as u32);
+    }
+
     fn lseek(
         &mut self,
         _req: &Request<'_>,
