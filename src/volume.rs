@@ -108,6 +108,9 @@ pub struct Volume {
     write_lock: Mutex<()>,
     read_only: bool,
     enc_keys: RwLock<Vec<[u8; 32]>>,
+    /// Cached journal ancestry index keyed by head transaction, so repeated
+    /// merges on a long-lived volume do not rescan the whole journal.
+    ancestry_cache: Mutex<Option<(u64, Arc<AncestryIndex>)>>,
     _process_lock: Option<File>,
 }
 
@@ -419,6 +422,7 @@ impl Volume {
             write_lock: Mutex::new(()),
             read_only,
             enc_keys: RwLock::new(enc_keys),
+            ancestry_cache: Mutex::new(None),
             _process_lock: process_lock,
         })
     }
@@ -1832,12 +1836,31 @@ impl Volume {
     /// logical clock respecting ancestry order, so the highest-tx common
     /// node is a best common ancestor. Returns `None` when the histories
     /// share no ancestor (callers fall back to fork/merge snapshots).
+    /// Ancestry index for the journal as of `head_tx`, reusing the cached
+    /// index when the head has not moved. Callers pass the head tx from
+    /// state they already hold locked (merge holds the state write lock).
+    fn ancestry_index(&self, head_tx: u64) -> Result<Arc<AncestryIndex>> {
+        {
+            let cache = self.ancestry_cache.lock().expect("ancestry cache poisoned");
+            if let Some((cached_tx, index)) = cache.as_ref() {
+                if *cached_tx == head_tx {
+                    return Ok(index.clone());
+                }
+            }
+        }
+        let index = Arc::new(build_ancestry(&self.root)?);
+        *self.ancestry_cache.lock().expect("ancestry cache poisoned") =
+            Some((head_tx, index.clone()));
+        Ok(index)
+    }
+
     fn merge_base_snapshot(
         &self,
         source: &str,
         target: &str,
+        head_tx: u64,
     ) -> Result<Option<OrdMap<String, FileMeta>>> {
-        let index = build_ancestry(&self.root)?;
+        let index = self.ancestry_index(head_tx)?;
         let tip_now = |worldline: &str| {
             index
                 .tips
@@ -1902,7 +1925,7 @@ impl Volume {
         // Common ancestor: best node in the journal parent graph when the
         // histories share one; otherwise the source snapshot recorded at
         // the last merge into this target, or the fork snapshot.
-        let dag_base = self.merge_base_snapshot(source, target)?;
+        let dag_base = self.merge_base_snapshot(source, target, state.last_tx)?;
         let base_map = dag_base.as_ref().unwrap_or_else(|| {
             source_world
                 .merge_bases
@@ -3421,6 +3444,9 @@ impl Volume {
             }
         }
         sync_directory(&self.root.join("journal"))?;
+        // Retained history changed under the same head tx: drop the cached
+        // ancestry index so the next merge rebuilds from retained segments.
+        *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
         Ok(removed)
     }
 
@@ -4387,7 +4413,19 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
         )));
     }
     let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
+    let base_tx = state.last_tx;
     for (_, path) in journal_segments(&root.join("journal"))? {
+        // Skip segments the base manifest already covers, and stop at the
+        // first segment past the target (tx order increases with segment
+        // id), mirroring historical-open replay.
+        if let Some((first_tx, last_tx)) = journal_segment_tx_range(&path)? {
+            if last_tx <= base_tx {
+                continue;
+            }
+            if first_tx > tx {
+                break;
+            }
+        }
         let mut apply_error: Option<Error> = None;
         for_each_journal_event(&path, &mut |event| {
             if apply_error.is_some() {
