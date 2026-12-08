@@ -192,6 +192,11 @@ pub enum MergePreference {
     /// Resolve file-level conflicts with a line-oriented three-way text merge when possible.
     /// Conflicting hunks remain conflicts; non-conflicting regions combine automatically.
     Text,
+    /// Resolve file-level conflicts with a structural JSON three-way merge when
+    /// all three versions parse as JSON: object keys merge recursively per key,
+    /// while scalar/array conflicts remain conflicts. Merged output is
+    /// pretty-printed with a trailing newline.
+    Json,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

@@ -1429,6 +1429,79 @@ fn text_merge_preserves_overlapping_edit_conflicts() {
 }
 
 #[test]
+fn json_merge_combines_non_overlapping_object_edits() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put(
+            "main",
+            "config.json",
+            br#"{"name":"svc","limits":{"cpu":1,"mem":2},"debug":false}"#.to_vec(),
+        )
+        .unwrap();
+    volume.fork("main", "branch").unwrap();
+    // Target edits mem + debug; branch edits cpu and adds a key.
+    volume
+        .put(
+            "main",
+            "config.json",
+            br#"{"name":"svc","limits":{"cpu":1,"mem":8},"debug":true}"#.to_vec(),
+        )
+        .unwrap();
+    volume
+        .put(
+            "branch",
+            "config.json",
+            br#"{"name":"svc","limits":{"cpu":4,"mem":2},"debug":false,"extra":"yes"}"#.to_vec(),
+        )
+        .unwrap();
+
+    let report = volume
+        .merge("branch", "main", MergePreference::Json)
+        .expect("json merge");
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.upserts, 1);
+    let merged: serde_json::Value =
+        serde_json::from_slice(&volume.get("main", "config.json").unwrap()).unwrap();
+    assert_eq!(merged["name"], "svc");
+    assert_eq!(merged["limits"]["cpu"], 4);
+    assert_eq!(merged["limits"]["mem"], 8);
+    assert_eq!(merged["debug"], true);
+    assert_eq!(merged["extra"], "yes");
+}
+
+#[test]
+fn json_merge_preserves_scalar_and_array_conflicts() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "config.json", br#"{"cpu":1,"tags":["a"]}"#.to_vec())
+        .unwrap();
+    volume.fork("main", "branch").unwrap();
+    volume
+        .put(
+            "main",
+            "config.json",
+            br#"{"cpu":2,"tags":["a","b"]}"#.to_vec(),
+        )
+        .unwrap();
+    volume
+        .put(
+            "branch",
+            "config.json",
+            br#"{"cpu":9,"tags":["a","c"]}"#.to_vec(),
+        )
+        .unwrap();
+
+    let report = volume
+        .merge("branch", "main", MergePreference::Json)
+        .expect("json merge report");
+    assert_eq!(report.conflicts, vec!["config.json"]);
+    assert_eq!(report.tx, None);
+    let value: serde_json::Value =
+        serde_json::from_slice(&volume.get("main", "config.json").unwrap()).unwrap();
+    assert_eq!(value["cpu"], 2);
+}
+
+#[test]
 fn revoked_capability_tokens_stay_revoked_after_reopen_and_checkpoint() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");

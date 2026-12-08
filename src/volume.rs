@@ -89,6 +89,60 @@ pub struct Volume {
     _process_lock: Option<File>,
 }
 
+/// Structural three-way JSON merge of (base, target, source) byte contents.
+/// Returns pretty-printed merged bytes with a trailing newline, or `None`
+/// when any side is not JSON or any value conflicts. Object keys merge
+/// recursively per key; scalars and arrays merge only when one side kept
+/// the base value (both-changed arrays with different contents conflict,
+/// since element-wise array merge is not well-defined).
+fn merge_json_bytes(base: &[u8], target: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    let base: serde_json::Value = serde_json::from_slice(base).ok()?;
+    let target: serde_json::Value = serde_json::from_slice(target).ok()?;
+    let source: serde_json::Value = serde_json::from_slice(source).ok()?;
+    let merged = merge_json_opt(Some(&base), Some(&source), Some(&target))??;
+    let mut out = serde_json::to_vec_pretty(&merged).ok()?;
+    out.push(b'\n');
+    Some(out)
+}
+
+/// Three-way merge over optional values (`None` = absent/deleted).
+/// Outer `None` means conflict; inner `None` means the merged value is absent.
+fn merge_json_opt(
+    base: Option<&serde_json::Value>,
+    source: Option<&serde_json::Value>,
+    target: Option<&serde_json::Value>,
+) -> Option<Option<serde_json::Value>> {
+    if source == target {
+        return Some(source.cloned());
+    }
+    if base == source {
+        return Some(target.cloned());
+    }
+    if base == target {
+        return Some(source.cloned());
+    }
+    if let (
+        Some(serde_json::Value::Object(base_obj)),
+        Some(serde_json::Value::Object(src_obj)),
+        Some(serde_json::Value::Object(dst_obj)),
+    ) = (base, source, target)
+    {
+        let mut keys = BTreeSet::new();
+        for key in base_obj.keys().chain(src_obj.keys()).chain(dst_obj.keys()) {
+            keys.insert(key.clone());
+        }
+        let mut merged = serde_json::Map::new();
+        for key in keys {
+            let value = merge_json_opt(base_obj.get(&key), src_obj.get(&key), dst_obj.get(&key))?;
+            if let Some(value) = value {
+                merged.insert(key, value);
+            }
+        }
+        return Some(Some(serde_json::Value::Object(merged)));
+    }
+    None
+}
+
 impl Volume {
     pub fn create(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
@@ -1735,50 +1789,51 @@ impl Volume {
                 continue;
             }
 
-            let mut resolved_by_text = false;
-            if preference == MergePreference::Text {
+            let mut resolved_bytes: Option<Vec<u8>> = None;
+            if matches!(preference, MergePreference::Text | MergePreference::Json) {
                 if let (Some(base), Some(src), Some(dst)) = (base, src, dst) {
-                    const MAX_TEXT_MERGE_BYTES: u64 = 16 * 1024 * 1024;
-                    if base.size <= MAX_TEXT_MERGE_BYTES
-                        && src.size <= MAX_TEXT_MERGE_BYTES
-                        && dst.size <= MAX_TEXT_MERGE_BYTES
+                    const MAX_STRUCTURED_MERGE_BYTES: u64 = 16 * 1024 * 1024;
+                    if base.size <= MAX_STRUCTURED_MERGE_BYTES
+                        && src.size <= MAX_STRUCTURED_MERGE_BYTES
+                        && dst.size <= MAX_STRUCTURED_MERGE_BYTES
                     {
                         let base_bytes = self.read_file_meta(base)?;
                         let source_bytes = self.read_file_meta(src)?;
                         let target_bytes = self.read_file_meta(dst)?;
-                        if let Ok(merged) =
-                            diffy::merge_bytes(&base_bytes, &target_bytes, &source_bytes)
-                        {
-                            let prepared =
-                                prepare_files(vec![WriteFile::new(path.clone(), merged)]);
-                            self.append_missing_chunks(&prepared, Durability::DataAndJournal)?;
-                            let prepared = prepared.into_iter().next().expect("one merge file");
-                            let mut meta = dst.clone();
-                            meta.size = prepared.size;
-                            meta.chunks = prepared
-                                .chunks
-                                .iter()
-                                .map(|chunk| ChunkDesc {
-                                    hash: chunk.hash,
-                                    len: chunk.len,
-                                })
-                                .collect();
-                            meta.provenance.push(crate::types::Provenance {
-                                kind: "agentfs.merge".into(),
-                                reference: format!("{source}->{target}"),
-                            });
-                            meta.modified_tx = tx;
-                            upserts.push((path.clone(), meta));
-                            resolved_by_text = true;
-                        }
+                        resolved_bytes = if preference == MergePreference::Text {
+                            diffy::merge_bytes(&base_bytes, &target_bytes, &source_bytes).ok()
+                        } else {
+                            merge_json_bytes(&base_bytes, &target_bytes, &source_bytes)
+                        };
                     }
                 }
             }
 
-            if !resolved_by_text {
+            if let Some(merged) = resolved_bytes {
+                let dst = dst.expect("structured merge requires a target entry");
+                let prepared = prepare_files(vec![WriteFile::new(path.clone(), merged)]);
+                self.append_missing_chunks(&prepared, Durability::DataAndJournal)?;
+                let prepared = prepared.into_iter().next().expect("one merge file");
+                let mut meta = dst.clone();
+                meta.size = prepared.size;
+                meta.chunks = prepared
+                    .chunks
+                    .iter()
+                    .map(|chunk| ChunkDesc {
+                        hash: chunk.hash,
+                        len: chunk.len,
+                    })
+                    .collect();
+                meta.provenance.push(crate::types::Provenance {
+                    kind: "agentfs.merge".into(),
+                    reference: format!("{source}->{target}"),
+                });
+                meta.modified_tx = tx;
+                upserts.push((path.clone(), meta));
+            } else {
                 conflicts.push(path.clone());
                 match preference {
-                    MergePreference::Strict | MergePreference::Text => {}
+                    MergePreference::Strict | MergePreference::Text | MergePreference::Json => {}
                     MergePreference::Source => {
                         if let Some(meta) = src {
                             upserts.push((path.clone(), meta.clone()));
