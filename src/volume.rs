@@ -2525,38 +2525,98 @@ impl Volume {
             .iter()
             .map(|(hash, chunk)| (*hash, *chunk))
             .collect();
-        let results: Vec<Result<(u64, bool)>> = entries
-            .par_iter()
-            .map(|(expected, chunk_ref)| {
-                let file = {
-                    self.slabs
+        // io_uring batch reads when available (one submission wave per
+        // 64 MiB of stored bytes); otherwise the portable parallel path.
+        let mut bytes_checked = 0u64;
+        let mut bad_chunks = 0usize;
+        if matches!(crate::uring::read_batch(&[]), Ok(Some(_))) {
+            let resolved: Vec<(Hash, std::sync::Arc<File>, ChunkRef)> = entries
+                .iter()
+                .map(|(expected, chunk_ref)| {
+                    let file = self
+                        .slabs
                         .read()
                         .expect("slab lock poisoned")
                         .get(&chunk_ref.slab_id)
                         .cloned()
-                        .ok_or_else(|| Error::MissingChunk(hex32(expected)))?
-                };
-                let mut stored = vec![0u8; chunk_ref.len as usize];
-                read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
-                let bytes = if chunk_ref.compressed {
-                    match decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset) {
-                        Ok(decoded) => decoded,
-                        Err(_) => return Ok((stored.len() as u64, true)),
-                    }
-                } else {
-                    stored
-                };
-                let actual = blake3::hash(&bytes);
-                Ok((bytes.len() as u64, actual.as_bytes() != expected))
-            })
-            .collect();
-
-        let mut bytes_checked = 0u64;
-        let mut bad_chunks = 0usize;
-        for result in results {
-            let (bytes, bad) = result?;
-            bytes_checked += bytes;
-            bad_chunks += usize::from(bad);
+                        .ok_or_else(|| Error::MissingChunk(hex32(expected)))?;
+                    Ok((*expected, file, *chunk_ref))
+                })
+                .collect::<Result<_>>()?;
+            let mut start = 0usize;
+            while start < resolved.len() {
+                let mut end = start;
+                let mut wave_bytes = 0usize;
+                while end < resolved.len() && (end == start || wave_bytes < 64 * 1024 * 1024) {
+                    wave_bytes += resolved[end].2.len as usize;
+                    end += 1;
+                }
+                let requests: Vec<(std::sync::Arc<File>, u64, usize)> = resolved[start..end]
+                    .iter()
+                    .map(|(_, file, chunk_ref)| {
+                        (
+                            file.clone(),
+                            chunk_ref.offset + ENTRY_HEADER_LEN,
+                            chunk_ref.len as usize,
+                        )
+                    })
+                    .collect();
+                let buffers = crate::uring::read_batch(&requests)?
+                    .expect("batch support probed immediately above");
+                let results: Vec<(u64, bool)> = resolved[start..end]
+                    .par_iter()
+                    .zip(buffers.par_iter())
+                    .map(|((expected, _, chunk_ref), stored)| {
+                        let bytes = if chunk_ref.compressed {
+                            match decode_chunk_payload(stored, chunk_ref.slab_id, chunk_ref.offset)
+                            {
+                                Ok(decoded) => decoded,
+                                Err(_) => return (stored.len() as u64, true),
+                            }
+                        } else {
+                            stored.clone()
+                        };
+                        let actual = blake3::hash(&bytes);
+                        (bytes.len() as u64, actual.as_bytes() != expected)
+                    })
+                    .collect();
+                for (bytes, bad) in results {
+                    bytes_checked += bytes;
+                    bad_chunks += usize::from(bad);
+                }
+                start = end;
+            }
+        } else {
+            let results: Vec<Result<(u64, bool)>> = entries
+                .par_iter()
+                .map(|(expected, chunk_ref)| {
+                    let file = {
+                        self.slabs
+                            .read()
+                            .expect("slab lock poisoned")
+                            .get(&chunk_ref.slab_id)
+                            .cloned()
+                            .ok_or_else(|| Error::MissingChunk(hex32(expected)))?
+                    };
+                    let mut stored = vec![0u8; chunk_ref.len as usize];
+                    read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+                    let bytes = if chunk_ref.compressed {
+                        match decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset) {
+                            Ok(decoded) => decoded,
+                            Err(_) => return Ok((stored.len() as u64, true)),
+                        }
+                    } else {
+                        stored
+                    };
+                    let actual = blake3::hash(&bytes);
+                    Ok((bytes.len() as u64, actual.as_bytes() != expected))
+                })
+                .collect();
+            for result in results {
+                let (bytes, bad) = result?;
+                bytes_checked += bytes;
+                bad_chunks += usize::from(bad);
+            }
         }
         let files_checked = self
             .state

@@ -200,13 +200,13 @@ The storage-core invariant set is implemented and tested, but AgentFS should sti
 - **Merge ancestry is shallow and structured merge is narrow**: merges use the source worldline's fork base, correct for direct experiment branches but not a full multi-merge DAG. `Text` merge is line-oriented and `Json` merge is structural for objects (scalar/array both-changed conflicts remain conflicts); lockfile and language-aware merges are not implemented.
 - **Compute sandbox is deliberately narrow**: WASM guests are importless and metered. There is no WASI capability API, host-effect broker, or compiled-module cache. The memo cache is bounded at 256 MiB with least-recently-used eviction.
 - **Compression is implemented; encryption is not**: new slab entries are version 2 tagged payloads (codec byte + logical length + raw or LZ4-block bytes), compressed only when smaller. Legacy version 1 raw entries remain readable and GC rewrites them forward opportunistically, so existing volumes keep working. Chunk hashes always cover logical bytes, preserving dedup across codecs. Confidentiality must still come from encrypted storage beneath the volume (for example LUKS/dm-crypt or an encrypted cloud volume), not from ad-hoc per-file encryption; authenticated encryption remains a future format version with explicit migration and threat-model documentation. Bearer capability tokens are signed, but signing is not volume encryption.
-- **io_uring is a write-path prototype**: submission is synchronous and per append batch. Registered files, linked fsync chains, batched reads, parallel slab stripes, and measurable kernel-bypass amortization remain future work.
+- **io_uring is partial**: slab appends use synchronous vectored-write submission, and `verify` uses batched multi-request reads in 64 MiB waves when the `Read` opcode is available (portable fallback otherwise). Registered files, linked fsync chains, batched reads on the reconstruction path, and parallel slab stripes remain future work.
 
 ## Delusional roadmap
 
 The useful kind of delusion is the one with an implementation path.
 
-1. **Deeper io_uring data plane**: batch slab reads, registered slab files, linked write/fsync chains, and parallel slab stripes.
+1. **Deeper io_uring data plane**: batched reads on reconstruction paths, registered slab files, linked write/fsync chains, and parallel slab stripes (batched verify reads and vectored write submission are implemented).
 2. **POSIX completion**: server-enforced byte-range locks, richer ownership policy, and collision-safe projection controls.
 3. **Locality-aware GC**: fragmentation grading is implemented (live-ratio victim selection with deferral); remaining work is repacking chunks by observed agent access locality rather than hash order.
 4. **Richer derived indexes**: structural syntax, true symbol definitions/references, and embeddings as replayable derived state. If an index is corrupt or obsolete, discard and rebuild it; the journal remains truth.

@@ -96,6 +96,94 @@ fn consume_written(pieces: &[&[u8]], state: &mut (usize, usize), mut written: us
     }
 }
 
+fn read_supported() -> bool {
+    if std::env::var_os("AGENTFS_DISABLE_IO_URING").is_some() {
+        return false;
+    }
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(ring) = IoUring::new(1) else {
+            return false;
+        };
+        let mut probe = Probe::new();
+        ring.submitter()
+            .register_probe(&mut probe)
+            .map(|()| probe.is_supported(opcode::Read::CODE))
+            .unwrap_or(false)
+    })
+}
+
+/// Read many disjoint ranges in one batched submission round-trip set.
+///
+/// Returns `Ok(None)` when io_uring is unavailable so callers can fall back
+/// to positioned reads. Buffers for the whole batch are allocated up front
+/// and outlive every submitted operation; partial reads are requeued for
+/// their remainder. Order of returned buffers matches `requests`.
+pub(crate) fn read_batch(
+    requests: &[(std::sync::Arc<File>, u64, usize)],
+) -> io::Result<Option<Vec<Vec<u8>>>> {
+    if !read_supported() {
+        return Ok(None);
+    }
+    let mut buffers: Vec<Vec<u8>> = requests.iter().map(|(_, _, len)| vec![0u8; *len]).collect();
+    if requests.is_empty() {
+        return Ok(Some(buffers));
+    }
+    let mut received = vec![0usize; requests.len()];
+    let result = with_ring(|ring| {
+        const WAVE: usize = 48;
+        for wave_start in (0..requests.len()).step_by(WAVE) {
+            let wave_end = (wave_start + WAVE).min(requests.len());
+            let mut pending: Vec<usize> = (wave_start..wave_end).collect();
+            while !pending.is_empty() {
+                for &idx in &pending {
+                    let (file, offset, len) = &requests[idx];
+                    let got = received[idx];
+                    let entry = opcode::Read::new(
+                        types::Fd(file.as_raw_fd()),
+                        unsafe { buffers[idx].as_mut_ptr().add(got) },
+                        (len - got) as u32,
+                    )
+                    .offset(offset + got as u64)
+                    .build()
+                    .user_data(idx as u64);
+                    // SAFETY: buffers outlive this synchronous wait; the
+                    // kernel operation is complete before we reuse them.
+                    unsafe {
+                        ring.submission().push(&entry).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "io_uring submission queue full",
+                            )
+                        })?;
+                    }
+                }
+                ring.submit_and_wait(1)?;
+                while let Some(completion) = ring.completion().next() {
+                    let idx = completion.user_data() as usize;
+                    let result = completion.result();
+                    if result < 0 {
+                        return Err(io::Error::from_raw_os_error(-result));
+                    }
+                    if result == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short io_uring batch read",
+                        ));
+                    }
+                    received[idx] += result as usize;
+                }
+                pending.retain(|&idx| received[idx] < requests[idx].2);
+            }
+        }
+        Ok(())
+    })?;
+    match result {
+        Some(()) => Ok(Some(buffers)),
+        None => Ok(None),
+    }
+}
+
 /// Submit a vectored write through io_uring and wait for completion.
 ///
 /// Returns Ok(false) when io_uring is unavailable so callers can use the portable
@@ -162,8 +250,9 @@ pub(crate) fn writev_at(file: &File, pieces: &[&[u8]], mut offset: u64) -> io::R
 
 #[cfg(test)]
 mod tests {
-    use super::writev_at;
+    use super::{read_batch, writev_at};
     use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
 
     #[test]
     fn vectored_writev_writes_all_pieces_when_available() {
@@ -181,6 +270,34 @@ mod tests {
             let mut out = [0u8; 9];
             file.read_exact_at(&mut out, 0).unwrap();
             assert_eq!(&out, b"abcdefghi");
+        }
+    }
+
+    #[test]
+    fn batch_read_returns_each_range_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap(),
+        );
+        use std::io::Write as _;
+        let mut writer = &*file;
+        writer.write_all(b"0123456789abcdef").unwrap();
+        let requests = vec![
+            (file.clone(), 0u64, 4usize),
+            (file.clone(), 10u64, 6usize),
+            (file.clone(), 4u64, 3usize),
+        ];
+        if let Some(buffers) = read_batch(&requests).unwrap() {
+            assert_eq!(buffers[0], b"0123");
+            assert_eq!(buffers[1], b"abcdef");
+            assert_eq!(buffers[2], b"456");
         }
     }
 }
