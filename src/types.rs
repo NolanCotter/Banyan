@@ -279,6 +279,13 @@ pub struct GcOptions {
     pub max_live_ratio: f64,
     /// Rewrite every slab containing dead chunks, ignoring the ratio.
     pub force: bool,
+    /// When false (default), chunks reachable from retained history stay
+    /// live: fork/merge-base snapshots, the newest checkpoint manifest,
+    /// and every upsert in the retained journal segments, so `--at`
+    /// historical reads and structured merges keep working after GC.
+    /// When true, only current worldline files are live and historical
+    /// versions may be reclaimed (reads into them then fail loudly).
+    pub reclaim_history: bool,
 }
 
 impl Default for GcOptions {
@@ -286,6 +293,7 @@ impl Default for GcOptions {
         Self {
             max_live_ratio: 0.75,
             force: false,
+            reclaim_history: false,
         }
     }
 }
