@@ -138,7 +138,7 @@ Implemented operations:
 
 Execution semantics:
 
-1. The graph is validated for duplicate ids, missing dependencies, cycles, unordered reads/writes/deletes to the same `(worldline, path)`, and unordered mutations affecting worldlines used by fork/merge barriers.
+1. The graph is validated for duplicate ids, missing dependencies, cycles, unordered reads/writes/deletes to the same `(worldline, path)`, and unordered mutations affecting worldlines used by fork/merge barriers. Submissions are also bounded before execution (100,000 operations and 64 MiB of canonical graph JSON), so oversized graphs are rejected without partial commits and the journaled `DagExecution` record always fits comfortably under the journal frame cap.
 2. Pure operations (`const`, `read`, `slice`, `concat`, `replace`, `hash`, `hex_encode`, `hex_decode`, `reverse`, `wasm`, `query`) in the same topological level execute in parallel.
 3. Writes and deletes do not commit immediately. They enter a logical overlay, so dependent reads see the graph's intended future state.
 4. `fork` and `merge` are barriers: pending overlay state is flushed first, so branches are created from the graph-visible state.
@@ -229,4 +229,4 @@ cd ~/work/agentfs
 ./target/release/afs bench /tmp/<fresh-volume> --files 10000 --size 4096 --baseline
 ```
 
-Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **114 tests passed** (10 unit tests, 99 core integration tests with 1 ignored long-running soak, and 5 FUSE-mount tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, a SIGKILL soak that kills a writer mid-batch at varied delays and always reopens to one complete atomic generation with zero bad chunks, incremental backup/restore verification, crash/corruption recovery, streaming IO, DAG execution, capability revocation, GC, doctor health checks, and index behavior. The benchmark output above came from the release binary.
+Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **115 tests passed** (10 unit tests, 100 core integration tests with 1 ignored long-running soak, and 5 FUSE-mount tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, a SIGKILL soak that kills a writer mid-batch at varied delays and always reopens to one complete atomic generation with zero bad chunks, incremental backup/restore verification, crash/corruption recovery, streaming IO, DAG execution, capability revocation, GC, doctor health checks, and index behavior. The benchmark output above came from the release binary.

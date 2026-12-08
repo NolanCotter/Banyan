@@ -4065,3 +4065,28 @@ fn dag_hex_literal_rejects_multibyte_without_panicking() {
     }];
     agentfs::execute_dag(&volume, &operations, Default::default()).expect("valid hex executes");
 }
+
+#[test]
+fn dag_rejects_oversized_graphs_before_execution() {
+    let (_temp, volume) = new_volume();
+
+    let many: Vec<agentfs::DagOp> = (0..=100_000)
+        .map(|i| agentfs::DagOp::Const {
+            id: format!("op-{i}"),
+            text: Some("x".into()),
+            hex: None,
+        })
+        .collect();
+    let error = agentfs::execute_dag(&volume, &many, Default::default())
+        .expect_err("over-limit operation count must be rejected");
+    assert!(error.to_string().contains("limit"), "{error}");
+
+    let huge = vec![agentfs::DagOp::Const {
+        id: "huge".into(),
+        text: Some("x".repeat(64 * 1024 * 1024 + 1)),
+        hex: None,
+    }];
+    let error = agentfs::execute_dag(&volume, &huge, Default::default())
+        .expect_err("over-limit graph size must be rejected");
+    assert!(error.to_string().contains("limit"), "{error}");
+}
