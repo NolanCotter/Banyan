@@ -1,4 +1,5 @@
 use agentfs::{Capability, Error, MergePreference, QueryFilter, Volume, WriteFile, WriteOptions};
+use std::path::Path;
 use tempfile::TempDir;
 
 fn new_volume() -> (TempDir, Volume) {
@@ -3186,6 +3187,108 @@ fn backup_prunes_obsolete_destination_slabs_after_verified_sync() {
     let restored = Volume::open_read_only(&dest).unwrap();
     assert_eq!(restored.get("main", "keep").unwrap(), b"keep-bytes");
     assert_eq!(restored.verify().unwrap().bad_chunks, 0);
+}
+
+/// Corruption fuzz: flipping/truncating random bytes anywhere in a copied
+/// volume must never panic and never return silently-wrong file contents.
+/// Every outcome is acceptable except those two: open fails, get fails, or
+/// get returns exactly one of the committed generations.
+#[test]
+fn random_corruption_never_panics_or_returns_wrong_bytes() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    let v1 = b"generation-one".repeat(64);
+    let v2 = b"generation-two".repeat(64);
+    let v3 = b"generation-three".repeat(64);
+    volume.put("main", "f", v1.clone()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "f", v2.clone()).unwrap();
+    volume.put("main", "g", b"other-file".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "f", v3.clone()).unwrap();
+    drop(volume);
+
+    let allowed: Vec<&[u8]> = vec![&v1, &v2, &v3];
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let copy_volume = |dst: &Path| {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                let sub = dst.join(entry.file_name());
+                std::fs::create_dir_all(&sub).unwrap();
+                for inner in std::fs::read_dir(&path).unwrap() {
+                    let inner = inner.unwrap();
+                    std::fs::copy(inner.path(), sub.join(inner.file_name())).unwrap();
+                }
+            } else {
+                std::fs::copy(&path, dst.join(entry.file_name())).unwrap();
+            }
+        }
+    };
+
+    for iteration in 0..300 {
+        let scratch = tempfile::tempdir().unwrap();
+        let copy_root = scratch.path().join("volume");
+        copy_volume(&copy_root);
+
+        // Collect every file, mutate a few random bytes in a random file.
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&copy_root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                for inner in std::fs::read_dir(&path).unwrap() {
+                    files.push(inner.unwrap().path());
+                }
+            } else {
+                files.push(path);
+            }
+        }
+        files.sort();
+        let target = files[(next() as usize) % files.len()].clone();
+        let mut bytes = std::fs::read(&target).unwrap();
+        if !bytes.is_empty() {
+            let flips = 1 + (next() % 8) as usize;
+            for _ in 0..flips {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] ^= (next() as u8) | 1;
+            }
+            match next() % 4 {
+                0 => {
+                    let keep = (next() as usize) % (bytes.len() + 1);
+                    bytes.truncate(keep);
+                }
+                _ => {}
+            }
+            std::fs::write(&target, &bytes).unwrap();
+        }
+
+        let opened = Volume::open(&copy_root);
+        match opened {
+            Err(_) => continue,
+            Ok(volume) => {
+                // verify must complete (report) or error cleanly — never panic.
+                let _ = volume.verify();
+                match volume.get("main", "f") {
+                    Ok(got) => assert!(
+                        allowed.iter().any(|v| *v == got.as_slice()),
+                        "iteration {iteration}: silently wrong bytes ({} bytes): {:02x?}",
+                        got.len(),
+                        &got[..got.len().min(16)]
+                    ),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
 }
 
 #[test]

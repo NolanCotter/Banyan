@@ -3163,6 +3163,16 @@ impl Volume {
                                     desc.len
                                 )));
                             }
+                            if blake3::hash(&decoded).as_bytes() != &desc.hash {
+                                return Err(Error::CorruptSlab {
+                                    slab_id: chunk_ref.slab_id,
+                                    offset: chunk_ref.offset,
+                                    reason: format!(
+                                        "{} (chunk hash mismatch after decode)",
+                                        hex32(&desc.hash)
+                                    ),
+                                });
+                            }
                             decoded
                         } else {
                             if chunk_ref.len != desc.len {
@@ -3249,6 +3259,13 @@ impl Volume {
                 decoded.len(),
                 desc.len
             )));
+        }
+        if len == desc.len as u64 && blake3::hash(&decoded).as_bytes() != &desc.hash {
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
+            });
         }
         Ok(decoded[start as usize..(start + len) as usize].to_vec())
     }
