@@ -2,7 +2,7 @@ use crate::{FileInfo, Result, Volume, WriteFile};
 use fuser::{
     consts, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate,
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen,
-    ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -1583,6 +1583,37 @@ impl Filesystem for AgentFuse {
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
             Err(_) => reply.error(libc::EIO),
+        }
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        // Capacity is the host filesystem holding the volume (slabs and
+        // journal live there), so report its statvfs verbatim; fall back
+        // to file-count-only zeros if the host probe fails.
+        let root = self.volume.root();
+        let c_path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok();
+        let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
+        let probed = c_path
+            .as_ref()
+            .is_some_and(|path| unsafe { libc::statvfs(path.as_ptr(), &mut host) } == 0);
+        if probed {
+            reply.statfs(
+                host.f_blocks,
+                host.f_bfree,
+                host.f_bavail,
+                host.f_files,
+                host.f_ffree,
+                host.f_bsize as u32,
+                255,
+                host.f_frsize as u32,
+            );
+        } else {
+            let files = self
+                .volume
+                .stats(&self.worldline)
+                .map(|stats| stats.files_in_worldline as u64)
+                .unwrap_or(0);
+            reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096);
         }
     }
 
