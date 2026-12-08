@@ -1,7 +1,9 @@
 use crate::capability::{Capability, ScopedVolume};
 use crate::chunker::{prepare_files, PreparedChunk, StreamingChunker};
 use crate::compute_cache::ComputeCache;
-use crate::index::{content_key, TrigramIndex};
+use crate::index::{
+    content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
+};
 use crate::journal::{journal_path, journal_segments, scan_journal, JournalWriter};
 use crate::slab::{
     append_vectored_at, create_slab, encode_entry_header, read_exact_at, scan_slabs, slab_path,
@@ -28,6 +30,12 @@ const VOLUME_FILE: &str = "VOLUME";
 const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 1;
+
+/// Result of streaming one file into derived-index collections.
+enum IndexCollection {
+    Skipped,
+    Collected(BTreeSet<[u8; 3]>, BTreeSet<String>),
+}
 
 #[derive(Clone)]
 struct Worldline {
@@ -2373,19 +2381,95 @@ impl Volume {
             return Ok(());
         }
 
-        let indexed: Vec<Result<(Hash, Vec<u8>)>> = missing
+        let indexed: Vec<Result<(Hash, u64, IndexCollection)>> = missing
             .par_iter()
-            .map(|(key, meta)| self.read_file_meta(meta).map(|bytes| (*key, bytes)))
+            .map(|(key, meta)| {
+                self.stream_index_candidate(meta)
+                    .map(|collection| (*key, meta.size, collection))
+            })
             .collect();
         let mut index = self.trigram_index.write().expect("index lock poisoned");
         for item in indexed {
-            let (key, bytes) = item?;
-            index.insert(key, &bytes);
+            let (key, size, collection) = item?;
+            match collection {
+                IndexCollection::Skipped => index.mark_skipped(key),
+                IndexCollection::Collected(trigrams, identifiers) => {
+                    index.insert_collected(key, size as usize, &trigrams, &identifiers);
+                }
+            }
         }
         if !self.read_only {
             index.save(&self.root)?;
         }
         Ok(())
+    }
+
+    /// Stream one candidate file into distinct trigram and identifier-token
+    /// sets for the derived index. Memory is bounded by the read block plus
+    /// the posting budget cap; content that would exceed the cap (or whose
+    /// samples fail the text heuristic) is `Skipped` and remains subject to
+    /// exact fallback scans, preserving query correctness.
+    fn stream_index_candidate(&self, meta: &FileMeta) -> Result<IndexCollection> {
+        if meta.size > MAX_INDEXED_FILE_BYTES as u64 {
+            return Ok(IndexCollection::Skipped);
+        }
+        // The indexing heuristic only inspects the first 8192 bytes, so an
+        // exact-size sample read decides it without materializing the file.
+        let sample_len = meta.size.min(8192) as usize;
+        let mut sample = vec![0u8; sample_len];
+        if sample_len > 0 {
+            let mut sample_reader = crate::reader::VolumeReader::new(self, meta.clone());
+            sample_reader.read_exact(&mut sample)?;
+        }
+        if !should_index(&sample) {
+            return Ok(IndexCollection::Skipped);
+        }
+
+        let mut reader = crate::reader::VolumeReader::new(self, meta.clone());
+        let mut trigrams: BTreeSet<[u8; 3]> = BTreeSet::new();
+        let mut identifiers: BTreeSet<String> = BTreeSet::new();
+        let mut carry: Vec<u8> = Vec::new();
+        let mut token: Vec<u8> = Vec::new();
+        let mut block = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &block[..n];
+            let mut combined = std::mem::take(&mut carry);
+            combined.extend_from_slice(chunk);
+            for window in combined.windows(3) {
+                trigrams.insert([window[0], window[1], window[2]]);
+                if trigrams.len() > MAX_POSTING_REFERENCES {
+                    return Ok(IndexCollection::Skipped);
+                }
+            }
+            let keep = combined.len().min(2);
+            carry = combined[combined.len() - keep..].to_vec();
+            for byte in chunk {
+                if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                    token.push(*byte);
+                    if token.len() > 1024 {
+                        // An over-long token cannot be collected within the
+                        // memory bound; fall back to exact scans.
+                        return Ok(IndexCollection::Skipped);
+                    }
+                } else {
+                    if token.len() >= 2 {
+                        identifiers.insert(String::from_utf8_lossy(&token).into_owned());
+                        if identifiers.len() > MAX_POSTING_REFERENCES {
+                            return Ok(IndexCollection::Skipped);
+                        }
+                    }
+                    token.clear();
+                }
+            }
+        }
+        if token.len() >= 2 {
+            identifiers.insert(String::from_utf8_lossy(&token).into_owned());
+        }
+        Ok(IndexCollection::Collected(trigrams, identifiers))
     }
 
     pub(crate) fn meta(&self, worldline: &str, path: &str) -> Result<FileMeta> {
