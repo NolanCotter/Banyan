@@ -4498,3 +4498,54 @@ fn promote_replica_rejects_stale_replica_until_final_sync() {
     let promoted = Volume::open(&dest).unwrap();
     assert_eq!(promoted.get("main", "a").unwrap(), b"two");
 }
+
+#[test]
+fn live_backup_coordinates_with_open_writer_and_concurrent_commits() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "base.txt", b"base".to_vec())
+        .expect("base write");
+    let source_root = volume.root().to_path_buf();
+    let destination = source_root.with_file_name("live-backup");
+    let volume = std::sync::Arc::new(volume);
+
+    std::thread::scope(|scope| {
+        let writer_volume = std::sync::Arc::clone(&volume);
+        let writer = scope.spawn(move || {
+            for index in 0..32u32 {
+                writer_volume
+                    .put(
+                        "main",
+                        &format!("live/{index}.txt"),
+                        format!("value-{index}").into_bytes(),
+                    )
+                    .expect("concurrent write");
+            }
+        });
+        let report = Volume::backup_live_to(&source_root, &destination).expect("live backup");
+        writer.join().expect("writer thread");
+
+        let backup = Volume::open_read_only(&destination).expect("open live backup");
+        assert_eq!(backup.head_tx(), report.last_tx);
+        assert_eq!(backup.get("main", "base.txt").unwrap(), b"base");
+        assert_eq!(backup.verify().unwrap().bad_chunks, 0);
+    });
+}
+
+#[test]
+fn live_replication_uses_open_writer_snapshot_lock() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "replicated.txt", b"replicated".to_vec())
+        .expect("write");
+    let destination = volume.root().with_file_name("live-replica");
+    let report = Volume::replicate_live_to(volume.root(), &destination).expect("live replication");
+    assert_eq!(report.source_last_tx, report.destination_last_tx);
+    assert_eq!(report.bad_chunks, 0);
+    let replica = Volume::open_read_only(&destination).expect("open replica");
+    assert_eq!(replica.head_tx(), volume.head_tx());
+    assert_eq!(
+        replica.get("main", "replicated.txt").unwrap(),
+        b"replicated"
+    );
+}
