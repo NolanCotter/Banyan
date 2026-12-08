@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -701,7 +701,7 @@ fn mount_truncate_through_one_link_discards_sibling_dirty_writes() {
 }
 
 #[test]
-fn mount_mknod_creates_regular_files_only() {
+fn mount_mknod_creates_regular_files_and_real_fifos() {
     if !fuse_available() {
         eprintln!("skipping: /dev/fuse or fusermount unavailable");
         return;
@@ -736,9 +736,51 @@ fn mount_mknod_creates_regular_files_only() {
     let fifo = root.join("a-fifo");
     let c_fifo = path_cstring(&fifo);
     let result = unsafe { libc::mknod(c_fifo.as_ptr(), libc::S_IFIFO | 0o644, 0) };
-    assert_eq!(result, -1);
     assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EPERM)
+        result,
+        0,
+        "fifo mknod failed: {}",
+        std::io::Error::last_os_error()
     );
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+    // FIFO bytes are pipe-buffer state owned by the kernel, not file content
+    // stored in AgentFS. Exercise the real rendezvous behavior with
+    // nonblocking endpoints so the test cannot hang if the node is faked.
+    let read_fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    assert!(
+        read_fd >= 0,
+        "fifo read open failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let write_fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+    assert!(
+        write_fd >= 0,
+        "fifo write open failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let written = unsafe { libc::write(write_fd, b"pipe".as_ptr() as *const libc::c_void, 4) };
+    assert_eq!(written, 4);
+    let mut buf = [0u8; 4];
+    let read = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    assert_eq!(read, 4);
+    assert_eq!(&buf, b"pipe");
+    unsafe {
+        libc::close(write_fd);
+        libc::close(read_fd);
+    }
+
+    // FIFOs may be hard-linked like other non-directory nodes. Both names
+    // share the same AgentFS object identity and therefore the same inode.
+    let fifo_link = root.join("a-fifo-link");
+    fs::hard_link(&fifo, &fifo_link).unwrap();
+    assert!(fs::symlink_metadata(&fifo_link)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    assert_eq!(
+        fs::symlink_metadata(&fifo).unwrap().ino(),
+        fs::symlink_metadata(&fifo_link).unwrap().ino()
+    );
+    assert_eq!(fs::symlink_metadata(&fifo).unwrap().nlink(), 2);
 }
