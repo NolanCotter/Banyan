@@ -3977,7 +3977,10 @@ fn cli_worldlines_and_export_overwrite_guard() {
     assert!(listed.contains("main\n"), "worldlines output: {listed}");
     assert!(listed.contains("exp\n"), "worldlines output: {listed}");
     let listed_json = run(&["worldlines", volume.to_str().unwrap(), "--json"]);
-    assert!(listed_json.contains("\"exp\""), "json output: {listed_json}");
+    assert!(
+        listed_json.contains("\"exp\""),
+        "json output: {listed_json}"
+    );
 
     run(&[
         "export",
@@ -4038,4 +4041,27 @@ fn dag_slice_out_of_range_errors_without_panicking() {
             "slice [{offset}, +{len}) on a 3-byte value must error, not panic"
         );
     }
+}
+
+#[test]
+fn dag_hex_literal_rejects_multibyte_without_panicking() {
+    let (_temp, volume) = new_volume();
+    for hex in ["€a", "éé", "zz", "abc"] {
+        let operations = vec![agentfs::DagOp::Const {
+            id: "bad-hex".into(),
+            text: None,
+            hex: Some(hex.into()),
+        }];
+        assert!(
+            agentfs::execute_dag(&volume, &operations, Default::default()).is_err(),
+            "hex literal {hex:?} must error, not panic"
+        );
+    }
+
+    let operations = vec![agentfs::DagOp::Const {
+        id: "good-hex".into(),
+        text: None,
+        hex: Some("00ff41".into()),
+    }];
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("valid hex executes");
 }

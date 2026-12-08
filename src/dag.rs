@@ -1747,9 +1747,14 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     if hex.len() % 2 != 0 {
         return Err(Error::InvalidDag("hex data has odd length".into()));
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for index in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[index..index + 2], 16)
+    let raw = hex.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks(2) {
+        // Byte-based (not str slicing) so multibyte UTF-8 input errors
+        // instead of panicking on a non-char-boundary split.
+        let pair =
+            std::str::from_utf8(pair).map_err(|_| Error::InvalidDag("invalid hex byte".into()))?;
+        let byte = u8::from_str_radix(pair, 16)
             .map_err(|_| Error::InvalidDag("invalid hex byte".into()))?;
         out.push(byte);
     }
