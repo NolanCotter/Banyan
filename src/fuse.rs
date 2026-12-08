@@ -565,6 +565,19 @@ impl AgentFuse {
         Ok(())
     }
 
+    /// Zero-fill a logical range in 1 MiB write_range commits (zero chunks
+    /// deduplicate, so punched/zeroed ranges stay cheap).
+    fn zero_range(&mut self, key: &str, offset: u64, len: u64) -> Result<()> {
+        let mut written = 0u64;
+        while written < len {
+            let chunk = (len - written).min(1024 * 1024) as usize;
+            self.volume
+                .write_range(&self.worldline, key, offset + written, &vec![0u8; chunk])?;
+            written += chunk as u64;
+        }
+        Ok(())
+    }
+
     fn flush_dirty_prefix(&mut self, prefix: &str) -> Result<()> {
         let descendant = format!("{prefix}/");
         let keys: Vec<String> = self
@@ -1212,6 +1225,92 @@ impl Filesystem for AgentFuse {
         }
         match self.refresh() {
             Ok(()) => reply.ok(),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
+
+    fn fallocate(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        length: i64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let Some(key) = self.handle_key(ino, fh) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::File {
+            reply.error(libc::EISDIR);
+            return;
+        }
+        if offset < 0 || length < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        const SUPPORTED: i32 =
+            libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE;
+        if mode & !SUPPORTED != 0 {
+            reply.error(libc::EOPNOTSUPP);
+            return;
+        }
+        if self.flush_dirty(&key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let offset = offset as u64;
+        let length = length as u64;
+        let end = offset.saturating_add(length);
+        let size = self.committed_file_size(&key);
+        let truncate_to = |fuse: &mut Self, new_size: u64| -> Result<()> {
+            fuse.volume
+                .truncate_file_with_options(
+                    &fuse.worldline.clone(),
+                    &key.clone(),
+                    new_size,
+                    Default::default(),
+                )
+                .map(|_| ())
+        };
+        let result = if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 {
+            let zero_end = end.min(size);
+            if zero_end > offset {
+                self.zero_range(&key, offset, zero_end - offset)
+            } else {
+                Ok(())
+            }
+        } else if mode & libc::FALLOC_FL_ZERO_RANGE != 0 {
+            let mut outcome = if length > 0 {
+                self.zero_range(&key, offset, length)
+            } else {
+                Ok(())
+            };
+            if outcome.is_ok() && mode & libc::FALLOC_FL_KEEP_SIZE == 0 && end > size {
+                outcome = truncate_to(self, end);
+            }
+            outcome
+        } else if mode & libc::FALLOC_FL_KEEP_SIZE != 0 {
+            // Preallocation only: holes already read as zeros in this
+            // model and the size is unchanged, so nothing to do.
+            Ok(())
+        } else if end > size {
+            truncate_to(self, end)
+        } else {
+            Ok(())
+        };
+        match result {
+            Ok(()) => match self.refresh() {
+                Ok(()) => reply.ok(),
+                Err(_) => reply.error(libc::EIO),
+            },
+            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
             Err(_) => reply.error(libc::EIO),
         }
     }

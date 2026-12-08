@@ -338,6 +338,69 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
     fs::remove_dir(root.join("xdir2/sub")).unwrap();
     fs::remove_dir(root.join("xdir1")).unwrap();
     fs::remove_dir(root.join("xdir2")).unwrap();
+    // fallocate: extend, punch-hole zeroing, zero-range extension.
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut alloc = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("alloc"))
+            .unwrap();
+        alloc.write_all(b"0123456789").unwrap();
+        alloc.sync_data().unwrap();
+        let rc = unsafe { libc::fallocate(alloc.as_raw_fd(), 0, 100, 50) };
+        assert_eq!(
+            rc,
+            0,
+            "fallocate extend: {}",
+            std::io::Error::last_os_error()
+        );
+        alloc.seek(SeekFrom::Start(0)).unwrap();
+        let mut whole = Vec::new();
+        alloc.read_to_end(&mut whole).unwrap();
+        assert_eq!(whole.len(), 150);
+        assert!(
+            whole[100..].iter().all(|b| *b == 0),
+            "extended tail must read zeros"
+        );
+        alloc.seek(SeekFrom::Start(100)).unwrap();
+        let mut tail = vec![0xFFu8; 50];
+        alloc.read_exact(&mut tail).unwrap();
+        assert!(
+            tail.iter().all(|b| *b == 0),
+            "extended region must read zeros"
+        );
+
+        let rc = unsafe {
+            libc::fallocate(
+                alloc.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                2,
+                4,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "fallocate punch: {}",
+            std::io::Error::last_os_error()
+        );
+        alloc.seek(SeekFrom::Start(0)).unwrap();
+        let mut head = [0u8; 10];
+        alloc.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"01\x00\x00\x00\x006789");
+
+        let rc =
+            unsafe { libc::fallocate(alloc.as_raw_fd(), libc::FALLOC_FL_COLLAPSE_RANGE, 0, 10) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EOPNOTSUPP)
+        );
+    }
+    fs::remove_file(root.join("alloc")).unwrap();
     fs::remove_file(root.join("exch-a")).unwrap();
     fs::remove_file(root.join("exch-b")).unwrap();
     fs::remove_file(root.join("move-dst")).unwrap();
