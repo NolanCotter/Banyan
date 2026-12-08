@@ -2932,6 +2932,57 @@ impl Volume {
         })
     }
 
+    /// Hashes of indexed chunks that fail to decode or rehash (including
+    /// chunks whose slab file is missing from the open slab map or
+    /// unreadable). Mirrors the portable branch of `verify`/`doctor`,
+    /// but collects identities so callers can target a repair.
+    fn bad_chunk_hashes(&self) -> Vec<Hash> {
+        let entries: Vec<(Hash, ChunkRef)> = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .iter()
+            .map(|(hash, chunk)| (*hash, *chunk))
+            .collect();
+        let enc_keys = self.enc_keys_snapshot();
+        let results: Vec<Option<Hash>> = entries
+            .par_iter()
+            .map(|(expected, chunk_ref)| {
+                let file = {
+                    let slabs = self.slabs.read().expect("slab lock poisoned");
+                    match slabs.get(&chunk_ref.slab_id) {
+                        Some(file) => file.clone(),
+                        None => return Some(*expected),
+                    }
+                };
+                let mut stored = vec![0u8; chunk_ref.len as usize];
+                if read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN).is_err() {
+                    return Some(*expected);
+                }
+                let bytes = if chunk_ref.compressed {
+                    match decode_chunk_payload(
+                        &stored,
+                        chunk_ref.slab_id,
+                        chunk_ref.offset,
+                        &enc_keys,
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(_) => return Some(*expected),
+                    }
+                } else {
+                    stored
+                };
+                let actual = blake3::hash(&bytes);
+                if actual.as_bytes() != expected {
+                    Some(*expected)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        results.into_iter().flatten().collect()
+    }
+
     /// Create or incrementally update a crash-safe raw backup volume.
     ///
     /// The writer mutex and process lock quiesce cooperating writers while immutable
@@ -3065,25 +3116,80 @@ impl Volume {
     /// journal/slab/manifest files copied through synced temporaries), then
     /// opens the destination read-only and rehashes every chunk: the report
     /// is only produced when the destination's transaction head matches the
-    /// source and zero chunks fail verification. (Sync's unchanged-file
-    /// detection is size-based, so same-size replica corruption is reported
-    /// here rather than silently healed; delete the corrupt replica file
-    /// and re-sync to repair.) The destination is a fully
-    /// openable AgentFS volume (including its `capability.key`, which must
-    /// be protected like the source) that can serve reads immediately and
-    /// be promoted by opening it writable after the source is quiesced.
+    /// source and zero chunks fail verification. Sync's unchanged-file
+    /// detection is size-based, so same-size replica corruption (which the
+    /// size check cannot see) is repaired by a verification-guided heal:
+    /// slab files containing bad chunks — plus the small root metadata
+    /// files whose corruption would break decoding — are recopied from
+    /// the source and the replica re-verified, up to two rounds. The
+    /// destination is a fully openable AgentFS volume (including its
+    /// `capability.key`, which must be protected like the source) that can
+    /// serve reads immediately and be promoted by opening it writable
+    /// after the source is quiesced.
     pub fn replicate_to(&self, destination: impl AsRef<Path>) -> Result<ReplicationReport> {
         let destination = destination.as_ref();
         let backup = self.backup_to(destination)?;
-        let replica = Volume::open_read_only(destination)?;
-        let verify = replica.verify()?;
-        if verify.bad_chunks != 0 {
-            return Err(Error::InvalidInput(format!(
-                "replication verification failed for `{}`: {} bad chunks",
-                destination.display(),
-                verify.bad_chunks
-            )));
-        }
+
+        let mut healed_files = 0usize;
+        let mut heal_attempts = 0usize;
+        let verify = loop {
+            let replica = Volume::open_read_only(destination)?;
+            let bad = replica.bad_chunk_hashes();
+            if bad.is_empty() {
+                let verified = replica.verify()?;
+                break verified;
+            }
+            if heal_attempts >= 2 {
+                return Err(Error::InvalidInput(format!(
+                    "replication verification failed for `{}`: {} bad chunks",
+                    destination.display(),
+                    bad.len()
+                )));
+            }
+            heal_attempts += 1;
+            let slab_ids: BTreeSet<u64> = {
+                let chunks = replica.chunks.read().expect("chunk lock poisoned");
+                bad.iter()
+                    .filter_map(|hash| chunks.get(hash).map(|chunk| chunk.slab_id))
+                    .collect()
+            };
+            drop(replica);
+
+            let (mut copied, mut unchanged, mut bytes) = (0usize, 0usize, 0u64);
+            for id in &slab_ids {
+                let name = format!("{id:016x}.slab");
+                let target = destination.join("slabs").join(&name);
+                // The size-based skip in copy_file_atomically cannot see
+                // same-size corruption, so remove the corrupt file first
+                // to force the recopy.
+                let _ = std::fs::remove_file(&target);
+                copy_file_atomically(
+                    &self.root.join("slabs").join(&name),
+                    &target,
+                    &mut copied,
+                    &mut unchanged,
+                    &mut bytes,
+                )?;
+                healed_files += 1;
+            }
+            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+                let source = self.root.join(file);
+                if source.exists() {
+                    let target = destination.join(file);
+                    let _ = std::fs::remove_file(&target);
+                    copy_file_atomically(
+                        &source,
+                        &target,
+                        &mut copied,
+                        &mut unchanged,
+                        &mut bytes,
+                    )?;
+                    healed_files += 1;
+                }
+            }
+            sync_directory(destination)?;
+        };
+
         let last_tx = backup.last_tx;
         Ok(ReplicationReport {
             backup,
@@ -3091,6 +3197,7 @@ impl Volume {
             destination_last_tx: last_tx,
             verified_chunks: verify.chunks_checked,
             bad_chunks: verify.bad_chunks,
+            healed_files,
         })
     }
 

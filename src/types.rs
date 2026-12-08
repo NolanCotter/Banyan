@@ -260,6 +260,9 @@ pub struct ReplicationReport {
     pub destination_last_tx: u64,
     pub verified_chunks: usize,
     pub bad_chunks: usize,
+    /// Files recopied from the source during verification-guided
+    /// self-heal (same-size slab corruption the size-based sync skips).
+    pub healed_files: usize,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
