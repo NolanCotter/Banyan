@@ -83,10 +83,15 @@ pub enum DagOp {
         #[serde(default)]
         depends_on: Vec<String>,
     },
-    /// Execute an importless, fuel-metered WebAssembly transform stored in the volume.
+    /// Execute a fuel-metered WebAssembly transform stored in the volume.
     ///
     /// The guest ABI is documented in README.md: exported memory, `alloc`, and
     /// `transform`; the packed i64 result is `(output_ptr << 32) | output_len`.
+    /// With no `effects`, the guest is importless. Listing paths in `effects`
+    /// allows the guest to import `agentfs.read_file` and read exactly those
+    /// logical paths (bounded by `max_file_bytes` and a fixed read count);
+    /// effectful executions bypass the deterministic-compute memo cache
+    /// because their outputs depend on mutable volume state.
     Wasm {
         id: String,
         input: String,
@@ -99,6 +104,10 @@ pub enum DagOp {
         max_memory: Option<u64>,
         #[serde(default)]
         max_output: Option<u64>,
+        #[serde(default)]
+        effects: Vec<String>,
+        #[serde(default)]
+        max_file_bytes: Option<u64>,
         #[serde(default)]
         depends_on: Vec<String>,
     },
@@ -1090,6 +1099,8 @@ fn execute_pure(
             fuel,
             max_memory,
             max_output,
+            effects,
+            max_file_bytes,
             ..
         } => {
             let input = input_bytes(input, values)?;
@@ -1099,7 +1110,48 @@ fn execute_pure(
             let fuel = fuel.unwrap_or(crate::wasm_compute::DEFAULT_FUEL);
             let max_memory = max_memory.unwrap_or(crate::wasm_compute::DEFAULT_MAX_MEMORY as u64);
             let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
-            let (output, cache_detail) = if let Some(output) =
+            let run_effectful = |volume: &Volume,
+                                 overlay: &Overlay,
+                                 module_bytes: &[u8],
+                                 input: &[u8],
+                                 effects: &[String],
+                                 max_file_bytes: Option<u64>|
+             -> Result<Vec<u8>> {
+                let mut reader_ctx = WasmFileReader {
+                    volume,
+                    overlay,
+                    worldline: worldline_or_main(worldline.as_deref()).to_string(),
+                };
+                let effects = crate::wasm_compute::EffectsContext::new(
+                    effects.iter().cloned().collect(),
+                    max_file_bytes.unwrap_or(16 * 1024 * 1024),
+                    64,
+                    wasm_file_reader_trampoline,
+                    &mut reader_ctx as *mut WasmFileReader as *mut (),
+                );
+                crate::wasm_compute::execute_wasm_transform(
+                    module_bytes,
+                    input,
+                    Some(fuel),
+                    Some(max_memory),
+                    Some(max_output),
+                    Some(effects),
+                )
+            };
+            let (output, cache_detail) = if !effects.is_empty() {
+                // Outputs depend on mutable volume state: never memoize.
+                (
+                    run_effectful(
+                        volume,
+                        overlay,
+                        &module_bytes,
+                        &input,
+                        effects,
+                        *max_file_bytes,
+                    )?,
+                    "effects, uncached",
+                )
+            } else if let Some(output) =
                 volume.wasm_cache_get(&module_bytes, &input, fuel, max_memory, max_output)
             {
                 (output, "memo hit")
@@ -1110,6 +1162,7 @@ fn execute_pure(
                     Some(fuel),
                     Some(max_memory),
                     Some(max_output),
+                    None,
                 )?;
                 volume.wasm_cache_insert(
                     &module_bytes,
@@ -1501,6 +1554,22 @@ fn read_logical_blob(
     let meta = volume.meta(worldline, &path)?;
     let reader = crate::VolumeReader::new(volume, meta.clone());
     Blob::from_reader(spool, reader, Some(meta.size))
+}
+
+/// Reader state behind the WASM `agentfs.read_file` trampoline. Lives on
+/// the `execute_pure` stack frame for the duration of the synchronous guest
+/// execution that uses its pointer.
+struct WasmFileReader<'a> {
+    volume: &'a Volume,
+    overlay: &'a Overlay,
+    worldline: String,
+}
+
+fn wasm_file_reader_trampoline(ctx: *mut (), path: &str) -> Result<Vec<u8>> {
+    // SAFETY: `ctx` is the `WasmFileReader` owned by the calling
+    // `execute_pure` frame, which outlives the synchronous guest execution.
+    let reader = unsafe { &*ctx.cast::<WasmFileReader<'_>>() };
+    read_logical_bytes(reader.volume, reader.overlay, Some(&reader.worldline), path)
 }
 
 fn read_logical_bytes(

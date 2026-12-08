@@ -1205,6 +1205,8 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
                 fuel: Some(100_000),
                 max_memory: Some(1024 * 1024),
                 max_output: Some(1024),
+                effects: vec![],
+                max_file_bytes: None,
                 depends_on: vec![],
             },
             agentfs::DagOp::Write {
@@ -1261,6 +1263,8 @@ fn wasm_transform_is_importless_and_fuel_limited() {
                 fuel: Some(1_000),
                 max_memory: None,
                 max_output: None,
+                effects: vec![],
+                max_file_bytes: None,
                 depends_on: vec![],
             },
         ],
@@ -1348,6 +1352,8 @@ fn wasm_compute_memo_is_persistent_and_derived() {
                 fuel: Some(100_000),
                 max_memory: Some(1024 * 1024),
                 max_output: Some(1024),
+                effects: vec![],
+                max_file_bytes: None,
                 depends_on: vec![],
             },
         ]
@@ -2911,6 +2917,87 @@ fn merge_uses_dag_common_ancestor_across_interleaved_merges() {
     );
     assert_eq!(volume.get("main", "y").unwrap(), b"3");
     assert_eq!(volume.get("main", "x").unwrap(), b"2");
+}
+
+const READ_FILE_WAT: &str = r#"
+(module
+  (import "agentfs" "read_file" (func $read_file (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 2048) "secret.txt")
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
+    (local $n i32)
+    (local.set $n
+      (call $read_file (i32.const 2048) (i32.const 10) (i32.const 4096) (i32.const 8192)))
+    (i64.or
+      (i64.shl (i64.extend_i32_u (i32.const 4096)) (i64.const 32))
+      (i64.extend_i32_u (local.get $n)))))
+"#;
+
+#[test]
+fn wasm_effects_read_only_allowlisted_files() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put(
+            "main",
+            "modules/reader.wat",
+            READ_FILE_WAT.as_bytes().to_vec(),
+        )
+        .unwrap();
+    volume
+        .put("main", "secret.txt", b"s3cr3t-guest-data".to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"go".to_vec()).unwrap();
+
+    let ops = |effects: Vec<String>| {
+        vec![
+            agentfs::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/reader.wat".into(),
+                worldline: None,
+                fuel: Some(1_000_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024 * 1024),
+                effects,
+                max_file_bytes: Some(4096),
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Write {
+                id: "write".into(),
+                path: "output.bin".into(),
+                worldline: None,
+                input: Some("transform".into()),
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: Vec::new(),
+                depends_on: vec![],
+            },
+        ]
+    };
+
+    // Allowlisted read succeeds and sees committed logical state.
+    agentfs::execute_dag(&volume, &ops(vec!["secret.txt".into()]), Default::default())
+        .expect("effectful dag");
+    assert_eq!(
+        volume.get("main", "output.bin").unwrap(),
+        b"s3cr3t-guest-data"
+    );
+
+    // Without the effect declaration the import cannot be satisfied.
+    assert!(agentfs::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
+
+    // A different allowlist entry does not cover secret.txt.
+    assert!(
+        agentfs::execute_dag(&volume, &ops(vec!["input.bin".into()]), Default::default()).is_err()
+    );
 }
 
 #[test]

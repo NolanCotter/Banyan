@@ -1,5 +1,9 @@
 use crate::{Error, Result};
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use wasmi::{
+    Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 
 pub(crate) const DEFAULT_FUEL: u64 = 5_000_000;
 pub(crate) const DEFAULT_MAX_MEMORY: usize = 64 * 1024 * 1024;
@@ -10,7 +14,114 @@ struct HostState {
     limits: StoreLimits,
 }
 
-/// Execute one deterministic, importless WebAssembly transform.
+/// Capability context for guest-initiated file reads (`agentfs.read_file`).
+///
+/// The reader is a trampoline over an opaque caller-supplied context
+/// pointer. The context value must outlive the synchronous
+/// `execute_wasm_transform` call that installs it (the DAG executor keeps
+/// its reader state on the stack for exactly that call), which makes this
+/// sound without forcing `'static` closures through the store.
+pub(crate) struct EffectsContext {
+    pub allowed_paths: BTreeSet<String>,
+    pub max_file_bytes: usize,
+    pub max_reads: usize,
+    reads_done: usize,
+    reader: fn(*mut (), &str) -> Result<Vec<u8>>,
+    reader_ctx: *mut (),
+}
+
+impl EffectsContext {
+    pub(crate) fn new(
+        allowed_paths: BTreeSet<String>,
+        max_file_bytes: u64,
+        max_reads: usize,
+        reader: fn(*mut (), &str) -> Result<Vec<u8>>,
+        reader_ctx: *mut (),
+    ) -> Self {
+        Self {
+            allowed_paths,
+            max_file_bytes: usize::try_from(max_file_bytes).unwrap_or(usize::MAX),
+            max_reads,
+            reads_done: 0,
+            reader,
+            reader_ctx,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_EFFECTS: RefCell<Option<EffectsContext>> = const { RefCell::new(None) };
+}
+
+struct EffectsGuard(Option<EffectsContext>);
+
+impl Drop for EffectsGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ACTIVE_EFFECTS.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+fn install_effects(context: EffectsContext) -> EffectsGuard {
+    let previous = ACTIVE_EFFECTS.with(|cell| cell.borrow_mut().replace(context));
+    EffectsGuard(previous)
+}
+
+/// Host implementation of `agentfs.read_file(path_ptr, path_len, out_ptr,
+/// out_cap) -> bytes_written | -1 (denied/not found) | -2 (too large for
+/// the caller's buffer or the configured per-file cap)`.
+fn read_file_host(
+    mut caller: Caller<'_, HostState>,
+    path_ptr: i32,
+    path_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return -1;
+    };
+    if path_ptr < 0 || path_len < 0 || out_ptr < 0 || out_cap < 0 {
+        return -1;
+    }
+    let mut path_bytes = vec![0u8; path_len as usize];
+    if memory
+        .read(&caller, path_ptr as usize, &mut path_bytes)
+        .is_err()
+    {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(&path_bytes) else {
+        return -1;
+    };
+    ACTIVE_EFFECTS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(context) = guard.as_mut() else {
+            return -1;
+        };
+        if !context.allowed_paths.contains(path) || context.reads_done >= context.max_reads {
+            return -1;
+        }
+        context.reads_done += 1;
+        let reader = context.reader;
+        let reader_ctx = context.reader_ctx;
+        match reader(reader_ctx, path) {
+            Ok(bytes) => {
+                if bytes.len() > context.max_file_bytes || bytes.len() > out_cap as usize {
+                    return -2;
+                }
+                match memory.write(&mut caller, out_ptr as usize, &bytes) {
+                    Ok(()) => bytes.len() as i32,
+                    Err(_) => -1,
+                }
+            }
+            Err(_) => -1,
+        }
+    })
+}
+
+/// Execute one deterministic WebAssembly transform.
 ///
 /// Guest ABI v0:
 /// - export linear memory as `memory`
@@ -19,15 +130,21 @@ struct HostState {
 /// - the return value packs the output pointer in the high 32 bits and output length in
 ///   the low 32 bits
 ///
-/// No imports are supplied, so guest code cannot perform I/O, read clocks, or access
-/// host randomness. Execution is metered by fuel and memory growth is limited.
+/// Without `effects`, no imports are supplied, so guest code cannot perform
+/// I/O, read clocks, or access host randomness. With `effects`, the single
+/// import `agentfs.read_file` is supplied (path-allowlisted, size- and
+/// count-bounded reads through the caller's logical view). Execution is
+/// metered by fuel and memory growth is limited either way.
 pub(crate) fn execute_wasm_transform(
     module_bytes: &[u8],
     input: &[u8],
     fuel: Option<u64>,
     max_memory: Option<u64>,
     max_output: Option<u64>,
+    effects: Option<EffectsContext>,
 ) -> Result<Vec<u8>> {
+    let has_effects = effects.is_some();
+    let _effects_guard = effects.map(install_effects);
     if module_bytes.len() > MAX_MODULE_BYTES {
         return Err(Error::Compute(format!(
             "module is {} bytes; maximum is {MAX_MODULE_BYTES}",
@@ -65,7 +182,12 @@ pub(crate) fn execute_wasm_transform(
         .set_fuel(fuel)
         .map_err(|error| Error::Compute(format!("cannot configure fuel: {error}")))?;
 
-    let linker = Linker::new(&engine);
+    let mut linker = Linker::new(&engine);
+    if has_effects {
+        linker
+            .func_wrap("agentfs", "read_file", read_file_host)
+            .map_err(|error| Error::Compute(format!("cannot register host effects: {error}")))?;
+    }
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|error| Error::Compute(format!("instantiation failed: {error}")))?;
