@@ -92,6 +92,7 @@ pub struct Volume {
     journal: Mutex<JournalWriter>,
     write_lock: Mutex<()>,
     read_only: bool,
+    enc_key: Option<[u8; 32]>,
     _process_lock: Option<File>,
 }
 
@@ -311,6 +312,7 @@ impl Volume {
 
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
+        let enc_key = load_encryption_key(&root);
         Ok(Self {
             root,
             state: RwLock::new(state),
@@ -326,6 +328,7 @@ impl Volume {
             journal: Mutex::new(journal),
             write_lock: Mutex::new(()),
             read_only,
+            enc_key,
             _process_lock: process_lock,
         })
     }
@@ -2430,7 +2433,7 @@ impl Volume {
                 hash: *hash,
                 len: *len,
             })?;
-            let payload = encode_chunk_payload(&data);
+            let payload = encode_chunk_payload(&data, self.enc_key.as_ref())?;
             let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
             if current_len + entry_len > MAX_SLAB_BYTES && current_len > SLAB_HEADER_LEN {
                 if let Some(file) = &current_file {
@@ -2533,8 +2536,11 @@ impl Volume {
             .collect();
         // io_uring batch reads when available (one submission wave per
         // 64 MiB of stored bytes); otherwise the portable parallel path.
+        // Batch availability can still degrade mid-verify (ring creation
+        // failure under load), so any unprocessed tail falls back below.
         let mut bytes_checked = 0u64;
         let mut bad_chunks = 0usize;
+        let mut processed = 0usize;
         if matches!(crate::uring::read_batch(&[]), Ok(Some(_))) {
             let resolved: Vec<(Hash, std::sync::Arc<File>, ChunkRef)> = entries
                 .iter()
@@ -2567,15 +2573,20 @@ impl Volume {
                         )
                     })
                     .collect();
-                let buffers = crate::uring::read_batch(&requests)?
-                    .expect("batch support probed immediately above");
+                let Some(buffers) = crate::uring::read_batch(&requests)? else {
+                    break;
+                };
                 let results: Vec<(u64, bool)> = resolved[start..end]
                     .par_iter()
                     .zip(buffers.par_iter())
                     .map(|((expected, _, chunk_ref), stored)| {
                         let bytes = if chunk_ref.compressed {
-                            match decode_chunk_payload(stored, chunk_ref.slab_id, chunk_ref.offset)
-                            {
+                            match decode_chunk_payload(
+                                stored,
+                                chunk_ref.slab_id,
+                                chunk_ref.offset,
+                                self.enc_key.as_ref(),
+                            ) {
                                 Ok(decoded) => decoded,
                                 Err(_) => return (stored.len() as u64, true),
                             }
@@ -2592,8 +2603,10 @@ impl Volume {
                 }
                 start = end;
             }
-        } else {
-            let results: Vec<Result<(u64, bool)>> = entries
+            processed = start;
+        }
+        if processed < entries.len() {
+            let results: Vec<Result<(u64, bool)>> = entries[processed..]
                 .par_iter()
                 .map(|(expected, chunk_ref)| {
                     let file = {
@@ -2607,7 +2620,12 @@ impl Volume {
                     let mut stored = vec![0u8; chunk_ref.len as usize];
                     read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
                     let bytes = if chunk_ref.compressed {
-                        match decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset) {
+                        match decode_chunk_payload(
+                            &stored,
+                            chunk_ref.slab_id,
+                            chunk_ref.offset,
+                            self.enc_key.as_ref(),
+                        ) {
                             Ok(decoded) => decoded,
                             Err(_) => return Ok((stored.len() as u64, true)),
                         }
@@ -2958,7 +2976,12 @@ impl Volume {
         // chunk) and slice out the requested logical range.
         let mut stored = vec![0u8; chunk_ref.len as usize];
         read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
-        let decoded = decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset)?;
+        let decoded = decode_chunk_payload(
+            &stored,
+            chunk_ref.slab_id,
+            chunk_ref.offset,
+            self.enc_key.as_ref(),
+        )?;
         if decoded.len() != desc.len as usize {
             return Err(Error::MissingChunk(format!(
                 "{} (decoded length mismatch: decoded {}, metadata {})",
@@ -3014,7 +3037,7 @@ impl Volume {
             return Ok(ChunkDesc { hash, len });
         }
 
-        let payload = encode_chunk_payload(data);
+        let payload = encode_chunk_payload(data, self.enc_key.as_ref())?;
         let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         if active.len + entry_len > active.max_bytes {
@@ -3075,8 +3098,8 @@ impl Volume {
         // (compressed) lengths so placements match bytes actually written.
         let payloads: Vec<Vec<u8>> = missing
             .iter()
-            .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file)))
-            .collect();
+            .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file), self.enc_key.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
 
         let sync_data = durability == Durability::DataAndJournal;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
@@ -3622,6 +3645,21 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
     std::fs::rename(tmp_path, final_path)?;
     File::open(&dir)?.sync_all()?;
     Ok(())
+}
+
+/// Derive the at-rest chunk encryption key from the volume's capability
+/// key file (32 random bytes, mode 0600, created on first writable open).
+/// Domain-separated via BLAKE3 KDF so token-signing and chunk-encryption
+/// keys are independent. Returns `None` when no usable key file exists
+/// (legacy/plaintext volumes remain readable; encrypted chunks then fail
+/// loudly on decode instead of returning garbage).
+fn load_encryption_key(root: &Path) -> Option<[u8; 32]> {
+    let bytes = std::fs::read(root.join("capability.key")).ok()?;
+    let key: [u8; 32] = bytes.try_into().ok()?;
+    Some(blake3::derive_key(
+        "agentfs volume chunk encryption v1",
+        &key,
+    ))
 }
 
 /// Manifests are replay accelerators, never truth: an unreadable or
