@@ -1,6 +1,7 @@
 use agentfs::{
     execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
-    QueryFilter, StreamingWrite, Volume, VolumeOpenOptions, WriteFile, WriteOptions,
+    QueryFilter, ReplicationFrame, StreamingWrite, Volume, VolumeOpenOptions, WriteFile,
+    WriteOptions,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -219,6 +220,17 @@ enum Commands {
     },
     /// Verify every chunk against its content hash.
     Verify { volume: PathBuf },
+    /// Prepare one bincode replication frame without committing it (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationPrepare {
+        volume: PathBuf,
+        /// Frame file. Reads stdin when omitted.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Commit the currently prepared replication transaction (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationCommit { volume: PathBuf },
     /// Print a health report (chunk verification, head transaction, slab
     /// and journal inventory, writer-lock state); exits nonzero if any
     /// chunk fails verification.
@@ -742,6 +754,23 @@ fn main() -> Result<()> {
         Commands::Verify { volume } => {
             let volume = open_read_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
+        }
+        Commands::ReplicationPrepare { volume, file } => {
+            let mut bytes = Vec::new();
+            if let Some(file) = file {
+                bytes = fs::read(file)?;
+            } else {
+                std::io::stdin().read_to_end(&mut bytes)?;
+            }
+            let frame: ReplicationFrame = bincode::deserialize(&bytes)?;
+            let volume = open_volume(&volume, at, &options)?;
+            let report = volume.prepare_replication_frame(&frame)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::ReplicationCommit { volume } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let report = volume.commit_prepared_replication_frame()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Doctor { volume } => {
             if at.is_some() {
