@@ -595,6 +595,15 @@ pub struct DagReport {
     pub transactions: Vec<(String, u64)>,
 }
 
+/// Hard bound on operations per submitted graph, checked before execution
+/// so an oversized submission is rejected without partial commits.
+const MAX_DAG_OPERATIONS: usize = 100_000;
+/// Hard bound on canonical graph JSON bytes. The graph is journaled in a
+/// `DagExecution` record after execution; bounding it up front keeps that
+/// record far below the 512 MiB journal frame cap (whose failure after
+/// commits would misreport a successful execution).
+const MAX_DAG_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+
 /// Execute a dependency-aware operation graph against a volume.
 ///
 /// Pure operations in each topological level run in parallel. Writes and deletes are
@@ -607,6 +616,20 @@ pub fn execute_dag(
 ) -> Result<DagReport> {
     if operations.is_empty() {
         return Err(Error::InvalidDag("operation list is empty".into()));
+    }
+    if operations.len() > MAX_DAG_OPERATIONS {
+        return Err(Error::InvalidDag(format!(
+            "operation graph has {} operations; limit is {MAX_DAG_OPERATIONS}",
+            operations.len()
+        )));
+    }
+    let graph_bytes = serde_json::to_vec(operations)
+        .map_err(|error| Error::InvalidDag(format!("cannot serialize DAG for journal: {error}")))?;
+    if graph_bytes.len() > MAX_DAG_GRAPH_BYTES {
+        return Err(Error::InvalidDag(format!(
+            "operation graph JSON is {} bytes; limit is {MAX_DAG_GRAPH_BYTES}",
+            graph_bytes.len()
+        )));
     }
     let levels = topological_levels(operations)?;
     let spool = Spool::new()?;
