@@ -669,10 +669,34 @@ impl AgentFuse {
         format!("{ORPHAN_PREFIX}/{id}")
     }
 
-    /// `RENAME_EXCHANGE` for two existing non-directory objects. Inodes and
-    /// open handles follow their objects to the exchanged paths. Directory
-    /// exchange is rejected: exchanging flat-key prefixes atomically is a
-    /// separate volume operation.
+    /// Swap handle keys between two prefixes through a temporary marker
+    /// prefix, so handles follow their objects across an exchange.
+    fn swap_handle_prefixes(&mut self, first: &str, second: &str) {
+        const MARKER: &str = "\u{1}agentfs/exchange-pending";
+        let remap = |key: &str, from: &str, to: &str| -> String {
+            if key == from {
+                to.to_string()
+            } else if let Some(suffix) = key.strip_prefix(&format!("{from}/")) {
+                format!("{to}/{suffix}")
+            } else {
+                key.to_string()
+            }
+        };
+        for handle in self.handles.values_mut() {
+            handle.key = remap(&handle.key, first, MARKER);
+        }
+        for handle in self.handles.values_mut() {
+            handle.key = remap(&handle.key, second, first);
+        }
+        for handle in self.handles.values_mut() {
+            handle.key = remap(&handle.key, MARKER, second);
+        }
+    }
+
+    /// `RENAME_EXCHANGE` for two existing objects. Inodes and open handles
+    /// follow their objects to the exchanged paths, including whole directory
+    /// subtrees. Exchanging a directory with a non-directory is `EINVAL`, as
+    /// in `renameat2`.
     fn rename_exchange(
         &mut self,
         parent: u64,
@@ -689,7 +713,7 @@ impl AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        if source_node.kind == NodeKind::Directory || target_node.kind == NodeKind::Directory {
+        if (source_node.kind == NodeKind::Directory) != (target_node.kind == NodeKind::Directory) {
             reply.error(libc::EINVAL);
             return;
         }
@@ -699,30 +723,42 @@ impl AgentFuse {
             reply.ok();
             return;
         }
-        if self.flush_dirty(&source_key).is_err() || self.flush_dirty(&target_key).is_err() {
+        if self.flush_dirty_prefix(&source_key).is_err()
+            || self.flush_dirty_prefix(&target_key).is_err()
+        {
             reply.error(libc::EIO);
             return;
         }
+        // Inodes follow objects: record every subtree inode's new key before
+        // the refresh rebuilds nodes from path order.
+        let source_prefix = format!("{source_key}/");
+        for (old_key, ino) in self.subtree_key_inodes(source_ino) {
+            let new_key = if old_key == source_key {
+                target_key.clone()
+            } else if let Some(suffix) = old_key.strip_prefix(&source_prefix) {
+                format!("{target_key}/{suffix}")
+            } else {
+                continue;
+            };
+            self.inode_overrides.insert(new_key, ino);
+        }
+        let target_prefix = format!("{target_key}/");
+        for (old_key, ino) in self.subtree_key_inodes(target_ino) {
+            let new_key = if old_key == target_key {
+                source_key.clone()
+            } else if let Some(suffix) = old_key.strip_prefix(&target_prefix) {
+                format!("{source_key}/{suffix}")
+            } else {
+                continue;
+            };
+            self.inode_overrides.insert(new_key, ino);
+        }
         match self
             .volume
-            .exchange_files(&self.worldline, &source_key, &target_key)
+            .exchange_prefixes(&self.worldline, &source_key, &target_key)
         {
             Ok(_) => {
-                const MARKER: &str = "\u{1}agentfs/exchange-pending";
-                for handle in self.handles.values_mut() {
-                    if handle.key == source_key {
-                        handle.key = MARKER.to_string();
-                    } else if handle.key == target_key {
-                        handle.key = source_key.clone();
-                    }
-                }
-                for handle in self.handles.values_mut() {
-                    if handle.key == MARKER {
-                        handle.key = target_key.clone();
-                    }
-                }
-                self.inode_overrides.insert(source_key, target_ino);
-                self.inode_overrides.insert(target_key, source_ino);
+                self.swap_handle_prefixes(&source_key, &target_key);
                 match self.refresh() {
                     Ok(()) => reply.ok(),
                     Err(_) => reply.error(libc::EIO),

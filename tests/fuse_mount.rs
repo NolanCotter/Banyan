@@ -304,6 +304,40 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
     .unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 
+    // Directory exchange swaps whole subtrees; inodes follow their objects.
+    fs::create_dir(root.join("xdir1")).unwrap();
+    fs::create_dir(root.join("xdir1/sub")).unwrap();
+    fs::write(root.join("xdir1/top"), b"one").unwrap();
+    fs::write(root.join("xdir1/sub/deep"), b"deep-one").unwrap();
+    fs::create_dir(root.join("xdir2")).unwrap();
+    fs::write(root.join("xdir2/top"), b"two").unwrap();
+    let dir_ino = fs::metadata(root.join("xdir1")).unwrap().ino();
+    renameat2(
+        &root.join("xdir1"),
+        &root.join("xdir2"),
+        libc::RENAME_EXCHANGE,
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("xdir1/top")).unwrap(), b"two");
+    assert_eq!(fs::read(root.join("xdir2/top")).unwrap(), b"one");
+    assert_eq!(fs::read(root.join("xdir2/sub/deep")).unwrap(), b"deep-one");
+    assert_eq!(fs::metadata(root.join("xdir2")).unwrap().ino(), dir_ino);
+
+    // Exchanging a directory with a regular file is invalid.
+    let err = renameat2(
+        &root.join("xdir1"),
+        &root.join("exch-a"),
+        libc::RENAME_EXCHANGE,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+    fs::remove_file(root.join("xdir1/top")).unwrap();
+    fs::remove_file(root.join("xdir2/top")).unwrap();
+    fs::remove_file(root.join("xdir2/sub/deep")).unwrap();
+    fs::remove_dir(root.join("xdir2/sub")).unwrap();
+    fs::remove_dir(root.join("xdir1")).unwrap();
+    fs::remove_dir(root.join("xdir2")).unwrap();
     fs::remove_file(root.join("exch-a")).unwrap();
     fs::remove_file(root.join("exch-b")).unwrap();
     fs::remove_file(root.join("move-dst")).unwrap();

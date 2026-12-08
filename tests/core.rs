@@ -2011,6 +2011,39 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
 }
 
 #[test]
+fn exchange_prefixes_swaps_subtrees_atomically_and_replays() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "d1/top", b"one".to_vec()).unwrap();
+    volume
+        .put("main", "d1/sub/deep", b"deep-one".to_vec())
+        .unwrap();
+    volume.put("main", "d2/top", b"two".to_vec()).unwrap();
+    volume.put("main", "other", b"untouched".to_vec()).unwrap();
+
+    volume.exchange_prefixes("main", "d1", "d2").unwrap();
+    assert_eq!(volume.get("main", "d1/top").unwrap(), b"two");
+    assert_eq!(volume.get("main", "d2/top").unwrap(), b"one");
+    assert_eq!(volume.get("main", "d2/sub/deep").unwrap(), b"deep-one");
+    assert!(volume.get("main", "d1/sub/deep").is_err());
+    assert_eq!(volume.get("main", "other").unwrap(), b"untouched");
+
+    // Ancestor/descendant exchange and missing sides are rejected.
+    assert!(matches!(
+        volume.exchange_prefixes("main", "d1", "d1/sub"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        volume.exchange_prefixes("main", "d1", "missing"),
+        Err(Error::FileNotFound(_, _))
+    ));
+
+    drop(volume);
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    assert_eq!(volume.get("main", "d1/top").unwrap(), b"two");
+    assert_eq!(volume.get("main", "d2/sub/deep").unwrap(), b"deep-one");
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

@@ -810,6 +810,83 @@ impl Volume {
         Ok(tx)
     }
 
+    /// Atomically exchange two namespace prefixes (`RENAME_EXCHANGE` for
+    /// directories, and a general form of `exchange_files`).
+    ///
+    /// Every path equal to either prefix or beneath it swaps sides in one
+    /// journal transaction. Neither prefix may be inside the other. Hard-link
+    /// objects keep their identity; links outside the exchanged prefixes
+    /// observe updated metadata through normal propagation.
+    pub fn exchange_prefixes(&self, worldline: &str, first: &str, second: &str) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let first = normalize_path(first)?;
+        let second = normalize_path(second)?;
+        if first == second {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+        if second.starts_with(&format!("{first}/")) || first.starts_with(&format!("{second}/")) {
+            return Err(Error::InvalidInput(
+                "cannot exchange a prefix with its descendant".into(),
+            ));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let collect_moves = |from: &str, to: &str, world: &Worldline| {
+            let prefix = format!("{from}/");
+            world
+                .files
+                .iter()
+                .filter(|(path, _)| path.as_str() == from || path.starts_with(&prefix))
+                .map(|(path, meta)| {
+                    let suffix = path.strip_prefix(from).expect("prefix checked");
+                    (path.clone(), format!("{to}{suffix}"), meta.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut moves = collect_moves(&first, &second, world);
+        if moves.is_empty() {
+            return Err(Error::FileNotFound(first.clone(), worldline.into()));
+        }
+        let second_moves = collect_moves(&second, &first, world);
+        if second_moves.is_empty() {
+            return Err(Error::FileNotFound(second.clone(), worldline.into()));
+        }
+        moves.extend(second_moves);
+        moves.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let tx = state.last_tx + 1;
+        let mut upserts = Vec::with_capacity(moves.len());
+        for (_, new, meta) in &moves {
+            let mut meta = meta.clone();
+            meta.modified_tx = tx;
+            upserts.push((new.clone(), meta));
+        }
+        // Paths that are both vacated and reoccupied by the swap are already
+        // carried by their upsert; deleting them would remove the exchanged
+        // entry (apply order is upserts, then deletes).
+        let upsert_paths: HashSet<&str> = upserts.iter().map(|(path, _)| path.as_str()).collect();
+        let deletes: Vec<String> = moves
+            .into_iter()
+            .map(|(old, _, _)| old)
+            .filter(|old| !upsert_paths.contains(old.as_str()))
+            .collect();
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: deletes.clone(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
     /// Resize one file with copy-on-write chunk semantics. Shrinking reuses whole
     /// prefix chunks and rewrites at most one boundary chunk. Growth appends
     /// deduplicated zero-filled chunks without materializing the whole file.
