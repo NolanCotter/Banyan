@@ -77,17 +77,21 @@ pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
         .append(true)
         .create(true)
         .open(&path)?;
+    let mut wrote_header = false;
     if file.metadata()?.len() == 0 {
         let mut header = Vec::with_capacity(SLAB_HEADER_LEN as usize);
         header.extend_from_slice(&SLAB_MAGIC.to_le_bytes());
         header.extend_from_slice(&SLAB_VERSION.to_le_bytes());
         let mut writer = &file;
         writer.write_all(&header)?;
+        wrote_header = true;
     }
-    if !existed {
+    if !existed || wrote_header {
         // File data durability does not necessarily include the directory entry that
         // names the file. Persist both before the slab can carry committed chunks.
         file.sync_data()?;
+    }
+    if !existed {
         File::open(dir)?.sync_all()?;
     }
     Ok(Arc::new(file))

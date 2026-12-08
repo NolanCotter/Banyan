@@ -273,6 +273,10 @@ impl Volume {
             std::fs::create_dir_all(&slab_dir)?;
             std::fs::create_dir_all(&journal_dir)?;
             std::fs::create_dir_all(root.join("manifests"))?;
+            // Persist subdirectory entries before any commit can reference
+            // slabs/journal segments inside them (legacy/incomplete volumes
+            // reaching writable open without create()'s sync pass).
+            sync_directory(&root)?;
         }
 
         let scan = scan_slabs(&slab_dir, read_only)?;
@@ -332,6 +336,7 @@ impl Volume {
         if segments.is_empty() && !read_only {
             let path = journal_path(&journal_dir, 1);
             OpenOptions::new().create(true).append(true).open(&path)?;
+            sync_directory(&journal_dir)?;
             segments = journal_segments(&journal_dir)?;
         }
 
