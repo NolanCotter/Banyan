@@ -2,7 +2,7 @@ use crate::types::Event;
 use crate::{Error, Result};
 use crc32fast::Hasher as CrcHasher;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_FRAME_LEN: u32 = 512 * 1024 * 1024;
@@ -135,44 +135,45 @@ pub(crate) struct JournalScan {
     pub end_offset: u64,
 }
 
-pub(crate) fn scan_journal(path: &Path) -> Result<JournalScan> {
-    let bytes = std::fs::read(path)?;
-    let mut events = Vec::new();
-    let mut pos = 0usize;
-    let mut committed_end = 0usize;
-
-    while pos < bytes.len() {
-        let frame_start = pos;
-        if bytes.len() - pos < 8 {
+/// Stream one journal segment frame-by-frame, invoking `f` per valid
+/// event without materializing the whole segment (or all events) in
+/// memory. Stops at the first torn/implausible frame, exactly like
+/// `scan_journal`. Returns the committed byte offset.
+pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) -> Result<u64> {
+    let file = File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut committed_end = 0u64;
+    loop {
+        let mut header = [0u8; 8];
+        if reader.read_exact(&mut header).is_err() {
             break;
         }
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("slice len")) as usize;
-        let checksum = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("slice len"));
-        pos += 8;
+        let len = u32::from_le_bytes(header[0..4].try_into().expect("slice len")) as usize;
+        let checksum = u32::from_le_bytes(header[4..8].try_into().expect("slice len"));
         if len == 0 || len > MAX_FRAME_LEN as usize {
             break;
         }
-        if bytes.len() - pos < len {
+        let mut payload = vec![0u8; len];
+        if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let payload = &bytes[pos..pos + len];
         let mut crc = CrcHasher::new();
-        crc.update(payload);
+        crc.update(&payload);
         if crc.finalize() != checksum {
             break;
         }
-        let event: Event = match bincode::deserialize(payload) {
+        let event: Event = match bincode::deserialize(&payload) {
             Ok(event) => event,
             Err(_) => break,
         };
-        events.push(event);
-        pos += len;
-        committed_end = pos;
-        debug_assert!(committed_end > frame_start);
+        f(event);
+        committed_end += 8 + len as u64;
     }
+    Ok(committed_end)
+}
 
-    Ok(JournalScan {
-        events,
-        end_offset: committed_end as u64,
-    })
+pub(crate) fn scan_journal(path: &Path) -> Result<JournalScan> {
+    let mut events = Vec::new();
+    let end_offset = for_each_journal_event(path, &mut |event| events.push(event))?;
+    Ok(JournalScan { events, end_offset })
 }

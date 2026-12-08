@@ -5,7 +5,8 @@ use crate::index::{
     content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
 };
 use crate::journal::{
-    journal_path, journal_segment_tx_range, journal_segments, scan_journal, JournalWriter,
+    for_each_journal_event, journal_path, journal_segment_tx_range, journal_segments, scan_journal,
+    JournalWriter,
 };
 
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
@@ -2416,29 +2417,26 @@ impl Volume {
         }
         if !options.reclaim_history {
             for (_, path) in journal_segments(&self.root.join("journal"))? {
-                let scan = scan_journal(&path)?;
-                for event in &scan.events {
-                    match event {
-                        Event::CommitBatch { upserts, .. } => {
-                            for (_, meta) in upserts {
-                                add_live_meta(&mut live_hashes, meta);
-                            }
+                for_each_journal_event(&path, &mut |event| match &event {
+                    Event::CommitBatch { upserts, .. } => {
+                        for (_, meta) in upserts {
+                            add_live_meta(&mut live_hashes, meta);
                         }
-                        Event::CommitGroup { batches, .. } => {
-                            for batch in batches {
-                                for (_, meta) in &batch.upserts {
-                                    add_live_meta(&mut live_hashes, meta);
-                                }
-                            }
-                        }
-                        Event::MergeCommit { upserts, .. } => {
-                            for (_, meta) in upserts {
-                                add_live_meta(&mut live_hashes, meta);
-                            }
-                        }
-                        _ => {}
                     }
-                }
+                    Event::CommitGroup { batches, .. } => {
+                        for batch in batches {
+                            for (_, meta) in &batch.upserts {
+                                add_live_meta(&mut live_hashes, meta);
+                            }
+                        }
+                    }
+                    Event::MergeCommit { upserts, .. } => {
+                        for (_, meta) in upserts {
+                            add_live_meta(&mut live_hashes, meta);
+                        }
+                    }
+                    _ => {}
+                })?;
             }
             if let Some((_, path)) = manifest_segments(&self.root.join("manifests"))?.last() {
                 if let Some(manifest_state) = try_load_manifest(path) {
@@ -2879,29 +2877,26 @@ impl Volume {
             }
         };
         for (_, path) in &segments {
-            let scan = scan_journal(path)?;
-            for event in &scan.events {
-                match event {
-                    Event::CommitBatch { upserts, .. } => {
-                        for (_, meta) in upserts {
-                            count_missing(meta);
-                        }
+            for_each_journal_event(path, &mut |event| match &event {
+                Event::CommitBatch { upserts, .. } => {
+                    for (_, meta) in upserts {
+                        count_missing(meta);
                     }
-                    Event::CommitGroup { batches, .. } => {
-                        for batch in batches {
-                            for (_, meta) in &batch.upserts {
-                                count_missing(meta);
-                            }
-                        }
-                    }
-                    Event::MergeCommit { upserts, .. } => {
-                        for (_, meta) in upserts {
-                            count_missing(meta);
-                        }
-                    }
-                    _ => {}
                 }
-            }
+                Event::CommitGroup { batches, .. } => {
+                    for batch in batches {
+                        for (_, meta) in &batch.upserts {
+                            count_missing(meta);
+                        }
+                    }
+                }
+                Event::MergeCommit { upserts, .. } => {
+                    for (_, meta) in upserts {
+                        count_missing(meta);
+                    }
+                }
+                _ => {}
+            })?;
         }
         if let Some((_, path)) = manifests.last() {
             if let Some(manifest_state) = try_load_manifest(path) {
