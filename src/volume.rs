@@ -9,6 +9,18 @@ use crate::journal::{
 };
 
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
+
+/// Journal segments rotate after exceeding this size (override for tests
+/// via AGENTFS_JOURNAL_SEGMENT_BYTES).
+const DEFAULT_JOURNAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn journal_segment_max_bytes() -> u64 {
+    std::env::var("AGENTFS_JOURNAL_SEGMENT_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value >= 1024)
+        .unwrap_or(DEFAULT_JOURNAL_SEGMENT_BYTES)
+}
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
     encode_entry_header, read_exact_at, scan_slabs, slab_path, ChunkRef, ENTRY_HEADER_LEN,
@@ -3597,6 +3609,16 @@ impl Volume {
         journal.append(event)?;
         if durability != Durability::Relaxed {
             journal.sync()?;
+        }
+        if journal.len > journal_segment_max_bytes() {
+            // Rotate: the new segment's directory entry is synced before the
+            // writer switches, mirroring checkpoint rotation. A crash here
+            // leaves either the old segment (complete) or an empty new one.
+            let next_id = journal.id + 1;
+            let journal_dir = self.root.join("journal");
+            let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+            File::open(&journal_dir)?.sync_all()?;
+            *journal = next;
         }
         Ok(())
     }

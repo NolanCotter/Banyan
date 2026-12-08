@@ -3339,6 +3339,51 @@ fn prune_journal_before_discards_covered_segments_safely() {
 }
 
 #[test]
+fn journal_rotates_at_segment_size_threshold() {
+    std::env::set_var("AGENTFS_JOURNAL_SEGMENT_BYTES", "4096");
+    let result = journal_rotation_inner();
+    std::env::remove_var("AGENTFS_JOURNAL_SEGMENT_BYTES");
+    result.unwrap();
+}
+
+fn journal_rotation_inner() -> Result<(), Box<dyn std::error::Error>> {
+    let (_temp, volume) = new_volume();
+    for batch in 0..40 {
+        let writes: Vec<WriteFile> = (0..20)
+            .map(|i| {
+                WriteFile::new(
+                    format!("dir/file-{batch}-{i}"),
+                    vec![(batch * 20 + i) as u8; 512],
+                )
+            })
+            .collect();
+        volume.put_batch("main", writes)?;
+    }
+    let root = _temp.path().join("volume");
+    let segments = std::fs::read_dir(root.join("journal"))?.count();
+    assert!(
+        segments >= 3,
+        "expected rotation into >=3 segments, got {segments}"
+    );
+    drop(volume);
+
+    let volume = Volume::open(&root)?;
+    assert_eq!(volume.get("main", "dir/file-39-19")?.len(), 512);
+    assert_eq!(volume.verify()?.bad_chunks, 0);
+    // Checkpoint + prune still work across rotated segments.
+    let tx = volume.checkpoint()?;
+    let removed = volume.prune_journal_before(tx)?;
+    assert!(
+        removed >= 2,
+        "expected rotated segments pruned, got {removed}"
+    );
+    drop(volume);
+    let volume = Volume::open(&root)?;
+    assert_eq!(volume.get("main", "dir/file-0-0")?.len(), 512);
+    Ok(())
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
