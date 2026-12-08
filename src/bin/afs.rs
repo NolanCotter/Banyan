@@ -346,6 +346,29 @@ enum Commands {
         #[arg(long)]
         identity_file: Option<PathBuf>,
     },
+    /// Fence a synchronous replica set and promote its newest
+    /// majority-agreed replica into a fresh local primary directory.
+    FailoverSsh {
+        /// Local path of the old primary volume. It must not be writer-locked.
+        volume: PathBuf,
+        /// Fresh local directory that will become the new primary.
+        target: PathBuf,
+        /// Direct synchronous replica volumes in the form
+        /// [user@]host:/absolute/replica. Repeatable.
+        #[arg(long)]
+        replica: Vec<String>,
+        /// Path or command name for afs on the remote hosts. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        remote_afs: String,
+        /// External operator key path on the remote hosts. Required whenever
+        /// --key-file is used locally; `$HOME/...` is expanded remotely.
+        #[arg(long)]
+        remote_key_file: Option<String>,
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
+    },
     /// Inspect SSH replication health and transaction lag without mutating either side.
     StatusSsh {
         volume: PathBuf,
@@ -1040,6 +1063,39 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(&restore_ssh_command(
                     &source,
                     &destination,
+                    SshRestoreConfig {
+                        remote_afs: &remote_afs,
+                        remote_key_file: remote_key_file.as_deref(),
+                        ssh_port,
+                        identity_file: identity_file.as_deref(),
+                        local_external_key: key_file.is_some(),
+                    },
+                    &options,
+                )?)?
+            );
+        }
+        Commands::FailoverSsh {
+            volume,
+            target,
+            replica,
+            remote_afs,
+            remote_key_file,
+            ssh_port,
+            identity_file,
+        } => {
+            if at.is_some() {
+                return Err(agentfs::Error::InvalidInput(
+                    "failover-ssh does not accept --at (it promotes the agreed replica head)"
+                        .into(),
+                )
+                .into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&failover_ssh_command(
+                    &volume,
+                    &replica,
+                    &target,
                     SshRestoreConfig {
                         remote_afs: &remote_afs,
                         remote_key_file: remote_key_file.as_deref(),
@@ -2697,6 +2753,361 @@ fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct FailoverReplicaState {
+    destination: String,
+    last_tx: Option<u64>,
+    state_digest: Option<String>,
+    /// Epoch claimed on this replica during failover, if the claim ran.
+    epoch: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FailoverSshReport {
+    target: String,
+    promoted_tx: u64,
+    promoted_state_digest: String,
+    volume_identity: Option<String>,
+    replicas: Vec<FailoverReplicaState>,
+    claimed_epochs: usize,
+    verified_chunks: usize,
+    bad_chunks: usize,
+}
+
+/// One healthy synchronous replica observed for failover. All fields come
+/// from a read-only remote doctor/inspect pair that must agree with each
+/// other; a pending two-phase prepare disqualifies the replica because the
+/// old primary is unreachable and the commit/abort outcome is ambiguous.
+struct FailoverObservation {
+    destination: String,
+    last_tx: u64,
+    state_digest: String,
+}
+
+fn observe_failover_replica(
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+    expected_identity: Option<&str>,
+) -> Result<FailoverObservation> {
+    let remote = parse_ssh_destination(destination)?;
+    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let q_path = shell_quote(&remote.path);
+    let preflight = format!(
+        "set -e; \
+         if ! {afs} --version >/dev/null 2>&1; then echo 'remote afs is not executable' >&2; exit 40; fi; \
+         if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
+         if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
+         test -f {path}/VOLUME",
+        afs = remote_afs_command,
+        path = q_path,
+    );
+    let mut ssh = ssh_command(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &preflight,
+    );
+    run_output(&mut ssh, "failover replica preflight")?;
+
+    let mut doctor = remote_afs_command.clone();
+    if let Some(key) = config.remote_key_file {
+        doctor.push_str(" --key-file ");
+        doctor.push_str(&shell_quote_remote(key));
+    }
+    doctor.push_str(" doctor ");
+    doctor.push_str(&q_path);
+    let mut ssh = ssh_command(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &doctor,
+    );
+    let output = run_output(&mut ssh, "failover replica verification")?;
+    let health = parse_remote_doctor_health(&output.stdout, &remote.path)?;
+    validate_remote_doctor_identity(&output.stdout, expected_identity)?;
+    let inspection = remote_volume_inspection(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &remote_afs_command,
+        config.remote_key_file,
+        &remote.path,
+    )?;
+    if inspection.writer_locked != Some(false) {
+        return Err(anyhow!(
+            "replica writer lock is held or unknown; refuse to fail over through it"
+        ));
+    }
+    if let Some(prepared_tx) = inspection.prepared_replication_tx {
+        return Err(anyhow!(
+            "replica has an ambiguous prepared transaction {prepared_tx}; resolve it before failover"
+        ));
+    }
+    if health.destination_last_tx != inspection.last_tx
+        || health.state_digest != inspection.state_digest
+    {
+        return Err(anyhow!(
+            "replica doctor ({}, {}) disagrees with inspect ({}, {})",
+            health.destination_last_tx,
+            health.state_digest,
+            inspection.last_tx,
+            inspection.state_digest
+        ));
+    }
+    Ok(FailoverObservation {
+        destination: destination.to_string(),
+        last_tx: inspection.last_tx,
+        state_digest: inspection.state_digest,
+    })
+}
+
+/// Pick the highest `(tx, digest)` agreed by at least `majority` replicas.
+fn select_failover_candidate(
+    observations: &[(u64, String)],
+    majority: usize,
+) -> Option<(u64, String)> {
+    let mut groups: BTreeMap<(u64, String), usize> = BTreeMap::new();
+    for (tx, digest) in observations {
+        *groups.entry((*tx, digest.clone())).or_default() += 1;
+    }
+    groups
+        .into_iter()
+        .filter(|(_, count)| *count >= majority)
+        .max_by_key(|((tx, _), _)| *tx)
+        .map(|((tx, digest), _)| (tx, digest))
+}
+
+fn failover_ssh_command(
+    volume: &Path,
+    replicas: &[String],
+    target: &Path,
+    config: SshRestoreConfig<'_>,
+    options: &VolumeOpenOptions,
+) -> Result<FailoverSshReport> {
+    if replicas.is_empty() {
+        return Err(anyhow!("failover-ssh requires at least one --replica"));
+    }
+    let unique: std::collections::BTreeSet<&String> = replicas.iter().collect();
+    if unique.len() != replicas.len() {
+        return Err(anyhow!("duplicate --replica destinations"));
+    }
+    let majority = replicas.len() / 2 + 1;
+    if config.local_external_key != config.remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key failover requires both local --key-file and --remote-key-file; internal-key failover requires neither"
+        ));
+    }
+    if probe_writer_lock(volume) != Some(false) {
+        return Err(anyhow!(
+            "old primary `{}` is still writable or its writer lock is unprobeable; quiesce it before failover",
+            volume.display()
+        ));
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(anyhow!(
+            "failover target `{}` already exists; promote into a fresh directory",
+            target.display()
+        ));
+    }
+    let parent_input = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_input)
+        .with_context(|| format!("creating failover parent {}", parent_input.display()))?;
+    let parent = parent_input
+        .canonicalize()
+        .with_context(|| format!("canonicalizing failover parent {}", parent_input.display()))?;
+    let leaf = target
+        .file_name()
+        .ok_or_else(|| anyhow!("failover target must name a directory leaf"))?;
+    let final_target = parent.join(leaf);
+    if fs::symlink_metadata(&final_target).is_ok() {
+        return Err(anyhow!(
+            "failover target `{}` already exists; promote into a fresh directory",
+            final_target.display()
+        ));
+    }
+
+    let source_identity = volume_identity_at(volume)?;
+    let mut observations = Vec::new();
+    let mut states: Vec<FailoverReplicaState> = Vec::new();
+    for destination in replicas {
+        match observe_failover_replica(destination, config, source_identity.as_deref()) {
+            Ok(observation) => {
+                states.push(FailoverReplicaState {
+                    destination: destination.clone(),
+                    last_tx: Some(observation.last_tx),
+                    state_digest: Some(observation.state_digest.clone()),
+                    epoch: None,
+                    error: None,
+                });
+                observations.push(observation);
+            }
+            Err(error) => states.push(FailoverReplicaState {
+                destination: destination.clone(),
+                last_tx: None,
+                state_digest: None,
+                epoch: None,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    if observations.len() < majority {
+        return Err(anyhow!(
+            "only {} of {} replicas are healthy; a majority ({majority}) is required for failover\n{}",
+            observations.len(),
+            replicas.len(),
+            serde_json::to_string_pretty(&states).unwrap_or_default()
+        ));
+    }
+    let candidate = select_failover_candidate(
+        &observations
+            .iter()
+            .map(|observation| (observation.last_tx, observation.state_digest.clone()))
+            .collect::<Vec<_>>(),
+        majority,
+    );
+    let Some((promoted_tx, promoted_digest)) = candidate else {
+        return Err(anyhow!(
+            "no replica state is agreed by a majority ({majority}); refusing to choose a divergent head\n{}",
+            serde_json::to_string_pretty(&states).unwrap_or_default()
+        ));
+    };
+
+    // Fence the old primary: claim a newer epoch on every healthy replica.
+    // Any writer still holding older epochs can no longer prepare or commit.
+    let mut claimed_epochs = 0usize;
+    let mut claimed: BTreeMap<String, u64> = BTreeMap::new();
+    for observation in &observations {
+        match SshReplicationEndpoint::new(&observation.destination, config) {
+            Ok(endpoint) => {
+                claimed.insert(observation.destination.clone(), endpoint.epoch);
+                claimed_epochs += 1;
+            }
+            Err(error) => {
+                if let Some(state) = states
+                    .iter_mut()
+                    .find(|state| state.destination == observation.destination)
+                {
+                    state.error = Some(format!("epoch claim failed: {error:#}"));
+                }
+            }
+        }
+    }
+    if claimed_epochs < majority {
+        return Err(anyhow!(
+            "claimed a fencing epoch on only {claimed_epochs} of {} replicas; a majority ({majority}) is required",
+            replicas.len()
+        ));
+    }
+    for state in &mut states {
+        state.epoch = claimed.get(&state.destination).copied();
+    }
+
+    let source = observations
+        .iter()
+        .find(|observation| {
+            observation.last_tx == promoted_tx
+                && observation.state_digest == promoted_digest
+                && claimed.contains_key(&observation.destination)
+        })
+        .ok_or_else(|| anyhow!("no replica with the agreed head could be fenced for promotion"))?;
+    let remote = parse_ssh_destination(&source.destination)?;
+
+    let unique_suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let staging = parent.join(format!(
+        ".{}.agentfs-failover-tmp-{}-{unique_suffix}",
+        leaf.to_string_lossy(),
+        std::process::id()
+    ));
+    fs::create_dir(&staging)
+        .with_context(|| format!("creating failover staging directory {}", staging.display()))?;
+
+    let populate_and_verify = || -> Result<(usize, usize)> {
+        let mut rsync = Command::new("rsync");
+        rsync
+            .arg("-as")
+            .arg("--no-links")
+            .arg("--checksum")
+            .arg("--fsync")
+            .arg("--timeout=60")
+            .arg("--delete")
+            .arg("--delete-excluded")
+            .arg("-e")
+            .arg(ssh_transport(config.ssh_port, config.identity_file));
+        for rule in ssh_replication_rsync_rules(!config.local_external_key) {
+            rsync.arg(rule);
+        }
+        rsync
+            .arg(format!("{}:{}/", remote.target, remote.path))
+            .arg(format!("{}/", staging.display()));
+        run_output(&mut rsync, "failover replica transfer")?;
+        for directory in ["journal", "manifests", "slabs"] {
+            sync_local_directory(&staging.join(directory))?;
+        }
+        sync_local_directory(&staging)?;
+
+        let restored = Volume::open_read_only_with_options(&staging, options)?;
+        let head = restored.head_tx();
+        let digest = restored.state_digest();
+        let verify = restored.verify()?;
+        drop(restored);
+        if head != promoted_tx || digest != promoted_digest {
+            return Err(anyhow!(
+                "copied replica is at tx {head} digest {digest}, expected tx {promoted_tx} digest {promoted_digest}"
+            ));
+        }
+        if verify.bad_chunks != 0 {
+            return Err(anyhow!(
+                "copied replica verification found {} bad chunks",
+                verify.bad_chunks
+            ));
+        }
+        if volume_identity_at(&staging)? != source_identity {
+            return Err(anyhow!(
+                "copied replica lineage identity does not match the old primary"
+            ));
+        }
+        Ok((verify.chunks_checked, verify.bad_chunks))
+    };
+
+    let (verified_chunks, bad_chunks) = match populate_and_verify() {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = rename_noreplace(&staging, &final_target) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    sync_local_directory(&parent)?;
+
+    // Promote: open writable (takes the writer lock, completes crash
+    // recovery) and checkpoint the agreed head as the new primary.
+    let promoted = Volume::open_with_options(&final_target, options)?;
+    let promoted_tx = promoted.checkpoint()?;
+    drop(promoted);
+
+    Ok(FailoverSshReport {
+        target: final_target.display().to_string(),
+        promoted_tx,
+        promoted_state_digest: promoted_digest,
+        volume_identity: source_identity,
+        replicas: states,
+        claimed_epochs,
+        verified_chunks,
+        bad_chunks,
+    })
+}
+
 fn restore_ssh_command(
     source: &str,
     destination: &Path,
@@ -3869,6 +4280,63 @@ mod tests {
     fn bounded_read_rejects_over_limit() {
         let result = read_bounded(std::io::Cursor::new(b"hello!"), 5);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn failover_candidate_requires_majority_agreement() {
+        use super::select_failover_candidate;
+        let digest = |n: u8| format!("{n:064x}");
+
+        // Majority already at tx 7; a lone replica ahead at tx 8 is not chosen.
+        let observations = vec![(7u64, digest(7)), (7, digest(7)), (8, digest(8))];
+        assert_eq!(
+            select_failover_candidate(&observations, 2),
+            Some((7, digest(7)))
+        );
+
+        // Highest majority-agreed state wins when several qualify.
+        let observations = vec![(5u64, digest(5)), (7, digest(7)), (7, digest(7))];
+        assert_eq!(
+            select_failover_candidate(&observations, 2),
+            Some((7, digest(7)))
+        );
+
+        // Same height, different digests: no majority agreement.
+        let observations = vec![(7u64, digest(7)), (7, digest(8)), (7, digest(9))];
+        assert_eq!(select_failover_candidate(&observations, 2), None);
+
+        // Empty or minority-only sets are refused.
+        assert_eq!(select_failover_candidate(&[], 2), None);
+        assert_eq!(select_failover_candidate(&[(3u64, digest(3))], 2), None);
+    }
+
+    #[test]
+    fn failover_ssh_cli_parses() {
+        let parsed = Cli::try_parse_from([
+            "afs",
+            "failover-ssh",
+            "/volume",
+            "/new-primary",
+            "--replica",
+            "a@example:/r1",
+            "--replica",
+            "b@example:/r2",
+            "--replica",
+            "c@example:/r3",
+        ])
+        .unwrap();
+        let Commands::FailoverSsh {
+            volume,
+            target,
+            replica,
+            ..
+        } = parsed.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(volume, std::path::PathBuf::from("/volume"));
+        assert_eq!(target, std::path::PathBuf::from("/new-primary"));
+        assert_eq!(replica.len(), 3);
     }
 
     #[test]
