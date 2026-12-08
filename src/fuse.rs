@@ -669,6 +669,76 @@ impl AgentFuse {
         format!("{ORPHAN_PREFIX}/{id}")
     }
 
+    /// `RENAME_EXCHANGE` for two existing non-directory objects. Inodes and
+    /// open handles follow their objects to the exchanged paths. Directory
+    /// exchange is rejected: exchanging flat-key prefixes atomically is a
+    /// separate volume operation.
+    fn rename_exchange(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEmpty,
+    ) {
+        let Some((source_ino, source_node)) = self.child(parent, name) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let Some((target_ino, target_node)) = self.child(newparent, newname) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if source_node.kind == NodeKind::Directory || target_node.kind == NodeKind::Directory {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let source_key = source_node.key.clone();
+        let target_key = target_node.key.clone();
+        if source_key == target_key {
+            reply.ok();
+            return;
+        }
+        if self.flush_dirty(&source_key).is_err() || self.flush_dirty(&target_key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        match self
+            .volume
+            .exchange_files(&self.worldline, &source_key, &target_key)
+        {
+            Ok(_) => {
+                const MARKER: &str = "\u{1}agentfs/exchange-pending";
+                for handle in self.handles.values_mut() {
+                    if handle.key == source_key {
+                        handle.key = MARKER.to_string();
+                    } else if handle.key == target_key {
+                        handle.key = source_key.clone();
+                    }
+                }
+                for handle in self.handles.values_mut() {
+                    if handle.key == MARKER {
+                        handle.key = target_key.clone();
+                    }
+                }
+                self.inode_overrides.insert(source_key, target_ino);
+                self.inode_overrides.insert(target_key, source_ino);
+                match self.refresh() {
+                    Ok(()) => reply.ok(),
+                    Err(_) => reply.error(libc::EIO),
+                }
+            }
+            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
+            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
+
+    /// Reject a rename onto an existing target under `RENAME_NOREPLACE`.
+    fn rename_noreplace_target_exists(&self, parent: u64, name: &OsStr) -> bool {
+        self.child(parent, name).is_some()
+    }
+
     fn retarget_open_handles(&mut self, from: &str, to: &str) {
         for handle in self.handles.values_mut() {
             if handle.key == from {
@@ -1167,8 +1237,15 @@ impl Filesystem for AgentFuse {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        if flags != 0 {
+        let known_flags = libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE;
+        if flags & !known_flags != 0
+            || flags & libc::RENAME_NOREPLACE != 0 && flags & libc::RENAME_EXCHANGE != 0
+        {
             reply.error(libc::EINVAL);
+            return;
+        }
+        if flags & libc::RENAME_EXCHANGE != 0 {
+            self.rename_exchange(parent, name, newparent, newname, reply);
             return;
         }
         let Some((source_ino, source_node)) = self.child(parent, name) else {
@@ -1182,6 +1259,12 @@ impl Filesystem for AgentFuse {
         let source_kind = source_node.kind;
         let source_key = source_node.key.clone();
         let mut replaced_target_ino = None;
+        if flags & libc::RENAME_NOREPLACE != 0
+            && self.rename_noreplace_target_exists(newparent, newname)
+        {
+            reply.error(libc::EEXIST);
+            return;
+        }
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
             match (source_kind, target_node.kind) {
                 (NodeKind::File | NodeKind::Symlink, NodeKind::Directory) => {

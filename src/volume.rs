@@ -760,6 +760,56 @@ impl Volume {
         Ok(tx)
     }
 
+    /// Atomically exchange two existing file objects (`RENAME_EXCHANGE`).
+    ///
+    /// Both paths keep existing in the same journal transaction; each path
+    /// afterwards names the other path's object. Hard links to either object
+    /// observe the exchanged metadata through the normal propagation path.
+    pub fn exchange_files(&self, worldline: &str, first: &str, second: &str) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let first = normalize_path(first)?;
+        let second = normalize_path(second)?;
+        if first == second {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let mut first_meta = world
+            .files
+            .get(&first)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(first.clone(), worldline.into()))?;
+        let mut second_meta = world
+            .files
+            .get(&second)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(second.clone(), worldline.into()))?;
+        if first_meta.object == second_meta.object {
+            // Both paths already name the same object; swapping link names
+            // changes nothing observable.
+            return Ok(state.last_tx);
+        }
+        let tx = state.last_tx + 1;
+        first_meta.modified_tx = tx;
+        second_meta.modified_tx = tx;
+        let upserts = vec![(first, second_meta), (second, first_meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
     /// Resize one file with copy-on-write chunk semantics. Shrinking reuses whole
     /// prefix chunks and rewrites at most one boundary chunk. Growth appends
     /// deduplicated zero-filled chunks without materializing the whole file.

@@ -1874,3 +1874,28 @@ fn hard_links_share_copy_on_write_object_updates_atomically() {
         .unwrap();
     assert_eq!(volume.get("main", "linked").unwrap(), b"xyz");
 }
+
+#[test]
+fn exchange_files_swaps_objects_atomically_and_replays() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"left".to_vec()).unwrap();
+    volume.put("main", "b", b"right".to_vec()).unwrap();
+    volume.hard_link("main", "a", "a-link").unwrap();
+
+    volume.exchange_files("main", "a", "b").unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"right");
+    assert_eq!(volume.get("main", "b").unwrap(), b"left");
+    // The other hard link to a's old object follows that object.
+    assert_eq!(volume.get("main", "a-link").unwrap(), b"left");
+
+    assert!(matches!(
+        volume.exchange_files("main", "a", "missing"),
+        Err(agentfs::Error::FileNotFound(_, _))
+    ));
+
+    drop(volume);
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"right");
+    assert_eq!(volume.get("main", "b").unwrap(), b"left");
+    assert_eq!(volume.get("main", "a-link").unwrap(), b"left");
+}

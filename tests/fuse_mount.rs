@@ -16,6 +16,25 @@ fn path_cstring(path: &Path) -> CString {
     c_string(path.as_os_str().as_bytes())
 }
 
+fn renameat2(old: &Path, new: &Path, flags: libc::c_uint) -> std::io::Result<()> {
+    let old = path_cstring(old);
+    let new = path_cstring(new);
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            flags,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn set_user_xattr(path: &Path, name: &str, value: &[u8]) {
     let path = path_cstring(path);
     let name = c_string(name.as_bytes());
@@ -251,6 +270,42 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
         0o600
     );
 
+    // RENAME_EXCHANGE swaps two objects atomically; inodes follow objects.
+    fs::write(root.join("exch-a"), b"left").unwrap();
+    fs::write(root.join("exch-b"), b"right").unwrap();
+    let ino_a = fs::metadata(root.join("exch-a")).unwrap().ino();
+    let ino_b = fs::metadata(root.join("exch-b")).unwrap().ino();
+    renameat2(
+        &root.join("exch-a"),
+        &root.join("exch-b"),
+        libc::RENAME_EXCHANGE,
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("exch-a")).unwrap(), b"right");
+    assert_eq!(fs::read(root.join("exch-b")).unwrap(), b"left");
+    assert_eq!(fs::metadata(root.join("exch-a")).unwrap().ino(), ino_b);
+    assert_eq!(fs::metadata(root.join("exch-b")).unwrap().ino(), ino_a);
+
+    // RENAME_NOREPLACE refuses to replace an existing target.
+    let err = renameat2(
+        &root.join("exch-a"),
+        &root.join("exch-b"),
+        libc::RENAME_NOREPLACE,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+
+    // Exchange requires both paths to exist.
+    let err = renameat2(
+        &root.join("exch-a"),
+        &root.join("exch-missing"),
+        libc::RENAME_EXCHANGE,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+
+    fs::remove_file(root.join("exch-a")).unwrap();
+    fs::remove_file(root.join("exch-b")).unwrap();
     fs::remove_file(root.join("move-dst")).unwrap();
     fs::remove_file(root.join("replace-b")).unwrap();
     fs::remove_file(root.join("link-to-renamed")).unwrap();
