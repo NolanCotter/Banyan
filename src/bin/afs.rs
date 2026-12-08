@@ -713,6 +713,7 @@ fn main() -> Result<()> {
             let volume = open_read_volume(&volume, at, &options)?;
             let last_tx = volume.head_tx();
             let state_digest = volume.state_digest();
+            let prepared = volume.prepared_replication_frame()?;
             drop(volume);
             let writer_locked = if path.join("writer.lock").exists() {
                 probe_writer_lock(&path)
@@ -724,6 +725,10 @@ fn main() -> Result<()> {
                 state_digest,
                 volume_identity: volume_identity_at(&path)?,
                 writer_locked,
+                prepared_replication_tx: prepared.as_ref().map(|frame| frame.tx),
+                prepared_replication_state_digest: prepared
+                    .as_ref()
+                    .map(|frame| frame.state_digest.clone()),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1025,6 +1030,10 @@ struct VolumeInspection {
     state_digest: String,
     volume_identity: Option<String>,
     writer_locked: Option<bool>,
+    #[serde(default)]
+    prepared_replication_tx: Option<u64>,
+    #[serde(default)]
+    prepared_replication_state_digest: Option<String>,
 }
 
 #[derive(Serialize)]
