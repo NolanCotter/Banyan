@@ -4194,3 +4194,51 @@ fn doctor_reports_history_refs_after_reclaim_gc() {
     assert!(report.healthy, "head state remains healthy: {report:?}");
     assert_eq!(report.missing_chunk_refs, 0);
 }
+
+#[test]
+fn corrupt_journal_bytes_never_panic_replay() {
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a.txt", b"one".to_vec()).unwrap();
+    volume.put("main", "b.txt", b"two".to_vec()).unwrap();
+    drop(volume);
+
+    let journal_dir = root.join("journal");
+    let segment = std::fs::read_dir(&journal_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .expect("journal segment");
+    let original = std::fs::read(&segment).unwrap();
+    assert!(original.len() > 32);
+
+    for offset in (0..original.len()).step_by(13) {
+        let copy_root = temp.path().join(format!("mutant-{offset}"));
+        copy_tree(&root, &copy_root);
+        let target = copy_root.join("journal").join(segment.file_name().unwrap());
+        let mut bytes = std::fs::read(&target).unwrap();
+        bytes[offset] ^= 0xff;
+        std::fs::write(&target, &bytes).unwrap();
+
+        // Any outcome except a panic is acceptable: clean prefix replay,
+        // a loud open error, or a doctor report of the damage.
+        if let Ok(opened) = Volume::open_read_only(&copy_root) {
+            let _ = opened.get("main", "a.txt");
+            let _ = opened.doctor();
+        }
+        std::fs::remove_dir_all(&copy_root).unwrap();
+    }
+}
