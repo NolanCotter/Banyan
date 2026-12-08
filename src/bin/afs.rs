@@ -1,6 +1,6 @@
 use agentfs::{
     execute_dag, Capability, DagOp, Durability, MergePreference, Provenance, QueryFilter,
-    StreamingWrite, Volume, WriteFile, WriteOptions,
+    StreamingWrite, Volume, VolumeOpenOptions, WriteFile, WriteOptions,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -22,6 +22,9 @@ struct Cli {
     /// Open a read-only historical view at or before this transaction.
     #[arg(long, global = true)]
     at: Option<u64>,
+    /// Use an external CRC-protected volume key file instead of an in-volume key.
+    #[arg(long, global = true)]
+    key_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -258,6 +261,14 @@ enum Commands {
         #[arg(long)]
         source: PathBuf,
     },
+    /// Move the volume master key between in-volume storage and an external
+    /// key file without changing key material, chunks, or token validity.
+    MigrateKey {
+        volume: PathBuf,
+        /// Move from the external key back into the volume (default moves out).
+        #[arg(long)]
+        in_volume: bool,
+    },
     /// Re-encrypt every chunk under a fresh volume key (old key retired
     /// after the copy-forward rewrite; crash-safe at every step).
     RotateKey { volume: PathBuf },
@@ -297,9 +308,14 @@ enum MergePref {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let at = cli.at;
+    let key_file = cli.key_file.clone();
+    let options = key_file
+        .as_ref()
+        .map(|path| VolumeOpenOptions::external_key_file(path.clone()))
+        .unwrap_or_default();
     match cli.command {
         Commands::Init { volume } => {
-            Volume::create(&volume)?;
+            Volume::create_with_options(&volume, &options)?;
             println!("initialized {}", volume.display());
         }
         Commands::Put {
@@ -313,7 +329,7 @@ fn main() -> Result<()> {
         } => {
             let parsed_attrs = parse_attrs(&attrs)?;
             let parsed_provenance = parse_provenance(&provenance)?;
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let tx = if let Some(file) = file {
                 if parsed_attrs.is_empty() && parsed_provenance.is_empty() {
                     let mut input = fs::File::open(&file)
@@ -357,7 +373,7 @@ fn main() -> Result<()> {
             out,
             worldline,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let mut reader = volume.open_reader(&worldline, &path)?;
             write_stream_output(out, &mut reader)?;
         }
@@ -369,14 +385,14 @@ fn main() -> Result<()> {
         } => {
             if read_only || at.is_some() {
                 let volume = if let Some(tx) = at {
-                    Volume::open_at(&volume, tx)?
+                    Volume::open_at_with_options(&volume, tx, &options)?
                 } else {
-                    Volume::open_read_only(&volume)?
+                    Volume::open_read_only_with_options(&volume, &options)?
                 };
                 agentfs::mount_readonly(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
-                let volume = Volume::open(&volume)?;
+                let volume = Volume::open_with_options(&volume, &options)?;
                 agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             }
@@ -389,7 +405,7 @@ fn main() -> Result<()> {
             out,
             worldline,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let data = volume.read_range(&worldline, &path, offset, len)?;
             write_output(out, &data)?;
         }
@@ -401,7 +417,18 @@ fn main() -> Result<()> {
             batch,
             relaxed,
         } => {
-            import_command(&volume, &source, &prefix, &worldline, batch, relaxed, at)?;
+            import_command(
+                &volume,
+                &source,
+                &prefix,
+                &worldline,
+                batch,
+                relaxed,
+                VolumeAccess {
+                    at,
+                    options: &options,
+                },
+            )?;
         }
         Commands::Export {
             volume,
@@ -410,7 +437,17 @@ fn main() -> Result<()> {
             worldline,
             force,
         } => {
-            export_command(&volume, &output, &prefix, &worldline, force, at)?;
+            export_command(
+                &volume,
+                &output,
+                &prefix,
+                &worldline,
+                force,
+                VolumeAccess {
+                    at,
+                    options: &options,
+                },
+            )?;
         }
         Commands::Ls {
             volume,
@@ -418,7 +455,7 @@ fn main() -> Result<()> {
             worldline,
             json,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let files = volume.list(&worldline, &prefix)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&files)?);
@@ -433,7 +470,7 @@ fn main() -> Result<()> {
             path,
             worldline,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let info = volume.stat(&worldline, &path)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
@@ -442,7 +479,7 @@ fn main() -> Result<()> {
             paths,
             worldline,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let tx = volume.delete_batch(&worldline, &paths)?;
             println!("tx {tx}");
         }
@@ -453,7 +490,7 @@ fn main() -> Result<()> {
             value,
             worldline,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let tx = volume.set_attr(&worldline, &path, key, value)?;
             println!("tx {tx}");
         }
@@ -467,7 +504,7 @@ fn main() -> Result<()> {
             worldline,
             json,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let (tag_key, tag_value) = parse_tag(tag)?;
             let hits = volume.query(
                 &worldline,
@@ -505,7 +542,7 @@ fn main() -> Result<()> {
             let json = read_dag_json(file.as_deref())?;
             let operations: Vec<DagOp> =
                 serde_json::from_slice(&json).context("parsing operation DAG JSON")?;
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let report = execute_dag(&volume, &operations, write_options(relaxed))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -515,7 +552,7 @@ fn main() -> Result<()> {
             read_only,
             expires_in_seconds,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let capability = if read_only {
                 Capability::read_only(&worldline)
             } else {
@@ -526,11 +563,11 @@ fn main() -> Result<()> {
             println!("{}", volume.issue_token(capability, expires_at)?);
         }
         Commands::RevokeToken { volume, token } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             println!("tx {}", volume.revoke_token(&token)?);
         }
         Commands::DagHistory { volume } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.dag_history()?)?);
         }
         Commands::Fork {
@@ -538,12 +575,12 @@ fn main() -> Result<()> {
             source,
             target,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let tx = volume.fork(&source, &target)?;
             println!("tx {tx}");
         }
         Commands::Worldlines { volume, json } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let names = volume.worldlines();
             if json {
                 let mut out = Vec::new();
@@ -566,7 +603,7 @@ fn main() -> Result<()> {
             right,
             json,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let diff = volume.diff(&left, &right)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff)?);
@@ -582,7 +619,7 @@ fn main() -> Result<()> {
             target,
             prefer,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let preference = match prefer {
                 MergePref::Strict => MergePreference::Strict,
                 MergePref::Source => MergePreference::Source,
@@ -594,14 +631,14 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Stats { volume, worldline } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volume.stats(&worldline)?)?
             );
         }
         Commands::Verify { volume } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
         Commands::Doctor { volume } => {
@@ -610,7 +647,7 @@ fn main() -> Result<()> {
                     "doctor does not accept --at (it reports on the volume head)"
                 ));
             }
-            let report = doctor_command(&volume)?;
+            let report = doctor_command(&volume, &options)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.inner.healthy {
                 return Err(anyhow!(
@@ -628,7 +665,7 @@ fn main() -> Result<()> {
             force,
             reclaim_history,
         } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volume.collect_garbage_with_options(
@@ -655,10 +692,14 @@ fn main() -> Result<()> {
                 }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&Volume::backup_live_to(&volume, &destination)?)?
+                    serde_json::to_string_pretty(&Volume::backup_live_to_with_options(
+                        &volume,
+                        &destination,
+                        &options
+                    )?)?
                 );
             } else {
-                let volume = open_volume(&volume, at)?;
+                let volume = open_volume(&volume, at, &options)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&volume.backup_to(&destination)?)?
@@ -679,9 +720,10 @@ fn main() -> Result<()> {
             }
             loop {
                 let result = if live {
-                    Volume::replicate_live_to(&volume, &destination)
+                    Volume::replicate_live_to_with_options(&volume, &destination, &options)
                 } else {
-                    Volume::open(&volume).and_then(|source| source.replicate_to(&destination))
+                    Volume::open_with_options(&volume, &options)
+                        .and_then(|source| source.replicate_to(&destination))
                 };
                 match result {
                     Ok(report) => {
@@ -702,21 +744,45 @@ fn main() -> Result<()> {
         Commands::Promote { replica, source } => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&Volume::promote_replica(&source, &replica)?)?
+                serde_json::to_string_pretty(&Volume::promote_replica_with_options(
+                    &source, &replica, &options
+                )?)?
             );
         }
         Commands::PruneJournal { volume, before } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let removed = volume.prune_journal_before(before)?;
             println!("removed {removed} journal segments before tx {before}");
         }
+        Commands::MigrateKey { volume, in_volume } => {
+            if in_volume {
+                // Moving inward starts from an externally bound volume, so the
+                // operator key is required just to open it.
+                let volume = open_volume(&volume, at, &options)?;
+                volume.migrate_key_to_internal()?;
+                println!("key migrated into volume; external file left unchanged");
+            } else {
+                // Moving outward starts from an internally keyed volume. The
+                // --key-file argument names the target key file, not a key the
+                // unbound source volume is expected to already use.
+                let volume = open_volume(&volume, at, &VolumeOpenOptions::default())?;
+                let Some(path) = key_file.as_ref() else {
+                    return Err(agentfs::Error::InvalidInput(
+                        "migrate-key requires --key-file for the external destination".into(),
+                    )
+                    .into());
+                };
+                volume.migrate_key_to_external(path)?;
+                println!("key migrated to {}", path.display());
+            }
+        }
         Commands::RotateKey { volume } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             volume.rotate_encryption_key()?;
             println!("encryption key rotated");
         }
         Commands::Checkpoint { volume } => {
-            let volume = open_volume(&volume, at)?;
+            let volume = open_volume(&volume, at, &options)?;
             let tx = volume.checkpoint()?;
             println!("checkpoint tx {tx}");
         }
@@ -727,7 +793,7 @@ fn main() -> Result<()> {
             baseline,
             json,
         } => {
-            let report = bench_command(&volume, files, size, baseline)?;
+            let report = bench_command(&volume, files, size, baseline, &options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -747,8 +813,8 @@ struct DoctorCliReport {
     writer_locked: Option<bool>,
 }
 
-fn doctor_command(path: &Path) -> Result<DoctorCliReport> {
-    let volume = Volume::open_read_only(path)?;
+fn doctor_command(path: &Path, options: &VolumeOpenOptions) -> Result<DoctorCliReport> {
+    let volume = Volume::open_read_only_with_options(path, options)?;
     let inner = volume.doctor()?;
     drop(volume);
     let writer_locked = probe_writer_lock(path);
@@ -770,11 +836,15 @@ fn probe_writer_lock(path: &Path) -> Option<bool> {
     }
 }
 
-fn open_volume(path: &Path, at: Option<u64>) -> agentfs::Result<Volume> {
+fn open_volume(
+    path: &Path,
+    at: Option<u64>,
+    options: &VolumeOpenOptions,
+) -> agentfs::Result<Volume> {
     if let Some(tx) = at {
-        Volume::open_at(path, tx)
+        Volume::open_at_with_options(path, tx, options)
     } else {
-        Volume::open(path)
+        Volume::open_with_options(path, options)
     }
 }
 
@@ -934,6 +1004,11 @@ fn join_virtual(prefix: &str, relative: &str) -> String {
     }
 }
 
+struct VolumeAccess<'a> {
+    at: Option<u64>,
+    options: &'a VolumeOpenOptions,
+}
+
 fn import_command(
     volume_path: &Path,
     source: &Path,
@@ -941,7 +1016,7 @@ fn import_command(
     worldline: &str,
     batch_size: usize,
     relaxed: bool,
-    at: Option<u64>,
+    access: VolumeAccess<'_>,
 ) -> Result<()> {
     if batch_size == 0 {
         return Err(anyhow!("--batch must be greater than zero"));
@@ -949,7 +1024,7 @@ fn import_command(
     // Readers for the whole batch are open simultaneously; cap the
     // effective batch well under typical per-process fd limits.
     let batch_size = batch_size.min(256);
-    let volume = open_volume(volume_path, at)?;
+    let volume = open_volume(volume_path, access.at, access.options)?;
     let mut files = Vec::new();
     let mut links = Vec::new();
     let mut skipped = 0usize;
@@ -1041,9 +1116,9 @@ fn export_command(
     prefix: &str,
     worldline: &str,
     force: bool,
-    at: Option<u64>,
+    access: VolumeAccess<'_>,
 ) -> Result<()> {
-    let volume = open_volume(volume_path, at)?;
+    let volume = open_volume(volume_path, access.at, access.options)?;
     let files = volume.list(worldline, prefix)?;
     fs::create_dir_all(output)?;
     let results: Vec<Result<()>> = files
@@ -1123,6 +1198,7 @@ fn bench_command(
     files: usize,
     size: usize,
     baseline: bool,
+    options: &VolumeOpenOptions,
 ) -> Result<BenchReport> {
     if files == 0 {
         return Err(anyhow!("--files must be greater than zero"));
@@ -1133,9 +1209,9 @@ fn bench_command(
         ));
     }
     let volume = if volume_path.join("VOLUME").exists() {
-        Volume::open(volume_path)?
+        Volume::open_with_options(volume_path, options)?
     } else {
-        Volume::create(volume_path)?
+        Volume::create_with_options(volume_path, options)?
     };
     let run_id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let prefix = format!("bench/{run_id:x}");

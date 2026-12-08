@@ -1,4 +1,4 @@
-use crate::capability::{Capability, ScopedVolume};
+use crate::capability::{Capability, KeySource, ScopedVolume, VolumeOpenOptions};
 use crate::chunker::{prepare_files, PreparedChunk, StreamingChunker};
 use crate::compute_cache::ComputeCache;
 use crate::index::{
@@ -132,6 +132,8 @@ pub struct Volume {
     journal: Mutex<JournalWriter>,
     write_lock: Mutex<()>,
     read_only: bool,
+    key_source: RwLock<KeySource>,
+    capability_master: RwLock<Option<[u8; 32]>>,
     enc_keys: RwLock<Vec<[u8; 32]>>,
     /// Cached journal ancestry index keyed by head transaction, so repeated
     /// merges on a long-lived volume do not rescan the whole journal.
@@ -214,6 +216,13 @@ fn merge_json_opt(
 
 impl Volume {
     pub fn create(root: impl AsRef<Path>) -> Result<Self> {
+        Self::create_with_options(root, &VolumeOpenOptions::default())
+    }
+
+    pub fn create_with_options(
+        root: impl AsRef<Path>,
+        options: &VolumeOpenOptions,
+    ) -> Result<Self> {
         let root = root.as_ref();
         if root.join(VOLUME_FILE).exists() {
             return Err(Error::VolumeExists(root.display().to_string()));
@@ -222,11 +231,44 @@ impl Volume {
             return Err(Error::RootNotEmpty(root.display().to_string()));
         }
 
+        let external_key = match &options.key_source {
+            KeySource::InVolume => None,
+            KeySource::External(path) => {
+                if path_inside(path, root) {
+                    return Err(Error::InvalidInput(format!(
+                        "external key file `{}` cannot be inside the volume root",
+                        path.display()
+                    )));
+                }
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                crate::capability::write_capability_key(path)?;
+                Some((
+                    path.clone(),
+                    crate::capability::read_capability_key_file(path)?,
+                ))
+            }
+        };
+
         std::fs::create_dir_all(root.join("slabs"))?;
         std::fs::create_dir_all(root.join("journal"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         std::fs::write(root.join(VOLUME_FILE), VOLUME_MAGIC)?;
-        crate::capability::write_capability_key(&root.join("capability.key"))?;
+        if let Some((_, key)) = &external_key {
+            crate::capability::write_key_binding(
+                root,
+                &crate::capability::KeyBinding {
+                    external: true,
+                    current: crate::capability::key_fingerprint(key),
+                    previous: None,
+                },
+            )?;
+        } else {
+            crate::capability::write_capability_key(&root.join("capability.key"))?;
+        }
         OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -251,17 +293,28 @@ impl Volume {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         sync_directory(parent)?;
-        Self::open(root)
+        Self::open_internal(root, None, false, options)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_internal(root, None, false)
+        Self::open_internal(root, None, false, &VolumeOpenOptions::default())
+    }
+
+    pub fn open_with_options(root: impl AsRef<Path>, options: &VolumeOpenOptions) -> Result<Self> {
+        Self::open_internal(root, None, false, options)
     }
 
     /// Open a read-only snapshot without taking the writer lock. The snapshot is the
     /// newest consistently replayed journal prefix visible to this process.
     pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_internal(root, None, true)
+        Self::open_internal(root, None, true, &VolumeOpenOptions::default())
+    }
+
+    pub fn open_read_only_with_options(
+        root: impl AsRef<Path>,
+        options: &VolumeOpenOptions,
+    ) -> Result<Self> {
+        Self::open_internal(root, None, true, options)
     }
 
     /// Open a read-only view of the volume at or before a historical transaction.
@@ -270,10 +323,23 @@ impl Volume {
     /// target and depends on journal segments being retained for later
     /// transactions. It never writes or truncates recovery tails.
     pub fn open_at(root: impl AsRef<Path>, tx: u64) -> Result<Self> {
-        Self::open_internal(root, Some(tx), true)
+        Self::open_internal(root, Some(tx), true, &VolumeOpenOptions::default())
     }
 
-    fn open_internal(root: impl AsRef<Path>, at_tx: Option<u64>, read_only: bool) -> Result<Self> {
+    pub fn open_at_with_options(
+        root: impl AsRef<Path>,
+        tx: u64,
+        options: &VolumeOpenOptions,
+    ) -> Result<Self> {
+        Self::open_internal(root, Some(tx), true, options)
+    }
+
+    fn open_internal(
+        root: impl AsRef<Path>,
+        at_tx: Option<u64>,
+        read_only: bool,
+        options: &VolumeOpenOptions,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let volume_file = root.join(VOLUME_FILE);
         if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
@@ -337,32 +403,91 @@ impl Volume {
             end_offsets.insert(1, SLAB_HEADER_LEN);
         }
 
-        if !read_only {
-            // Never silently replace or bypass the volume key. If encrypted
-            // chunks exist and the key is gone, generating a fresh key would
-            // orphan them; if the key file is corrupt, continuing would write
-            // new plaintext chunks into an encrypted volume. Legacy plaintext
-            // volumes are the only case allowed to mint a key here.
-            let key_path = root.join("capability.key");
-            let key_valid = std::fs::read(&key_path)
-                .ok()
-                .and_then(|bytes| crate::capability::parse_capability_key(&bytes))
-                .is_some();
-            if !key_valid {
-                if key_path.exists() {
+        let key_binding = crate::capability::read_key_binding(&root)?;
+        let mut key_source_used = KeySource::InVolume;
+        let mut capability_master = None;
+        let enc_keys: Vec<[u8; 32]>;
+        if let Some(binding) = key_binding.as_ref().filter(|binding| binding.external) {
+            let key_path = match &options.key_source {
+                KeySource::External(path) => path.clone(),
+                KeySource::InVolume => {
                     return Err(Error::InvalidInput(format!(
-                        "capability key at `{}` is corrupt; restore it before writable open",
-                        key_path.display()
-                    )));
+                        "volume `{}` is bound to an external key; supply its key file",
+                        root.display()
+                    )))
                 }
-                if encrypted_chunks_present(&slab_files, &chunk_index)? {
-                    return Err(Error::InvalidInput(format!(
-                        "capability key at `{}` is missing but encrypted chunks exist; restore the key instead of generating a new one",
-                        key_path.display()
-                    )));
-                }
-                crate::capability::write_capability_key(&key_path)?;
+            };
+            let key = crate::capability::read_capability_key_file(&key_path)?;
+            let fingerprint = crate::capability::key_fingerprint(&key);
+            if fingerprint != binding.current {
+                return Err(Error::InvalidInput(format!(
+                    "external capability key `{}` does not match the key binding for volume `{}`",
+                    key_path.display(),
+                    root.display()
+                )));
             }
+            capability_master = Some(key);
+            key_source_used = KeySource::External(key_path);
+            enc_keys = vec![derive_encryption_key(&key)];
+        } else {
+            if let KeySource::External(path) = &options.key_source {
+                return Err(Error::InvalidInput(format!(
+                    "external key `{}` was supplied, but volume `{}` is not bound to an external key; migrate the volume key explicitly",
+                    path.display(),
+                    root.display()
+                )));
+            }
+            if !read_only {
+                // Never silently replace or bypass the volume key. If encrypted
+                // chunks exist and the key is gone, generating a fresh key would
+                // orphan them; if the key file is corrupt, continuing would write
+                // new plaintext chunks into an encrypted volume. Legacy plaintext
+                // volumes are the only case allowed to mint a key here.
+                let key_path = root.join("capability.key");
+                let key_valid = std::fs::read(&key_path)
+                    .ok()
+                    .and_then(|bytes| crate::capability::parse_capability_key(&bytes))
+                    .is_some();
+                if !key_valid {
+                    if key_path.exists() {
+                        return Err(Error::InvalidInput(format!(
+                            "capability key at `{}` is corrupt; restore it before writable open",
+                            key_path.display()
+                        )));
+                    }
+                    if key_binding.is_some() {
+                        return Err(Error::InvalidInput(format!(
+                            "capability key at `{}` is missing but the volume has an internal key binding; restore the key instead of generating a new one",
+                            key_path.display()
+                        )));
+                    }
+                    if encrypted_chunks_present(&slab_files, &chunk_index)? {
+                        return Err(Error::InvalidInput(format!(
+                            "capability key at `{}` is missing but encrypted chunks exist; restore the key instead of generating a new one",
+                            key_path.display()
+                        )));
+                    }
+                    crate::capability::write_capability_key(&key_path)?;
+                }
+            }
+            let key_path = root.join("capability.key");
+            match crate::capability::read_capability_key_file(&key_path) {
+                Ok(key) => {
+                    if let Some(binding) = key_binding.as_ref().filter(|binding| !binding.external)
+                    {
+                        if crate::capability::key_fingerprint(&key) != binding.current {
+                            return Err(Error::InvalidInput(format!(
+                                "capability key `{}` does not match the volume key binding",
+                                key_path.display()
+                            )));
+                        }
+                    }
+                    capability_master = Some(key);
+                }
+                Err(error) if key_binding.is_some() => return Err(error),
+                Err(_) => {}
+            }
+            enc_keys = load_encryption_keys(&root);
         }
 
         // A read-only open of a slab-less volume keeps an empty slab map
@@ -478,7 +603,6 @@ impl Volume {
 
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
-        let enc_keys = load_encryption_keys(&root);
         Ok(Self {
             root,
             state: RwLock::new(state),
@@ -494,6 +618,8 @@ impl Volume {
             journal: Mutex::new(journal),
             write_lock: Mutex::new(()),
             read_only,
+            key_source: RwLock::new(key_source_used),
+            capability_master: RwLock::new(capability_master),
             enc_keys: RwLock::new(enc_keys),
             ancestry_cache: Mutex::new(None),
             _process_lock: process_lock,
@@ -506,6 +632,47 @@ impl Volume {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub(crate) fn capability_key_material(&self) -> Result<[u8; 32]> {
+        self.capability_master
+            .read()
+            .expect("capability key lock poisoned")
+            .ok_or_else(|| Error::InvalidCapabilityToken("volume capability key is missing".into()))
+    }
+
+    pub(crate) fn uses_external_key(&self) -> bool {
+        matches!(
+            *self.key_source.read().expect("key source lock poisoned"),
+            KeySource::External(_)
+        )
+    }
+
+    fn open_options_for_key_source(&self) -> VolumeOpenOptions {
+        VolumeOpenOptions {
+            key_source: self
+                .key_source
+                .read()
+                .expect("key source lock poisoned")
+                .clone(),
+        }
+    }
+
+    fn backup_root_files(&self) -> Vec<&'static str> {
+        if self.uses_external_key() {
+            vec![
+                "VOLUME",
+                crate::capability::KEY_META_FILE,
+                PRUNE_WATERMARK_FILE,
+            ]
+        } else {
+            vec![
+                "VOLUME",
+                "capability.key",
+                "capability.key.prev",
+                PRUNE_WATERMARK_FILE,
+            ]
+        }
     }
 
     fn mutation_guard(&self) -> Result<MutationGuard<'_>> {
@@ -3303,7 +3470,10 @@ impl Volume {
         let mut healed_files = 0usize;
         let mut heal_attempts = 0usize;
         loop {
-            let replica = Volume::open_read_only(destination)?;
+            let replica = Volume::open_read_only_with_options(
+                destination,
+                &self.open_options_for_key_source(),
+            )?;
             let bad = replica.bad_chunk_hashes();
             if bad.is_empty() {
                 let verified = replica.verify()?;
@@ -3342,7 +3512,7 @@ impl Volume {
                 )?;
                 healed_files += 1;
             }
-            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+            for file in self.backup_root_files() {
                 let source = self.root.join(file);
                 if source.exists() {
                     let target = destination.join(file);
@@ -3398,7 +3568,7 @@ impl Volume {
         let mut copied = 0usize;
         let mut unchanged = 0usize;
         let mut bytes = 0u64;
-        for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+        for file in self.backup_root_files() {
             let source = self.root.join(file);
             if source.exists() {
                 copy_file_atomically(
@@ -3436,7 +3606,10 @@ impl Volume {
             )
         };
         let verify_destination = |destination: &Path| -> Result<(u64, usize)> {
-            let backup = Volume::open_read_only(destination)?;
+            let backup = Volume::open_read_only_with_options(
+                destination,
+                &self.open_options_for_key_source(),
+            )?;
             let state = backup.state.read().expect("state lock poisoned");
             Ok((
                 state.last_tx,
@@ -3455,7 +3628,7 @@ impl Volume {
         // file against its copy (metadata is small next to slab data);
         // any mismatch force-recopies both directories and re-verifies.
         let mut metadata_mismatch = false;
-        for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+        for file in self.backup_root_files() {
             let source = self.root.join(file);
             if !source.exists() {
                 continue;
@@ -3507,7 +3680,7 @@ impl Volume {
             || manifest_bad
             || actual.as_ref().map(|a| *a != expected).unwrap_or(true)
         {
-            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+            for file in self.backup_root_files() {
                 let source = self.root.join(file);
                 if source.exists() {
                     let target = destination.join(file);
@@ -3585,6 +3758,23 @@ impl Volume {
             sync_directory(&dest_dir)?;
         }
 
+        if self.uses_external_key() {
+            // An external-mode destination must never retain embedded key
+            // material from an earlier internal-mode backup generation.
+            for name in [
+                "capability.key",
+                "capability.key.prev",
+                "capability.key.next",
+            ] {
+                let stale = destination.join(name);
+                if stale.exists() {
+                    std::fs::remove_file(stale)?;
+                    files_pruned += 1;
+                }
+            }
+            sync_directory(destination)?;
+        }
+
         // Chunk-level verification with self-heal runs after pruning, so
         // the destination index contains only slabs this source has.
         let (_heal_verify, healed_files) = self.heal_destination(destination)?;
@@ -3610,6 +3800,14 @@ impl Volume {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
     ) -> Result<BackupReport> {
+        Self::backup_live_to_with_options(source, destination, &VolumeOpenOptions::default())
+    }
+
+    pub fn backup_live_to_with_options(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        options: &VolumeOpenOptions,
+    ) -> Result<BackupReport> {
         let source = source.as_ref();
         let volume_file = source.join(VOLUME_FILE);
         if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
@@ -3623,7 +3821,7 @@ impl Volume {
             .open(source.join(SNAPSHOT_LOCK_FILE))?;
         rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive)
             .map_err(std::io::Error::from)?;
-        let volume = Volume::open_read_only(source)?;
+        let volume = Volume::open_read_only_with_options(source, options)?;
         let report = volume.backup_quiesced_to(destination)?;
         drop(lock_file);
         Ok(report)
@@ -3632,9 +3830,10 @@ impl Volume {
     fn replication_report_from_backup(
         destination: &Path,
         backup: BackupReport,
+        options: &VolumeOpenOptions,
     ) -> Result<ReplicationReport> {
         let healed_files = backup.healed_files;
-        let replica = Volume::open_read_only(destination)?;
+        let replica = Volume::open_read_only_with_options(destination, options)?;
         let verify = replica.verify()?;
         if verify.bad_chunks != 0 {
             return Err(Error::InvalidInput(format!(
@@ -3669,9 +3868,17 @@ impl Volume {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
     ) -> Result<ReplicationReport> {
+        Self::replicate_live_to_with_options(source, destination, &VolumeOpenOptions::default())
+    }
+
+    pub fn replicate_live_to_with_options(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        options: &VolumeOpenOptions,
+    ) -> Result<ReplicationReport> {
         let destination = destination.as_ref();
-        let backup = Self::backup_live_to(source, destination)?;
-        Self::replication_report_from_backup(destination, backup)
+        let backup = Self::backup_live_to_with_options(source, destination, options)?;
+        Self::replication_report_from_backup(destination, backup, options)
     }
 
     /// Replicate this volume to `destination` and verify the replica.
@@ -3693,7 +3900,11 @@ impl Volume {
         // backup_to syncs, prunes obsolete files, and verifies+heals every
         // destination chunk; its report carries the healed-file count.
         let backup = self.backup_to(destination)?;
-        Self::replication_report_from_backup(destination, backup)
+        Self::replication_report_from_backup(
+            destination,
+            backup,
+            &self.open_options_for_key_source(),
+        )
     }
 
     /// Promote a verified replica to be the live volume.
@@ -3708,6 +3919,14 @@ impl Volume {
         source: impl AsRef<Path>,
         replica: impl AsRef<Path>,
     ) -> Result<PromotionReport> {
+        Self::promote_replica_with_options(source, replica, &VolumeOpenOptions::default())
+    }
+
+    pub fn promote_replica_with_options(
+        source: impl AsRef<Path>,
+        replica: impl AsRef<Path>,
+        options: &VolumeOpenOptions,
+    ) -> Result<PromotionReport> {
         let source = source.as_ref();
         let replica = replica.as_ref();
         if source == replica {
@@ -3715,7 +3934,7 @@ impl Volume {
                 "promotion source and replica must differ".into(),
             ));
         }
-        let read_only = Volume::open_read_only(replica)?;
+        let read_only = Volume::open_read_only_with_options(replica, options)?;
         let verify = read_only.verify()?;
         if verify.bad_chunks != 0 {
             return Err(Error::InvalidInput(format!(
@@ -3750,7 +3969,7 @@ impl Volume {
             ))
         })?;
 
-        let source_head = Volume::open_read_only(source)?.head_tx();
+        let source_head = Volume::open_read_only_with_options(source, options)?.head_tx();
         if replica_head != source_head {
             return Err(Error::InvalidInput(format!(
                 "replica head tx {} does not match quiesced source head tx {}; run replicate_to immediately before promotion",
@@ -3759,7 +3978,7 @@ impl Volume {
             )));
         }
 
-        let promoted = Volume::open(replica)?;
+        let promoted = Volume::open_with_options(replica, options)?;
         let tx = promoted.checkpoint()?;
         Ok(PromotionReport {
             tx,
@@ -3981,6 +4200,100 @@ impl Volume {
         self.enc_keys_snapshot().into_iter().next()
     }
 
+    /// Move the existing master key out of the volume without changing its
+    /// bytes. Because the material is unchanged, encrypted chunks and already
+    /// issued bearer tokens remain valid across migration.
+    pub fn migrate_key_to_external(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_writable()?;
+        if self.uses_external_key() {
+            return Err(Error::InvalidInput(
+                "volume is already bound to an external key".into(),
+            ));
+        }
+        let path = path.as_ref();
+        if path_inside(path, &self.root) {
+            return Err(Error::InvalidInput(
+                "external key file cannot be inside the volume root".into(),
+            ));
+        }
+        if self.root.join("capability.key.prev").exists()
+            || self.root.join("capability.key.next").exists()
+        {
+            return Err(Error::InvalidInput(
+                "cannot migrate while an interrupted internal key rotation leaves key stages behind".into(),
+            ));
+        }
+        let key = self.capability_key_material()?;
+        let _write_guard = self.mutation_guard()?;
+        if path.exists() {
+            let existing = crate::capability::read_capability_key_file(path)?;
+            if existing != key {
+                return Err(Error::InvalidInput(format!(
+                    "external key file `{}` already exists with different material",
+                    path.display()
+                )));
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            crate::capability::write_exact_capability_key(path, &key)?;
+        }
+        crate::capability::write_key_binding(
+            &self.root,
+            &crate::capability::KeyBinding {
+                external: true,
+                current: crate::capability::key_fingerprint(&key),
+                previous: None,
+            },
+        )?;
+        std::fs::remove_file(self.root.join("capability.key"))?;
+        sync_directory(&self.root)?;
+        *self.key_source.write().expect("key source lock poisoned") =
+            KeySource::External(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Move the current externally supplied master key back into the volume
+    /// without changing its bytes. The operator-owned external file is left
+    /// untouched; removing it is an explicit operational decision.
+    pub fn migrate_key_to_internal(&self) -> Result<()> {
+        self.ensure_writable()?;
+        if !self.uses_external_key() {
+            return Err(Error::InvalidInput(
+                "volume is not bound to an external key".into(),
+            ));
+        }
+        let key = self.capability_key_material()?;
+        let target = self.root.join("capability.key");
+        let _write_guard = self.mutation_guard()?;
+        if target.exists() {
+            let existing = crate::capability::read_capability_key_file(&target)?;
+            if existing != key {
+                return Err(Error::InvalidInput(
+                    "in-volume capability.key already exists with different material".into(),
+                ));
+            }
+        } else {
+            crate::capability::write_exact_capability_key(&target, &key)?;
+        }
+        // Internal custody intentionally remains the legacy no-binding form:
+        // internal rotation predates key.meta and rewrites capability.key plus
+        // data as one multi-file generation. Keeping key.meta only for external
+        // custody avoids a crash window in which a stale internal binding would
+        // reject both the old and replacement keys. External custody is the
+        // mode that needs fail-closed binding metadata.
+        let meta = self.root.join(crate::capability::KEY_META_FILE);
+        if meta.exists() {
+            std::fs::remove_file(meta)?;
+            sync_directory(&self.root)?;
+        }
+        *self.key_source.write().expect("key source lock poisoned") = KeySource::InVolume;
+        Ok(())
+    }
+
     /// Rotate the volume encryption key.
     ///
     /// All live chunks are re-encrypted under a fresh key into new slabs
@@ -3993,6 +4306,11 @@ impl Volume {
     /// dual-key decode window.
     pub fn rotate_encryption_key(&self) -> Result<()> {
         self.ensure_writable()?;
+        if self.uses_external_key() {
+            return Err(Error::InvalidInput(
+                "external-key rotation is not yet implemented; migrate or rotate using a future external-aware rotation command".into(),
+            ));
+        }
         let _write_guard = self.mutation_guard()?;
         let root = &self.root;
         let key_path = root.join("capability.key");
@@ -5252,6 +5570,30 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
 /// keys are independent. Returns `None` when no usable key file exists
 /// (legacy/plaintext volumes remain readable; encrypted chunks then fail
 /// loudly on decode instead of returning garbage).
+fn path_inside(path: &Path, root: &Path) -> bool {
+    fn normalized_absolute(path: &Path) -> PathBuf {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+    normalized_absolute(path).starts_with(normalized_absolute(root))
+}
+
 fn encrypted_chunks_present(
     slab_files: &BTreeMap<u64, Arc<File>>,
     chunks: &HashMap<Hash, ChunkRef>,

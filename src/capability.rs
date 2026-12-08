@@ -7,6 +7,32 @@ use crate::{
     Volume, WriteFile, WriteOptions,
 };
 
+/// Where the volume's master capability/encryption key is stored.
+///
+/// `InVolume` preserves the original `<volume>/capability.key` behavior.
+/// `External` reads the same CRC-protected key encoding from an operator-owned
+/// file and binds it to the non-secret fingerprint in `<volume>/key.meta`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeySource {
+    #[default]
+    InVolume,
+    External(std::path::PathBuf),
+}
+
+/// Open/create options for volume key management.
+#[derive(Clone, Debug, Default)]
+pub struct VolumeOpenOptions {
+    pub key_source: KeySource,
+}
+
+impl VolumeOpenOptions {
+    pub fn external_key_file(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            key_source: KeySource::External(path.into()),
+        }
+    }
+}
+
 /// Object-capability authority over one worldline.
 ///
 /// Capabilities are intentionally in-process object capabilities: code that only receives
@@ -266,7 +292,6 @@ impl<'v> ScopedVolume<'v> {
 }
 
 const TOKEN_PREFIX: &str = "afs1";
-const CAPABILITY_KEY_FILE: &str = "capability.key";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CapabilityTokenPayload {
@@ -402,11 +427,7 @@ impl Volume {
     }
 
     fn capability_key(&self) -> Result<[u8; 32]> {
-        let bytes = std::fs::read(self.root().join(CAPABILITY_KEY_FILE)).map_err(|_| {
-            Error::InvalidCapabilityToken("volume capability key is missing".into())
-        })?;
-        parse_capability_key(&bytes)
-            .ok_or_else(|| Error::InvalidCapabilityToken("volume capability key is corrupt".into()))
+        self.capability_key_material()
     }
 }
 
@@ -437,6 +458,145 @@ pub(crate) fn parse_capability_key(bytes: &[u8]) -> Option<[u8; 32]> {
         }
         _ => None,
     }
+}
+
+pub(crate) const KEY_META_FILE: &str = "key.meta";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyBinding {
+    pub external: bool,
+    pub current: [u8; 32],
+    pub previous: Option<[u8; 32]>,
+}
+
+/// Non-secret fingerprint used to detect accidentally supplying a valid but
+/// wrong key file. Domain-separated so the value is not itself the token MAC
+/// or chunk-encryption key.
+pub(crate) fn key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("agentfs external key fingerprint v1", key)
+}
+
+fn serialize_key_binding(binding: &KeyBinding) -> String {
+    let mode = if binding.external {
+        "external"
+    } else {
+        "internal"
+    };
+    let mut body = format!(
+        "agentfs-key-binding-v1\nmode={mode}\ncurrent={}\n",
+        hex_encode_bytes(&binding.current)
+    );
+    if let Some(previous) = &binding.previous {
+        body.push_str(&format!("previous={}\n", hex_encode_bytes(previous)));
+    }
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(body.as_bytes());
+    format!("{body}crc={:08x}\n", hasher.finalize())
+}
+
+pub(crate) fn parse_key_binding(text: &str) -> Option<KeyBinding> {
+    let mut lines = text.lines();
+    if lines.next()? != "agentfs-key-binding-v1" {
+        return None;
+    }
+    let mode = lines.next()?.strip_prefix("mode=")?;
+    let external = match mode {
+        "external" => true,
+        "internal" => false,
+        _ => return None,
+    };
+    let current_hex = lines.next()?.strip_prefix("current=")?;
+    let current_bytes = hex_decode_bytes(current_hex).ok()?;
+    let current = <[u8; 32]>::try_from(current_bytes.as_slice()).ok()?;
+    let mut previous = None;
+    let mut crc_line = lines.next()?;
+    if let Some(previous_hex) = crc_line.strip_prefix("previous=") {
+        let previous_bytes = hex_decode_bytes(previous_hex).ok()?;
+        previous = Some(<[u8; 32]>::try_from(previous_bytes.as_slice()).ok()?);
+        crc_line = lines.next()?;
+    }
+    let crc_hex = crc_line.strip_prefix("crc=")?;
+    if lines.next().is_some() || crc_hex.len() != 8 {
+        return None;
+    }
+    let crc = u32::from_str_radix(crc_hex, 16).ok()?;
+    let body_len = text.rfind("crc=")?;
+    let body = &text[..body_len];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(body.as_bytes());
+    if hasher.finalize() != crc {
+        return None;
+    }
+    Some(KeyBinding {
+        external,
+        current,
+        previous,
+    })
+}
+
+pub(crate) fn read_key_binding(root: &std::path::Path) -> Result<Option<KeyBinding>> {
+    let path = root.join(KEY_META_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_key_binding(&text).map(Some).ok_or_else(|| {
+            Error::InvalidInput(format!("key binding `{}` is corrupt", path.display()))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn write_key_binding(root: &std::path::Path, binding: &KeyBinding) -> Result<()> {
+    use std::io::Write;
+    let final_path = root.join(KEY_META_FILE);
+    let tmp_path = root.join(format!("{KEY_META_FILE}.tmp"));
+    {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(serialize_key_binding(binding).as_bytes())?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp_path, &final_path)?;
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn read_capability_key_file(path: &std::path::Path) -> Result<[u8; 32]> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        Error::InvalidInput(format!(
+            "cannot read capability key `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    parse_capability_key(&bytes).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "capability key `{}` is corrupt or has an unsupported encoding",
+            path.display()
+        ))
+    })
+}
+
+/// Write exact key material with create-new semantics. Unlike
+/// `write_capability_key` (legacy generate-if-missing behavior), migration
+/// uses this so an existing different key can never be silently adopted.
+pub(crate) fn write_exact_capability_key(path: &std::path::Path, key: &[u8; 32]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&serialize_capability_key(key))?;
+    file.sync_data()?;
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_capability_key(path: &std::path::Path) -> Result<()> {
