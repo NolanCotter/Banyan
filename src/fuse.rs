@@ -25,6 +25,7 @@ enum NodeKind {
     Directory,
     File,
     Symlink,
+    Fifo,
 }
 
 #[derive(Debug)]
@@ -249,6 +250,8 @@ fn build_nodes(
             );
             if posix_type == Some("symlink") {
                 node.kind = NodeKind::Symlink;
+            } else if posix_type == Some("fifo") {
+                node.kind = NodeKind::Fifo;
             }
             nodes.push(node);
         }
@@ -930,6 +933,7 @@ impl AgentFuse {
                 NodeKind::Directory => FileType::Directory,
                 NodeKind::File => FileType::RegularFile,
                 NodeKind::Symlink => FileType::Symlink,
+                NodeKind::Fifo => FileType::NamedPipe,
             },
             perm: {
                 let default = match (node.kind, self.writable) {
@@ -938,6 +942,8 @@ impl AgentFuse {
                     (NodeKind::File, true) => 0o644,
                     (NodeKind::File, false) => 0o444,
                     (NodeKind::Symlink, _) => 0o777,
+                    (NodeKind::Fifo, true) => 0o644,
+                    (NodeKind::Fifo, false) => 0o444,
                 };
                 Self::numeric_attr(node, POSIX_MODE_ATTR, default, 8) as u16
             },
@@ -947,13 +953,23 @@ impl AgentFuse {
                     .nodes
                     .iter()
                     .filter(|other| {
-                        other.kind == NodeKind::File
+                        matches!(other.kind, NodeKind::File | NodeKind::Fifo)
                             && other.object == node.object
                             && node.object != 0
                     })
                     .count()
                     .max(1) as u32,
                 NodeKind::Symlink => 1,
+                NodeKind::Fifo => self
+                    .nodes
+                    .iter()
+                    .filter(|other| {
+                        matches!(other.kind, NodeKind::File | NodeKind::Fifo)
+                            && other.object == node.object
+                            && node.object != 0
+                    })
+                    .count()
+                    .max(1) as u32,
             },
             uid,
             gid,
@@ -1053,6 +1069,10 @@ impl Filesystem for AgentFuse {
             }
             Some((NodeKind::Directory, _)) => reply.error(libc::EISDIR),
             Some((NodeKind::Symlink, _)) => reply.error(libc::ELOOP),
+            // Linux normally handles FIFO open/read/write in the pipe layer
+            // without forwarding them to FUSE. If a kernel does forward one,
+            // fail rather than pretending a stored object is a pipe.
+            Some((NodeKind::Fifo, _)) => reply.error(libc::ENXIO),
             None => reply.error(libc::ENOENT),
         }
     }
@@ -1411,7 +1431,7 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        if source_node.kind != NodeKind::File {
+        if !matches!(source_node.kind, NodeKind::File | NodeKind::Fifo) {
             reply.error(if source_node.kind == NodeKind::Directory {
                 libc::EISDIR
             } else {
@@ -1486,11 +1506,11 @@ impl Filesystem for AgentFuse {
         }
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
             match (source_kind, target_node.kind) {
-                (NodeKind::File | NodeKind::Symlink, NodeKind::Directory) => {
+                (NodeKind::File | NodeKind::Symlink | NodeKind::Fifo, NodeKind::Directory) => {
                     reply.error(libc::EISDIR);
                     return;
                 }
-                (NodeKind::Directory, NodeKind::File | NodeKind::Symlink) => {
+                (NodeKind::Directory, NodeKind::File | NodeKind::Symlink | NodeKind::Fifo) => {
                     reply.error(libc::ENOTDIR);
                     return;
                 }
@@ -1791,10 +1811,12 @@ impl Filesystem for AgentFuse {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
-        // Only regular files are created; device/fifo/socket nodes are
-        // refused rather than faked (their stream/device semantics cannot
-        // be honored by stored objects).
-        if mode & libc::S_IFMT != libc::S_IFREG {
+        // Regular files and FIFOs are representable. Device and socket
+        // nodes are still refused rather than faked: their device or socket
+        // semantics cannot be honored by stored objects.
+        let file_type = mode & libc::S_IFMT;
+        let is_fifo = file_type == libc::S_IFIFO;
+        if file_type != libc::S_IFREG && !is_fifo {
             reply.error(libc::EPERM);
             return;
         }
@@ -1807,6 +1829,11 @@ impl Filesystem for AgentFuse {
             return;
         };
         let mut write = WriteFile::new(key, Vec::new());
+        if is_fifo {
+            write
+                .attrs
+                .insert(POSIX_DIR_ATTR.to_string(), "fifo".to_string());
+        }
         write.attrs.insert(
             POSIX_MODE_ATTR.to_string(),
             format!("{:o}", (mode & !umask) & 0o7777),
@@ -2155,6 +2182,7 @@ impl Filesystem for AgentFuse {
                     NodeKind::Directory => FileType::Directory,
                     NodeKind::File => FileType::RegularFile,
                     NodeKind::Symlink => FileType::Symlink,
+                    NodeKind::Fifo => FileType::NamedPipe,
                 })
                 .unwrap_or(FileType::RegularFile);
             (child_ino, kind, name.clone())
