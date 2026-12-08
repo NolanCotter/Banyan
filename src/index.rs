@@ -56,6 +56,23 @@ impl TrigramIndex {
         }
     }
 
+    /// Doctor probe: an absent index file is healthy (lazily built); a
+    /// present file that fails to parse or has the wrong magic/version is
+    /// not. The index is derived state, so corruption never affects truth.
+    pub(crate) fn file_is_healthy(root: &Path) -> bool {
+        let path = index_path(root);
+        if !path.exists() {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(file): std::result::Result<IndexFile, _> = bincode::deserialize(&bytes) else {
+            return false;
+        };
+        file.magic == INDEX_MAGIC && file.version == INDEX_VERSION
+    }
+
     pub(crate) fn save(&self, root: &Path) -> Result<()> {
         let dir = root.join("indexes");
         std::fs::create_dir_all(&dir)?;

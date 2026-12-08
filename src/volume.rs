@@ -23,14 +23,15 @@ fn journal_segment_max_bytes() -> u64 {
 }
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
-    encode_entry_header, read_exact_at, scan_slabs, slab_path, ChunkRef, ENTRY_HEADER_LEN,
-    ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
+    encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path, slab_path, ChunkRef,
+    ENTRY_HEADER_LEN, ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
 };
 use crate::types::{
-    BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
-    Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash, MergePreference, MergeReport,
-    PromotionReport, Provenance, QueryFilter, QueryHit, ReplicationReport, StreamingWorldlineBatch,
-    StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
+    DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
+    MergePreference, MergeReport, PromotionReport, Provenance, QueryFilter, QueryHit,
+    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
+    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
 use im::OrdMap;
@@ -2695,6 +2696,183 @@ impl Volume {
             bytes_checked,
             files_checked,
             bad_chunks,
+        })
+    }
+
+    /// Deep health check over stored truth, plus separately-reported
+    /// derived/transient state. Unlike `verify`, this never errors on a
+    /// damaged volume: missing slabs, unreadable chunks, dangling
+    /// namespace references, journal gaps, and corrupt manifests are
+    /// counted in the report so an operator sees every finding at once.
+    pub fn doctor(&self) -> Result<DoctorReport> {
+        // Snapshot the chunk index once; every check below works from it.
+        let entries: Vec<(Hash, ChunkRef)> = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .iter()
+            .map(|(hash, chunk)| (*hash, *chunk))
+            .collect();
+        let indexed: HashSet<Hash> = entries.iter().map(|(hash, _)| *hash).collect();
+        let referenced_slabs: BTreeSet<u64> =
+            entries.iter().map(|(_, chunk)| chunk.slab_id).collect();
+
+        // Namespace cross-check: every file's chunk descriptors must
+        // resolve to indexed chunks and sum to the recorded size.
+        let (last_tx, worldlines, files_checked, missing_chunk_refs, size_mismatch_files) = {
+            let state = self.state.read().expect("state lock poisoned");
+            let mut files_checked = 0usize;
+            let mut missing_chunk_refs = 0usize;
+            let mut size_mismatch_files = 0usize;
+            for world in state.worldlines.values() {
+                for meta in world.files.values() {
+                    files_checked += 1;
+                    let summed: u64 = meta.chunks.iter().map(|desc| desc.len as u64).sum();
+                    if summed != meta.size {
+                        size_mismatch_files += 1;
+                    }
+                    for desc in &meta.chunks {
+                        if !indexed.contains(&desc.hash) {
+                            missing_chunk_refs += 1;
+                        }
+                    }
+                }
+            }
+            (
+                state.last_tx,
+                state.worldlines.len(),
+                files_checked,
+                missing_chunk_refs,
+                size_mismatch_files,
+            )
+        };
+
+        // Slab files on disk vs slab ids the index references.
+        let slab_dir = self.root.join("slabs");
+        let mut disk_slabs: BTreeMap<u64, u64> = BTreeMap::new();
+        if slab_dir.exists() {
+            for entry in std::fs::read_dir(&slab_dir)? {
+                let path = entry?.path();
+                if let Some(id) = slab_id_from_path(&path) {
+                    let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    disk_slabs.insert(id, len);
+                }
+            }
+        }
+        let missing_slab_files = referenced_slabs
+            .iter()
+            .filter(|id| !disk_slabs.contains_key(id))
+            .count();
+        let (unreferenced_slab_files, unreferenced_slab_bytes) = disk_slabs
+            .iter()
+            .filter(|(id, _)| !referenced_slabs.contains(id))
+            .fold((0usize, 0u64), |(count, bytes), (_, len)| {
+                (count + 1, bytes + len)
+            });
+        let slab_bytes: u64 = disk_slabs.values().sum();
+
+        // Retained journal segments must be numbered contiguously.
+        let segments = journal_segments(&self.root.join("journal"))?;
+        let journal_gaps = segments
+            .windows(2)
+            .map(|pair| pair[1].0.saturating_sub(pair[0].0).saturating_sub(1))
+            .sum::<u64>() as usize;
+
+        // Every checkpoint manifest must parse and sit at or below head.
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        let corrupt_manifests = manifests
+            .iter()
+            .filter(|(tx, path)| *tx > last_tx || try_load_manifest(path).is_none())
+            .count();
+
+        // Total rehash: missing/unreadable/decode-failing chunks count as
+        // bad instead of erroring, mirroring verify's portable path.
+        let enc_keys = self.enc_keys_snapshot();
+        let results: Vec<(u64, bool)> = entries
+            .par_iter()
+            .map(|(expected, chunk_ref)| {
+                let file = {
+                    let slabs = self.slabs.read().expect("slab lock poisoned");
+                    match slabs.get(&chunk_ref.slab_id) {
+                        Some(file) => file.clone(),
+                        None => return (0, true),
+                    }
+                };
+                let mut stored = vec![0u8; chunk_ref.len as usize];
+                if read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN).is_err() {
+                    return (0, true);
+                }
+                let bytes = if chunk_ref.compressed {
+                    match decode_chunk_payload(
+                        &stored,
+                        chunk_ref.slab_id,
+                        chunk_ref.offset,
+                        &enc_keys,
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(_) => return (stored.len() as u64, true),
+                    }
+                } else {
+                    stored
+                };
+                let actual = blake3::hash(&bytes);
+                (bytes.len() as u64, actual.as_bytes() != expected)
+            })
+            .collect();
+        let mut bytes_checked = 0u64;
+        let mut bad_chunks = 0usize;
+        for (bytes, bad) in results {
+            bytes_checked += bytes;
+            bad_chunks += usize::from(bad);
+        }
+
+        // Capability key shape (absent is a legacy plaintext volume and
+        // is not penalized; a present key must be 32 bytes at mode 0600).
+        // A `.prev` key marks an in-flight/interrupted rotation window.
+        let key_path = self.root.join("capability.key");
+        let capability_key_ok = match std::fs::metadata(&key_path) {
+            Ok(meta) => {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.len() == 32 && meta.mode() & 0o077 == 0
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        let previous_key_present = self.root.join("capability.key.prev").exists();
+
+        let derived_indexes_ok =
+            TrigramIndex::file_is_healthy(&self.root) && ComputeCache::file_is_healthy(&self.root);
+
+        let healthy = bad_chunks == 0
+            && missing_chunk_refs == 0
+            && size_mismatch_files == 0
+            && missing_slab_files == 0
+            && journal_gaps == 0
+            && corrupt_manifests == 0
+            && capability_key_ok;
+
+        Ok(DoctorReport {
+            healthy,
+            chunks_checked: entries.len(),
+            bad_chunks,
+            bytes_checked,
+            last_tx,
+            worldlines,
+            files_checked,
+            missing_chunk_refs,
+            size_mismatch_files,
+            missing_slab_files,
+            unreferenced_slab_files,
+            unreferenced_slab_bytes,
+            slabs: disk_slabs.len(),
+            slab_bytes,
+            journal_segments: segments.len(),
+            journal_gaps,
+            manifests: manifests.len(),
+            corrupt_manifests,
+            derived_indexes_ok,
+            capability_key_ok,
+            previous_key_present,
         })
     }
 
