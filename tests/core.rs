@@ -3728,3 +3728,40 @@ fn gc_preserves_merge_base_chunks_for_structured_merge() {
     assert!(report.conflicts.is_empty(), "merge conflicts: {report:?}");
     assert_eq!(volume.get("main", "doc.txt").unwrap(), b"A\nb\nC\n");
 }
+
+#[test]
+fn replicate_heals_same_size_slab_corruption() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "doc.txt", b"heal me please, replica".to_vec())
+        .unwrap();
+    let dest = _temp.path().join("replica");
+
+    let first = volume.replicate_to(&dest).unwrap();
+    assert_eq!(first.healed_files, 0);
+    assert_eq!(first.bad_chunks, 0);
+
+    // Corrupt one payload byte in the replica's slab without changing its
+    // size, so the size-based sync alone cannot see the damage.
+    let slab_dir = dest.join("slabs");
+    let slab = std::fs::read_dir(&slab_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "slab"))
+        .expect("replica slab");
+    let mut bytes = std::fs::read(&slab).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&slab, &bytes).unwrap();
+
+    let healed = volume.replicate_to(&dest).unwrap();
+    assert_eq!(healed.bad_chunks, 0);
+    assert!(healed.healed_files >= 1, "expected self-heal: {healed:?}");
+
+    let replica = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(
+        replica.get("main", "doc.txt").unwrap(),
+        b"heal me please, replica"
+    );
+    assert_eq!(replica.verify().unwrap().bad_chunks, 0);
+}
