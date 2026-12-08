@@ -4759,14 +4759,160 @@ fn key_migration_roundtrip_preserves_data_and_tokens() {
 }
 
 #[test]
-fn external_key_rotation_is_explicitly_refused_until_implemented() {
+fn external_key_rotation_preserves_history_and_activates_new_key() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("volume");
     let key_path = temp.path().join("volume.key");
-    let volume = Volume::create_with_options(&root, &external_options(&key_path)).unwrap();
-    let error = match volume.rotate_encryption_key() {
-        Ok(_) => panic!("external rotation unexpectedly succeeded"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("external-key rotation"));
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "before.txt", b"before rotation".to_vec())
+        .unwrap();
+    let before_tx = volume.head_tx();
+    let old_key_bytes = std::fs::read(&key_path).unwrap();
+    let old_token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .unwrap();
+
+    volume.rotate_encryption_key().unwrap();
+    let rotated_key_bytes = std::fs::read(&key_path).unwrap();
+    assert_ne!(old_key_bytes, rotated_key_bytes);
+    assert!(!key_path.with_file_name("volume.key.next").exists());
+    assert!(!key_path.with_file_name("volume.key.prev").exists());
+    assert_eq!(
+        volume.get("main", "before.txt").unwrap(),
+        b"before rotation"
+    );
+    assert!(volume.open_token(&old_token).is_err());
+
+    volume
+        .put("main", "after.txt", b"after rotation".to_vec())
+        .unwrap();
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    drop(volume);
+
+    let reopened = Volume::open_with_options(&root, &options).unwrap();
+    assert_eq!(
+        reopened.get("main", "before.txt").unwrap(),
+        b"before rotation"
+    );
+    assert_eq!(
+        reopened.get("main", "after.txt").unwrap(),
+        b"after rotation"
+    );
+    let historical = Volume::open_at_with_options(&root, before_tx, &options).unwrap();
+    assert_eq!(
+        historical.get("main", "before.txt").unwrap(),
+        b"before rotation"
+    );
+    assert!(historical.get("main", "after.txt").is_err());
+
+    let backup = temp.path().join("backup");
+    reopened.backup_to(&backup).unwrap();
+    let backup = Volume::open_read_only_with_options(&backup, &options).unwrap();
+    assert_eq!(backup.get("main", "after.txt").unwrap(), b"after rotation");
+    assert_eq!(backup.verify().unwrap().bad_chunks, 0);
+}
+
+fn test_key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("agentfs external key fingerprint v1", key)
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn write_test_key_meta(root: &Path, current: [u8; 32], previous: Option<[u8; 32]>) {
+    let mut body = format!(
+        "agentfs-key-binding-v1\nmode=external\ncurrent={}\n",
+        hex32(&current)
+    );
+    if let Some(previous) = previous {
+        body.push_str(&format!("previous={}\n", hex32(&previous)));
+    }
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(body.as_bytes());
+    std::fs::write(
+        root.join("key.meta"),
+        format!("{body}crc={:08x}\n", hasher.finalize()),
+    )
+    .unwrap();
+}
+
+fn raw_key_bytes(path: &Path) -> [u8; 32] {
+    std::fs::read(path).unwrap()[..32].try_into().unwrap()
+}
+
+#[test]
+fn external_rotation_reuses_interrupted_preactivation_next_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "data.txt", b"interrupted preactivation".to_vec())
+        .unwrap();
+    drop(volume);
+
+    let old_key = raw_key_bytes(&key_path);
+    let new_key = [7u8; 32];
+    std::fs::write(key_path.with_file_name("volume.key.next"), new_key).unwrap();
+    write_test_key_meta(
+        &root,
+        test_key_fingerprint(&old_key),
+        Some(test_key_fingerprint(&new_key)),
+    );
+
+    let volume = Volume::open_with_options(&root, &options).unwrap();
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"interrupted preactivation"
+    );
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(raw_key_bytes(&key_path), new_key);
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"interrupted preactivation"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn external_rotation_resumes_postactivation_cleanup_with_stale_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "data.txt", b"interrupted postactivation".to_vec())
+        .unwrap();
+    drop(volume);
+
+    let old_key = raw_key_bytes(&key_path);
+    let new_key = [8u8; 32];
+    std::fs::write(key_path.with_file_name("volume.key.prev"), old_key).unwrap();
+    std::fs::write(&key_path, new_key).unwrap();
+    // Simulate a crash after the canonical key file became new but before
+    // key.meta caught up: current still names old, previous names new.
+    write_test_key_meta(
+        &root,
+        test_key_fingerprint(&old_key),
+        Some(test_key_fingerprint(&new_key)),
+    );
+
+    let volume = Volume::open_with_options(&root, &options).unwrap();
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"interrupted postactivation"
+    );
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(raw_key_bytes(&key_path), new_key);
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"interrupted postactivation"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    assert!(!key_path.with_file_name("volume.key.prev").exists());
 }

@@ -214,6 +214,13 @@ fn merge_json_opt(
     None
 }
 
+struct RotationRewrite {
+    placements: HashMap<Hash, ChunkRef>,
+    new_files: BTreeMap<u64, Arc<File>>,
+    new_end_offsets: BTreeMap<u64, u64>,
+    old_slab_ids: Vec<u64>,
+}
+
 impl Volume {
     pub fn create(root: impl AsRef<Path>) -> Result<Self> {
         Self::create_with_options(root, &VolumeOpenOptions::default())
@@ -419,16 +426,41 @@ impl Volume {
             };
             let key = crate::capability::read_capability_key_file(&key_path)?;
             let fingerprint = crate::capability::key_fingerprint(&key);
-            if fingerprint != binding.current {
+            let mut accepted = vec![binding.current];
+            if let Some(previous) = binding.previous {
+                if !accepted.contains(&previous) {
+                    accepted.push(previous);
+                }
+            }
+            if !accepted.contains(&fingerprint) {
                 return Err(Error::InvalidInput(format!(
                     "external capability key `{}` does not match the key binding for volume `{}`",
                     key_path.display(),
                     root.display()
                 )));
             }
+
+            // The canonical file is always the token-signing/master key and
+            // the primary encryption key. Sidecars are decryption-only key
+            // material for a rotation window. Unknown or corrupt sidecars are
+            // ignored rather than trusted; the canonical key remains strictly
+            // bound to the non-secret fingerprints above.
+            let mut master_keys = vec![key];
+            for sidecar in [
+                suffixed_path(&key_path, ".next"),
+                suffixed_path(&key_path, ".prev"),
+            ] {
+                let Ok(sidecar_key) = crate::capability::read_capability_key_file(&sidecar) else {
+                    continue;
+                };
+                let sidecar_fp = crate::capability::key_fingerprint(&sidecar_key);
+                if accepted.contains(&sidecar_fp) && !master_keys.contains(&sidecar_key) {
+                    master_keys.push(sidecar_key);
+                }
+            }
             capability_master = Some(key);
             key_source_used = KeySource::External(key_path);
-            enc_keys = vec![derive_encryption_key(&key)];
+            enc_keys = master_keys.iter().map(derive_encryption_key).collect();
         } else {
             if let KeySource::External(path) = &options.key_source {
                 return Err(Error::InvalidInput(format!(
@@ -4296,50 +4328,27 @@ impl Volume {
 
     /// Rotate the volume encryption key.
     ///
-    /// All live chunks are re-encrypted under a fresh key into new slabs
-    /// (copy-forward, old slabs untouched), then the key files are swapped
-    /// (`capability.key` → `.prev`, staged `.next` → `capability.key`) and
-    /// the old slabs and previous key are deleted. A crash before the swap
-    /// leaves the old key primary and new slabs as harmless duplicates
-    /// (reopen scan prefers the lower-id originals); a crash after the
-    /// swap but before cleanup leaves both keys readable via the
-    /// dual-key decode window.
+    /// Internal-key volumes use the original in-volume `.next`/`.prev`
+    /// generation swap. External-key volumes use the same slab rewrite but
+    /// coordinate the operator-owned key file and its sidecars through the
+    /// non-secret `key.meta` binding. In both cases the rewrite covers every
+    /// indexed chunk (including retained history), publishes dual decryption
+    /// keys before changing placements, and retains the old key until the old
+    /// slab generation is durably retired.
     pub fn rotate_encryption_key(&self) -> Result<()> {
         self.ensure_writable()?;
-        if self.uses_external_key() {
-            return Err(Error::InvalidInput(
-                "external-key rotation is not yet implemented; migrate or rotate using a future external-aware rotation command".into(),
-            ));
-        }
         let _write_guard = self.mutation_guard()?;
-        let root = &self.root;
-        let key_path = root.join("capability.key");
-        let next_path = root.join("capability.key.next");
-        let prev_path = root.join("capability.key.prev");
-
-        // Stage the next key (overwrites a stale staged key from an
-        // interrupted earlier rotation attempt).
-        let mut next_bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut next_bytes)?;
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&next_path)?;
-            file.write_all(&crate::capability::serialize_capability_key(&next_bytes))?;
-            file.sync_data()?;
+        if self.uses_external_key() {
+            self.rotate_external_encryption_key()
+        } else {
+            self.rotate_internal_encryption_key()
         }
-        sync_directory(root)?;
-        let new_key = derive_encryption_key(&next_bytes);
+    }
 
-        // Rotate every chunk currently indexed, not just chunks reachable
-        // from the current heads. Retained journal/manifest history and merge
-        // bases are part of the volume's durability contract until explicitly
-        // pruned or reclaimed; deleting the old slabs after a head-only rewrite
-        // would orphan those bytes.
+    /// Rewrite every indexed chunk into fresh slabs under `new_key`. The
+    /// caller owns key-file staging; this helper owns cleanup of partially
+    /// written replacement slabs when the rewrite itself fails.
+    fn prepare_rotation_rewrite(&self, new_key: [u8; 32]) -> Result<RotationRewrite> {
         let indexed_chunks: Vec<(Hash, ChunkRef)> = self
             .chunks
             .read()
@@ -4355,14 +4364,11 @@ impl Volume {
             .copied()
             .collect();
         let mut new_slab_id = old_slab_ids.iter().max().copied().unwrap_or(0) + 1;
-
-        // Rewrite every live chunk under the new key into fresh slabs.
-        let slab_dir = root.join("slabs");
+        let slab_dir = self.root.join("slabs");
         let mut placements: HashMap<Hash, ChunkRef> = HashMap::new();
         let mut new_files: BTreeMap<u64, Arc<File>> = BTreeMap::new();
-        let mut rewrite = |placements: &mut HashMap<Hash, ChunkRef>,
-                           new_files: &mut BTreeMap<u64, Arc<File>>|
-         -> Result<()> {
+
+        let rewrite_result = (|| {
             let mut current_file: Option<Arc<File>> = None;
             let mut current_id = 0u64;
             let mut current_len = SLAB_HEADER_LEN;
@@ -4403,14 +4409,14 @@ impl Volume {
                 file.sync_data()?;
             }
             Ok(())
-        };
-        if let Err(error) = rewrite(&mut placements, &mut new_files) {
+        })();
+        if let Err(error) = rewrite_result {
             for id in new_files.keys() {
                 let _ = std::fs::remove_file(slab_path(&slab_dir, *id));
             }
-            let _ = std::fs::remove_file(&next_path);
             return Err(error);
         }
+
         // Empty volumes have no rewritten chunks but still need a fresh
         // active slab before the old slabs are retired.
         if new_files.is_empty() {
@@ -4426,10 +4432,18 @@ impl Volume {
                 .or_insert(end);
         }
         File::open(&slab_dir)?.sync_all()?;
+        Ok(RotationRewrite {
+            placements,
+            new_files,
+            new_end_offsets,
+            old_slab_ids,
+        })
+    }
 
-        // Publish both keys in memory BEFORE swapping placements, so
-        // concurrent readers always have a key that decrypts whichever
-        // slab generation they resolve.
+    /// Publish a prepared rewrite in memory. Dual decryption keys are
+    /// installed before placements change so readers can resolve either slab
+    /// generation during the transition.
+    fn publish_rotation_rewrite(&self, new_key: [u8; 32], rewrite: &RotationRewrite) {
         {
             let old_keys = self.enc_keys_snapshot();
             let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
@@ -4441,24 +4455,24 @@ impl Volume {
             }
             *keys = rotated;
         }
-        // Swap index placements to the new slabs in memory (a crash before
-        // the key-file swap reopens onto the old slabs, still primary-keyed).
         {
             let mut index = self.chunks.write().expect("chunk lock poisoned");
-            for (hash, chunk_ref) in &placements {
+            for (hash, chunk_ref) in &rewrite.placements {
                 index.insert(*hash, *chunk_ref);
             }
         }
         {
             let mut slabs = self.slabs.write().expect("slab lock poisoned");
-            for (id, file) in &new_files {
+            for (id, file) in &rewrite.new_files {
                 slabs.insert(*id, file.clone());
             }
-            let active_id = *new_files
+            let active_id = *rewrite
+                .new_files
                 .keys()
                 .next_back()
                 .expect("rotation always leaves a destination slab");
-            let active_len = new_end_offsets
+            let active_len = rewrite
+                .new_end_offsets
                 .get(&active_id)
                 .copied()
                 .unwrap_or(SLAB_HEADER_LEN);
@@ -4468,6 +4482,58 @@ impl Volume {
                 max_bytes: MAX_SLAB_BYTES,
             };
         }
+    }
+
+    /// Remove the pre-rotation slab generation after replacement key
+    /// activation. Directory synchronization happens before callers retire
+    /// the previous key, preserving the dual-key crash window until the old
+    /// slab names are durablely gone.
+    fn retire_rotation_slabs(&self, old_slab_ids: &[u64]) -> Result<()> {
+        {
+            let mut slabs = self.slabs.write().expect("slab lock poisoned");
+            for id in old_slab_ids {
+                slabs.remove(id);
+            }
+        }
+        let slab_dir = self.root.join("slabs");
+        for id in old_slab_ids {
+            std::fs::remove_file(slab_path(&slab_dir, *id))?;
+        }
+        File::open(&slab_dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn finish_rotation_key_material(&self, master_key: [u8; 32]) {
+        *self
+            .capability_master
+            .write()
+            .expect("capability key lock poisoned") = Some(master_key);
+        let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
+        keys.truncate(1);
+    }
+
+    fn rotate_internal_encryption_key(&self) -> Result<()> {
+        let root = &self.root;
+        let key_path = root.join("capability.key");
+        let next_path = root.join("capability.key.next");
+        let prev_path = root.join("capability.key.prev");
+
+        // Stage the next key (overwrites a stale staged key from an
+        // interrupted earlier rotation attempt).
+        let mut next_bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut next_bytes)?;
+        write_capability_key_overwrite(&next_path, &next_bytes)?;
+        sync_directory(root)?;
+        let new_key = derive_encryption_key(&next_bytes);
+
+        let rewrite = match self.prepare_rotation_rewrite(new_key) {
+            Ok(rewrite) => rewrite,
+            Err(error) => {
+                let _ = std::fs::remove_file(&next_path);
+                return Err(error);
+            }
+        };
+        self.publish_rotation_rewrite(new_key, &rewrite);
 
         // Swap key files: current -> prev, staged -> current.
         if key_path.exists() {
@@ -4475,24 +4541,176 @@ impl Volume {
         }
         std::fs::rename(&next_path, &key_path)?;
         sync_directory(root)?;
+        *self
+            .capability_master
+            .write()
+            .expect("capability key lock poisoned") = Some(next_bytes);
 
-        // Retire old slabs, then the previous key.
-        {
-            let mut slabs = self.slabs.write().expect("slab lock poisoned");
-            for id in &old_slab_ids {
-                slabs.remove(id);
-            }
-        }
-        for id in &old_slab_ids {
-            std::fs::remove_file(slab_path(&slab_dir, *id))?;
-        }
-        File::open(&slab_dir)?.sync_all()?;
+        self.retire_rotation_slabs(&rewrite.old_slab_ids)?;
         let _ = std::fs::remove_file(&prev_path);
         sync_directory(root)?;
+        self.finish_rotation_key_material(next_bytes);
+        Ok(())
+    }
+
+    fn rotate_external_encryption_key(&self) -> Result<()> {
+        let key_path = match self
+            .key_source
+            .read()
+            .expect("key source lock poisoned")
+            .clone()
         {
-            let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
-            keys.truncate(1);
+            KeySource::External(path) => path,
+            KeySource::InVolume => {
+                return Err(Error::InvalidInput(
+                    "external rotation requested for an internal-key volume".into(),
+                ))
+            }
+        };
+        let next_path = suffixed_path(&key_path, ".next");
+        let prev_path = suffixed_path(&key_path, ".prev");
+        let binding = crate::capability::read_key_binding(&self.root)?.ok_or_else(|| {
+            Error::InvalidInput("external-key volume is missing key.meta binding".into())
+        })?;
+        if !binding.external {
+            return Err(Error::InvalidInput(
+                "key.meta does not describe an external-key volume".into(),
+            ));
         }
+        let main_key = crate::capability::read_capability_key_file(&key_path)?;
+        let main_fp = crate::capability::key_fingerprint(&main_key);
+        // A `.next` file can be orphaned only in the tiny window before its
+        // fingerprint is published in key.meta; no slab can depend on it yet.
+        // Remove that artifact instead of bricking a later retry. Once the
+        // binding names a staged key, the file is load-bearing and mismatch
+        // remains fail-closed.
+        if next_path.exists() && binding.current == main_fp && binding.previous.is_none() {
+            std::fs::remove_file(&next_path)?;
+            sync_key_parent(&key_path)?;
+        }
+        let next_exists = next_path.exists();
+        let prev_exists = prev_path.exists();
+
+        // Reuse an interrupted pre-activation `.next` key instead of
+        // generating another one: partial replacement slabs from the earlier
+        // attempt may already be encrypted under it. A post-activation crash
+        // (`.prev` without `.next`) resumes with the already active main key.
+        let (next_bytes, preactivation) = if next_exists {
+            let staged = crate::capability::read_capability_key_file(&next_path)?;
+            let staged_fp = crate::capability::key_fingerprint(&staged);
+            if binding.current != main_fp || binding.previous != Some(staged_fp) {
+                return Err(Error::InvalidInput(
+                    "interrupted external-key rotation has inconsistent key metadata; restore the key sidecars or key.meta before retrying".into(),
+                ));
+            }
+            (staged, true)
+        } else if prev_exists {
+            let old_fp = if binding.current == main_fp {
+                binding.previous.ok_or_else(|| {
+                    Error::InvalidInput(
+                        "interrupted external-key rotation is missing its previous-key fingerprint"
+                            .into(),
+                    )
+                })?
+            } else if binding.previous == Some(main_fp) {
+                // Crash after activating the new main key but before updating
+                // key.meta: the old current fingerprint names the previous key.
+                binding.current
+            } else {
+                return Err(Error::InvalidInput(
+                    "external key file does not match the interrupted rotation binding".into(),
+                ));
+            };
+            crate::capability::write_key_binding(
+                &self.root,
+                &crate::capability::KeyBinding {
+                    external: true,
+                    current: main_fp,
+                    previous: Some(old_fp),
+                },
+            )?;
+            (main_key, false)
+        } else {
+            if binding.current != main_fp {
+                return Err(Error::InvalidInput(
+                    "external key file does not match the volume key binding".into(),
+                ));
+            }
+            // A leftover previous fingerprint with no sidecar is harmless
+            // after successful old-slab retirement; normalize it before
+            // starting the next generation.
+            if binding.previous.is_some() {
+                crate::capability::write_key_binding(
+                    &self.root,
+                    &crate::capability::KeyBinding {
+                        external: true,
+                        current: main_fp,
+                        previous: None,
+                    },
+                )?;
+            }
+            let mut generated = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut generated)?;
+            write_capability_key_overwrite(&next_path, &generated)?;
+            sync_key_parent(&key_path)?;
+            let generated_fp = crate::capability::key_fingerprint(&generated);
+            crate::capability::write_key_binding(
+                &self.root,
+                &crate::capability::KeyBinding {
+                    external: true,
+                    current: main_fp,
+                    previous: Some(generated_fp),
+                },
+            )?;
+            (generated, true)
+        };
+
+        let new_key = derive_encryption_key(&next_bytes);
+        let rewrite = match self.prepare_rotation_rewrite(new_key) {
+            Ok(rewrite) => rewrite,
+            Err(error) => {
+                if preactivation && !next_exists {
+                    let _ = std::fs::remove_file(&next_path);
+                }
+                return Err(error);
+            }
+        };
+        self.publish_rotation_rewrite(new_key, &rewrite);
+
+        if preactivation {
+            // Preserve the old key before atomically replacing the canonical
+            // operator file. `.next` present means pre-activation; `.prev`
+            // without `.next` means post-activation cleanup remains.
+            write_capability_key_overwrite(&prev_path, &main_key)?;
+            sync_key_parent(&key_path)?;
+            std::fs::rename(&next_path, &key_path)?;
+            sync_key_parent(&key_path)?;
+            crate::capability::write_key_binding(
+                &self.root,
+                &crate::capability::KeyBinding {
+                    external: true,
+                    current: crate::capability::key_fingerprint(&next_bytes),
+                    previous: Some(main_fp),
+                },
+            )?;
+        }
+        *self
+            .capability_master
+            .write()
+            .expect("capability key lock poisoned") = Some(next_bytes);
+
+        self.retire_rotation_slabs(&rewrite.old_slab_ids)?;
+        let _ = std::fs::remove_file(&prev_path);
+        sync_key_parent(&key_path)?;
+        crate::capability::write_key_binding(
+            &self.root,
+            &crate::capability::KeyBinding {
+                external: true,
+                current: crate::capability::key_fingerprint(&next_bytes),
+                previous: None,
+            },
+        )?;
+        self.finish_rotation_key_material(next_bytes);
         Ok(())
     }
 
@@ -5570,6 +5788,35 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
 /// keys are independent. Returns `None` when no usable key file exists
 /// (legacy/plaintext volumes remain readable; encrypted chunks then fail
 /// loudly on decode instead of returning garbage).
+fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn sync_key_parent(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory(parent)
+}
+
+fn write_capability_key_overwrite(path: &Path, key: &[u8; 32]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&crate::capability::serialize_capability_key(key))?;
+    file.sync_data()?;
+    Ok(())
+}
+
 fn path_inside(path: &Path, root: &Path) -> bool {
     fn normalized_absolute(path: &Path) -> PathBuf {
         let absolute = if path.is_absolute() {
