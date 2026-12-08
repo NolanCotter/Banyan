@@ -424,6 +424,42 @@ fn writable_mount_unsynced_kill_recovers_whole_generations() {
 }
 
 #[test]
+fn doctor_reports_health_and_detects_corruption() {
+    let (_temp, volume) = init_volume();
+    {
+        let volume = Volume::open(&volume).unwrap();
+        volume.put("main", "a", b"doctor-data".to_vec()).unwrap();
+    }
+    let run_doctor = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_afs"))
+            .arg("doctor")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let output = run_doctor(&volume);
+    assert!(
+        output.status.success(),
+        "doctor failed: {:?}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"bad_chunks\": 0"), "{stdout}");
+    assert!(stdout.contains("\"healthy\": true"), "{stdout}");
+
+    // Corrupt one payload byte in the first slab: doctor must fail nonzero.
+    let slab = volume.join("slabs/0000000000000001.slab");
+    let mut bytes = std::fs::read(&slab).unwrap();
+    let at = bytes.len() - 1;
+    bytes[at] ^= 0xff;
+    std::fs::write(&slab, &bytes).unwrap();
+    let output = run_doctor(&volume);
+    assert!(!output.status.success(), "doctor accepted corruption");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"bad_chunks\": 1"), "{stdout}");
+}
+
+#[test]
 fn writable_mount_fsync_survives_mount_process_kill() {
     if !fuse_available() {
         eprintln!("skipping: /dev/fuse or fusermount unavailable");

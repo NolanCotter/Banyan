@@ -205,6 +205,10 @@ enum Commands {
     },
     /// Verify every chunk against its content hash.
     Verify { volume: PathBuf },
+    /// Print a health report (chunk verification, head transaction, slab
+    /// and journal inventory, writer-lock state); exits nonzero if any
+    /// chunk fails verification.
+    Doctor { volume: PathBuf },
     /// Copy live chunks forward and reclaim dead slab space.
     Gc {
         volume: PathBuf,
@@ -562,6 +566,21 @@ fn main() -> Result<()> {
             let volume = open_volume(&volume, at)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
+        Commands::Doctor { volume } => {
+            if at.is_some() {
+                return Err(anyhow!(
+                    "doctor does not accept --at (it reports on the volume head)"
+                ));
+            }
+            let report = doctor_command(&volume)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.healthy {
+                return Err(anyhow!(
+                    "volume is unhealthy: {} bad chunks",
+                    report.bad_chunks
+                ));
+            }
+        }
         Commands::Gc { volume, force } => {
             let volume = open_volume(&volume, at)?;
             println!(
@@ -641,6 +660,56 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    healthy: bool,
+    chunks_checked: usize,
+    bad_chunks: usize,
+    bytes_checked: u64,
+    last_tx: u64,
+    unique_chunks: usize,
+    slabs: usize,
+    slab_bytes: u64,
+    journal_segments: usize,
+    manifests: usize,
+    /// Some(true) when a live writer holds the volume lock, Some(false)
+    /// when the lock was free, None when it could not be probed.
+    writer_locked: Option<bool>,
+}
+
+fn doctor_command(path: &Path) -> Result<DoctorReport> {
+    let volume = Volume::open_read_only(path)?;
+    let verify = volume.verify()?;
+    let stats = volume.stats("main")?;
+    drop(volume);
+    let writer_locked = probe_writer_lock(path);
+    Ok(DoctorReport {
+        healthy: verify.bad_chunks == 0,
+        chunks_checked: verify.chunks_checked,
+        bad_chunks: verify.bad_chunks,
+        bytes_checked: verify.bytes_checked,
+        last_tx: stats.last_tx,
+        unique_chunks: stats.unique_chunks,
+        slabs: stats.slabs,
+        slab_bytes: stats.slab_bytes,
+        journal_segments: stats.journal_segments,
+        manifests: stats.manifests,
+        writer_locked,
+    })
+}
+
+fn probe_writer_lock(path: &Path) -> Option<bool> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.join("writer.lock"))
+        .ok()?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Some(false),
+        Err(_) => Some(true),
+    }
 }
 
 fn open_volume(path: &Path, at: Option<u64>) -> agentfs::Result<Volume> {
