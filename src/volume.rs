@@ -1192,6 +1192,80 @@ impl Volume {
         Ok(tx)
     }
 
+    /// Copy one file's complete content onto another path without copying or
+    /// re-chunking bytes. The destination receives its own object identity (or
+    /// keeps an existing destination object's identity), so future copy-on-write
+    /// updates do not alias the source even though immutable chunks are shared.
+    /// Metadata belongs to the destination: an existing destination keeps its
+    /// attrs/provenance; a new destination starts empty except for transaction
+    /// metadata. This is the fast path for full-file copies.
+    pub fn clone_file_content(
+        &self,
+        worldline: &str,
+        source: &str,
+        target: &str,
+        durability: Durability,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let source = normalize_path(source)?;
+        let target = normalize_path(target)?;
+        if source == target {
+            return Err(Error::InvalidInput(
+                "cannot clone a file onto itself".into(),
+            ));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let source_meta = world
+            .files
+            .get(&source)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(source.clone(), worldline.into()))?;
+        let existing_target = world.files.get(&target).cloned();
+        let tx = state.last_tx + 1;
+        let object = if let Some(existing) = &existing_target {
+            existing.object
+        } else {
+            let object = state.next_object;
+            state.next_object += 1;
+            object
+        };
+        let meta = FileMeta {
+            object,
+            size: source_meta.size,
+            chunks: source_meta.chunks,
+            attrs: existing_target
+                .as_ref()
+                .map(|meta| meta.attrs.clone())
+                .unwrap_or_default(),
+            provenance: existing_target
+                .as_ref()
+                .map(|meta| meta.provenance.clone())
+                .unwrap_or_default(),
+            created_tx: existing_target
+                .as_ref()
+                .map(|meta| meta.created_tx)
+                .unwrap_or(tx),
+            modified_tx: tx,
+        };
+        let upserts = vec![(target, meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, durability)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
     /// Overwrite a byte range using copy-on-write chunks.
     ///
     /// Existing chunks outside the written range retain their content identity and
