@@ -1586,6 +1586,36 @@ impl Filesystem for AgentFuse {
         }
     }
 
+    fn fsyncdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        // Namespace mutations are journaled synchronously before their
+        // replies, so a directory sync only needs to drain pending file
+        // writeback beneath it (all of it for the root).
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::Directory {
+            reply.error(libc::ENOTDIR);
+            return;
+        }
+        let result = if node.key.is_empty() {
+            self.flush_all_dirty()
+        } else {
+            self.flush_dirty_prefix(&node.key.clone())
+        };
+        match result {
+            Ok(()) => reply.ok(),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
+
     fn create(
         &mut self,
         _req: &Request<'_>,

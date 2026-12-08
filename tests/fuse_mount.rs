@@ -400,6 +400,11 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
             Some(libc::EOPNOTSUPP)
         );
     }
+    // fsync on a directory handle drains writeback and succeeds.
+    {
+        let dir_file = File::open(root.join("dir")).unwrap();
+        dir_file.sync_all().unwrap();
+    }
     fs::remove_file(root.join("alloc")).unwrap();
     fs::remove_file(root.join("exch-a")).unwrap();
     fs::remove_file(root.join("exch-b")).unwrap();
