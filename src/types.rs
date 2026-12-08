@@ -353,6 +353,10 @@ pub struct DoctorReport {
     pub previous_key_present: bool,
     /// Persistent non-secret lineage identity; None for legacy volumes not yet adopted.
     pub volume_identity: Option<String>,
+    /// Canonical digest of the logical namespace state at `last_tx`. Equal
+    /// transaction ids with different digests are divergent failover states,
+    /// not a caught-up replica.
+    pub state_digest: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

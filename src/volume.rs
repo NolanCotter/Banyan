@@ -288,6 +288,88 @@ struct RotationRewrite {
     old_slab_ids: Vec<u64>,
 }
 
+fn digest_u64(hasher: &mut blake3::Hasher, value: u64) {
+    hasher.update(&value.to_le_bytes());
+}
+
+fn digest_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    digest_u64(hasher, bytes.len() as u64);
+    hasher.update(bytes);
+}
+
+fn digest_str(hasher: &mut blake3::Hasher, value: &str) {
+    digest_bytes(hasher, value.as_bytes());
+}
+
+fn digest_file_meta(hasher: &mut blake3::Hasher, meta: &FileMeta) {
+    digest_u64(hasher, meta.object);
+    digest_u64(hasher, meta.size);
+    digest_u64(hasher, meta.created_tx);
+    digest_u64(hasher, meta.modified_tx);
+    digest_u64(hasher, meta.chunks.len() as u64);
+    for chunk in &meta.chunks {
+        hasher.update(&chunk.hash);
+        digest_u64(hasher, chunk.len as u64);
+    }
+    digest_u64(hasher, meta.attrs.len() as u64);
+    for (key, value) in &meta.attrs {
+        digest_str(hasher, key);
+        digest_str(hasher, value);
+    }
+    digest_u64(hasher, meta.provenance.len() as u64);
+    for provenance in &meta.provenance {
+        digest_str(hasher, &provenance.kind);
+        digest_str(hasher, &provenance.reference);
+    }
+}
+
+fn digest_file_map(hasher: &mut blake3::Hasher, files: &OrdMap<String, FileMeta>) {
+    digest_u64(hasher, files.len() as u64);
+    for (path, meta) in files.iter() {
+        digest_str(hasher, path);
+        digest_file_meta(hasher, meta);
+    }
+}
+
+/// Canonical deterministic digest of the complete logical namespace state.
+/// This is deliberately derived rather than stored: replicas cannot carry a
+/// forged or stale digest, and old volumes do not need a format migration.
+/// It includes fork/merge metadata and object ids because those affect the
+/// exact replicated state even when head file bytes happen to be equal.
+fn canonical_state_digest(state: &State) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"agentfs-state-digest-v1\0");
+    digest_u64(&mut hasher, state.last_tx);
+    digest_u64(&mut hasher, state.next_object);
+    digest_u64(&mut hasher, state.worldlines.len() as u64);
+    for (name, world) in &state.worldlines {
+        digest_str(&mut hasher, name);
+        digest_u64(&mut hasher, world.generation);
+        match &world.forked_from {
+            Some(fork) => {
+                hasher.update(&[1]);
+                digest_str(&mut hasher, &fork.source);
+                digest_u64(&mut hasher, fork.tx);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        digest_file_map(&mut hasher, &world.files);
+        digest_file_map(&mut hasher, &world.base);
+        digest_u64(&mut hasher, world.merge_bases.len() as u64);
+        for (target, files) in &world.merge_bases {
+            digest_str(&mut hasher, target);
+            digest_file_map(&mut hasher, files);
+        }
+    }
+    digest_u64(&mut hasher, state.revoked_tokens.len() as u64);
+    for token in &state.revoked_tokens {
+        digest_u64(&mut hasher, *token);
+    }
+    hex32(hasher.finalize().as_bytes())
+}
+
 impl Volume {
     pub fn create(root: impl AsRef<Path>) -> Result<Self> {
         Self::create_with_options(root, &VolumeOpenOptions::default())
@@ -2887,6 +2969,15 @@ impl Volume {
         self.state.read().expect("state lock poisoned").last_tx
     }
 
+    /// Canonical digest of the logical namespace state replayed by this
+    /// handle. Divergent writers that coincidentally reach the same
+    /// transaction height produce different digests, allowing replication
+    /// and disaster-recovery checks to fail closed instead of treating the
+    /// copies as interchangeable.
+    pub fn state_digest(&self) -> String {
+        canonical_state_digest(&self.state.read().expect("state lock poisoned"))
+    }
+
     pub fn stats(&self, worldline: &str) -> Result<VolumeStats> {
         let state = self.state.read().expect("state lock poisoned");
         let world = state
@@ -3631,6 +3722,7 @@ impl Volume {
             capability_key_ok,
             previous_key_present,
             volume_identity: self.volume_identity(),
+            state_digest: canonical_state_digest(&self.state.read().expect("state lock poisoned")),
         })
     }
 

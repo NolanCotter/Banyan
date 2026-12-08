@@ -4659,6 +4659,42 @@ fn promote_replica_rejects_stale_replica_until_final_sync() {
 }
 
 #[test]
+fn state_digest_matches_exact_replica_and_detects_same_height_divergence() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let replica_root = temp.path().join("replica");
+    let source = Volume::create(&source_root).unwrap();
+    source
+        .put("main", "shared.txt", b"shared base".to_vec())
+        .unwrap();
+    source.backup_to(&replica_root).unwrap();
+    drop(source);
+
+    let source = Volume::open(&source_root).unwrap();
+    let replica_before = Volume::open_read_only(&replica_root).unwrap();
+    assert_eq!(source.head_tx(), replica_before.head_tx());
+    assert_eq!(source.state_digest(), replica_before.state_digest());
+    drop(replica_before);
+
+    // Simulate split-brain after a failover: both copies independently commit
+    // one transaction from the same base, reaching the same height with
+    // different logical state.
+    source
+        .put("main", "choice.txt", b"source survived".to_vec())
+        .unwrap();
+    let replica = Volume::open(&replica_root).unwrap();
+    replica
+        .put("main", "choice.txt", b"replica survived".to_vec())
+        .unwrap();
+    assert_eq!(source.head_tx(), replica.head_tx());
+    assert_ne!(source.state_digest(), replica.state_digest());
+
+    let report = replica.doctor().unwrap();
+    assert_eq!(report.state_digest, replica.state_digest());
+    assert_eq!(report.last_tx, replica.head_tx());
+}
+
+#[test]
 fn live_backup_coordinates_with_open_writer_and_concurrent_commits() {
     let (_temp, volume) = new_volume();
     volume

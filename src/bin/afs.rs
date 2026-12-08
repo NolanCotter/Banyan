@@ -5,7 +5,7 @@ use agentfs::{
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -209,6 +209,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = MergePref::Strict)]
         prefer: MergePref,
     },
+    /// Inspect transaction height, canonical state digest, and lineage without deep verification.
+    Inspect { volume: PathBuf },
     /// Volume statistics.
     Stats {
         volume: PathBuf,
@@ -706,6 +708,29 @@ fn main() -> Result<()> {
             let report = volume.merge(&source, &target, preference)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Inspect { volume } => {
+            let path = volume.clone();
+            let volume = if let Some(tx) = at {
+                Volume::open_at_with_options(&volume, tx, &options)?
+            } else {
+                Volume::open_read_only_with_options(&volume, &options)?
+            };
+            let last_tx = volume.head_tx();
+            let state_digest = volume.state_digest();
+            drop(volume);
+            let writer_locked = if path.join("writer.lock").exists() {
+                probe_writer_lock(&path)
+            } else {
+                Some(false)
+            };
+            let report = VolumeInspection {
+                last_tx,
+                state_digest,
+                volume_identity: volume_identity_at(&path)?,
+                writer_locked,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Commands::Stats { volume, worldline } => {
             let volume = open_volume(&volume, at, &options)?;
             println!(
@@ -988,6 +1013,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct VolumeInspection {
+    last_tx: u64,
+    state_digest: String,
+    volume_identity: Option<String>,
+    writer_locked: Option<bool>,
+}
+
 #[derive(Serialize)]
 struct DoctorCliReport {
     #[serde(flatten)]
@@ -1097,6 +1130,7 @@ struct SshRestoreReport {
     destination: String,
     last_tx: u64,
     volume_identity: Option<String>,
+    state_digest: String,
     healthy: bool,
     verified_chunks: usize,
     bad_chunks: usize,
@@ -1115,6 +1149,10 @@ struct SshStatusReport {
     replica_ahead_transactions: u64,
     volume_identity: Option<String>,
     identity_matches_source: bool,
+    source_state_digest: String,
+    replica_state_digest: String,
+    state_matches_source: bool,
+    same_height_state_divergent: bool,
     healthy: bool,
     verified_chunks: usize,
     bad_chunks: usize,
@@ -1304,11 +1342,45 @@ fn json_usize(value: &serde_json::Value, field: &str) -> Result<usize> {
         .map_err(|_| anyhow!("remote doctor `{field}` does not fit in usize"))
 }
 
+fn parse_volume_inspection(stdout: &[u8], context: &str) -> Result<VolumeInspection> {
+    let inspection: VolumeInspection = serde_json::from_str(
+        std::str::from_utf8(stdout).context("remote volume inspection output was not UTF-8")?,
+    )
+    .with_context(|| format!("remote volume inspection for {context} was not valid JSON"))?;
+    if !fixed_hex(&inspection.state_digest, 64) {
+        return Err(anyhow!(
+            "remote volume inspection for {context} has a malformed state digest"
+        ));
+    }
+    Ok(inspection)
+}
+
+fn remote_volume_inspection(
+    target: &str,
+    ssh_port: Option<u16>,
+    identity_file: Option<&Path>,
+    remote_afs_command: &str,
+    remote_key_file: Option<&str>,
+    volume: &str,
+) -> Result<VolumeInspection> {
+    let mut inspect = remote_afs_command.to_string();
+    if let Some(path) = remote_key_file {
+        inspect.push_str(" --key-file ");
+        inspect.push_str(&shell_quote_remote(path));
+    }
+    inspect.push_str(" inspect ");
+    inspect.push_str(&shell_quote(volume));
+    let mut ssh = ssh_command(target, ssh_port, identity_file, &inspect);
+    let output = run_output(&mut ssh, "remote volume inspection")?;
+    parse_volume_inspection(&output.stdout, volume)
+}
+
 struct RemoteDoctorVerification {
     healthy: bool,
     bad_chunks: usize,
     verified_chunks: usize,
     destination_last_tx: u64,
+    state_digest: String,
 }
 
 fn parse_remote_doctor_health(stdout: &[u8], context: &str) -> Result<RemoteDoctorVerification> {
@@ -1332,6 +1404,15 @@ fn parse_remote_doctor_health(stdout: &[u8], context: &str) -> Result<RemoteDoct
         .ok_or_else(|| anyhow!("remote doctor output missing boolean `capability_key_ok`"))?;
     let verified_chunks = json_usize(&remote, "chunks_checked")?;
     let destination_last_tx = json_u64(&remote, "last_tx")?;
+    let state_digest = remote
+        .get("state_digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote doctor output missing string `state_digest`"))?;
+    if !fixed_hex(state_digest, 64) {
+        return Err(anyhow!(
+            "remote doctor `state_digest` is not 64 lowercase hex characters"
+        ));
+    }
     let structural_failure = missing_chunk_refs != 0
         || size_mismatch_files != 0
         || missing_slab_files != 0
@@ -1347,12 +1428,14 @@ fn parse_remote_doctor_health(stdout: &[u8], context: &str) -> Result<RemoteDoct
         bad_chunks,
         verified_chunks,
         destination_last_tx,
+        state_digest: state_digest.to_string(),
     })
 }
 
 fn parse_remote_doctor_verification(
     stdout: &[u8],
     source_head: u64,
+    source_state_digest: &str,
     generation: &str,
 ) -> Result<RemoteDoctorVerification> {
     let parsed = parse_remote_doctor_health(stdout, generation)?;
@@ -1360,6 +1443,12 @@ fn parse_remote_doctor_verification(
         return Err(anyhow!(
             "remote generation head tx {} does not match quiesced source head tx {source_head}; destination symlink was not switched",
             parsed.destination_last_tx
+        ));
+    }
+    if parsed.state_digest != source_state_digest {
+        return Err(anyhow!(
+            "remote generation state digest {} does not match source digest {source_state_digest} at tx {source_head}; the copies have diverged and must be reconciled manually",
+            parsed.state_digest
         ));
     }
     Ok(parsed)
@@ -1747,7 +1836,10 @@ fn status_ssh_command(
         return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
     }
     let source_identity = volume_identity_at(&volume)?;
-    let source_head = Volume::open_read_only_with_options(&volume, options)?.head_tx();
+    let source = Volume::open_read_only_with_options(&volume, options)?;
+    let source_head = source.head_tx();
+    let source_state_digest = source.state_digest();
+    drop(source);
 
     let remote = parse_ssh_destination(destination)?;
     let generation_base = format!("{}.agentfs-generations", remote.path);
@@ -1795,6 +1887,11 @@ fn status_ssh_command(
         replica_ahead_transactions: health.destination_last_tx.saturating_sub(source_head),
         volume_identity: source_identity,
         identity_matches_source: true,
+        state_matches_source: health.state_digest == source_state_digest,
+        same_height_state_divergent: health.destination_last_tx == source_head
+            && health.state_digest != source_state_digest,
+        source_state_digest,
+        replica_state_digest: health.state_digest.clone(),
         healthy: health.healthy,
         verified_chunks: health.verified_chunks,
         bad_chunks: health.bad_chunks,
@@ -1977,11 +2074,18 @@ fn restore_ssh_command(
             ));
         }
         let verify = restored.verify()?;
+        let restored_state_digest = restored.state_digest();
         drop(restored);
         if verify.bad_chunks != 0 {
             return Err(anyhow!(
                 "restored volume verification found {} bad chunks",
                 verify.bad_chunks
+            ));
+        }
+        if restored_state_digest != remote_health.state_digest {
+            return Err(anyhow!(
+                "restored state digest {restored_state_digest} does not match verified remote digest {}",
+                remote_health.state_digest
             ));
         }
         let restored_identity = volume_identity_at(&staging)?;
@@ -2022,6 +2126,7 @@ fn restore_ssh_command(
         destination: final_destination.display().to_string(),
         last_tx: remote_health.destination_last_tx,
         volume_identity: remote_identity,
+        state_digest: remote_health.state_digest,
         healthy: remote_health.healthy,
         verified_chunks,
         bad_chunks,
@@ -2101,6 +2206,30 @@ fn replicate_ssh_command(
         Some(current)
     };
 
+    if let Some(current_generation) = previous_generation.as_deref() {
+        let inspection = remote_volume_inspection(
+            &destination.target,
+            ssh_port,
+            identity_file,
+            &remote_afs_command,
+            remote_key_file,
+            current_generation,
+        )?;
+        let published_tx = generation_link(&generation_base, current_generation)
+            .expect("validated generation link");
+        if inspection.last_tx != published_tx {
+            return Err(anyhow!(
+                "published remote generation was mutated after publication (published tx {published_tx}, current tx {}); it may be a failover writer and must be reconciled manually instead of overwritten",
+                inspection.last_tx
+            ));
+        }
+        if inspection.writer_locked != Some(false) {
+            return Err(anyhow!(
+                "published remote generation is or may be open by a writer; refusing to replicate over a possible failover writer"
+            ));
+        }
+    }
+
     let mut allow_unidentified_remote = false;
     if let Some(current_generation) = previous_generation.as_deref() {
         let script = ssh_remote_identity_script(current_generation);
@@ -2166,8 +2295,10 @@ fn replicate_ssh_command(
     // If anything changes or verification fails, fall through to a normal
     // quiesced transfer so corruption can be repaired or fail closed.
     if let Some(current_generation) = previous_generation.as_deref() {
+        let unlocked_source = Volume::open_read_only_with_options(&volume, options)?;
         let current_matches_unlocked_head = generation_link(&generation_base, current_generation)
-            == Some(Volume::open_read_only_with_options(&volume, options)?.head_tx());
+            == Some(unlocked_source.head_tx());
+        drop(unlocked_source);
         if current_matches_unlocked_head {
             let verification_start = Instant::now();
             let mut doctor = remote_afs_command.clone();
@@ -2179,17 +2310,27 @@ fn replicate_ssh_command(
             doctor.push_str(&shell_quote(current_generation));
             let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &doctor);
             if let Ok(output) = run_output(&mut ssh, "current remote replica verification") {
-                let unlocked_head =
-                    Volume::open_read_only_with_options(&volume, options)?.head_tx();
+                let unlocked_source = Volume::open_read_only_with_options(&volume, options)?;
+                let unlocked_head = unlocked_source.head_tx();
+                let unlocked_state_digest = unlocked_source.state_digest();
+                drop(unlocked_source);
                 let usable = parse_remote_doctor_verification(
                     &output.stdout,
                     unlocked_head,
+                    &unlocked_state_digest,
                     current_generation,
                 )
                 .and_then(|report| {
                     validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())
                         .map(|()| report)
                 });
+                if let Err(error) = &usable {
+                    if error.to_string().contains("state digest") {
+                        return Err(anyhow!(
+                            "published remote replica has diverged from the source at the same transaction height and must be reconciled manually: {error}"
+                        ));
+                    }
+                }
                 if let Ok(report) = usable {
                     return Ok(SshReplicationReport {
                         target: destination.target,
@@ -2222,9 +2363,9 @@ fn replicate_ssh_command(
         .open(volume.join("snapshot.lock"))?;
     rustix::fs::flock(&snapshot, rustix::fs::FlockOperation::LockExclusive)
         .map_err(std::io::Error::from)?;
-    let source_head = {
+    let (source_head, source_state_digest) = {
         let source = Volume::open_read_only_with_options(&volume, options)?;
-        source.head_tx()
+        (source.head_tx(), source.state_digest())
     };
     let appendable_files = newest_appendable_replication_files(&volume)?;
 
@@ -2319,7 +2460,13 @@ fn replicate_ssh_command(
         bad_chunks,
         verified_chunks,
         destination_last_tx,
-    } = parse_remote_doctor_verification(&output.stdout, source_head, &generation)?;
+        state_digest: _,
+    } = parse_remote_doctor_verification(
+        &output.stdout,
+        source_head,
+        &source_state_digest,
+        &generation,
+    )?;
     validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())?;
 
     // Serialize concurrent publishers on the remote host. Generation names
@@ -2933,11 +3080,11 @@ mod tests {
     use super::{
         generation_link, managed_generation_leaf, newest_appendable_replication_files,
         newest_hex_managed_file, parse_pruned_generation_output, parse_remote_doctor_verification,
-        parse_ssh_destination, read_bounded, remote_doctor_identity, remote_parent,
-        rename_noreplace, shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
-        ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
-        ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
-        validate_remote_doctor_identity, Cli, Commands,
+        parse_ssh_destination, parse_volume_inspection, read_bounded, remote_doctor_identity,
+        remote_parent, rename_noreplace, shell_quote, shell_quote_remote,
+        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
+        ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
+        ssh_replication_rsync_rules, validate_remote_doctor_identity, Cli, Commands,
     };
     use clap::Parser as _;
 
@@ -3051,6 +3198,15 @@ mod tests {
     }
 
     #[test]
+    fn inspect_cli_parses_volume() {
+        let parsed = Cli::try_parse_from(["afs", "inspect", "/volume"]).unwrap();
+        let Commands::Inspect { volume } = parsed.command else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(volume, std::path::PathBuf::from("/volume"));
+    }
+
+    #[test]
     fn status_ssh_cli_parses_remote_options() {
         let parsed = Cli::try_parse_from([
             "afs",
@@ -3142,6 +3298,19 @@ mod tests {
     }
 
     #[test]
+    fn volume_inspection_requires_canonical_digest() {
+        let valid = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false}"#;
+        let parsed = parse_volume_inspection(valid, "/generation").unwrap();
+        assert_eq!(parsed.last_tx, 7);
+        assert!(parse_volume_inspection(br#"not json"#, "/generation").is_err());
+        assert!(parse_volume_inspection(
+            br#"{"last_tx":7,"state_digest":"not-hex","volume_identity":null,"writer_locked":false}"#,
+            "/generation",
+        )
+        .is_err());
+    }
+
+    #[test]
     fn remote_doctor_verification_requires_clean_current_head() {
         let valid_value = serde_json::json!({
             "healthy": true,
@@ -3155,9 +3324,16 @@ mod tests {
             "chunks_checked": 7,
             "last_tx": 42,
             "volume_identity": null,
+            "state_digest": "0000000000000000000000000000000000000000000000000000000000000000",
         });
         let valid = serde_json::to_vec(&valid_value).unwrap();
-        let parsed = parse_remote_doctor_verification(&valid, 42, "/generation").unwrap();
+        let parsed = parse_remote_doctor_verification(
+            &valid,
+            42,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "/generation",
+        )
+        .unwrap();
         assert!(parsed.healthy);
         assert_eq!(parsed.bad_chunks, 0);
         assert_eq!(parsed.verified_chunks, 7);
@@ -3178,6 +3354,7 @@ mod tests {
         journal_gap["journal_gaps"] = serde_json::json!(1);
         let mut bad_key = valid_value.clone();
         bad_key["capability_key_ok"] = serde_json::json!(false);
+        let wrong_digest = valid_value.clone();
         for (value, tx) in [
             (unhealthy, 42),
             (bad_chunks, 42),
@@ -3188,12 +3365,24 @@ mod tests {
         ] {
             let json = serde_json::to_vec(&value).unwrap();
             assert!(
-                parse_remote_doctor_verification(&json, tx, "/generation").is_err(),
+                parse_remote_doctor_verification(
+                    &json,
+                    tx,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    "/generation",
+                )
+                .is_err(),
                 "accepted unsafe doctor output: {}",
                 String::from_utf8_lossy(&json)
             );
         }
-        assert!(parse_remote_doctor_verification(br#"not json"#, 42, "/generation").is_err());
+        assert!(parse_remote_doctor_verification(
+            br#"not json"#,
+            42,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "/generation",
+        )
+        .is_err());
         validate_remote_doctor_identity(&valid, None).unwrap();
         assert_eq!(remote_doctor_identity(&valid).unwrap(), None);
         let mut identified = valid_value.clone();
@@ -3207,6 +3396,17 @@ mod tests {
         assert!(validate_remote_doctor_identity(&identified, Some("def456")).is_err());
         assert!(validate_remote_doctor_identity(&identified, None).is_err());
         assert!(validate_remote_doctor_identity(&valid, Some("abc123")).is_err());
+        let wrong_digest_json = serde_json::to_vec(&wrong_digest).unwrap();
+        assert!(
+            parse_remote_doctor_verification(
+                &wrong_digest_json,
+                42,
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                "/generation",
+            )
+            .is_err(),
+            "same-height divergent state digest must fail closed"
+        );
     }
 
     #[test]
