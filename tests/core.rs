@@ -2633,6 +2633,126 @@ fn corrupt_manifest_falls_back_to_journal_replay() {
     assert_eq!(volume.get("main", "a").unwrap(), b"2");
 }
 
+/// DAG variant of the kill soak: the child executes small write graphs in a
+/// loop and is SIGKILLed at varied delays. After every kill the volume must
+/// reopen, verify clean, show one complete generation in both files, keep
+/// every journaled DAG-execution record consistent with the recovered
+/// transaction head, and accept new DAG work.
+#[test]
+fn sigkill_during_dag_execution_keeps_history_consistent() {
+    if let Some(child_root) = std::env::var_os("AGENTFS_SOAK_DAG_VOLUME") {
+        let volume = Volume::open(child_root).expect("child open");
+        for generation in 1..100_000u64 {
+            let payload = String::from_utf8(soak_payload(generation)).unwrap();
+            let operations = vec![
+                agentfs::DagOp::Write {
+                    id: "wa".into(),
+                    path: "gen-a".into(),
+                    worldline: None,
+                    input: None,
+                    text: Some(payload.clone()),
+                    hex: None,
+                    attrs: Default::default(),
+                    provenance: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+                agentfs::DagOp::Write {
+                    id: "wb".into(),
+                    path: "gen-b".into(),
+                    worldline: None,
+                    input: None,
+                    text: Some(payload),
+                    hex: None,
+                    attrs: Default::default(),
+                    provenance: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+            ];
+            if agentfs::execute_dag(&volume, &operations, Default::default()).is_err() {
+                std::process::exit(3);
+            }
+        }
+        std::process::exit(0);
+    }
+
+    let exe = std::env::current_exe().expect("current exe");
+    let mut max_generation = 0u64;
+    let mut round = 0u64;
+    while round < 6 || (max_generation == 0 && round < 12) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        {
+            let volume = Volume::create(&root).expect("create volume");
+            let payload = soak_payload(0);
+            volume
+                .put_batch(
+                    "main",
+                    vec![
+                        WriteFile::new("gen-a", payload.clone()),
+                        WriteFile::new("gen-b", payload),
+                    ],
+                )
+                .expect("initial batch");
+        }
+
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "sigkill_during_dag_execution_keeps_history_consistent",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("AGENTFS_SOAK_DAG_VOLUME", &root)
+            .env("AGENTFS_SOAK_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn soak child");
+        let delay_ms = if round < 6 {
+            10 + (round * 53 + 7) % 70
+        } else {
+            300
+        };
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        child.kill().expect("sigkill soak child");
+        let _ = child.wait();
+
+        let volume = Volume::open(&root).expect("reopen after kill");
+        assert_eq!(volume.verify().unwrap().bad_chunks, 0, "round {round}");
+        let a = volume.get("main", "gen-a").expect("read gen-a");
+        let b = volume.get("main", "gen-b").expect("read gen-b");
+        assert_eq!(a, b, "split generation in round {round}");
+        max_generation = max_generation.max(parse_soak_generation(&a));
+
+        let head = volume.stats("main").unwrap().last_tx;
+        for record in volume.dag_history().unwrap() {
+            assert!(record.tx <= head, "history tx beyond recovered head");
+            for (_, tx) in &record.transactions {
+                assert!(*tx <= head, "history transaction beyond recovered head");
+            }
+        }
+
+        // The recovered volume accepts new DAG work.
+        let payload = String::from_utf8(soak_payload(999)).unwrap();
+        let operations = vec![agentfs::DagOp::Write {
+            id: "after".into(),
+            path: "gen-a".into(),
+            worldline: None,
+            input: None,
+            text: Some(payload),
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        }];
+        agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag after kill");
+        round += 1;
+    }
+    assert!(
+        max_generation >= 1,
+        "dag soak child never committed a generation"
+    );
+}
+
 #[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
