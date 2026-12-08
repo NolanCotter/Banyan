@@ -185,8 +185,9 @@ impl Volume {
 
     /// Open a read-only view of the volume at or before a historical transaction.
     ///
-    /// This replays the immutable journal from the beginning and therefore depends on
-    /// journal segments being retained. It never writes or truncates recovery tails.
+    /// Replay bases off the newest checkpoint manifest at or before the
+    /// target and depends on journal segments being retained for later
+    /// transactions. It never writes or truncates recovery tails.
     pub fn open_at(root: impl AsRef<Path>, tx: u64) -> Result<Self> {
         Self::open_internal(root, Some(tx), true)
     }
@@ -208,11 +209,25 @@ impl Volume {
                 .create(true)
                 .truncate(false)
                 .open(root.join("writer.lock"))?;
-            rustix::fs::flock(
-                &lock_file,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )
-            .map_err(|_| Error::VolumeLocked(root.display().to_string()))?;
+            // Retry briefly: lock release from a just-closed previous handle
+            // (or transient kernel pressure under heavy parallel load) can
+            // make the first non-blocking attempt fail spuriously. A truly
+            // live writer still yields VolumeLocked after the retry budget.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match rustix::fs::flock(
+                    &lock_file,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                ) {
+                    Ok(()) => break,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        return Err(Error::VolumeLocked(root.display().to_string()));
+                    }
+                }
+            }
             Some(lock_file)
         };
         let slab_dir = root.join("slabs");

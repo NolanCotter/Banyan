@@ -2052,6 +2052,18 @@ fn exchange_files_swaps_objects_atomically_and_replays() {
     assert_eq!(volume.get("main", "a-link").unwrap(), b"left");
 }
 
+fn wait_for_soak_ready(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "soak child never became ready at {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn soak_payload(generation: u64) -> Vec<u8> {
     let filler = b'a' + (generation % 26) as u8;
     let mut payload = format!("gen{generation:06}").into_bytes();
@@ -2080,6 +2092,7 @@ fn parse_soak_generation(payload: &[u8]) -> u64 {
 fn sigkill_during_atomic_batches_always_reopens_consistent() {
     if let Some(child_root) = std::env::var_os("AGENTFS_SOAK_VOLUME") {
         let volume = Volume::open(child_root).expect("child open");
+        let mut announced = false;
         for generation in 1..100_000u64 {
             let payload = soak_payload(generation);
             let result = volume.put_batch(
@@ -2091,6 +2104,12 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             );
             if result.is_err() {
                 std::process::exit(3);
+            }
+            if !announced {
+                announced = true;
+                if let Ok(ready) = std::env::var("AGENTFS_SOAK_READY") {
+                    let _ = std::fs::write(ready, b"ready");
+                }
             }
         }
         std::process::exit(0);
@@ -2126,10 +2145,12 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             ])
             .env("AGENTFS_SOAK_VOLUME", &root)
             .env("AGENTFS_SOAK_CHILD", "1")
+            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn soak child");
+        wait_for_soak_ready(&temp.path().join("ready"));
         let delay_ms = if round < 8 {
             5 + (round * 37 + 11) % 55
         } else if round < 16 {
@@ -2685,6 +2706,11 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
             if agentfs::execute_dag(&volume, &operations, Default::default()).is_err() {
                 std::process::exit(3);
             }
+            if generation == 1 {
+                if let Ok(ready) = std::env::var("AGENTFS_SOAK_READY") {
+                    let _ = std::fs::write(ready, b"ready");
+                }
+            }
         }
         std::process::exit(0);
     }
@@ -2717,10 +2743,12 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
             ])
             .env("AGENTFS_SOAK_DAG_VOLUME", &root)
             .env("AGENTFS_SOAK_CHILD", "1")
+            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn soak child");
+        wait_for_soak_ready(&temp.path().join("ready"));
         let delay_ms = if round < 6 {
             10 + (round * 53 + 7) % 70
         } else if round < 12 {
@@ -2813,10 +2841,12 @@ fn long_soak_survives_repeated_sigkill_rounds() {
             .args([test_name, "--exact", "--nocapture"])
             .env(env_key, &root)
             .env("AGENTFS_SOAK_CHILD", "1")
+            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn soak child");
+        wait_for_soak_ready(&temp.path().join("ready"));
         let delay_ms = 15 + (round * 71) % 400;
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         child.kill().expect("sigkill soak child");
