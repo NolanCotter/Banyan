@@ -7,8 +7,8 @@ use std::path::Path;
 const INDEX_MAGIC: u64 = u64::from_le_bytes(*b"AFSTRI\0\0");
 const INDEX_VERSION: u64 = 3;
 const MAX_INDEXED_BYTES: usize = 256 * 1024 * 1024;
-const MAX_POSTING_REFERENCES: usize = 1_000_000;
-const MAX_INDEXED_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_POSTING_REFERENCES: usize = 1_000_000;
+pub(crate) const MAX_INDEXED_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct TrigramIndex {
@@ -90,34 +90,45 @@ impl TrigramIndex {
         self.indexed.contains(content_key)
     }
 
-    /// Insert text-like content while enforcing deterministic memory/disk bounds.
-    /// High-entropy binary data can make a trigram inverted index larger than the data
-    /// itself. Such content is marked as skipped and queried by exact fallback scan.
-    pub(crate) fn insert(&mut self, content_key: Hash, bytes: &[u8]) {
+    /// Mark content as processed-but-unindexed. Query preselection must fall
+    /// back to exact scans for skipped content.
+    pub(crate) fn mark_skipped(&mut self, content_key: Hash) {
+        if !self.indexed.contains(&content_key) {
+            self.skipped.insert(content_key);
+        }
+    }
+
+    /// Insert pre-collected distinct trigrams and identifier tokens (built by
+    /// a streaming scanner) while enforcing deterministic memory/disk bounds.
+    /// High-entropy binary data can make a trigram inverted index larger than
+    /// the data itself; such content is marked as skipped instead.
+    pub(crate) fn insert_collected(
+        &mut self,
+        content_key: Hash,
+        size: usize,
+        trigrams: &BTreeSet<[u8; 3]>,
+        identifiers: &BTreeSet<String>,
+    ) {
         if self.indexed.contains(&content_key) || self.skipped.contains(&content_key) {
             return;
         }
-        if !should_index(bytes)
-            || self.indexed_bytes + bytes.len() > MAX_INDEXED_BYTES
-            || self.posting_references + bytes.len().saturating_sub(2) > MAX_POSTING_REFERENCES
+        if self.indexed_bytes + size > MAX_INDEXED_BYTES
+            || self.posting_references + trigrams.len() + identifiers.len() > MAX_POSTING_REFERENCES
         {
             self.skipped.insert(content_key);
             return;
         }
 
         self.indexed.insert(content_key);
-        self.indexed_bytes += bytes.len();
-        for trigram in bytes.windows(3) {
-            let posting = self
-                .postings
-                .entry([trigram[0], trigram[1], trigram[2]])
-                .or_default();
+        self.indexed_bytes += size;
+        for trigram in trigrams {
+            let posting = self.postings.entry(*trigram).or_default();
             if posting.insert(content_key) {
                 self.posting_references += 1;
             }
         }
-        for identifier in identifiers(bytes) {
-            let posting = self.identifiers.entry(identifier).or_default();
+        for identifier in identifiers {
+            let posting = self.identifiers.entry(identifier.clone()).or_default();
             if posting.insert(content_key) {
                 self.posting_references += 1;
             }
@@ -165,22 +176,6 @@ fn index_path(root: &Path) -> std::path::PathBuf {
     root.join("indexes").join("trigram.bin")
 }
 
-pub(crate) fn identifiers(bytes: &[u8]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut current = Vec::new();
-    for byte in bytes.iter().copied().chain(std::iter::once(b' ')) {
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
-            current.push(byte);
-        } else {
-            if current.len() >= 2 {
-                out.insert(String::from_utf8_lossy(&current).into_owned());
-            }
-            current.clear();
-        }
-    }
-    out
-}
-
 pub(crate) fn content_key(size: u64, chunks: &[crate::types::ChunkDesc]) -> Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&size.to_le_bytes());
@@ -205,7 +200,7 @@ impl FileSync {
     }
 }
 
-fn should_index(bytes: &[u8]) -> bool {
+pub(crate) fn should_index(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_INDEXED_FILE_BYTES {
         return false;
     }
