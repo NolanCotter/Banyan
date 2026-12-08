@@ -1,7 +1,8 @@
 use crate::{FileInfo, Result, Volume, WriteFile};
 use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    consts, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen,
+    ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -878,6 +879,18 @@ impl AgentFuse {
 }
 
 impl Filesystem for AgentFuse {
+    fn init(
+        &mut self,
+        _req: &Request<'_>,
+        config: &mut KernelConfig,
+    ) -> std::result::Result<(), i32> {
+        // Ask the kernel to use READDIRPLUS (entries carry attributes
+        // inline, saving a lookup round-trip per entry). Ignored when the
+        // kernel does not advertise the capability.
+        let _ = config.add_capabilities(consts::FUSE_DO_READDIRPLUS);
+        Ok(())
+    }
+
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let Some(parent_node) = self.node(parent) else {
             reply.error(libc::ENOENT);
@@ -1903,6 +1916,54 @@ impl Filesystem for AgentFuse {
             entries.into_iter().enumerate().skip(offset as usize)
         {
             if reply.add(entry_ino, (index + 1) as i64, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn readdirplus(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::Directory {
+            reply.error(libc::ENOTDIR);
+            return;
+        }
+        let parent = if ino == ROOT_INO {
+            ROOT_INO
+        } else {
+            node.parent
+        };
+        let self_attr = self.attr(ino, node);
+        let parent_attr = self
+            .node(parent)
+            .map(|parent_node| self.attr(parent, parent_node))
+            .unwrap_or_else(|| self.attr(parent, node));
+        let mut entries = vec![
+            (ino, ".".to_string(), self_attr),
+            (parent, "..".to_string(), parent_attr),
+        ];
+        entries.extend(node.children.iter().map(|(name, child)| {
+            let child_node = self.nodes.get(*child);
+            let child_ino = child_node.map(|node| node.ino).unwrap_or(ROOT_INO);
+            let attr = child_node
+                .map(|node| self.attr(child_ino, node))
+                .unwrap_or_else(|| self.attr(child_ino, node));
+            (child_ino, name.clone(), attr)
+        }));
+        for (index, (entry_ino, name, attr)) in
+            entries.into_iter().enumerate().skip(offset as usize)
+        {
+            if reply.add(entry_ino, (index + 1) as i64, name, &TTL, &attr, 0) {
                 break;
             }
         }
