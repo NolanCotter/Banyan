@@ -135,8 +135,17 @@ pub(crate) fn read_batch(
         for wave_start in (0..requests.len()).step_by(WAVE) {
             let wave_end = (wave_start + WAVE).min(requests.len());
             let mut pending: Vec<usize> = (wave_start..wave_end).collect();
+            let mut in_flight = vec![false; requests.len()];
             while !pending.is_empty() {
+                // Submit only operations that are not already in flight. A
+                // completion for a partial read clears its in-flight marker,
+                // at which point the remainder may be resubmitted. Resubmitting
+                // an operation before its completion would duplicate kernel
+                // writes into the same buffer and corrupt accounting.
                 for &idx in &pending {
+                    if in_flight[idx] {
+                        continue;
+                    }
                     let (file, offset, len) = &requests[idx];
                     let got = received[idx];
                     let entry = opcode::Read::new(
@@ -157,10 +166,12 @@ pub(crate) fn read_batch(
                             )
                         })?;
                     }
+                    in_flight[idx] = true;
                 }
                 ring.submit_and_wait(1)?;
                 while let Some(completion) = ring.completion().next() {
                     let idx = completion.user_data() as usize;
+                    in_flight[idx] = false;
                     let result = completion.result();
                     if result < 0 {
                         return Err(io::Error::from_raw_os_error(-result));
