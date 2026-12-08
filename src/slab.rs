@@ -15,13 +15,28 @@ pub(crate) const MAX_SLAB_BYTES: u64 = 1024 * 1024 * 1024;
 const SLAB_MAGIC: u64 = u64::from_le_bytes(*b"AFSLAB01");
 const SLAB_VERSION: u64 = 1;
 const ENTRY_MAGIC: u32 = u32::from_le_bytes(*b"AFC1");
+/// Version 1 entries store raw chunk bytes directly (legacy volumes).
 const ENTRY_VERSION: u32 = 1;
+/// Version 2 entries store a tagged payload: 1 codec byte, 4-byte logical
+/// length, then raw or LZ4-block bytes. New writes always use version 2;
+/// version 1 slabs remain readable and GC rewrites them forward.
+pub(crate) const ENTRY_VERSION_TAGGED: u32 = 2;
+
+const TAG_RAW: u8 = 0;
+const TAG_LZ4: u8 = 1;
+const PAYLOAD_PREFIX_LEN: usize = 5;
+/// Chunks smaller than this are stored raw (compression cannot pay off).
+const MIN_COMPRESS_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkRef {
     pub slab_id: u64,
     pub offset: u64,
+    /// Stored payload length in the slab (for tagged entries this includes
+    /// the 5-byte codec prefix and is usually smaller than logical length).
     pub len: u32,
+    /// True for version-2 tagged entries; false for legacy raw entries.
+    pub compressed: bool,
 }
 
 #[derive(Debug)]
@@ -129,11 +144,19 @@ fn scan_slab_file(slab_id: u64, file: &File, chunks: &mut HashMap<Hash, ChunkRef
         let magic = u32::from_le_bytes(entry_header[0..4].try_into().expect("slice len"));
         let version = u32::from_le_bytes(entry_header[4..8].try_into().expect("slice len"));
         let len = u64::from_le_bytes(entry_header[8..16].try_into().expect("slice len"));
-        if magic != ENTRY_MAGIC || version != ENTRY_VERSION {
+        if magic != ENTRY_MAGIC || (version != ENTRY_VERSION && version != ENTRY_VERSION_TAGGED) {
             // A crash can leave an incomplete trailing entry. Recovery truncates it.
             break;
         }
-        if len == 0 || len > MAX_CHUNK_SIZE as u64 {
+        let compressed = version == ENTRY_VERSION_TAGGED;
+        // Tagged payloads add a 5-byte prefix and LZ4 framing can expand
+        // incompressible data slightly, so allow slack above the logical max.
+        let max_stored = if compressed {
+            MAX_CHUNK_SIZE as u64 + 64 * 1024
+        } else {
+            MAX_CHUNK_SIZE as u64
+        };
+        if len == 0 || len > max_stored {
             return Err(Error::CorruptSlab {
                 slab_id,
                 offset,
@@ -151,6 +174,7 @@ fn scan_slab_file(slab_id: u64, file: &File, chunks: &mut HashMap<Hash, ChunkRef
             slab_id,
             offset,
             len: len as u32,
+            compressed,
         });
         offset = end;
     }
@@ -158,13 +182,76 @@ fn scan_slab_file(slab_id: u64, file: &File, chunks: &mut HashMap<Hash, ChunkRef
     Ok(offset)
 }
 
-pub(crate) fn encode_entry_header(hash: &Hash, len: u32) -> [u8; ENTRY_HEADER_LEN as usize] {
+pub(crate) fn encode_entry_header(
+    hash: &Hash,
+    len: u32,
+    version: u32,
+) -> [u8; ENTRY_HEADER_LEN as usize] {
     let mut header = [0u8; ENTRY_HEADER_LEN as usize];
     header[0..4].copy_from_slice(&ENTRY_MAGIC.to_le_bytes());
-    header[4..8].copy_from_slice(&ENTRY_VERSION.to_le_bytes());
+    header[4..8].copy_from_slice(&version.to_le_bytes());
     header[8..16].copy_from_slice(&(len as u64).to_le_bytes());
     header[16..48].copy_from_slice(hash);
     header
+}
+
+/// Encode one logical chunk as a version-2 tagged payload: codec byte,
+/// 4-byte little-endian logical length, then raw bytes (tag 0) or an
+/// LZ4 block (tag 1) when compression shrinks the data.
+pub(crate) fn encode_chunk_payload(data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(data.len() + PAYLOAD_PREFIX_LEN);
+    let compressed = if data.len() >= MIN_COMPRESS_LEN {
+        lz4_flex::block::compress(data)
+    } else {
+        Vec::new()
+    };
+    if !compressed.is_empty() && compressed.len() + PAYLOAD_PREFIX_LEN < data.len() {
+        payload.push(TAG_LZ4);
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&compressed);
+    } else {
+        payload.push(TAG_RAW);
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(data);
+    }
+    payload
+}
+
+/// Decode a version-2 tagged payload back to logical chunk bytes.
+pub(crate) fn decode_chunk_payload(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8>> {
+    let corrupt = |reason: String| Error::CorruptSlab {
+        slab_id,
+        offset,
+        reason,
+    };
+    if stored.len() < PAYLOAD_PREFIX_LEN {
+        return Err(corrupt("tagged payload shorter than prefix".into()));
+    }
+    let logical_len = u32::from_le_bytes(stored[1..5].try_into().expect("slice len")) as usize;
+    match stored[0] {
+        TAG_RAW => {
+            let body = &stored[PAYLOAD_PREFIX_LEN..];
+            if body.len() != logical_len {
+                return Err(corrupt(format!(
+                    "raw payload length {} != logical length {logical_len}",
+                    body.len()
+                )));
+            }
+            Ok(body.to_vec())
+        }
+        TAG_LZ4 => {
+            let decoded = lz4_flex::block::decompress(&stored[PAYLOAD_PREFIX_LEN..], logical_len)
+                .map_err(|err| corrupt(format!("lz4 decompress failed: {err}")))?;
+            if decoded.len() != logical_len {
+                return Err(corrupt(format!(
+                    "lz4 output length {} != logical length {logical_len}",
+                    decoded.len()
+                )));
+            }
+            Ok(decoded)
+        }
+        tag => Err(corrupt(format!("unknown chunk codec tag {tag}"))),
+    }
 }
 
 pub(crate) fn append_vectored_at(

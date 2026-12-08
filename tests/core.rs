@@ -2397,6 +2397,56 @@ fn historical_open_replays_from_nearest_checkpoint() {
 }
 
 #[test]
+fn chunks_compress_at_rest_and_roundtrip() {
+    let (_temp, volume) = new_volume();
+    // Highly compressible 256 KiB payload (one logical chunk region) plus an
+    // incompressible-random file that must fall back to raw tagged storage.
+    let compressible = "abcd".repeat(64 * 1024).into_bytes();
+    let mut randomish: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut state = 0x1234_5678u32;
+    for _ in 0..128 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        randomish.push((state >> 24) as u8);
+    }
+    volume.put("main", "text", compressible.clone()).unwrap();
+    volume.put("main", "rand", randomish.clone()).unwrap();
+
+    let stats = volume.stats("main").unwrap();
+    assert!(
+        stats.slab_bytes < (compressible.len() + randomish.len()) as u64,
+        "compressed slabs should be smaller than logical bytes: {}",
+        stats.slab_bytes
+    );
+    assert_eq!(volume.get("main", "text").unwrap(), compressible);
+    assert_eq!(volume.get("main", "rand").unwrap(), randomish);
+    // Range reads decode compressed chunks and slice logically.
+    assert_eq!(
+        volume.read_range("main", "text", 100, 1000).unwrap(),
+        compressible[100..1100]
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    drop(volume);
+
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    assert_eq!(volume.get("main", "text").unwrap(), compressible);
+    assert_eq!(volume.get("main", "rand").unwrap(), randomish);
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+
+    // GC copies compressed chunks forward correctly.
+    volume.delete_batch("main", &["rand".to_string()]).unwrap();
+    volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(volume.get("main", "text").unwrap(), compressible);
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
