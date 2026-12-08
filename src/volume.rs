@@ -3236,11 +3236,33 @@ impl Volume {
                 group,
                 &payloads[start..end],
                 active.len,
-                sync_data,
+                false,
                 &mut placements,
             )?;
             active.len += group_bytes;
             start = end;
+        }
+
+        // One sync per touched slab after all groups are appended (still
+        // strictly before any journal commit referencing these chunks).
+        if sync_data {
+            let mut touched: Vec<u64> = placements.iter().map(|(_, r)| r.slab_id).collect();
+            touched.sort_unstable();
+            touched.dedup();
+            for slab_id in touched {
+                let file = self
+                    .slabs
+                    .read()
+                    .expect("slab lock poisoned")
+                    .get(&slab_id)
+                    .cloned()
+                    .ok_or_else(|| Error::CorruptSlab {
+                        slab_id,
+                        offset: 0,
+                        reason: "active slab missing".into(),
+                    })?;
+                file.sync_data()?;
+            }
         }
 
         let mut index = self.chunks.write().expect("chunk lock poisoned");
