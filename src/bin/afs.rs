@@ -233,6 +233,9 @@ enum Commands {
     },
     /// Verify every chunk against its content hash.
     Verify { volume: PathBuf },
+    /// Claim the next replica writer epoch for synchronous replication fencing.
+    #[command(hide = true)]
+    ReplicationClaim { volume: PathBuf },
     /// Prepare one bincode replication frame without committing it (remote protocol endpoint).
     #[command(hide = true)]
     ReplicationPrepare {
@@ -792,6 +795,14 @@ fn main() -> Result<()> {
             let volume = open_read_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
+        Commands::ReplicationClaim { volume } => {
+            let _probe = Volume::open_read_only_with_options(&volume, &options)?;
+            let epoch = claim_replication_epoch(&volume)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "epoch": epoch }))?
+            );
+        }
         Commands::ReplicationPrepare { volume, file } => {
             let mut bytes = Vec::new();
             if let Some(file) = file {
@@ -799,12 +810,21 @@ fn main() -> Result<()> {
             } else {
                 std::io::stdin().read_to_end(&mut bytes)?;
             }
-            let frame: ReplicationFrame = bincode::deserialize(&bytes)?;
+            let envelope: ReplicationPrepareEnvelope = bincode::deserialize(&bytes)?;
+            let _epoch_lock =
+                lock_replication_epoch(&volume, rustix::fs::FlockOperation::LockShared)?;
+            validate_replication_epoch(&volume, envelope.epoch)?;
             let volume = open_volume(&volume, at, &options)?;
-            let report = volume.prepare_replication_frame(&frame)?;
+            let report = volume.prepare_replication_frame(&envelope.frame)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::ReplicationCommit { volume } => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            let envelope: ReplicationCommitEnvelope = bincode::deserialize(&bytes)?;
+            let _epoch_lock =
+                lock_replication_epoch(&volume, rustix::fs::FlockOperation::LockShared)?;
+            validate_replication_epoch(&volume, envelope.epoch)?;
             let volume = open_volume(&volume, at, &options)?;
             let report = volume.commit_prepared_replication_frame()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1435,7 +1455,80 @@ fn ssh_command(
     command
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReplicationPrepareEnvelope {
+    epoch: u64,
+    frame: ReplicationFrame,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplicationCommitEnvelope {
+    epoch: u64,
+    tx: u64,
+}
+
+fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
+    let epoch_path = path.join("replication.epoch");
+    match fs::symlink_metadata(&epoch_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(anyhow!("replication epoch file is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = fs::read(&epoch_path)?;
+    let text = std::str::from_utf8(&bytes).context("replication epoch is not UTF-8")?;
+    let epoch = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .parse::<u64>()
+        .context("replication epoch is malformed")?;
+    Ok(Some(epoch))
+}
+
+fn replication_epoch_lock(path: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join("replication.epoch.lock"))?)
+}
+
+fn lock_replication_epoch(path: &Path, operation: rustix::fs::FlockOperation) -> Result<fs::File> {
+    let lock = replication_epoch_lock(path)?;
+    rustix::fs::flock(&lock, operation)
+        .map_err(|error| anyhow!("locking replication epoch failed: {error}"))?;
+    Ok(lock)
+}
+
+fn claim_replication_epoch(path: &Path) -> Result<u64> {
+    let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
+    let current = read_replication_epoch(path)?.unwrap_or(0);
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("replication epoch overflow"))?;
+    let temporary = path.join(format!(".replication.epoch.tmp-{}", std::process::id()));
+    fs::write(&temporary, format!("{next}\n"))?;
+    fs::File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, path.join("replication.epoch"))?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(next)
+}
+
+fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
+    let current = read_replication_epoch(path)?;
+    if current != Some(epoch) {
+        return Err(anyhow!(
+            "stale replication writer epoch {epoch}; current replica epoch is {current:?}"
+        ));
+    }
+    Ok(())
+}
+
 struct SshReplicationCoordinator {
+    epoch: u64,
     target: String,
     path: String,
     remote_afs: String,
@@ -1447,14 +1540,32 @@ struct SshReplicationCoordinator {
 impl SshReplicationCoordinator {
     fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
         let remote = parse_ssh_destination(destination)?;
-        Ok(Self {
+        let mut coordinator = Self {
+            epoch: 0,
             target: remote.target,
             path: remote.path,
             remote_afs: config.remote_afs.to_string(),
             remote_key_file: config.remote_key_file.map(str::to_string),
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
-        })
+        };
+        let mut ssh = ssh_command(
+            &coordinator.target,
+            coordinator.ssh_port,
+            coordinator.identity_file.as_deref(),
+            &coordinator.endpoint("replication-claim"),
+        );
+        let output = run_output(&mut ssh, "synchronous replication epoch claim")?;
+        let claim: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("synchronous replication epoch claim output was not valid JSON")?;
+        coordinator.epoch = claim
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|epoch| *epoch > 0)
+            .ok_or_else(|| {
+                anyhow!("synchronous replication epoch claim returned no positive epoch")
+            })?;
+        Ok(coordinator)
     }
 
     fn endpoint(&self, verb: &str) -> String {
@@ -1471,7 +1582,10 @@ impl SshReplicationCoordinator {
     }
 
     fn prepare_inner(&self, frame: &ReplicationFrame) -> Result<()> {
-        let payload = bincode::serialize(frame)?;
+        let payload = bincode::serialize(&ReplicationPrepareEnvelope {
+            epoch: self.epoch,
+            frame: frame.clone(),
+        })?;
         let mut ssh = ssh_command(
             &self.target,
             self.ssh_port,
@@ -1498,7 +1612,11 @@ impl SshReplicationCoordinator {
             self.identity_file.as_deref(),
             &self.endpoint("replication-commit"),
         );
-        let output = run_output(&mut ssh, "remote replication commit")?;
+        let payload = bincode::serialize(&ReplicationCommitEnvelope {
+            epoch: self.epoch,
+            tx,
+        })?;
+        let output = run_stdin_output(&mut ssh, &payload, "remote replication commit")?;
         let report: ReplicationApplyReport = serde_json::from_slice(&output.stdout)
             .context("remote replication commit output was not valid JSON")?;
         if report.tx != tx {
@@ -3399,13 +3517,15 @@ fn print_bench_report(report: &BenchReport) {
 #[cfg(test)]
 mod tests {
     use super::{
-        generation_link, managed_generation_leaf, newest_appendable_replication_files,
-        newest_hex_managed_file, open_read_volume, open_volume, parse_pruned_generation_output,
-        parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
-        read_bounded, remote_doctor_identity, remote_parent, rename_noreplace, shell_quote,
-        shell_quote_remote, ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
+        claim_replication_epoch, generation_link, managed_generation_leaf,
+        newest_appendable_replication_files, newest_hex_managed_file, open_read_volume,
+        open_volume, parse_pruned_generation_output, parse_remote_doctor_verification,
+        parse_ssh_destination, parse_volume_inspection, read_bounded, read_replication_epoch,
+        remote_doctor_identity, remote_parent, rename_noreplace, shell_quote, shell_quote_remote,
+        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
         ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, validate_remote_doctor_identity, Cli, Commands,
+        ssh_replication_rsync_rules, validate_remote_doctor_identity, validate_replication_epoch,
+        Cli, Commands,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
@@ -3433,6 +3553,18 @@ mod tests {
         assert!(parse_ssh_destination("-host:/replica").is_err());
         assert!(parse_ssh_destination("bad host:/replica").is_err());
         assert!(parse_ssh_destination("host:/replica\n").is_err());
+    }
+
+    #[test]
+    fn replication_epoch_claims_are_monotonic_and_strict() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(claim_replication_epoch(temp.path()).unwrap(), 1);
+        assert_eq!(claim_replication_epoch(temp.path()).unwrap(), 2);
+        assert_eq!(read_replication_epoch(temp.path()).unwrap(), Some(2));
+        validate_replication_epoch(temp.path(), 2).unwrap();
+        assert!(validate_replication_epoch(temp.path(), 1).is_err());
+        std::fs::write(temp.path().join("replication.epoch"), "not-an-epoch\n").unwrap();
+        assert!(read_replication_epoch(temp.path()).is_err());
     }
 
     #[test]
