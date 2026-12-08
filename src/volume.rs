@@ -2865,6 +2865,54 @@ impl Volume {
             .filter(|(tx, path)| *tx > last_tx || try_load_manifest(path).is_none())
             .count();
 
+        // Retained-history references: chunk hashes named by upserts in
+        // retained journal segments and by the newest checkpoint manifest
+        // should still resolve (default GC pins exactly this set). Counted
+        // separately from head health because an intentional
+        // `reclaim_history` GC makes this nonzero by design.
+        let mut history_missing_chunk_refs = 0usize;
+        let mut count_missing = |meta: &FileMeta| {
+            for desc in &meta.chunks {
+                if !indexed.contains(&desc.hash) {
+                    history_missing_chunk_refs += 1;
+                }
+            }
+        };
+        for (_, path) in &segments {
+            let scan = scan_journal(path)?;
+            for event in &scan.events {
+                match event {
+                    Event::CommitBatch { upserts, .. } => {
+                        for (_, meta) in upserts {
+                            count_missing(meta);
+                        }
+                    }
+                    Event::CommitGroup { batches, .. } => {
+                        for batch in batches {
+                            for (_, meta) in &batch.upserts {
+                                count_missing(meta);
+                            }
+                        }
+                    }
+                    Event::MergeCommit { upserts, .. } => {
+                        for (_, meta) in upserts {
+                            count_missing(meta);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((_, path)) = manifests.last() {
+            if let Some(manifest_state) = try_load_manifest(path) {
+                for world in manifest_state.worldlines.values() {
+                    for meta in world.files.values() {
+                        count_missing(meta);
+                    }
+                }
+            }
+        }
+
         // Total rehash: missing/unreadable/decode-failing chunks count as
         // bad instead of erroring, mirroring verify's portable path.
         let enc_keys = self.enc_keys_snapshot();
@@ -2940,6 +2988,7 @@ impl Volume {
             worldlines,
             files_checked,
             missing_chunk_refs,
+            history_missing_chunk_refs,
             size_mismatch_files,
             missing_slab_files,
             unreferenced_slab_files,

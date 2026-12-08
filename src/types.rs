@@ -332,6 +332,11 @@ pub struct DoctorReport {
     pub worldlines: usize,
     pub files_checked: usize,
     pub missing_chunk_refs: usize,
+    /// Chunk references from retained history (journal upserts in retained
+    /// segments plus the newest checkpoint manifest) that no longer
+    /// resolve. Informational only: nonzero is expected after an
+    /// intentional `reclaim_history` GC, and alarming otherwise.
+    pub history_missing_chunk_refs: usize,
     pub size_mismatch_files: usize,
     pub missing_slab_files: usize,
     pub unreferenced_slab_files: usize,
