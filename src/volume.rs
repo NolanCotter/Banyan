@@ -32,7 +32,7 @@ use std::time::Instant;
 const VOLUME_FILE: &str = "VOLUME";
 const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
-const MANIFEST_VERSION: u64 = 1;
+const MANIFEST_VERSION: u64 = 2;
 
 /// One file's journal-ready draft inside a multi-worldline group commit:
 /// slab bytes are already durable when this exists, so only the journal
@@ -57,6 +57,11 @@ struct Worldline {
     base: OrdMap<String, FileMeta>,
     forked_from: Option<ForkPoint>,
     generation: u64,
+    /// Common-ancestor snapshots per merge target: `merge_bases[t]` is this
+    /// worldline's files snapshot when it last merged into `t`, used as the
+    /// three-way merge base for the next merge into `t`. Falls back to
+    /// `base` (fork snapshot) for pairs that never merged.
+    merge_bases: BTreeMap<String, OrdMap<String, FileMeta>>,
 }
 
 struct State {
@@ -1506,7 +1511,10 @@ impl Volume {
                     )?;
                 }
             }
-            Event::Fork { .. } | Event::DagExecution { .. } | Event::RevokeCapability { .. } => {
+            Event::Fork { .. }
+            | Event::DagExecution { .. }
+            | Event::RevokeCapability { .. }
+            | Event::MergeCommit { .. } => {
                 unreachable!("commit group never creates non-commit events")
             }
         }
@@ -1720,6 +1728,7 @@ impl Volume {
                     tx,
                 }),
                 generation: 0,
+                merge_bases: BTreeMap::new(),
             },
         );
         state.last_tx = tx;
@@ -1752,6 +1761,12 @@ impl Volume {
             .ok_or_else(|| Error::WorldlineNotFound(target.into()))?
             .clone();
 
+        // Common ancestor: the source snapshot recorded at the last merge
+        // into this target, or the fork snapshot if they never merged.
+        let base_map = source_world
+            .merge_bases
+            .get(target)
+            .unwrap_or(&source_world.base);
         let mut keys = BTreeSet::new();
         for key in source_world.files.iter().map(|(key, _)| key.clone()) {
             keys.insert(key);
@@ -1759,7 +1774,7 @@ impl Volume {
         for key in target_world.files.iter().map(|(key, _)| key.clone()) {
             keys.insert(key);
         }
-        for key in source_world.base.iter().map(|(key, _)| key.clone()) {
+        for key in base_map.iter().map(|(key, _)| key.clone()) {
             keys.insert(key);
         }
 
@@ -1769,7 +1784,7 @@ impl Volume {
         let tx = state.last_tx + 1;
 
         for path in keys {
-            let base = source_world.base.get(&path);
+            let base = base_map.get(&path);
             let src = source_world.files.get(&path);
             let dst = target_world.files.get(&path);
 
@@ -1864,26 +1879,17 @@ impl Volume {
             });
         }
 
-        let mut files = target_world.files.clone();
-        for (path, meta) in &upserts {
-            files.insert(path.clone(), meta.clone());
-        }
-        for path in &deletes {
-            files.remove(path);
-        }
         let upsert_count = upserts.len();
         let delete_count = deletes.len();
-        let event = Event::CommitBatch {
+        let event = Event::MergeCommit {
             tx,
-            worldline: target.into(),
+            source: source.into(),
+            target: target.into(),
             upserts,
             deletes,
         };
         self.append_journal(&event, Durability::DataAndJournal)?;
-        let target_mut = state.worldlines.get_mut(target).expect("existence checked");
-        target_mut.files = files;
-        target_mut.generation += 1;
-        state.last_tx = tx;
+        apply_event(&mut state, &event)?;
 
         Ok(MergeReport {
             tx: Some(tx),
@@ -3224,6 +3230,7 @@ fn fresh_state() -> State {
             base: OrdMap::new(),
             forked_from: None,
             generation: 0,
+            merge_bases: BTreeMap::new(),
         },
     );
     State {
@@ -3384,6 +3391,29 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
                 apply_commit_parts(state, &batch.worldline, &batch.upserts, &batch.deletes)?;
             }
         }
+        Event::MergeCommit {
+            source,
+            target,
+            upserts,
+            deletes,
+            ..
+        } => {
+            apply_commit_parts(state, target, upserts, deletes)?;
+            // Record the source snapshot at merge time as the common
+            // ancestor for the next merge of this pair. The source files
+            // are unchanged by the merge itself.
+            let snapshot = state
+                .worldlines
+                .get(source)
+                .ok_or_else(|| Error::WorldlineNotFound(source.clone()))?
+                .files
+                .clone();
+            let source_world = state
+                .worldlines
+                .get_mut(source)
+                .ok_or_else(|| Error::WorldlineNotFound(source.clone()))?;
+            source_world.merge_bases.insert(target.clone(), snapshot);
+        }
         Event::DagExecution { .. } => {}
         Event::RevokeCapability { token_id, .. } => {
             state.revoked_tokens.insert(*token_id);
@@ -3408,6 +3438,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
                         tx: *tx,
                     }),
                     generation: 0,
+                    merge_bases: BTreeMap::new(),
                 },
             );
         }
@@ -3458,6 +3489,7 @@ struct WorldlineSerde {
     forked_from: Option<ForkPoint>,
     files: Vec<(String, FileMeta)>,
     base: Vec<(String, FileMeta)>,
+    merge_bases: Vec<(String, Vec<(String, FileMeta)>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3494,6 +3526,19 @@ fn manifest_from_state(state: &State) -> Manifest {
                     .iter()
                     .map(|(path, meta)| (path.clone(), meta.clone()))
                     .collect(),
+                merge_bases: world
+                    .merge_bases
+                    .iter()
+                    .map(|(target, entries)| {
+                        (
+                            target.clone(),
+                            entries
+                                .iter()
+                                .map(|(path, meta)| (path.clone(), meta.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
             })
             .collect(),
     }
@@ -3516,6 +3561,10 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
         for (path, meta) in world.base {
             base.insert(path, meta);
         }
+        let mut merge_bases: BTreeMap<String, OrdMap<String, FileMeta>> = BTreeMap::new();
+        for (target, entries) in world.merge_bases {
+            merge_bases.insert(target, entries.into_iter().collect());
+        }
         worldlines.insert(
             world.name,
             Worldline {
@@ -3523,6 +3572,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
                 base,
                 forked_from: world.forked_from,
                 generation: world.generation,
+                merge_bases,
             },
         );
     }
@@ -3574,24 +3624,31 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Manifests are replay accelerators, never truth: an unreadable or
+/// older-version manifest yields `None` and the caller replays the journal
+/// from genesis instead of failing the open.
+fn try_load_manifest(path: &Path) -> Option<State> {
+    let bytes = std::fs::read(path).ok()?;
+    let manifest: Manifest = bincode::deserialize(&bytes).ok()?;
+    state_from_manifest(manifest).ok()
+}
+
 fn load_manifest_at_or_before(root: &Path, limit: u64) -> Result<Option<State>> {
     let segments = manifest_segments(&root.join("manifests"))?;
-    let Some((_, path)) = segments.iter().rev().find(|(tx, _)| *tx <= limit) else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(path)?;
-    let manifest: Manifest =
-        bincode::deserialize(&bytes).map_err(|err| Error::CorruptManifest(err.to_string()))?;
-    Ok(Some(state_from_manifest(manifest)?))
+    for (_, path) in segments.iter().rev().filter(|(tx, _)| *tx <= limit) {
+        if let Some(state) = try_load_manifest(path) {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
 }
 
 fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
     let segments = manifest_segments(&root.join("manifests"))?;
-    let Some((_, path)) = segments.last() else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(path)?;
-    let manifest: Manifest =
-        bincode::deserialize(&bytes).map_err(|err| Error::CorruptManifest(err.to_string()))?;
-    Ok(Some(state_from_manifest(manifest)?))
+    for (_, path) in segments.iter().rev() {
+        if let Some(state) = try_load_manifest(path) {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
 }

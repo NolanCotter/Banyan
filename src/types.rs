@@ -318,6 +318,16 @@ pub(crate) enum Event {
         tx: u64,
         token_id: u64,
     },
+    /// A merge of `source` into `target`: namespace changes for the target
+    /// plus a recorded merge base (the source snapshot at merge time) used
+    /// as the common ancestor for the next merge of the same pair.
+    MergeCommit {
+        tx: u64,
+        source: String,
+        target: String,
+        upserts: Vec<(String, FileMeta)>,
+        deletes: Vec<String>,
+    },
 }
 
 impl Event {
@@ -328,6 +338,7 @@ impl Event {
             Event::Fork { tx, .. } => *tx,
             Event::DagExecution { tx, .. } => *tx,
             Event::RevokeCapability { tx, .. } => *tx,
+            Event::MergeCommit { tx, .. } => *tx,
         }
     }
 }

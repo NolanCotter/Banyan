@@ -1502,6 +1502,73 @@ fn json_merge_preserves_scalar_and_array_conflicts() {
 }
 
 #[test]
+fn repeated_merges_advance_the_common_ancestor() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "x", b"1".to_vec()).unwrap();
+    volume.put("main", "y", b"1".to_vec()).unwrap();
+    volume.fork("main", "branch").unwrap();
+
+    // First merge: branch edits x, main edits y. Clean with Strict.
+    volume.put("branch", "x", b"2".to_vec()).unwrap();
+    volume.put("main", "y", b"2".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(report.conflicts.is_empty());
+    assert_eq!(volume.get("main", "x").unwrap(), b"2");
+    assert_eq!(volume.get("main", "y").unwrap(), b"2");
+
+    // Second merge: only main edits x since the last merge. With the stale
+    // fork base this would spuriously conflict on x; with the advanced
+    // common ancestor (branch snapshot at first merge) it is target-only.
+    volume.put("main", "x", b"3".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(
+        report.conflicts.is_empty(),
+        "conflicts: {:?}",
+        report.conflicts
+    );
+    assert_eq!(volume.get("main", "x").unwrap(), b"3");
+
+    // Both sides edit y since the common ancestor: a real conflict.
+    volume.put("branch", "y", b"9".to_vec()).unwrap();
+    volume.put("main", "y", b"8".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert_eq!(report.conflicts, vec!["y"]);
+    assert_eq!(volume.get("main", "y").unwrap(), b"8");
+}
+
+#[test]
+fn merge_bases_survive_reopen_via_journal_replay() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "x", b"1".to_vec()).unwrap();
+    volume.fork("main", "branch").unwrap();
+    volume.put("branch", "x", b"2".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(report.conflicts.is_empty());
+    drop(volume);
+
+    // Reopen replays MergeCommit events, restoring the advanced base.
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    volume.put("main", "x", b"3".to_vec()).unwrap();
+    let report = volume
+        .merge("branch", "main", MergePreference::Strict)
+        .unwrap();
+    assert!(
+        report.conflicts.is_empty(),
+        "conflicts: {:?}",
+        report.conflicts
+    );
+    assert_eq!(volume.get("main", "x").unwrap(), b"3");
+}
+
+#[test]
 fn revoked_capability_tokens_stay_revoked_after_reopen_and_checkpoint() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");
