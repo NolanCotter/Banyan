@@ -1215,6 +1215,7 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
                 max_file_bytes: None,
                 write_effects: vec![],
                 max_write_bytes: None,
+                tx: false,
                 depends_on: vec![],
             },
             agentfs::DagOp::Write {
@@ -1275,6 +1276,7 @@ fn wasm_transform_is_importless_and_fuel_limited() {
                 max_file_bytes: None,
                 write_effects: vec![],
                 max_write_bytes: None,
+                tx: false,
                 depends_on: vec![],
             },
         ],
@@ -1366,6 +1368,7 @@ fn wasm_compute_memo_is_persistent_and_derived() {
                 max_file_bytes: None,
                 write_effects: vec![],
                 max_write_bytes: None,
+                tx: false,
                 depends_on: vec![],
             },
         ]
@@ -3027,6 +3030,7 @@ fn wasm_effects_read_only_allowlisted_files() {
                 max_file_bytes: Some(4096),
                 write_effects: vec![],
                 max_write_bytes: None,
+                tx: false,
                 depends_on: vec![],
             },
             agentfs::DagOp::Write {
@@ -3106,6 +3110,7 @@ fn wasm_write_effects_stage_into_overlay() {
                 max_file_bytes: None,
                 write_effects,
                 max_write_bytes: Some(4096),
+                tx: false,
                 depends_on: vec![],
             },
             agentfs::DagOp::Read {
@@ -4089,6 +4094,74 @@ fn dag_rejects_oversized_graphs_before_execution() {
     let error = agentfs::execute_dag(&volume, &huge, Default::default())
         .expect_err("over-limit graph size must be rejected");
     assert!(error.to_string().contains("limit"), "{error}");
+}
+
+#[test]
+fn wasm_tx_effect_reads_current_transaction() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "seed", b"s".to_vec()).unwrap(); // tx 1
+    let module = br#"(module
+      (import "agentfs" "tx" (func $tx (result i64)))
+      (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 16))
+      (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
+        (i64.store (local.get $ptr) (call $tx))
+        (i64.or
+          (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+          (i64.const 8))))"#;
+    volume.put("main", "txmod.wat", module.to_vec()).unwrap(); // tx 2
+
+    let run = |tx_enabled: bool| {
+        agentfs::execute_dag(
+            &volume,
+            &[
+                agentfs::DagOp::Const {
+                    id: "in".into(),
+                    text: Some(String::new()),
+                    hex: None,
+                },
+                agentfs::DagOp::Wasm {
+                    id: "stamp".into(),
+                    input: "in".into(),
+                    module: "txmod.wat".into(),
+                    worldline: None,
+                    fuel: Some(100_000),
+                    max_memory: Some(1024 * 1024),
+                    max_output: Some(1024),
+                    effects: vec![],
+                    max_file_bytes: None,
+                    write_effects: vec![],
+                    max_write_bytes: None,
+                    tx: tx_enabled,
+                    depends_on: vec![],
+                },
+                agentfs::DagOp::Write {
+                    id: "write".into(),
+                    path: "txout".into(),
+                    worldline: None,
+                    input: Some("stamp".into()),
+                    text: None,
+                    hex: None,
+                    attrs: Default::default(),
+                    provenance: vec![],
+                    depends_on: vec![],
+                },
+            ],
+            agentfs::WriteOptions::default(),
+        )
+    };
+
+    // Without the opt-in the import is unsatisfied and execution fails.
+    assert!(run(false).is_err());
+
+    run(true).expect("tx wasm dag");
+    assert_eq!(volume.get("main", "txout").unwrap(), 2u64.to_le_bytes());
+
+    // A second execution sees the newer transaction (never memoized).
+    // (The first run consumed tx 3 for its write flush and tx 4 for its
+    // journaled DagExecution record, so the second capture reads 4.)
+    run(true).expect("tx wasm dag again");
+    assert_eq!(volume.get("main", "txout").unwrap(), 4u64.to_le_bytes());
 }
 
 #[test]

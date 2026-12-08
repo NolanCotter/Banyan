@@ -116,6 +116,11 @@ pub enum DagOp {
         write_effects: Vec<String>,
         #[serde(default)]
         max_write_bytes: Option<u64>,
+        /// Allow the guest to import `agentfs.tx` and read the volume's
+        /// current journal transaction id, captured when the operation
+        /// executes. Like file effects, this bypasses the memo cache.
+        #[serde(default)]
+        tx: bool,
         #[serde(default)]
         depends_on: Vec<String>,
     },
@@ -1224,6 +1229,7 @@ fn execute_wasm_op(
         max_file_bytes,
         write_effects,
         max_write_bytes,
+        tx,
         ..
     } = op
     else {
@@ -1241,9 +1247,14 @@ fn execute_wasm_op(
     let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
     let has_read_effects = !effects.is_empty();
     let has_write_effects = !write_effects.is_empty();
-    let (output, cache_detail) = if has_read_effects || has_write_effects {
+    let (output, cache_detail) = if has_read_effects || has_write_effects || *tx {
         // Outputs depend on mutable volume state: never memoize.
         let worldline_name = worldline_or_main(worldline.as_deref()).to_string();
+        let tx_value = if *tx {
+            Some(volume.stats(&worldline_name)?.last_tx)
+        } else {
+            None
+        };
         let mut reader_ctx = WasmFileReader {
             volume,
             overlay: overlay as *const Overlay,
@@ -1270,6 +1281,9 @@ fn execute_wasm_op(
                 &mut writer_ctx as *mut WasmFileWriter as *mut (),
             );
         }
+        if let Some(tx_value) = tx_value {
+            effects_ctx = effects_ctx.with_tx(tx_value);
+        }
         let output = crate::wasm_compute::execute_wasm_transform(
             &module_bytes,
             &input,
@@ -1280,6 +1294,8 @@ fn execute_wasm_op(
         )?;
         let detail = if has_write_effects {
             "read+write effects, uncached"
+        } else if *tx {
+            "tx, uncached"
         } else {
             "effects, uncached"
         };
