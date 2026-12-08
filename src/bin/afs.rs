@@ -494,13 +494,7 @@ fn main() -> Result<()> {
             file,
             relaxed,
         } => {
-            let json = if let Some(file) = file {
-                fs::read(&file).with_context(|| format!("reading {}", file.display()))?
-            } else {
-                let mut data = Vec::new();
-                std::io::stdin().read_to_end(&mut data)?;
-                data
-            };
+            let json = read_dag_json(file.as_deref())?;
             let operations: Vec<DagOp> =
                 serde_json::from_slice(&json).context("parsing operation DAG JSON")?;
             let volume = open_volume(&volume, at)?;
@@ -798,6 +792,34 @@ fn write_output(out: Option<PathBuf>, data: &[u8]) -> Result<()> {
         std::io::stdout().write_all(data)?;
     }
     Ok(())
+}
+
+/// Raw DAG input cap for the CLI. The library enforces a tighter 64 MiB
+/// bound on canonical graph JSON before execution; this bound only stops
+/// the CLI process itself from materializing unbounded stdin/files.
+const MAX_DAG_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_bounded<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        anyhow::bail!("input exceeds {limit} bytes");
+    }
+    Ok(data)
+}
+
+fn read_dag_json(file: Option<&Path>) -> Result<Vec<u8>> {
+    match file {
+        Some(path) => {
+            let input =
+                fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+            read_bounded(input, MAX_DAG_INPUT_BYTES)
+        }
+        None => read_bounded(std::io::stdin().lock(), MAX_DAG_INPUT_BYTES),
+    }
 }
 
 fn parse_attrs(attrs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -1257,5 +1279,22 @@ fn print_bench_report(report: &BenchReport) {
             "host read baseline:  {:.3}s  {:.0} files/s  {:.1} MiB/s",
             baseline.read_seconds, baseline.read_files_per_second, baseline.read_mib_per_second
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_bounded;
+
+    #[test]
+    fn bounded_read_accepts_within_limit() {
+        let data = read_bounded(std::io::Cursor::new(b"hello"), 5).unwrap();
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn bounded_read_rejects_over_limit() {
+        let result = read_bounded(std::io::Cursor::new(b"hello!"), 5);
+        assert!(result.is_err());
     }
 }
