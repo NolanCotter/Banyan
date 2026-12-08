@@ -663,3 +663,39 @@ fn mount_copy_file_range_copies_between_files() {
     assert!(data[1010..2000].iter().all(|b| *b == 0));
     assert_eq!(&data[2000..2100], &content[4900..5000]);
 }
+
+#[test]
+fn mount_truncate_through_one_link_discards_sibling_dirty_writes() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path();
+    fs::write(root.join("a.txt"), b"initial").unwrap();
+    fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+
+    // Stage unflushed writes through one link, then truncate through the
+    // other. The truncate is ordered after the writes, so closing the
+    // first handle afterwards must not resurrect the written bytes.
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .open(root.join("b.txt"))
+        .unwrap();
+    writer.write_all(b"XYZ").unwrap();
+    let truncated = OpenOptions::new()
+        .write(true)
+        .open(root.join("a.txt"))
+        .unwrap();
+    truncated.set_len(0).unwrap();
+    drop(truncated);
+    drop(writer);
+
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"");
+    assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"");
+}
