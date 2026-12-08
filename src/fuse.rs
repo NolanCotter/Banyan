@@ -595,6 +595,27 @@ impl AgentFuse {
         }
     }
 
+    /// Flush dirty writes for every path of the object behind `key`
+    /// (hard-link siblings included). Used before truncate/fallocate,
+    /// where a sibling link's pending writes must be ordered before the
+    /// size/range change instead of resurrecting content after it.
+    fn flush_object_dirty(&mut self, key: &str) -> Result<()> {
+        let object = self.object_for_key(key);
+        let keys: Vec<String> = self
+            .dirty
+            .keys()
+            .filter(|dirty_key| match object {
+                Some(object) if object != 0 => self.object_for_key(dirty_key) == Some(object),
+                _ => *dirty_key == key,
+            })
+            .cloned()
+            .collect();
+        for dirty_key in keys {
+            self.flush_dirty(&dirty_key)?;
+        }
+        Ok(())
+    }
+
     fn flush_dirty(&mut self, key: &str) -> Result<()> {
         let Some(mut dirty) = self.dirty.remove(key) else {
             return Ok(());
@@ -1009,7 +1030,7 @@ impl Filesystem for AgentFuse {
         match self.node(ino).map(|node| (node.kind, node.key.clone())) {
             Some((NodeKind::File, key)) => {
                 if flags & libc::O_TRUNC != 0 && flags & libc::O_ACCMODE != libc::O_RDONLY {
-                    if self.flush_dirty(&key).is_err() {
+                    if self.flush_object_dirty(&key).is_err() {
                         reply.error(libc::EIO);
                         return;
                     }
@@ -1119,7 +1140,7 @@ impl Filesystem for AgentFuse {
             return;
         }
         if let Some(size) = size {
-            if self.flush_dirty(&key).is_err() {
+            if self.flush_object_dirty(&key).is_err() {
                 reply.error(libc::EIO);
                 return;
             }
@@ -1324,7 +1345,7 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EOPNOTSUPP);
             return;
         }
-        if self.flush_dirty(&key).is_err() {
+        if self.flush_object_dirty(&key).is_err() {
             reply.error(libc::EIO);
             return;
         }
