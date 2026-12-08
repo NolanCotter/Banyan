@@ -283,7 +283,8 @@ impl Volume {
     /// Issue a signed bearer capability token for a worldline.
     ///
     /// The token is a secret. It is not journaled; possession of the token is the
-    /// authority. Tokens can expire, but immediate revocation is not implemented yet.
+    /// authority. Tokens can expire, and `revoke_token` revokes one immediately
+    /// through a journaled revocation record checked on every `open_token`.
     pub fn issue_token(
         &self,
         capability: Capability,

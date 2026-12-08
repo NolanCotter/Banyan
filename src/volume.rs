@@ -2983,6 +2983,76 @@ impl Volume {
         results.into_iter().flatten().collect()
     }
 
+    /// Verify every chunk in the destination volume, recopied from this
+    /// (source) volume where verification fails. Same-size corruption is
+    /// invisible to the size-based sync, so bad chunks' slab files (plus
+    /// the small root metadata files whose corruption would break
+    /// decoding) are removed and recopied atomically, for up to two heal
+    /// rounds. Returns the final clean `VerifyReport` and the number of
+    /// files recopied. Callers must have pruned obsolete destination
+    /// files already, so the destination index contains only source slabs.
+    fn heal_destination(&self, destination: &Path) -> Result<(VerifyReport, usize)> {
+        let mut healed_files = 0usize;
+        let mut heal_attempts = 0usize;
+        loop {
+            let replica = Volume::open_read_only(destination)?;
+            let bad = replica.bad_chunk_hashes();
+            if bad.is_empty() {
+                let verified = replica.verify()?;
+                return Ok((verified, healed_files));
+            }
+            if heal_attempts >= 2 {
+                return Err(Error::InvalidInput(format!(
+                    "verification failed for `{}`: {} bad chunks",
+                    destination.display(),
+                    bad.len()
+                )));
+            }
+            heal_attempts += 1;
+            let slab_ids: BTreeSet<u64> = {
+                let chunks = replica.chunks.read().expect("chunk lock poisoned");
+                bad.iter()
+                    .filter_map(|hash| chunks.get(hash).map(|chunk| chunk.slab_id))
+                    .collect()
+            };
+            drop(replica);
+
+            let (mut copied, mut unchanged, mut bytes) = (0usize, 0usize, 0u64);
+            for id in &slab_ids {
+                let name = format!("{id:016x}.slab");
+                let target = destination.join("slabs").join(&name);
+                // The size-based skip in copy_file_atomically cannot see
+                // same-size corruption, so remove the corrupt file first
+                // to force the recopy.
+                let _ = std::fs::remove_file(&target);
+                copy_file_atomically(
+                    &self.root.join("slabs").join(&name),
+                    &target,
+                    &mut copied,
+                    &mut unchanged,
+                    &mut bytes,
+                )?;
+                healed_files += 1;
+            }
+            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
+                let source = self.root.join(file);
+                if source.exists() {
+                    let target = destination.join(file);
+                    let _ = std::fs::remove_file(&target);
+                    copy_file_atomically(
+                        &source,
+                        &target,
+                        &mut copied,
+                        &mut unchanged,
+                        &mut bytes,
+                    )?;
+                    healed_files += 1;
+                }
+            }
+            sync_directory(destination)?;
+        }
+    }
+
     /// Create or incrementally update a crash-safe raw backup volume.
     ///
     /// The writer mutex and process lock quiesce cooperating writers while immutable
@@ -3100,6 +3170,10 @@ impl Volume {
             sync_directory(&dest_dir)?;
         }
 
+        // Chunk-level verification with self-heal runs after pruning, so
+        // the destination index contains only slabs this source has.
+        let (_heal_verify, healed_files) = self.heal_destination(destination)?;
+
         Ok(BackupReport {
             last_tx: actual.0,
             files_copied: copied,
@@ -3107,6 +3181,7 @@ impl Volume {
             bytes_copied: bytes,
             verified_files: actual.1,
             files_pruned,
+            healed_files,
         })
     }
 
@@ -3118,78 +3193,28 @@ impl Volume {
     /// is only produced when the destination's transaction head matches the
     /// source and zero chunks fail verification. Sync's unchanged-file
     /// detection is size-based, so same-size replica corruption (which the
-    /// size check cannot see) is repaired by a verification-guided heal:
-    /// slab files containing bad chunks — plus the small root metadata
-    /// files whose corruption would break decoding — are recopied from
-    /// the source and the replica re-verified, up to two rounds. The
+    /// size check cannot see) is repaired during the backup phase by a
+    /// verification-guided heal (see `heal_destination`). The
     /// destination is a fully openable AgentFS volume (including its
     /// `capability.key`, which must be protected like the source) that can
     /// serve reads immediately and be promoted by opening it writable
     /// after the source is quiesced.
     pub fn replicate_to(&self, destination: impl AsRef<Path>) -> Result<ReplicationReport> {
         let destination = destination.as_ref();
+        // backup_to syncs, prunes obsolete files, and verifies+heals every
+        // destination chunk; its report carries the healed-file count.
         let backup = self.backup_to(destination)?;
+        let healed_files = backup.healed_files;
 
-        let mut healed_files = 0usize;
-        let mut heal_attempts = 0usize;
-        let verify = loop {
-            let replica = Volume::open_read_only(destination)?;
-            let bad = replica.bad_chunk_hashes();
-            if bad.is_empty() {
-                let verified = replica.verify()?;
-                break verified;
-            }
-            if heal_attempts >= 2 {
-                return Err(Error::InvalidInput(format!(
-                    "replication verification failed for `{}`: {} bad chunks",
-                    destination.display(),
-                    bad.len()
-                )));
-            }
-            heal_attempts += 1;
-            let slab_ids: BTreeSet<u64> = {
-                let chunks = replica.chunks.read().expect("chunk lock poisoned");
-                bad.iter()
-                    .filter_map(|hash| chunks.get(hash).map(|chunk| chunk.slab_id))
-                    .collect()
-            };
-            drop(replica);
-
-            let (mut copied, mut unchanged, mut bytes) = (0usize, 0usize, 0u64);
-            for id in &slab_ids {
-                let name = format!("{id:016x}.slab");
-                let target = destination.join("slabs").join(&name);
-                // The size-based skip in copy_file_atomically cannot see
-                // same-size corruption, so remove the corrupt file first
-                // to force the recopy.
-                let _ = std::fs::remove_file(&target);
-                copy_file_atomically(
-                    &self.root.join("slabs").join(&name),
-                    &target,
-                    &mut copied,
-                    &mut unchanged,
-                    &mut bytes,
-                )?;
-                healed_files += 1;
-            }
-            for file in ["VOLUME", "capability.key", PRUNE_WATERMARK_FILE] {
-                let source = self.root.join(file);
-                if source.exists() {
-                    let target = destination.join(file);
-                    let _ = std::fs::remove_file(&target);
-                    copy_file_atomically(
-                        &source,
-                        &target,
-                        &mut copied,
-                        &mut unchanged,
-                        &mut bytes,
-                    )?;
-                    healed_files += 1;
-                }
-            }
-            sync_directory(destination)?;
-        };
-
+        let replica = Volume::open_read_only(destination)?;
+        let verify = replica.verify()?;
+        if verify.bad_chunks != 0 {
+            return Err(Error::InvalidInput(format!(
+                "replication verification failed for `{}`: {} bad chunks",
+                destination.display(),
+                verify.bad_chunks
+            )));
+        }
         let last_tx = backup.last_tx;
         Ok(ReplicationReport {
             backup,

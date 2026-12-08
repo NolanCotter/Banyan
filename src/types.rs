@@ -155,6 +155,9 @@ pub struct BackupReport {
     /// Obsolete destination files removed after successful verification
     /// (generations the source no longer contains).
     pub files_pruned: usize,
+    /// Files recopied from the source by verification-guided self-heal
+    /// (same-size destination corruption the size-based sync skips).
+    pub healed_files: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
