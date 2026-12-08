@@ -9,6 +9,7 @@ const MAX_FRAME_LEN: u32 = 512 * 1024 * 1024;
 
 pub(crate) struct JournalWriter {
     pub id: u64,
+    pub len: u64,
     file: File,
 }
 
@@ -19,7 +20,8 @@ impl JournalWriter {
             .append(true)
             .create(true)
             .open(path)?;
-        Ok(Self { id, file })
+        let len = file.metadata()?.len();
+        Ok(Self { id, file, len })
     }
 
     pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
@@ -39,6 +41,7 @@ impl JournalWriter {
         frame.extend_from_slice(&checksum.to_le_bytes());
         frame.extend_from_slice(&payload);
         self.file.write_all(&frame)?;
+        self.len += frame.len() as u64;
         Ok(())
     }
 
