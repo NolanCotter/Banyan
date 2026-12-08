@@ -4090,3 +4090,34 @@ fn dag_rejects_oversized_graphs_before_execution() {
         .expect_err("over-limit graph size must be rejected");
     assert!(error.to_string().contains("limit"), "{error}");
 }
+
+#[test]
+fn doctor_reports_history_refs_after_reclaim_gc() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "doc.txt", b"version-one".to_vec())
+        .unwrap();
+    volume
+        .put("main", "doc.txt", b"version-two".to_vec())
+        .unwrap();
+
+    let clean = volume.doctor().unwrap();
+    assert_eq!(clean.history_missing_chunk_refs, 0);
+    assert!(clean.healthy);
+
+    volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            force: true,
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let report = volume.doctor().unwrap();
+    assert!(
+        report.history_missing_chunk_refs >= 1,
+        "reclaimed historical chunk must be reported: {report:?}"
+    );
+    assert!(report.healthy, "head state remains healthy: {report:?}");
+    assert_eq!(report.missing_chunk_refs, 0);
+}
