@@ -275,6 +275,11 @@ enum Commands {
         /// SSH identity file on the local host.
         #[arg(long)]
         identity_file: Option<PathBuf>,
+        /// After successful publication, retain only the newest N valid remote
+        /// generations. The newly published generation is always preserved;
+        /// omitting this option retains every generation.
+        #[arg(long)]
+        keep_generations: Option<usize>,
     },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
@@ -770,6 +775,7 @@ fn main() -> Result<()> {
             remote_key_file,
             ssh_port,
             identity_file,
+            keep_generations,
         } => {
             if at.is_some() {
                 return Err(agentfs::Error::InvalidInput(
@@ -788,6 +794,7 @@ fn main() -> Result<()> {
                         ssh_port,
                         identity_file: identity_file.as_deref(),
                         local_external_key: key_file.is_some(),
+                        keep_generations,
                     },
                     &options,
                 )?)?
@@ -928,6 +935,7 @@ struct SshReplicationConfig<'a> {
     ssh_port: Option<u16>,
     identity_file: Option<&'a Path>,
     local_external_key: bool,
+    keep_generations: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -942,6 +950,7 @@ struct SshReplicationReport {
     bad_chunks: usize,
     transfer_seconds: f64,
     verification_seconds: f64,
+    pruned_generations: Vec<String>,
 }
 
 fn parse_ssh_destination(input: &str) -> Result<SshDestination> {
@@ -995,14 +1004,21 @@ fn fixed_hex(value: &str, len: usize) -> bool {
             .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
 }
 
-fn generation_link(base: &str, link: &str) -> Option<u64> {
-    let rest = link.strip_prefix(base)?.strip_prefix('/')?;
-    let (tx, sequence) = rest.split_once('-')?;
+fn generation_leaf(leaf: &str) -> Option<(u64, u64)> {
+    let (tx, sequence) = leaf.split_once('-')?;
     if fixed_hex(tx, 16) && fixed_hex(sequence, 16) {
-        u64::from_str_radix(tx, 16).ok()
+        Some((
+            u64::from_str_radix(tx, 16).ok()?,
+            u64::from_str_radix(sequence, 16).ok()?,
+        ))
     } else {
         None
     }
+}
+
+fn generation_link(base: &str, link: &str) -> Option<u64> {
+    let rest = link.strip_prefix(base)?.strip_prefix('/')?;
+    generation_leaf(rest).map(|(tx, _)| tx)
 }
 
 fn remote_parent(path: &str) -> &str {
@@ -1191,6 +1207,9 @@ fn ssh_capability_probe_script(base: &str) -> String {
          observed=$(readlink -- \"$probe.link2\"); \
          test \"$observed\" = \"$probe.moved\"; \
          test b \\> a; \
+         mkdir -- \"$probe.dir\"; \
+         printf probe > \"$probe.dir/file\"; \
+         rm -r --one-file-system -- \"$probe.dir\"; \
          exec 8>>\"$probe.lock\"; \
          flock -x -w 1 8; \
          sync -- \"$probe.moved\"; \
@@ -1287,6 +1306,170 @@ fn ssh_publish_script(base: &str, destination: &str, generation: &str, temp_link
     )
 }
 
+fn managed_generation_leaf<'a>(base: &str, generation: &'a str) -> Result<&'a str> {
+    let leaf = generation
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or_else(|| anyhow!("generation path is outside the managed generation base"))?;
+    if generation_leaf(leaf).is_none() {
+        return Err(anyhow!(
+            "generation leaf `{leaf}` is not fixed-width lowercase hex <tx>-<sequence>"
+        ));
+    }
+    Ok(leaf)
+}
+
+fn ssh_prune_generations_script(
+    base: &str,
+    destination: &str,
+    generation: &str,
+    keep: usize,
+) -> Result<String> {
+    if keep == 0 {
+        return Err(anyhow!("--keep-generations must be at least 1"));
+    }
+    let protected = managed_generation_leaf(base, generation)?;
+    Ok(format!(
+        "set -e; \
+         LC_ALL=C; export LC_ALL; \
+         base={base}; protected={protected}; keep={keep}; \
+         if [ -L \"$base\" ] || [ ! -d \"$base\" ]; then \
+           echo 'generation base is missing or not a real directory' >&2; exit 46; \
+         fi; \
+         if [ -L {generation} ] || [ ! -d {generation} ]; then \
+           echo 'published generation is missing or not a real directory' >&2; exit 46; \
+         fi; \
+         if [ {generation} != \"$base/$protected\" ]; then \
+           echo 'published generation is outside the managed generation base' >&2; exit 46; \
+         fi; \
+         cd -P \"$base\"; \
+         if [ -L \"./$protected\" ] || [ ! -d \"./$protected\" ]; then \
+           echo 'published generation changed shape inside the managed base' >&2; exit 46; \
+         fi; \
+         if [ -L ./replicate.lock ]; then \
+           echo 'replication lock is a symlink' >&2; exit 46; \
+         fi; \
+         if [ -e ./replicate.lock ] && [ ! -f ./replicate.lock ]; then \
+           echo 'replication lock is not a regular file' >&2; exit 46; \
+         fi; \
+         exec 9>>./replicate.lock; \
+         flock -x -w 30 9; \
+         if [ ! -L {destination} ]; then \
+           echo 'destination is not the published replication symlink' >&2; exit 46; \
+         fi; \
+         if ! current=$(readlink -- {destination}); then \
+           echo 'destination symlink could not be read before retention pruning' >&2; exit 46; \
+         fi; \
+         if [ \"$current\" != \"$base/$protected\" ]; then \
+           echo 'destination no longer points at the newly published generation' >&2; exit 46; \
+         fi; \
+         generation_count=0; seen_protected=0; \
+         for path in ./* ./.[!.]* ./..?*; do \
+           if [ ! -e \"$path\" ] && [ ! -L \"$path\" ]; then continue; fi; \
+           leaf=${{path##*/}}; \
+           case \"$leaf\" in \
+             replicate.lock|replicate.seq) \
+               if [ -L \"$path\" ] || [ ! -f \"$path\" ]; then \
+                 echo 'replication metadata has an unexpected shape' >&2; exit 46; \
+               fi; \
+               continue;; \
+           esac; \
+           case \"$leaf\" in ????????????????-????????????????) ;; *) \
+             echo 'unexpected entry in managed generation base' >&2; exit 46;; \
+           esac; \
+           tx=${{leaf%%-*}}; seq=${{leaf#*-}}; \
+           case \"$tx$seq\" in *[!0-9a-f]*) \
+             echo 'generation name is not lowercase hex' >&2; exit 46;; \
+           esac; \
+           if [ -L \"$path\" ] || [ ! -d \"$path\" ]; then \
+             echo 'generation entry is not a real directory' >&2; exit 46; \
+           fi; \
+           generation_count=$((generation_count + 1)); \
+           if [ \"$leaf\" = \"$protected\" ]; then seen_protected=1; fi; \
+         done; \
+         if [ \"$seen_protected\" != 1 ]; then \
+           echo 'published generation is not a valid managed generation' >&2; exit 46; \
+         fi; \
+         if [ \"$generation_count\" -le \"$keep\" ]; then exit 0; fi; \
+         prune_before=$((generation_count - keep)); \
+         generation_index=0; prune_list=''; \
+         for path in ./* ./.[!.]* ./..?*; do \
+           if [ ! -e \"$path\" ] && [ ! -L \"$path\" ]; then continue; fi; \
+           leaf=${{path##*/}}; \
+           case \"$leaf\" in replicate.lock|replicate.seq) continue;; esac; \
+           case \"$leaf\" in ????????????????-????????????????) ;; *) \
+             echo 'managed generation base changed during retention scan' >&2; exit 47;; \
+           esac; \
+           tx=${{leaf%%-*}}; seq=${{leaf#*-}}; \
+           case \"$tx$seq\" in *[!0-9a-f]*) \
+             echo 'managed generation base changed during retention scan' >&2; exit 47;; \
+           esac; \
+           if [ -L \"$path\" ] || [ ! -d \"$path\" ]; then \
+             echo 'managed generation shape changed during retention scan' >&2; exit 47; \
+           fi; \
+           generation_index=$((generation_index + 1)); \
+           if [ \"$generation_index\" -le \"$prune_before\" ] && [ \"$leaf\" != \"$protected\" ]; then \
+             prune_list=\"$prune_list$leaf \"; \
+           fi; \
+         done; \
+         if [ \"$generation_index\" != \"$generation_count\" ]; then \
+           echo 'managed generation set changed during retention scan' >&2; exit 47; \
+         fi; \
+         set -f; \
+         for leaf in $prune_list; do \
+           case \"$leaf\" in ????????????????-????????????????) ;; *) \
+             echo 'internal retention selection was invalid' >&2; exit 47;; \
+           esac; \
+           tx=${{leaf%%-*}}; seq=${{leaf#*-}}; \
+           case \"$tx$seq\" in *[!0-9a-f]*) \
+             echo 'internal retention selection was not lowercase hex' >&2; exit 47;; \
+           esac; \
+           if [ \"$leaf\" = \"$protected\" ]; then \
+             echo 'refusing to prune the newly published generation' >&2; exit 47; \
+           fi; \
+           candidate=./$leaf; \
+           if [ -L \"$candidate\" ] || [ ! -d \"$candidate\" ]; then \
+             echo 'selected generation changed shape before removal' >&2; exit 47; \
+           fi; \
+           rm -r --one-file-system -- \"$candidate\"; \
+           printf '%s\\n' \"$leaf\"; \
+         done; \
+         sync -- .",
+        base = shell_quote(base),
+        destination = shell_quote(destination),
+        generation = shell_quote(generation),
+        protected = shell_quote(protected),
+        keep = keep,
+    ))
+}
+
+fn parse_pruned_generation_output(stdout: &[u8], protected: &str) -> Result<Vec<String>> {
+    let stdout = std::str::from_utf8(stdout).context("retention prune output was not UTF-8")?;
+    let mut pruned = Vec::new();
+    for line in stdout.lines() {
+        if generation_leaf(line).is_none() {
+            return Err(anyhow!(
+                "retention prune output contained malformed generation `{line}`"
+            ));
+        }
+        if line == protected {
+            return Err(anyhow!(
+                "retention prune output reported the newly published generation"
+            ));
+        }
+        if pruned
+            .iter()
+            .any(|existing: &String| existing.as_str() == line)
+        {
+            return Err(anyhow!(
+                "retention prune output repeated generation `{line}`"
+            ));
+        }
+        pruned.push(line.to_string());
+    }
+    Ok(pruned)
+}
+
 fn replicate_ssh_command(
     volume: &Path,
     destination: &str,
@@ -1299,7 +1482,11 @@ fn replicate_ssh_command(
         ssh_port,
         identity_file,
         local_external_key,
+        keep_generations,
     } = ssh;
+    if matches!(keep_generations, Some(0)) {
+        return Err(anyhow!("--keep-generations must be at least 1"));
+    }
     if local_external_key != remote_key_file.is_some() {
         return Err(anyhow!(
             "external-key replication requires both local --key-file and --remote-key-file; internal-key replication requires neither"
@@ -1487,6 +1674,25 @@ fn replicate_ssh_command(
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &publish);
     run_output(&mut ssh, "remote replica publication")?;
 
+    // Retention is deliberately post-publication: a scan/refusal or partial
+    // cleanup failure can never roll back the already verified replica switch.
+    // The remote script validates every direct child before selecting exact
+    // fixed-shape generation leaves, and the newly published leaf is protected
+    // even if stray newer unpublished generations affect newest-N selection.
+    let pruned_generations = if let Some(keep) = keep_generations {
+        let protected = managed_generation_leaf(&generation_base, &generation)?;
+        let prune =
+            ssh_prune_generations_script(&generation_base, &destination.path, &generation, keep)?;
+        let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &prune);
+        let output = run_output(
+            &mut ssh,
+            "remote generation retention pruning after successful publication",
+        )?;
+        parse_pruned_generation_output(&output.stdout, protected)?
+    } else {
+        Vec::new()
+    };
+
     Ok(SshReplicationReport {
         target: destination.target,
         destination: destination.path,
@@ -1498,6 +1704,7 @@ fn replicate_ssh_command(
         bad_chunks,
         transfer_seconds,
         verification_seconds,
+        pruned_generations,
     })
 }
 
@@ -2056,12 +2263,14 @@ fn print_bench_report(report: &BenchReport) {
 #[cfg(test)]
 mod tests {
     use super::{
-        generation_link, newest_appendable_replication_files, newest_hex_managed_file,
-        parse_remote_doctor_verification, parse_ssh_destination, read_bounded, remote_parent,
-        shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
-        ssh_break_appendable_hardlinks_script, ssh_capability_probe_script, ssh_publish_script,
-        ssh_replication_rsync_rules,
+        generation_link, managed_generation_leaf, newest_appendable_replication_files,
+        newest_hex_managed_file, parse_pruned_generation_output, parse_remote_doctor_verification,
+        parse_ssh_destination, read_bounded, remote_parent, shell_quote, shell_quote_remote,
+        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
+        ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
+        ssh_replication_rsync_rules, Cli, Commands,
     };
+    use clap::Parser as _;
 
     #[test]
     fn bounded_read_accepts_within_limit() {
@@ -2103,6 +2312,36 @@ mod tests {
     }
 
     #[test]
+    fn replicate_ssh_keep_generations_flag_is_optional() {
+        let without_retention =
+            Cli::try_parse_from(["afs", "replicate-ssh", "/volume", "host:/srv/replica"]).unwrap();
+        let Commands::ReplicateSsh {
+            keep_generations, ..
+        } = without_retention.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(keep_generations, None);
+
+        let with_retention = Cli::try_parse_from([
+            "afs",
+            "replicate-ssh",
+            "/volume",
+            "host:/srv/replica",
+            "--keep-generations",
+            "3",
+        ])
+        .unwrap();
+        let Commands::ReplicateSsh {
+            keep_generations, ..
+        } = with_retention.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(keep_generations, Some(3));
+    }
+
+    #[test]
     fn generation_link_accepts_only_fixed_width_tx_sequence_children() {
         let base = "/srv/replica.agentfs-generations";
         assert_eq!(
@@ -2132,7 +2371,7 @@ mod tests {
     }
 
     fn shell_commands_available() -> bool {
-        ["flock", "readlink", "mv", "ln", "sync", "cp"]
+        ["flock", "readlink", "mv", "ln", "sync", "cp", "rm"]
             .iter()
             .all(|cmd| {
                 std::process::Command::new("sh")
@@ -2335,6 +2574,307 @@ mod tests {
             std::fs::read_to_string(base.join("replicate.seq")).unwrap(),
             "2\n"
         );
+    }
+
+    fn retention_leaf(tx: u64, sequence: u64) -> String {
+        format!("{tx:016x}-{sequence:016x}")
+    }
+
+    fn create_retention_generation(base: &std::path::Path, leaf: &str) {
+        let generation = base.join(leaf);
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(generation.join("VOLUME"), b"volume").unwrap();
+    }
+
+    #[test]
+    fn retention_script_requires_valid_managed_generation_and_positive_keep() {
+        let base = "/srv/replica.agentfs-generations";
+        let destination = "/srv/replica";
+        let leaf = retention_leaf(42, 7);
+        let generation = format!("{base}/{leaf}");
+        assert!(ssh_prune_generations_script(base, destination, &generation, 0).is_err());
+        let outside_result = ssh_prune_generations_script(
+            base,
+            destination,
+            "/elsewhere/000000000000002a-0000000000000007",
+            1,
+        );
+        assert!(outside_result.is_err());
+        let malformed_result =
+            ssh_prune_generations_script(base, destination, &format!("{base}/not-a-generation"), 1);
+        assert!(malformed_result.is_err());
+        assert_eq!(
+            managed_generation_leaf(base, &generation).unwrap(),
+            leaf.as_str()
+        );
+
+        let script = ssh_prune_generations_script(base, destination, &generation, 2).unwrap();
+        assert!(script.contains("rm -r --one-file-system -- \"$candidate\""));
+        assert!(!script.contains("rm -rf"));
+        assert!(script.contains("replicate.lock|replicate.seq"));
+        assert!(script.contains("destination no longer points at the newly published generation"));
+    }
+
+    #[test]
+    fn retention_prune_output_rejects_malformed_protected_or_repeated_leaves() {
+        let first = retention_leaf(1, 1);
+        let second = retention_leaf(1, 2);
+        let protected = retention_leaf(2, 1);
+        let valid = format!("{first}\n{second}\n");
+        assert_eq!(
+            parse_pruned_generation_output(valid.as_bytes(), &protected).unwrap(),
+            vec![first.clone(), second]
+        );
+        for output in [
+            "not-a-generation\n".to_string(),
+            format!("{protected}\n"),
+            format!("{first}\n{first}\n"),
+            format!("{first}\nnot-a-generation\n"),
+        ] {
+            assert!(
+                parse_pruned_generation_output(output.as_bytes(), &protected).is_err(),
+                "accepted unsafe prune output {output:?}"
+            );
+        }
+        assert!(parse_pruned_generation_output(&[0xff], &protected).is_err());
+    }
+
+    #[test]
+    fn retention_script_prunes_only_oldest_valid_generations_after_validation() {
+        assert!(
+            shell_commands_available(),
+            "retention tests require Linux flock/readlink/mv/ln/sync/cp/rm tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica generations.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("replicate.seq"), b"4\n").unwrap();
+        let leaves: Vec<String> = [(1, 1), (1, 2), (2, 1), (3, 1)]
+            .into_iter()
+            .map(|(tx, sequence)| retention_leaf(tx, sequence))
+            .collect();
+        for leaf in &leaves {
+            create_retention_generation(&base, leaf);
+        }
+        let outside = temp.path().join("outside-target");
+        std::fs::write(&outside, b"outside bytes").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join(&leaves[0]).join("escape")).unwrap();
+
+        let protected_path = base.join(&leaves[3]).to_string_lossy().into_owned();
+        let destination = temp.path().join("replica");
+        std::os::unix::fs::symlink(base.join(&leaves[3]), &destination).unwrap();
+        let script = ssh_prune_generations_script(
+            &base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            2,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert!(
+            output.status.success(),
+            "retention prune failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            format!("{}\n{}\n", leaves[0], leaves[1])
+        );
+        assert!(!base.join(&leaves[0]).exists());
+        assert!(!base.join(&leaves[1]).exists());
+        assert!(base.join(&leaves[2]).is_dir());
+        assert!(base.join(&leaves[3]).is_dir());
+        assert!(base.join("replicate.lock").is_file());
+        assert!(base.join("replicate.seq").is_file());
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"outside bytes",
+            "recursive removal followed a symlink outside the managed generation"
+        );
+    }
+
+    #[test]
+    fn retention_script_always_protects_newly_published_generation() {
+        assert!(
+            shell_commands_available(),
+            "retention tests require Linux flock/readlink/mv/ln/sync/cp/rm tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        let leaves: Vec<String> = [(1, 1), (1, 2), (2, 1)]
+            .into_iter()
+            .map(|(tx, sequence)| retention_leaf(tx, sequence))
+            .collect();
+        for leaf in &leaves {
+            create_retention_generation(&base, leaf);
+        }
+
+        // This is an ordering anomaly caused by stray newer unpublished
+        // generations: newest-one selection would normally prune the oldest
+        // leaf, but it is the just-published generation and must survive.
+        let protected_path = base.join(&leaves[0]).to_string_lossy().into_owned();
+        let destination = temp.path().join("replica");
+        std::os::unix::fs::symlink(base.join(&leaves[0]), &destination).unwrap();
+        let script = ssh_prune_generations_script(
+            &base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            1,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert!(
+            output.status.success(),
+            "retention prune failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            format!("{}\n", leaves[1])
+        );
+        assert!(base.join(&leaves[0]).is_dir());
+        assert!(!base.join(&leaves[1]).exists());
+        assert!(base.join(&leaves[2]).is_dir());
+    }
+
+    #[test]
+    fn retention_script_refuses_unexpected_entries_and_symlink_generations() {
+        assert!(
+            shell_commands_available(),
+            "retention tests require Linux flock/readlink/mv/ln/sync/cp/rm tools"
+        );
+
+        for unexpected in [
+            "stray",
+            ".hidden-stray",
+            "0000000000000001-000000000000000Z",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("replica.agentfs-generations");
+            std::fs::create_dir_all(&base).unwrap();
+            let old = retention_leaf(1, 1);
+            let protected = retention_leaf(2, 1);
+            create_retention_generation(&base, &old);
+            create_retention_generation(&base, &protected);
+            std::fs::write(base.join(unexpected), b"unexpected").unwrap();
+            let protected_path = base.join(&protected).to_string_lossy().into_owned();
+            let destination = temp.path().join("replica");
+            std::os::unix::fs::symlink(base.join(&protected), &destination).unwrap();
+            let script = ssh_prune_generations_script(
+                &base.to_string_lossy(),
+                &destination.to_string_lossy(),
+                &protected_path,
+                1,
+            )
+            .unwrap();
+            let output = run_shell_script(&script);
+            assert_eq!(output.status.code(), Some(46), "accepted {unexpected}");
+            assert!(base.join(&old).is_dir(), "pruned despite {unexpected}");
+            assert!(base.join(&protected).is_dir());
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        let linked_leaf = retention_leaf(1, 1);
+        let protected = retention_leaf(2, 1);
+        let outside_generation = temp.path().join("outside-generation");
+        std::fs::create_dir_all(&outside_generation).unwrap();
+        std::os::unix::fs::symlink(&outside_generation, base.join(&linked_leaf)).unwrap();
+        create_retention_generation(&base, &protected);
+        let protected_path = base.join(&protected).to_string_lossy().into_owned();
+        let destination = temp.path().join("replica");
+        std::os::unix::fs::symlink(base.join(&protected), &destination).unwrap();
+        let script = ssh_prune_generations_script(
+            &base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            1,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert_eq!(output.status.code(), Some(46));
+        assert!(base
+            .join(&linked_leaf)
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside_generation.is_dir());
+        assert!(base.join(&protected).is_dir());
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        let regular_file_leaf = retention_leaf(1, 1);
+        let protected = retention_leaf(2, 1);
+        std::fs::write(base.join(&regular_file_leaf), b"not a directory").unwrap();
+        create_retention_generation(&base, &protected);
+        let protected_path = base.join(&protected).to_string_lossy().into_owned();
+        let destination = temp.path().join("replica");
+        std::os::unix::fs::symlink(base.join(&protected), &destination).unwrap();
+        let script = ssh_prune_generations_script(
+            &base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            1,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert_eq!(output.status.code(), Some(46));
+        assert_eq!(
+            std::fs::read(base.join(&regular_file_leaf)).unwrap(),
+            b"not a directory"
+        );
+        assert!(base.join(&protected).is_dir());
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        let old = retention_leaf(1, 1);
+        let protected = retention_leaf(2, 1);
+        create_retention_generation(&base, &old);
+        create_retention_generation(&base, &protected);
+        let destination = temp.path().join("replica");
+        // A concurrent publisher/operator change means the retention scan no
+        // longer knows which generation is live, so it must refuse cleanup.
+        std::os::unix::fs::symlink(base.join(&old), &destination).unwrap();
+        let protected_path = base.join(&protected).to_string_lossy().into_owned();
+        let script = ssh_prune_generations_script(
+            &base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            1,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert_eq!(output.status.code(), Some(46));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("destination no longer points"));
+        assert!(base.join(&old).is_dir());
+        assert!(base.join(&protected).is_dir());
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_base = temp.path().join("real.agentfs-generations");
+        let linked_base = temp.path().join("linked.agentfs-generations");
+        std::fs::create_dir_all(&real_base).unwrap();
+        let protected = retention_leaf(2, 1);
+        create_retention_generation(&real_base, &protected);
+        std::os::unix::fs::symlink(&real_base, &linked_base).unwrap();
+        let destination = temp.path().join("replica");
+        std::os::unix::fs::symlink(linked_base.join(&protected), &destination).unwrap();
+        let protected_path = linked_base.join(&protected).to_string_lossy().into_owned();
+        let script = ssh_prune_generations_script(
+            &linked_base.to_string_lossy(),
+            &destination.to_string_lossy(),
+            &protected_path,
+            1,
+        )
+        .unwrap();
+        let output = run_shell_script(&script);
+        assert_eq!(output.status.code(), Some(46));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("generation base"));
+        assert!(real_base.join(&protected).is_dir());
     }
 
     #[test]
