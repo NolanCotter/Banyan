@@ -115,10 +115,22 @@ pub struct Volume {
     _process_lock: Option<File>,
 }
 
-/// Record every chunk of one file metadata as GC-live (hash -> logical len).
-fn add_live_meta(live: &mut HashMap<Hash, u32>, meta: &FileMeta) {
+/// Record every chunk of one file metadata as GC-live (hash -> logical len),
+/// assigning a stable first-seen locality rank in logical traversal order.
+/// Copying victim chunks in this order keeps chunks that are normally read
+/// together adjacent in replacement slabs instead of scattering them by hash.
+fn add_live_meta(
+    live: &mut HashMap<Hash, u32>,
+    locality: &mut HashMap<Hash, u64>,
+    next_locality: &mut u64,
+    meta: &FileMeta,
+) {
     for chunk in &meta.chunks {
         live.insert(chunk.hash, chunk.len);
+        if let std::collections::hash_map::Entry::Vacant(entry) = locality.entry(chunk.hash) {
+            entry.insert(*next_locality);
+            *next_locality += 1;
+        }
     }
 }
 
@@ -2434,18 +2446,20 @@ impl Volume {
         // becomes reclaimable only after `prune_journal_before` drops its
         // segments, or immediately with `reclaim_history`.
         let mut live_hashes: HashMap<Hash, u32> = HashMap::new();
+        let mut locality: HashMap<Hash, u64> = HashMap::new();
+        let mut next_locality = 0u64;
         {
             let state = self.state.read().expect("state lock poisoned");
             for world in state.worldlines.values() {
                 for meta in world.files.values() {
-                    add_live_meta(&mut live_hashes, meta);
+                    add_live_meta(&mut live_hashes, &mut locality, &mut next_locality, meta);
                 }
                 for meta in world.base.values() {
-                    add_live_meta(&mut live_hashes, meta);
+                    add_live_meta(&mut live_hashes, &mut locality, &mut next_locality, meta);
                 }
                 for snapshot in world.merge_bases.values() {
                     for meta in snapshot.values() {
-                        add_live_meta(&mut live_hashes, meta);
+                        add_live_meta(&mut live_hashes, &mut locality, &mut next_locality, meta);
                     }
                 }
             }
@@ -2455,19 +2469,34 @@ impl Volume {
                 for_each_journal_event(&path, &mut |event| match &event {
                     Event::CommitBatch { upserts, .. } => {
                         for (_, meta) in upserts {
-                            add_live_meta(&mut live_hashes, meta);
+                            add_live_meta(
+                                &mut live_hashes,
+                                &mut locality,
+                                &mut next_locality,
+                                meta,
+                            );
                         }
                     }
                     Event::CommitGroup { batches, .. } => {
                         for batch in batches {
                             for (_, meta) in &batch.upserts {
-                                add_live_meta(&mut live_hashes, meta);
+                                add_live_meta(
+                                    &mut live_hashes,
+                                    &mut locality,
+                                    &mut next_locality,
+                                    meta,
+                                );
                             }
                         }
                     }
                     Event::MergeCommit { upserts, .. } => {
                         for (_, meta) in upserts {
-                            add_live_meta(&mut live_hashes, meta);
+                            add_live_meta(
+                                &mut live_hashes,
+                                &mut locality,
+                                &mut next_locality,
+                                meta,
+                            );
                         }
                     }
                     _ => {}
@@ -2477,7 +2506,12 @@ impl Volume {
                 if let Some(manifest_state) = try_load_manifest(path) {
                     for world in manifest_state.worldlines.values() {
                         for meta in world.files.values() {
-                            add_live_meta(&mut live_hashes, meta);
+                            add_live_meta(
+                                &mut live_hashes,
+                                &mut locality,
+                                &mut next_locality,
+                                meta,
+                            );
                         }
                     }
                 }
@@ -2546,7 +2580,19 @@ impl Volume {
         // slabs keep their immutable placement, making routine GC incremental
         // instead of rewriting the entire volume whenever any garbage exists.
         live_list.retain(|(_, _, slab_id)| victim_slabs.contains(slab_id));
-        live_list.sort_unstable();
+        // Copy in first-seen logical order: worldline name, file path, then
+        // offset order for current/base/merge snapshots, followed by journal
+        // order for retained historical chunks. Hash order is only the final
+        // tie-breaker. Since immutable chunk bytes are copied sequentially
+        // into replacement slabs, this physically clusters data agents read
+        // together instead of giving every victim slab a random hash shuffle.
+        live_list.sort_unstable_by(|left, right| {
+            let left_rank = locality.get(&left.0).copied().unwrap_or(u64::MAX);
+            let right_rank = locality.get(&right.0).copied().unwrap_or(u64::MAX);
+            left_rank
+                .cmp(&right_rank)
+                .then_with(|| left.0.cmp(&right.0))
+        });
 
         if dead_chunks == 0 {
             return Ok(GcReport {
