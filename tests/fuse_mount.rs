@@ -784,3 +784,46 @@ fn mount_mknod_creates_regular_files_and_real_fifos() {
     );
     assert_eq!(fs::symlink_metadata(&fifo).unwrap().nlink(), 2);
 }
+
+#[test]
+fn mount_creation_records_owner_and_setgid_inheritance() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path();
+    let parent = root.join("groupdir");
+    fs::create_dir(&parent).unwrap();
+    let mut permissions = fs::metadata(&parent).unwrap().permissions();
+    permissions.set_mode(0o2755);
+    fs::set_permissions(&parent, permissions).unwrap();
+
+    let child_dir = parent.join("child-dir");
+    let child_file = parent.join("child-file");
+    fs::create_dir(&child_dir).unwrap();
+    fs::write(&child_file, b"owned").unwrap();
+
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    for path in [&parent, &child_dir, &child_file] {
+        let metadata = fs::metadata(path).unwrap();
+        assert_eq!(metadata.uid(), uid);
+        assert_eq!(metadata.gid(), gid);
+    }
+    assert_ne!(
+        fs::metadata(&child_dir).unwrap().permissions().mode() & libc::S_ISGID,
+        0,
+        "child directory should inherit the parent's setgid bit"
+    );
+    assert_eq!(
+        fs::metadata(&child_file).unwrap().permissions().mode() & libc::S_ISGID,
+        0,
+        "regular files inherit the group but not the directory setgid bit"
+    );
+}

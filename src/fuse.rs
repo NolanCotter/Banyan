@@ -898,6 +898,31 @@ impl AgentFuse {
         Ok(())
     }
 
+    fn parent_is_setgid(&self, parent: u64) -> bool {
+        self.node(parent).is_some_and(|node| {
+            node.kind == NodeKind::Directory
+                && Self::numeric_attr(node, POSIX_MODE_ATTR, 0o755, 8) & libc::S_ISGID != 0
+        })
+    }
+
+    fn insert_owner_attrs(
+        &self,
+        attrs: &mut BTreeMap<String, String>,
+        req: &Request<'_>,
+        parent: u64,
+    ) {
+        let inherit_group = self.parent_is_setgid(parent);
+        let gid = if inherit_group {
+            self.node(parent)
+                .map(|node| Self::numeric_attr(node, POSIX_GID_ATTR, unsafe { libc::getgid() }, 10))
+                .unwrap_or_else(|| req.gid())
+        } else {
+            req.gid()
+        };
+        attrs.insert(POSIX_UID_ATTR.to_string(), req.uid().to_string());
+        attrs.insert(POSIX_GID_ATTR.to_string(), gid.to_string());
+    }
+
     fn numeric_attr(node: &FuseNode, key: &str, default: u32, radix: u32) -> u32 {
         node.attrs
             .get(key)
@@ -1097,7 +1122,7 @@ impl Filesystem for AgentFuse {
 
     fn symlink(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         link_name: &OsStr,
         target: &Path,
@@ -1118,6 +1143,7 @@ impl Filesystem for AgentFuse {
         write
             .attrs
             .insert(POSIX_MODE_ATTR.to_string(), "777".to_string());
+        self.insert_owner_attrs(&mut write.attrs, req, parent);
         if self.volume.put_batch(&self.worldline, vec![write]).is_err() {
             reply.error(libc::EIO);
             return;
@@ -1214,7 +1240,7 @@ impl Filesystem for AgentFuse {
 
     fn mkdir(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -1233,10 +1259,14 @@ impl Filesystem for AgentFuse {
         write
             .attrs
             .insert(POSIX_DIR_ATTR.to_string(), "dir".to_string());
-        write.attrs.insert(
-            POSIX_MODE_ATTR.to_string(),
-            format!("{:o}", (mode & !umask) & 0o7777),
-        );
+        let mut effective_mode = (mode & !umask) & 0o7777;
+        if self.parent_is_setgid(parent) {
+            effective_mode |= libc::S_ISGID;
+        }
+        write
+            .attrs
+            .insert(POSIX_MODE_ATTR.to_string(), format!("{:o}", effective_mode));
+        self.insert_owner_attrs(&mut write.attrs, req, parent);
         if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
             reply.error(match error {
                 crate::Error::ReadOnly => libc::EROFS,
@@ -1740,7 +1770,7 @@ impl Filesystem for AgentFuse {
 
     fn create(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -1765,6 +1795,7 @@ impl Filesystem for AgentFuse {
                     POSIX_MODE_ATTR.to_string(),
                     format!("{:o}", (mode & !umask) & 0o7777),
                 );
+                self.insert_owner_attrs(&mut write.attrs, req, parent);
                 vec![write]
             }) {
                 reply.error(match error {
@@ -1803,7 +1834,7 @@ impl Filesystem for AgentFuse {
 
     fn mknod(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -1838,6 +1869,7 @@ impl Filesystem for AgentFuse {
             POSIX_MODE_ATTR.to_string(),
             format!("{:o}", (mode & !umask) & 0o7777),
         );
+        self.insert_owner_attrs(&mut write.attrs, req, parent);
         if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
             reply.error(match error {
                 crate::Error::ReadOnly => libc::EROFS,
