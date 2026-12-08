@@ -821,15 +821,32 @@ fn parse_tag(tag: Option<String>) -> Result<(Option<String>, Option<String>)> {
     }
 }
 
-fn collect_host_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// POSIX projection attribute names, mirroring `fuse.rs`: a symlink object
+/// stores its target as content with `agentfs.posix.type=symlink`.
+const POSIX_TYPE_ATTR: &str = "agentfs.posix.type";
+const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
+const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
+
+fn collect_host_files(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    links: &mut Vec<PathBuf>,
+    skipped: &mut usize,
+) -> Result<()> {
     for entry in fs::read_dir(root).with_context(|| format!("reading {}", root.display()))? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
-            collect_host_files(&path, out)?;
+            collect_host_files(&path, files, links, skipped)?;
         } else if file_type.is_file() {
-            out.push(path);
+            files.push(path);
+        } else if file_type.is_symlink() {
+            // Never followed: stored as a symlink object below, so import
+            // cannot leak host files outside the source tree via links.
+            links.push(path);
+        } else {
+            *skipped += 1;
         }
     }
     Ok(())
@@ -861,9 +878,12 @@ fn import_command(
     }
     let volume = open_volume(volume_path, at)?;
     let mut files = Vec::new();
-    collect_host_files(source, &mut files)?;
+    let mut links = Vec::new();
+    let mut skipped = 0usize;
+    collect_host_files(source, &mut files, &mut links, &mut skipped)?;
     files.sort();
-    if files.is_empty() {
+    links.sort();
+    if files.is_empty() && links.is_empty() {
         println!("no files found");
         return Ok(());
     }
@@ -901,7 +921,44 @@ fn import_command(
         )?;
         imported += chunk.len();
     }
-    println!("imported {imported} files, {bytes} bytes");
+
+    let mut imported_links = 0usize;
+    for chunk in links.chunks(batch_size) {
+        let mut writes = Vec::with_capacity(chunk.len());
+        for host_path in chunk {
+            let target = fs::read_link(host_path)
+                .with_context(|| format!("reading link {}", host_path.display()))?;
+            let relative = host_path
+                .strip_prefix(source)
+                .with_context(|| format!("stripping {}", source.display()))?;
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            let mut write = agentfs::WriteFile::new(
+                join_virtual(prefix, &relative),
+                target.as_os_str().as_encoded_bytes().to_vec(),
+            );
+            write
+                .attrs
+                .insert(POSIX_TYPE_ATTR.to_string(), "symlink".to_string());
+            write
+                .attrs
+                .insert(POSIX_MODE_ATTR.to_string(), "777".to_string());
+            write.attrs.insert(
+                "source.host_path".to_string(),
+                host_path.to_string_lossy().into_owned(),
+            );
+            writes.push(write);
+        }
+        volume.put_batch(worldline, writes)?;
+        imported_links += chunk.len();
+    }
+
+    if imported_links > 0 || skipped > 0 {
+        println!(
+            "imported {imported} files, {bytes} bytes, {imported_links} symlinks, {skipped} skipped non-regular"
+        );
+    } else {
+        println!("imported {imported} files, {bytes} bytes");
+    }
     Ok(())
 }
 
@@ -918,11 +975,28 @@ fn export_command(
     let results: Vec<Result<()>> = files
         .par_iter()
         .map(|info| {
-            let mut reader = volume.open_reader(worldline, &info.path)?;
             let target = output.join(&info.path);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let is_symlink = info
+                .attrs
+                .get(POSIX_TYPE_ATTR)
+                .is_some_and(|kind| kind == "symlink")
+                && info.size <= MAX_SYMLINK_TARGET_BYTES;
+            if is_symlink {
+                use std::os::unix::ffi::OsStringExt as _;
+                let target_bytes = volume.get(worldline, &info.path)?;
+                let link_target = std::ffi::OsString::from_vec(target_bytes);
+                if fs::symlink_metadata(&target).is_ok() {
+                    fs::remove_file(&target)
+                        .with_context(|| format!("replacing {}", target.display()))?;
+                }
+                std::os::unix::fs::symlink(&link_target, &target)
+                    .with_context(|| format!("creating link {}", target.display()))?;
+                return Ok(());
+            }
+            let mut reader = volume.open_reader(worldline, &info.path)?;
             let mut file = fs::File::create(&target)
                 .with_context(|| format!("creating {}", target.display()))?;
             std::io::copy(&mut reader, &mut file)

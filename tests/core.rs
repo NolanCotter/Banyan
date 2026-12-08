@@ -3818,3 +3818,56 @@ fn create_writes_durable_volume_scaffold() {
     let reopened = Volume::open(&root).unwrap();
     assert_eq!(reopened.get("main", "a.txt").unwrap(), b"durable");
 }
+
+#[test]
+fn import_export_round_trips_symlinks() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("src");
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    std::fs::write(source.join("sub/real.txt"), b"real").unwrap();
+    symlink("sub/real.txt", source.join("link.txt")).unwrap();
+    symlink("sub", source.join("dirlink")).unwrap();
+
+    let volume = temp.path().join("volume");
+    let output = temp.path().join("out");
+    let run = |args: &[&str]| {
+        let status = Command::new(env!("CARGO_BIN_EXE_afs"))
+            .args(args)
+            .current_dir(temp.path())
+            .status()
+            .expect("run afs");
+        assert!(status.success(), "afs {args:?} failed");
+    };
+    run(&["init", volume.to_str().unwrap()]);
+    run(&[
+        "import",
+        volume.to_str().unwrap(),
+        source.to_str().unwrap(),
+        "--prefix",
+        "imp",
+    ]);
+    run(&[
+        "export",
+        volume.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--prefix",
+        "imp",
+    ]);
+
+    assert_eq!(
+        std::fs::read_link(output.join("imp/link.txt")).unwrap(),
+        Path::new("sub/real.txt")
+    );
+    assert_eq!(std::fs::read(output.join("imp/link.txt")).unwrap(), b"real");
+    assert_eq!(
+        std::fs::read_link(output.join("imp/dirlink")).unwrap(),
+        Path::new("sub")
+    );
+    assert_eq!(
+        std::fs::read(output.join("imp/sub/real.txt")).unwrap(),
+        b"real"
+    );
+}
