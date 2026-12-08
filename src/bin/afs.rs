@@ -285,6 +285,27 @@ enum Commands {
         #[arg(long)]
         adopt_unidentified_replica: bool,
     },
+    /// Restore the currently published SSH replica generation into a fresh
+    /// local volume directory, verifying every chunk before atomic publication.
+    RestoreSsh {
+        /// SSH replica symlink in the form [user@]host:/absolute/replica/path.
+        source: String,
+        /// Fresh local destination directory. It must not already exist.
+        destination: PathBuf,
+        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        remote_afs: String,
+        /// External operator key path on the remote host. Required whenever
+        /// --key-file is used locally; `$HOME/...` is expanded remotely.
+        #[arg(long)]
+        remote_key_file: Option<String>,
+        /// SSH port.
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// SSH identity file on the local host.
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
+    },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -809,6 +830,37 @@ fn main() -> Result<()> {
                 )?)?
             );
         }
+        Commands::RestoreSsh {
+            source,
+            destination,
+            remote_afs,
+            remote_key_file,
+            ssh_port,
+            identity_file,
+        } => {
+            if at.is_some() {
+                return Err(agentfs::Error::InvalidInput(
+                    "restore-ssh does not accept --at (restores track the published replica head)"
+                        .into(),
+                )
+                .into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&restore_ssh_command(
+                    &source,
+                    &destination,
+                    SshRestoreConfig {
+                        remote_afs: &remote_afs,
+                        remote_key_file: remote_key_file.as_deref(),
+                        ssh_port,
+                        identity_file: identity_file.as_deref(),
+                        local_external_key: key_file.is_some(),
+                    },
+                    &options,
+                )?)?
+            );
+        }
         Commands::Promote { replica, source } => {
             println!(
                 "{}",
@@ -967,6 +1019,29 @@ struct SshReplicationReport {
     transfer_seconds: f64,
     verification_seconds: f64,
     pruned_generations: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SshRestoreConfig<'a> {
+    remote_afs: &'a str,
+    remote_key_file: Option<&'a str>,
+    ssh_port: Option<u16>,
+    identity_file: Option<&'a Path>,
+    local_external_key: bool,
+}
+
+#[derive(Serialize)]
+struct SshRestoreReport {
+    target: String,
+    source_generation: String,
+    destination: String,
+    last_tx: u64,
+    volume_identity: Option<String>,
+    healthy: bool,
+    verified_chunks: usize,
+    bad_chunks: usize,
+    transfer_seconds: f64,
+    verification_seconds: f64,
 }
 
 fn parse_ssh_destination(input: &str) -> Result<SshDestination> {
@@ -1160,11 +1235,7 @@ struct RemoteDoctorVerification {
     destination_last_tx: u64,
 }
 
-fn parse_remote_doctor_verification(
-    stdout: &[u8],
-    source_head: u64,
-    generation: &str,
-) -> Result<RemoteDoctorVerification> {
+fn parse_remote_doctor_health(stdout: &[u8], context: &str) -> Result<RemoteDoctorVerification> {
     let remote: serde_json::Value = serde_json::from_str(
         std::str::from_utf8(stdout).context("remote doctor output was not UTF-8")?,
     )
@@ -1192,12 +1263,7 @@ fn parse_remote_doctor_verification(
         || corrupt_manifests != 0;
     if !healthy || bad_chunks != 0 || structural_failure || !capability_key_ok {
         return Err(anyhow!(
-            "remote generation {generation} failed verification (healthy={healthy}, bad_chunks={bad_chunks}, missing_chunk_refs={missing_chunk_refs}, size_mismatch_files={size_mismatch_files}, missing_slab_files={missing_slab_files}, journal_gaps={journal_gaps}, corrupt_manifests={corrupt_manifests}, capability_key_ok={capability_key_ok}); destination symlink was not switched"
-        ));
-    }
-    if destination_last_tx != source_head {
-        return Err(anyhow!(
-            "remote generation head tx {destination_last_tx} does not match quiesced source head tx {source_head}; destination symlink was not switched"
+            "remote generation {context} failed verification (healthy={healthy}, bad_chunks={bad_chunks}, missing_chunk_refs={missing_chunk_refs}, size_mismatch_files={size_mismatch_files}, missing_slab_files={missing_slab_files}, journal_gaps={journal_gaps}, corrupt_manifests={corrupt_manifests}, capability_key_ok={capability_key_ok})"
         ));
     }
     Ok(RemoteDoctorVerification {
@@ -1206,6 +1272,36 @@ fn parse_remote_doctor_verification(
         verified_chunks,
         destination_last_tx,
     })
+}
+
+fn parse_remote_doctor_verification(
+    stdout: &[u8],
+    source_head: u64,
+    generation: &str,
+) -> Result<RemoteDoctorVerification> {
+    let parsed = parse_remote_doctor_health(stdout, generation)?;
+    if parsed.destination_last_tx != source_head {
+        return Err(anyhow!(
+            "remote generation head tx {} does not match quiesced source head tx {source_head}; destination symlink was not switched",
+            parsed.destination_last_tx
+        ));
+    }
+    Ok(parsed)
+}
+
+fn remote_doctor_identity(stdout: &[u8]) -> Result<Option<String>> {
+    let remote: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(stdout).context("remote doctor identity output was not UTF-8")?,
+    )
+    .context("remote doctor identity output was not JSON")?;
+    match remote.get("volume_identity") {
+        None => Err(anyhow!("remote doctor output missing `volume_identity`")),
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(identity)) => Ok(Some(identity.clone())),
+        Some(_) => Err(anyhow!(
+            "remote doctor `volume_identity` is neither a string nor null"
+        )),
+    }
 }
 
 fn validate_remote_doctor_identity(stdout: &[u8], expected: Option<&str>) -> Result<()> {
@@ -1548,6 +1644,235 @@ fn ssh_remote_identity_script(generation: &str) -> String {
          fi",
         generation = generation,
     )
+}
+
+fn sync_local_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(anyhow!(
+                "restore destination `{}` already exists",
+                destination.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let source_c = std::ffi::CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("restore staging path contains NUL"))?;
+    let destination_c = std::ffi::CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("restore destination path contains NUL"))?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source_c.as_ptr(),
+            libc::AT_FDCWD,
+            destination_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "atomic no-replace rename of `{}` to `{}` failed: {error}",
+            source.display(),
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+fn restore_ssh_command(
+    source: &str,
+    destination: &Path,
+    ssh: SshRestoreConfig<'_>,
+    options: &VolumeOpenOptions,
+) -> Result<SshRestoreReport> {
+    let SshRestoreConfig {
+        remote_afs,
+        remote_key_file,
+        ssh_port,
+        identity_file,
+        local_external_key,
+    } = ssh;
+    if local_external_key != remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key restore requires both local --key-file and --remote-key-file; internal-key restore requires neither"
+        ));
+    }
+    let remote = parse_ssh_destination(source)?;
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(anyhow!(
+            "restore destination `{}` already exists; restore into a fresh directory",
+            destination.display()
+        ));
+    }
+    let parent_input = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_input)
+        .with_context(|| format!("creating restore parent {}", parent_input.display()))?;
+    let parent = parent_input
+        .canonicalize()
+        .with_context(|| format!("canonicalizing restore parent {}", parent_input.display()))?;
+    let leaf = destination
+        .file_name()
+        .ok_or_else(|| anyhow!("restore destination must name a directory leaf"))?;
+    let final_destination = parent.join(leaf);
+    if fs::symlink_metadata(&final_destination).is_ok() {
+        return Err(anyhow!(
+            "restore destination `{}` already exists; restore into a fresh directory",
+            final_destination.display()
+        ));
+    }
+
+    let generation_base = format!("{}.agentfs-generations", remote.path);
+    let q_remote_path = shell_quote(&remote.path);
+    let remote_afs_command = shell_quote_remote(remote_afs);
+    let preflight = format!(
+        "for cmd in rsync readlink; do \
+           if ! command -v \"$cmd\" >/dev/null 2>&1; then \
+             echo \"missing remote command: $cmd\" >&2; exit 40; \
+           fi; \
+         done; \
+         if ! {afs} --version >/dev/null 2>&1; then \
+           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+         fi; \
+         if [ ! -L {dest} ]; then \
+           echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
+         fi; \
+         readlink -- {dest}",
+        afs = remote_afs_command,
+        dest = q_remote_path,
+    );
+    let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
+    let output = run_output(&mut ssh, "remote replica restore preflight")?;
+    let generation = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if generation_link(&generation_base, &generation).is_none() {
+        return Err(anyhow!(
+            "remote replica symlink points outside the managed generation directory: {generation}"
+        ));
+    }
+
+    let mut doctor = remote_afs_command.clone();
+    if let Some(path) = remote_key_file {
+        doctor.push_str(" --key-file ");
+        doctor.push_str(&shell_quote_remote(path));
+    }
+    doctor.push_str(" doctor ");
+    doctor.push_str(&shell_quote(&generation));
+    let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &doctor);
+    let doctor_output = run_output(&mut ssh, "remote replica restore verification")?;
+    let remote_health = parse_remote_doctor_health(&doctor_output.stdout, &generation)?;
+    let remote_identity = remote_doctor_identity(&doctor_output.stdout)?;
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let staging = parent.join(format!(
+        ".{}.agentfs-restore-tmp-{}-{unique}",
+        leaf.to_string_lossy(),
+        std::process::id()
+    ));
+    fs::create_dir(&staging)
+        .with_context(|| format!("creating restore staging directory {}", staging.display()))?;
+
+    let transfer_and_verify = || -> Result<(f64, f64, usize, usize)> {
+        let mut rsync = Command::new("rsync");
+        rsync
+            .arg("-as")
+            .arg("--no-links")
+            .arg("--checksum")
+            .arg("--fsync")
+            .arg("--timeout=60")
+            .arg("--delete")
+            .arg("--delete-excluded")
+            .arg("-e")
+            .arg(ssh_transport(ssh_port, identity_file));
+        for rule in ssh_replication_rsync_rules(!local_external_key) {
+            rsync.arg(rule);
+        }
+        rsync
+            .arg(format!("{}:{}/", remote.target, generation))
+            .arg(format!("{}/", staging.display()));
+        let transfer_start = Instant::now();
+        run_output(&mut rsync, "SSH restore transfer")?;
+        let transfer_seconds = transfer_start.elapsed().as_secs_f64();
+        for directory in ["journal", "manifests", "slabs"] {
+            sync_local_directory(&staging.join(directory))?;
+        }
+        sync_local_directory(&staging)?;
+
+        let verification_start = Instant::now();
+        let restored = Volume::open_read_only_with_options(&staging, options)?;
+        if restored.head_tx() != remote_health.destination_last_tx {
+            return Err(anyhow!(
+                "restored head tx {} does not match verified remote generation tx {}",
+                restored.head_tx(),
+                remote_health.destination_last_tx
+            ));
+        }
+        let verify = restored.verify()?;
+        drop(restored);
+        if verify.bad_chunks != 0 {
+            return Err(anyhow!(
+                "restored volume verification found {} bad chunks",
+                verify.bad_chunks
+            ));
+        }
+        let restored_identity = volume_identity_at(&staging)?;
+        if restored_identity != remote_identity {
+            return Err(anyhow!(
+                "restored lineage identity {:?} does not match remote doctor identity {:?}",
+                restored_identity,
+                remote_identity
+            ));
+        }
+        let verification_seconds = verification_start.elapsed().as_secs_f64();
+        Ok((
+            transfer_seconds,
+            verification_seconds,
+            verify.chunks_checked,
+            verify.bad_chunks,
+        ))
+    };
+
+    let (transfer_seconds, verification_seconds, verified_chunks, bad_chunks) =
+        match transfer_and_verify() {
+            Ok(report) => report,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
+
+    if let Err(error) = rename_noreplace(&staging, &final_destination) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    sync_local_directory(&parent)?;
+
+    Ok(SshRestoreReport {
+        target: remote.target,
+        source_generation: generation,
+        destination: final_destination.display().to_string(),
+        last_tx: remote_health.destination_last_tx,
+        volume_identity: remote_identity,
+        healthy: remote_health.healthy,
+        verified_chunks,
+        bad_chunks,
+        transfer_seconds,
+        verification_seconds,
+    })
 }
 
 fn replicate_ssh_command(
@@ -2401,10 +2726,11 @@ mod tests {
     use super::{
         generation_link, managed_generation_leaf, newest_appendable_replication_files,
         newest_hex_managed_file, parse_pruned_generation_output, parse_remote_doctor_verification,
-        parse_ssh_destination, read_bounded, remote_parent, shell_quote, shell_quote_remote,
-        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
-        ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, validate_remote_doctor_identity, Cli, Commands,
+        parse_ssh_destination, read_bounded, remote_doctor_identity, remote_parent,
+        rename_noreplace, shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
+        ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
+        ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
+        validate_remote_doctor_identity, Cli, Commands,
     };
     use clap::Parser as _;
 
@@ -2475,6 +2801,53 @@ mod tests {
             panic!("parsed wrong subcommand");
         };
         assert_eq!(keep_generations, Some(3));
+    }
+
+    #[test]
+    fn restore_ssh_cli_parses_remote_options() {
+        let parsed = Cli::try_parse_from([
+            "afs",
+            "--key-file",
+            "/operator/key",
+            "restore-ssh",
+            "host:/srv/replica",
+            "/restore/output",
+            "--remote-key-file",
+            "$HOME/operator/key",
+            "--ssh-port",
+            "2222",
+        ])
+        .unwrap();
+        let Commands::RestoreSsh {
+            source,
+            destination,
+            remote_key_file,
+            ssh_port,
+            ..
+        } = parsed.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(source, "host:/srv/replica");
+        assert_eq!(destination, std::path::PathBuf::from("/restore/output"));
+        assert_eq!(remote_key_file.as_deref(), Some("$HOME/operator/key"));
+        assert_eq!(ssh_port, Some(2222));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        rename_noreplace(&source, &destination).unwrap();
+        assert!(destination.is_dir());
+        assert!(!source.exists());
+
+        let second = temp.path().join("second");
+        std::fs::create_dir(&second).unwrap();
+        assert!(rename_noreplace(&second, &destination).is_err());
+        assert!(second.is_dir());
     }
 
     #[test]
@@ -2581,10 +2954,15 @@ mod tests {
         }
         assert!(parse_remote_doctor_verification(br#"not json"#, 42, "/generation").is_err());
         validate_remote_doctor_identity(&valid, None).unwrap();
+        assert_eq!(remote_doctor_identity(&valid).unwrap(), None);
         let mut identified = valid_value.clone();
         identified["volume_identity"] = serde_json::json!("abc123");
         let identified = serde_json::to_vec(&identified).unwrap();
         validate_remote_doctor_identity(&identified, Some("abc123")).unwrap();
+        assert_eq!(
+            remote_doctor_identity(&identified).unwrap().as_deref(),
+            Some("abc123")
+        );
         assert!(validate_remote_doctor_identity(&identified, Some("def456")).is_err());
         assert!(validate_remote_doctor_identity(&identified, None).is_err());
         assert!(validate_remote_doctor_identity(&valid, Some("abc123")).is_err());
