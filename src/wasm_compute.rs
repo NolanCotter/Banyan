@@ -1,6 +1,8 @@
 use crate::{Error, Result};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use wasmi::{
     Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
 };
@@ -9,6 +11,52 @@ pub(crate) const DEFAULT_FUEL: u64 = 5_000_000;
 pub(crate) const DEFAULT_MAX_MEMORY: usize = 64 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Process-global engine (fuel-metered) shared by all executions, plus a
+/// bounded compiled-module cache keyed by module content hash. Compiled
+/// modules are engine-bound, so the engine must outlive every store built
+/// from it — the global engine guarantees that.
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+static MODULE_CACHE: OnceLock<Mutex<HashMap<[u8; 32], Module>>> = OnceLock::new();
+
+fn module_cache() -> &'static Mutex<HashMap<[u8; 32], Module>> {
+    MODULE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+const MAX_CACHED_MODULES: usize = 64;
+pub(crate) static MODULE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MODULE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn shared_engine() -> &'static Engine {
+    ENGINE.get_or_init(|| {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        Engine::new(&config)
+    })
+}
+
+fn cached_module(engine: &Engine, module_bytes: &[u8]) -> Result<Module> {
+    let key = *blake3::hash(module_bytes).as_bytes();
+    {
+        let cache = module_cache().lock().expect("module cache poisoned");
+        if let Some(module) = cache.get(&key) {
+            MODULE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(module.clone());
+        }
+    }
+    MODULE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let module = Module::new(engine, module_bytes)
+        .map_err(|error| Error::Compute(format!("invalid module: {error}")))?;
+    {
+        let mut cache = module_cache().lock().expect("module cache poisoned");
+        if cache.len() >= MAX_CACHED_MODULES {
+            if let Some(oldest) = cache.keys().next().copied() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, module.clone());
+    }
+    Ok(module)
+}
 
 struct HostState {
     limits: StoreLimits,
@@ -249,11 +297,8 @@ pub(crate) fn execute_wasm_transform(
         .unwrap_or(DEFAULT_MAX_OUTPUT as u64)
         .min(usize::MAX as u64) as usize;
 
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, module_bytes)
-        .map_err(|error| Error::Compute(format!("invalid module: {error}")))?;
+    let engine = shared_engine();
+    let module = cached_module(engine, module_bytes)?;
     let limits = StoreLimitsBuilder::new()
         .instances(1)
         .memories(1)
@@ -261,13 +306,13 @@ pub(crate) fn execute_wasm_transform(
         .memory_size(max_memory)
         .trap_on_grow_failure(true)
         .build();
-    let mut store = Store::new(&engine, HostState { limits });
+    let mut store = Store::new(engine, HostState { limits });
     store.limiter(|state| &mut state.limits);
     store
         .set_fuel(fuel)
         .map_err(|error| Error::Compute(format!("cannot configure fuel: {error}")))?;
 
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     if has_effects {
         linker
             .func_wrap("agentfs", "read_file", read_file_host)
@@ -327,4 +372,34 @@ pub(crate) fn execute_wasm_transform(
         .read(&store, output_ptr, &mut output)
         .map_err(|error| Error::Compute(format!("output read failed: {error}")))?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_modules_are_cached_by_content() {
+        let module = br#"(module (; module-cache-test-unique ;)
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
+    (i32.store8
+      (local.get $ptr)
+      (i32.xor (i32.load8_u (local.get $ptr)) (i32.const 1)))
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $len)))))
+"#;
+        let hits_before = MODULE_CACHE_HITS.load(Ordering::Relaxed);
+        let first = execute_wasm_transform(module, b"a", None, None, None, None).unwrap();
+        let second = execute_wasm_transform(module, b"a", None, None, None, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, vec![b'a' ^ 1]);
+        let hits_after = MODULE_CACHE_HITS.load(Ordering::Relaxed);
+        assert!(
+            hits_after > hits_before,
+            "second execution must hit the compiled-module cache"
+        );
+    }
 }
