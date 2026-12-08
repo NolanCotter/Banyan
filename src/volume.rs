@@ -2802,12 +2802,43 @@ impl Volume {
                 "backup verification failed for `{dest_display}` from `{source_display}`: source tx/files {expected:?}, backup {actual:?}"
             )));
         }
+
+        // The destination now mirrors the source generation exactly and the
+        // source writer is still quiesced, so obsolete destination files
+        // (slabs/journal segments/manifests the source no longer has) can
+        // be removed safely. An interrupted sync never reaches this point,
+        // preserving the prior usable generation.
+        let mut files_pruned = 0usize;
+        for directory in ["journal", "manifests", "slabs"] {
+            let source_names: HashSet<std::ffi::OsString> =
+                std::fs::read_dir(self.root.join(directory))?
+                    .map(|entry| entry.map(|e| e.file_name()))
+                    .collect::<std::result::Result<_, _>>()?;
+            let dest_dir = destination.join(directory);
+            for entry in std::fs::read_dir(&dest_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let recognized = match directory {
+                    "slabs" => crate::slab::slab_id_from_path(&path).is_some(),
+                    "journal" => crate::journal::journal_id_from_path(&path).is_some(),
+                    "manifests" => manifest_tx_from_path(&path).is_some(),
+                    _ => false,
+                };
+                if recognized && !source_names.contains(&entry.file_name()) {
+                    std::fs::remove_file(&path)?;
+                    files_pruned += 1;
+                }
+            }
+            sync_directory(&dest_dir)?;
+        }
+
         Ok(BackupReport {
             last_tx: actual.0,
             files_copied: copied,
             files_unchanged: unchanged,
             bytes_copied: bytes,
             verified_files: actual.1,
+            files_pruned,
         })
     }
 

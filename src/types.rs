@@ -152,6 +152,9 @@ pub struct BackupReport {
     pub files_unchanged: usize,
     pub bytes_copied: u64,
     pub verified_files: usize,
+    /// Obsolete destination files removed after successful verification
+    /// (generations the source no longer contains).
+    pub files_pruned: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]

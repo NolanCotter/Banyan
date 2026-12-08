@@ -3147,6 +3147,48 @@ fn wasm_write_effects_stage_into_overlay() {
 }
 
 #[test]
+fn backup_prunes_obsolete_destination_slabs_after_verified_sync() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "keep", b"keep-bytes".to_vec()).unwrap();
+    volume.put("main", "dead", b"dead-bytes".to_vec()).unwrap();
+    let dest = _temp.path().join("backup");
+    let first = volume.backup_to(&dest).unwrap();
+    assert_eq!(first.files_pruned, 0);
+
+    // GC on the source rewrites the slab, obsoleting the destination copy.
+    volume.delete_batch("main", &["dead".to_string()]).unwrap();
+    volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let source_slabs = |root: &std::path::Path| {
+        let mut names: Vec<String> = std::fs::read_dir(root.join("slabs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_ne!(
+        source_slabs(&_temp.path().join("volume")),
+        source_slabs(&dest),
+        "fixture expects GC to change the source slab set"
+    );
+
+    let second = volume.backup_to(&dest).unwrap();
+    assert!(second.files_pruned >= 1, "expected pruning: {second:?}");
+    assert_eq!(
+        source_slabs(&_temp.path().join("volume")),
+        source_slabs(&dest)
+    );
+    let restored = Volume::open_read_only(&dest).unwrap();
+    assert_eq!(restored.get("main", "keep").unwrap(), b"keep-bytes");
+    assert_eq!(restored.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block
