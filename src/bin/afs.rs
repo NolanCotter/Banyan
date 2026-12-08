@@ -68,9 +68,9 @@ enum Commands {
         worldline: String,
         #[arg(long)]
         read_only: bool,
-        /// Synchronously replicate every writable commit to a direct remote replica volume.
+        /// Synchronously replicate every writable commit to direct remote replica volumes. Repeatable.
         #[arg(long)]
-        sync_ssh: Option<String>,
+        sync_ssh: Vec<String>,
         /// Remote afs binary used by --sync-ssh.
         #[arg(long, default_value = "afs")]
         sync_remote_afs: String,
@@ -498,7 +498,7 @@ fn main() -> Result<()> {
             sync_identity_file,
         } => {
             if read_only || at.is_some() {
-                if sync_ssh.is_some() {
+                if !sync_ssh.is_empty() {
                     return Err(anyhow!("--sync-ssh requires a writable mount without --at"));
                 }
                 let volume = if let Some(tx) = at {
@@ -510,7 +510,7 @@ fn main() -> Result<()> {
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
                 let volume = Volume::open_with_options(&volume, &options)?;
-                if let Some(destination) = sync_ssh {
+                if !sync_ssh.is_empty() {
                     let sync_config = SshRestoreConfig {
                         remote_afs: &sync_remote_afs,
                         remote_key_file: sync_remote_key_file.as_deref(),
@@ -521,34 +521,17 @@ fn main() -> Result<()> {
                             agentfs::KeySource::External(_)
                         ),
                     };
-                    let inspection =
-                        validate_direct_sync_replica(&volume, &destination, sync_config)?;
-                    let coordinator = SshReplicationCoordinator::new(&destination, sync_config)?;
-                    if let Some(prepared_tx) = inspection.prepared_replication_tx {
-                        let prepared_digest =
-                            inspection.prepared_replication_state_digest.as_deref();
-                        if volume.head_tx() == prepared_tx
-                            && prepared_digest == Some(volume.state_digest().as_str())
-                        {
-                            coordinator.commit_inner(prepared_tx)?;
-                        } else if volume.head_tx() + 1 == prepared_tx {
-                            coordinator.abort_inner()?;
-                        } else {
-                            return Err(anyhow!(
-                                "cannot reconcile prepared synchronous transaction {prepared_tx}: source head {} digest {}",
-                                volume.head_tx(),
-                                volume.state_digest()
-                            ));
-                        }
-                        let reconciled =
-                            validate_direct_sync_replica(&volume, &destination, sync_config)?;
-                        if reconciled.prepared_replication_tx.is_some() {
-                            return Err(anyhow!(
-                                "synchronous replica still has a prepared transaction after reconciliation"
-                            ));
-                        }
+                    let mut replicas = Vec::new();
+                    for destination in &sync_ssh {
+                        replicas.push(open_reconciled_sync_replica(
+                            &volume,
+                            destination,
+                            sync_config,
+                        )?);
                     }
-                    volume.set_replication_coordinator(Some(std::sync::Arc::new(coordinator)));
+                    volume.set_replication_coordinator(Some(std::sync::Arc::new(
+                        SshReplicationCoordinator { replicas },
+                    )));
                 }
                 agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
@@ -1573,7 +1556,7 @@ fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
     Ok(())
 }
 
-struct SshReplicationCoordinator {
+struct SshReplicationEndpoint {
     epoch: u64,
     target: String,
     path: String,
@@ -1583,7 +1566,7 @@ struct SshReplicationCoordinator {
     identity_file: Option<PathBuf>,
 }
 
-impl SshReplicationCoordinator {
+impl SshReplicationEndpoint {
     fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
         let remote = parse_ssh_destination(destination)?;
         let mut coordinator = Self {
@@ -1675,7 +1658,7 @@ impl SshReplicationCoordinator {
     }
 }
 
-impl SshReplicationCoordinator {
+impl SshReplicationEndpoint {
     fn abort_inner(&self) -> Result<()> {
         let payload = bincode::serialize(&ReplicationAbortEnvelope { epoch: self.epoch })?;
         let mut ssh = ssh_command(
@@ -1700,18 +1683,73 @@ impl SshReplicationCoordinator {
     }
 }
 
+struct SshReplicationCoordinator {
+    replicas: Vec<SshReplicationEndpoint>,
+}
+
 impl ReplicationCoordinator for SshReplicationCoordinator {
     fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
-        self.prepare_inner(frame).map_err(|error| {
-            agentfs::Error::InvalidInput(format!("SSH replication prepare failed: {error}"))
-        })
+        let mut prepared: Vec<&SshReplicationEndpoint> = Vec::new();
+        for replica in &self.replicas {
+            if let Err(error) = replica.prepare_inner(frame) {
+                // The primary has not journaled this transaction yet, so every
+                // successful prepare can safely be aborted. Best-effort rollback
+                // prevents a single failed replica from needlessly poisoning the
+                // others; any abort failure remains visible as a pending prepare
+                // and is reconciled fail-closed at the next startup.
+                let _ = replica.abort_inner();
+                for prepared_replica in &prepared {
+                    let _ = prepared_replica.abort_inner();
+                }
+                return Err(agentfs::Error::InvalidInput(format!(
+                    "SSH replication prepare failed: {error}"
+                )));
+            }
+            prepared.push(replica);
+        }
+        Ok(())
     }
 
     fn commit(&self, tx: u64) -> agentfs::Result<()> {
-        self.commit_inner(tx).map_err(|error| {
-            agentfs::Error::InvalidInput(format!("SSH replication commit failed: {error}"))
-        })
+        for replica in &self.replicas {
+            replica.commit_inner(tx).map_err(|error| {
+                agentfs::Error::InvalidInput(format!("SSH replication commit failed: {error}"))
+            })?;
+        }
+        Ok(())
     }
+}
+
+fn open_reconciled_sync_replica(
+    volume: &Volume,
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+) -> Result<SshReplicationEndpoint> {
+    let inspection = validate_direct_sync_replica(volume, destination, config)?;
+    let replica = SshReplicationEndpoint::new(destination, config)?;
+    if let Some(prepared_tx) = inspection.prepared_replication_tx {
+        let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
+        if volume.head_tx() == prepared_tx
+            && prepared_digest == Some(volume.state_digest().as_str())
+        {
+            replica.commit_inner(prepared_tx)?;
+        } else if volume.head_tx() + 1 == prepared_tx {
+            replica.abort_inner()?;
+        } else {
+            return Err(anyhow!(
+                "cannot reconcile prepared synchronous transaction {prepared_tx}: source head {} digest {}",
+                volume.head_tx(),
+                volume.state_digest()
+            ));
+        }
+        let reconciled = validate_direct_sync_replica(volume, destination, config)?;
+        if reconciled.prepared_replication_tx.is_some() {
+            return Err(anyhow!(
+                "synchronous replica still has a prepared transaction after reconciliation"
+            ));
+        }
+    }
+    Ok(replica)
 }
 
 /// Validate a direct-volume synchronous replica before a writable mount begins
@@ -1783,15 +1821,30 @@ fn validate_direct_sync_replica(
             "synchronous replica writer lock is held or unknown; refusing to coordinate writes"
         ));
     }
-    if inspection.last_tx != volume.head_tx()
-        || inspection.state_digest != volume.state_digest()
-        || health.destination_last_tx != volume.head_tx()
-        || health.state_digest != volume.state_digest()
-    {
+    let replica_self_consistent = health.destination_last_tx == inspection.last_tx
+        && health.state_digest == inspection.state_digest;
+    let exact_source_match = replica_self_consistent
+        && inspection.last_tx == volume.head_tx()
+        && inspection.state_digest == volume.state_digest();
+    let valid_position = if let Some(prepared_tx) = inspection.prepared_replication_tx {
+        let prepared_matches_source = inspection.prepared_replication_state_digest.as_deref()
+            == Some(volume.state_digest().as_str());
+        let committed_but_unfinished = replica_self_consistent
+            && prepared_tx == volume.head_tx()
+            && prepared_matches_source
+            && (exact_source_match || inspection.last_tx + 1 == volume.head_tx());
+        let abortable_uncommitted_prepare =
+            exact_source_match && Some(prepared_tx) == volume.head_tx().checked_add(1);
+        committed_but_unfinished || abortable_uncommitted_prepare
+    } else {
+        exact_source_match
+    };
+    if !valid_position {
         return Err(anyhow!(
-            "synchronous replica is not an exact head/state match: source tx {} replica tx {}",
+            "synchronous replica is not an exact or unambiguously reconcilable head/state match: source tx {} replica tx {} prepared {:?}",
             volume.head_tx(),
-            inspection.last_tx
+            inspection.last_tx,
+            inspection.prepared_replication_tx
         ));
     }
     Ok(inspection)
