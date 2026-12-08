@@ -405,8 +405,37 @@ impl Volume {
         let bytes = std::fs::read(self.root().join(CAPABILITY_KEY_FILE)).map_err(|_| {
             Error::InvalidCapabilityToken("volume capability key is missing".into())
         })?;
-        <[u8; 32]>::try_from(bytes.as_slice())
-            .map_err(|_| Error::InvalidCapabilityToken("volume capability key is corrupt".into()))
+        parse_capability_key(&bytes)
+            .ok_or_else(|| Error::InvalidCapabilityToken("volume capability key is corrupt".into()))
+    }
+}
+
+/// On-disk capability key encoding: the 32 raw key bytes plus a CRC32
+/// trailer, so a torn write or flipped byte is detected instead of
+/// silently deriving wrong encryption/token keys. Readers also accept
+/// the legacy bare 32-byte form.
+pub(crate) fn serialize_capability_key(key: &[u8; 32]) -> Vec<u8> {
+    let mut out = key.to_vec();
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(key);
+    out.extend_from_slice(&hasher.finalize().to_le_bytes());
+    out
+}
+
+pub(crate) fn parse_capability_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    match bytes.len() {
+        32 => <[u8; 32]>::try_from(bytes).ok(),
+        36 => {
+            let (key, crc_bytes) = bytes.split_at(32);
+            let expected = u32::from_le_bytes(crc_bytes.try_into().expect("slice len"));
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(key);
+            if hasher.finalize() != expected {
+                return None;
+            }
+            <[u8; 32]>::try_from(key).ok()
+        }
+        _ => None,
     }
 }
 
@@ -424,7 +453,7 @@ pub(crate) fn write_capability_key(path: &std::path::Path) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(&key)?;
+    file.write_all(&serialize_capability_key(&key))?;
     file.sync_data()?;
     // The key's directory entry must be durable too: losing it to a power
     // failure would make a later open generate a fresh key and render
@@ -479,12 +508,51 @@ fn hex_decode_bytes(hex: &str) -> Result<Vec<u8>> {
             "hex payload has odd length".into(),
         ));
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for index in (0..hex.len()).step_by(2) {
+    let raw = hex.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks(2) {
+        // Byte-based so multibyte UTF-8 in a supplied token errors instead
+        // of panicking on a non-char-boundary split.
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| Error::InvalidCapabilityToken("invalid hex payload".into()))?;
         out.push(
-            u8::from_str_radix(&hex[index..index + 2], 16)
+            u8::from_str_radix(pair, 16)
                 .map_err(|_| Error::InvalidCapabilityToken("invalid hex payload".into()))?,
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hex_decode_bytes, parse_capability_key, serialize_capability_key};
+
+    #[test]
+    fn capability_key_encoding_roundtrips_and_detects_corruption() {
+        let key = [7u8; 32];
+        let encoded = serialize_capability_key(&key);
+        assert_eq!(encoded.len(), 36);
+        assert_eq!(parse_capability_key(&encoded), Some(key));
+
+        // Legacy bare form still parses.
+        assert_eq!(parse_capability_key(&key), Some(key));
+
+        for offset in [0usize, 31, 35] {
+            let mut corrupt = encoded.clone();
+            corrupt[offset] ^= 0xff;
+            assert_eq!(
+                parse_capability_key(&corrupt),
+                None,
+                "offset {offset} must not parse"
+            );
+        }
+        assert_eq!(parse_capability_key(&encoded[..20]), None);
+    }
+
+    #[test]
+    fn hex_decode_rejects_multibyte_without_panicking() {
+        assert!(hex_decode_bytes("€a").is_err());
+        assert!(hex_decode_bytes("zz").is_err());
+        assert_eq!(hex_decode_bytes("00ff41").unwrap(), vec![0x00, 0xff, 0x41]);
+    }
 }
