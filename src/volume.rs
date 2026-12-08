@@ -8,8 +8,9 @@ use crate::journal::{
     journal_path, journal_segment_tx_range, journal_segments, scan_journal, JournalWriter,
 };
 use crate::slab::{
-    append_vectored_at, create_slab, encode_entry_header, read_exact_at, scan_slabs, slab_path,
-    ChunkRef, ENTRY_HEADER_LEN, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
+    append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
+    encode_entry_header, read_exact_at, scan_slabs, slab_path, ChunkRef, ENTRY_HEADER_LEN,
+    ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
 };
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
@@ -2306,20 +2307,22 @@ impl Volume {
         }
         let _write_guard = self.write_lock.lock().expect("write lock poisoned");
 
-        let mut live_hashes = HashSet::new();
+        // Live chunk hash -> logical (uncompressed) length from file metadata.
+        // Index entries carry stored lengths, which differ for compressed chunks.
+        let mut live_hashes: HashMap<Hash, u32> = HashMap::new();
         {
             let state = self.state.read().expect("state lock poisoned");
             for world in state.worldlines.values() {
                 for (_, meta) in world.files.iter() {
                     for chunk in &meta.chunks {
-                        live_hashes.insert(chunk.hash);
+                        live_hashes.insert(chunk.hash, chunk.len);
                     }
                 }
             }
         }
 
         let mut live_list = Vec::new();
-        // slab_id -> (total_bytes, live_bytes)
+        // slab_id -> (total_bytes, live_bytes) in stored bytes
         let mut slab_totals: HashMap<u64, (u64, u64)> = HashMap::new();
         let slabs_before;
         let first_new_slab;
@@ -2329,9 +2332,9 @@ impl Volume {
                 let entry_bytes = ENTRY_HEADER_LEN + chunk_ref.len as u64;
                 let totals = slab_totals.entry(chunk_ref.slab_id).or_default();
                 totals.0 += entry_bytes;
-                if live_hashes.contains(hash) {
+                if let Some(logical_len) = live_hashes.get(hash) {
                     totals.1 += entry_bytes;
-                    live_list.push((*hash, chunk_ref.len, chunk_ref.slab_id));
+                    live_list.push((*hash, *logical_len, chunk_ref.slab_id));
                 }
             }
             let slabs = self.slabs.read().expect("slab lock poisoned");
@@ -2362,7 +2365,7 @@ impl Volume {
                 }
             }
             for (hash, chunk_ref) in index.iter() {
-                if live_hashes.contains(hash) {
+                if live_hashes.contains_key(hash) {
                     continue;
                 }
                 let entry_bytes = ENTRY_HEADER_LEN + chunk_ref.len as u64;
@@ -2417,7 +2420,12 @@ impl Volume {
         }
 
         for (hash, len, _) in &live_list {
-            let entry_len = ENTRY_HEADER_LEN + *len as u64;
+            let data = self.read_chunk(&ChunkDesc {
+                hash: *hash,
+                len: *len,
+            })?;
+            let payload = encode_chunk_payload(&data);
+            let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
             if current_len + entry_len > MAX_SLAB_BYTES && current_len > SLAB_HEADER_LEN {
                 if let Some(file) = &current_file {
                     file.sync_data()?;
@@ -2428,16 +2436,12 @@ impl Volume {
                 new_files.insert(current_id, file.clone());
                 current_file = Some(file);
             }
-            let data = self.read_chunk(&ChunkDesc {
-                hash: *hash,
-                len: *len,
-            })?;
-            let header = encode_entry_header(hash, *len);
+            let header = encode_entry_header(hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
             append_vectored_at(
                 current_file
                     .as_ref()
                     .expect("non-empty live victim list has a destination slab"),
-                &[&header, &data],
+                &[&header, &payload[..]],
                 current_len,
             )?;
             placements.insert(
@@ -2445,7 +2449,8 @@ impl Volume {
                 ChunkRef {
                     slab_id: current_id,
                     offset: current_len,
-                    len: *len,
+                    len: payload.len() as u32,
+                    compressed: true,
                 },
             );
             current_len += entry_len;
@@ -2465,7 +2470,7 @@ impl Volume {
             // Drop dead entries only from victim slabs; deferred slabs keep
             // their dead entries indexed so a later collection can grade them.
             index.retain(|hash, chunk_ref| {
-                live_hashes.contains(hash) || !victim_slabs.contains(&chunk_ref.slab_id)
+                live_hashes.contains_key(hash) || !victim_slabs.contains(&chunk_ref.slab_id)
             });
             for (hash, chunk_ref) in placements {
                 index.insert(hash, chunk_ref);
@@ -2531,10 +2536,18 @@ impl Volume {
                         .cloned()
                         .ok_or_else(|| Error::MissingChunk(hex32(expected)))?
                 };
-                let mut bytes = vec![0u8; chunk_ref.len as usize];
-                read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+                let mut stored = vec![0u8; chunk_ref.len as usize];
+                read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+                let bytes = if chunk_ref.compressed {
+                    match decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset) {
+                        Ok(decoded) => decoded,
+                        Err(_) => return Ok((stored.len() as u64, true)),
+                    }
+                } else {
+                    stored
+                };
                 let actual = blake3::hash(&bytes);
-                Ok((chunk_ref.len as u64, actual.as_bytes() != expected))
+                Ok((bytes.len() as u64, actual.as_bytes() != expected))
             })
             .collect();
 
@@ -2826,21 +2839,13 @@ impl Volume {
                 len: desc.len as u64,
             });
         }
-        let chunk_ref = self
+        let mut chunk_ref = self
             .chunks
             .read()
             .expect("chunk lock poisoned")
             .get(&desc.hash)
             .copied()
             .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
-        if chunk_ref.len != desc.len {
-            return Err(Error::MissingChunk(format!(
-                "{} (length mismatch: index {}, metadata {})",
-                hex32(&desc.hash),
-                chunk_ref.len,
-                desc.len
-            )));
-        }
         let file = {
             let slabs = self.slabs.read().expect("slab lock poisoned");
             slabs.get(&chunk_ref.slab_id).cloned()
@@ -2857,6 +2862,7 @@ impl Volume {
                     .get(&desc.hash)
                     .copied()
                     .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
+                chunk_ref = current;
                 self.slabs
                     .read()
                     .expect("slab lock poisoned")
@@ -2865,13 +2871,37 @@ impl Volume {
                     .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?
             }
         };
-        let mut bytes = vec![0u8; len as usize];
-        read_exact_at(
-            &file,
-            &mut bytes,
-            chunk_ref.offset + ENTRY_HEADER_LEN + start,
-        )?;
-        Ok(bytes)
+        if !chunk_ref.compressed {
+            if chunk_ref.len != desc.len {
+                return Err(Error::MissingChunk(format!(
+                    "{} (length mismatch: index {}, metadata {})",
+                    hex32(&desc.hash),
+                    chunk_ref.len,
+                    desc.len
+                )));
+            }
+            let mut bytes = vec![0u8; len as usize];
+            read_exact_at(
+                &file,
+                &mut bytes,
+                chunk_ref.offset + ENTRY_HEADER_LEN + start,
+            )?;
+            return Ok(bytes);
+        }
+        // Tagged entries decode the whole chunk (at most one maximum-size
+        // chunk) and slice out the requested logical range.
+        let mut stored = vec![0u8; chunk_ref.len as usize];
+        read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+        let decoded = decode_chunk_payload(&stored, chunk_ref.slab_id, chunk_ref.offset)?;
+        if decoded.len() != desc.len as usize {
+            return Err(Error::MissingChunk(format!(
+                "{} (decoded length mismatch: decoded {}, metadata {})",
+                hex32(&desc.hash),
+                decoded.len(),
+                desc.len
+            )));
+        }
+        Ok(decoded[start as usize..(start + len) as usize].to_vec())
     }
 
     fn ingest_reader(
@@ -2918,7 +2948,8 @@ impl Volume {
             return Ok(ChunkDesc { hash, len });
         }
 
-        let entry_len = ENTRY_HEADER_LEN + data.len() as u64;
+        let payload = encode_chunk_payload(data);
+        let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         if active.len + entry_len > active.max_bytes {
             self.rotate_active_slab(&mut active)?;
@@ -2936,8 +2967,8 @@ impl Volume {
                 offset: 0,
                 reason: "active slab missing".into(),
             })?;
-        let header = encode_entry_header(&hash, len);
-        append_vectored_at(&file, &[&header, data], active.len)?;
+        let header = encode_entry_header(&hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
+        append_vectored_at(&file, &[&header, &payload[..]], active.len)?;
         active.len += entry_len;
         touched_slabs.insert(slab_id, file);
         self.chunks.write().expect("chunk lock poisoned").insert(
@@ -2945,7 +2976,8 @@ impl Volume {
             ChunkRef {
                 slab_id,
                 offset,
-                len,
+                len: payload.len() as u32,
+                compressed: true,
             },
         );
         let _ = durability;
@@ -2973,6 +3005,13 @@ impl Volume {
             return Ok(());
         }
 
+        // Encode tagged payloads once; slab accounting below uses stored
+        // (compressed) lengths so placements match bytes actually written.
+        let payloads: Vec<Vec<u8>> = missing
+            .iter()
+            .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file)))
+            .collect();
+
         let sync_data = durability == Durability::DataAndJournal;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         let mut placements = Vec::with_capacity(missing.len());
@@ -2982,7 +3021,7 @@ impl Volume {
             let mut end = start;
             let mut group_bytes = 0u64;
             while end < missing.len() {
-                let entry_len = ENTRY_HEADER_LEN + missing[end].1.len as u64;
+                let entry_len = ENTRY_HEADER_LEN + payloads[end].len() as u64;
                 if active.len + group_bytes + entry_len > active.max_bytes {
                     break;
                 }
@@ -2996,7 +3035,14 @@ impl Volume {
             }
 
             let group = &missing[start..end];
-            self.append_chunk_group(active.id, group, active.len, sync_data, &mut placements)?;
+            self.append_chunk_group(
+                active.id,
+                group,
+                &payloads[start..end],
+                active.len,
+                sync_data,
+                &mut placements,
+            )?;
             active.len += group_bytes;
             start = end;
         }
@@ -3024,6 +3070,7 @@ impl Volume {
         &self,
         slab_id: u64,
         group: &[(&crate::chunker::PreparedFile, &PreparedChunk)],
+        payloads: &[Vec<u8>],
         start_offset: u64,
         sync: bool,
         placements: &mut Vec<(Hash, ChunkRef)>,
@@ -3041,13 +3088,17 @@ impl Volume {
             })?;
 
         let mut headers = Vec::with_capacity(group.len());
-        for (_, chunk) in group {
-            headers.push(encode_entry_header(&chunk.hash, chunk.len));
+        for (index, (_, chunk)) in group.iter().enumerate() {
+            headers.push(encode_entry_header(
+                &chunk.hash,
+                payloads[index].len() as u32,
+                ENTRY_VERSION_TAGGED,
+            ));
         }
         let mut pieces: Vec<&[u8]> = Vec::with_capacity(group.len() * 2);
-        for (index, (prepared, chunk)) in group.iter().enumerate() {
+        for (index, _) in group.iter().enumerate() {
             pieces.push(&headers[index][..]);
-            pieces.push(chunk.bytes(prepared));
+            pieces.push(&payloads[index][..]);
         }
         append_vectored_at(&file, &pieces, start_offset)?;
         if sync {
@@ -3055,16 +3106,17 @@ impl Volume {
         }
 
         let mut offset = start_offset;
-        for (_, chunk) in group {
+        for (index, (_, chunk)) in group.iter().enumerate() {
             placements.push((
                 chunk.hash,
                 ChunkRef {
                     slab_id,
                     offset,
-                    len: chunk.len,
+                    len: payloads[index].len() as u32,
+                    compressed: true,
                 },
             ));
-            offset += ENTRY_HEADER_LEN + chunk.len as u64;
+            offset += ENTRY_HEADER_LEN + payloads[index].len() as u64;
         }
         Ok(())
     }
