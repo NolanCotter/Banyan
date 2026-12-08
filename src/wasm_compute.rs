@@ -28,6 +28,11 @@ pub(crate) struct EffectsContext {
     reads_done: usize,
     reader: fn(*mut (), &str) -> Result<Vec<u8>>,
     reader_ctx: *mut (),
+    write_allowed_paths: BTreeSet<String>,
+    max_write_bytes: usize,
+    writes_done_bytes: usize,
+    writer: Option<fn(*mut (), &str, &[u8]) -> Result<()>>,
+    writer_ctx: *mut (),
 }
 
 impl EffectsContext {
@@ -45,7 +50,26 @@ impl EffectsContext {
             reads_done: 0,
             reader,
             reader_ctx,
+            write_allowed_paths: BTreeSet::new(),
+            max_write_bytes: 0,
+            writes_done_bytes: 0,
+            writer: None,
+            writer_ctx: std::ptr::null_mut(),
         }
+    }
+
+    pub(crate) fn with_writer(
+        mut self,
+        write_allowed_paths: BTreeSet<String>,
+        max_write_bytes: u64,
+        writer: fn(*mut (), &str, &[u8]) -> Result<()>,
+        writer_ctx: *mut (),
+    ) -> Self {
+        self.write_allowed_paths = write_allowed_paths;
+        self.max_write_bytes = usize::try_from(max_write_bytes).unwrap_or(usize::MAX);
+        self.writer = Some(writer);
+        self.writer_ctx = writer_ctx;
+        self
     }
 }
 
@@ -67,6 +91,64 @@ impl Drop for EffectsGuard {
 fn install_effects(context: EffectsContext) -> EffectsGuard {
     let previous = ACTIVE_EFFECTS.with(|cell| cell.borrow_mut().replace(context));
     EffectsGuard(previous)
+}
+
+/// Host implementation of `agentfs.write_file(path_ptr, path_len, data_ptr,
+/// data_len) -> 0 | -1 (denied) | -2 (exceeds cumulative write budget)`.
+fn write_file_host(
+    mut caller: Caller<'_, HostState>,
+    path_ptr: i32,
+    path_len: i32,
+    data_ptr: i32,
+    data_len: i32,
+) -> i32 {
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return -1;
+    };
+    if path_ptr < 0 || path_len < 0 || data_ptr < 0 || data_len < 0 {
+        return -1;
+    }
+    let mut path_bytes = vec![0u8; path_len as usize];
+    if memory
+        .read(&caller, path_ptr as usize, &mut path_bytes)
+        .is_err()
+    {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(&path_bytes) else {
+        return -1;
+    };
+    ACTIVE_EFFECTS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(context) = guard.as_mut() else {
+            return -1;
+        };
+        let Some(writer) = context.writer else {
+            return -1;
+        };
+        if !context.write_allowed_paths.contains(path) {
+            return -1;
+        }
+        if data_len as usize
+            > context
+                .max_write_bytes
+                .saturating_sub(context.writes_done_bytes)
+        {
+            return -2;
+        }
+        let mut data = vec![0u8; data_len as usize];
+        if memory.read(&caller, data_ptr as usize, &mut data).is_err() {
+            return -1;
+        }
+        let writer_ctx = context.writer_ctx;
+        match writer(writer_ctx, path, &data) {
+            Ok(()) => {
+                context.writes_done_bytes += data.len();
+                0
+            }
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Host implementation of `agentfs.read_file(path_ptr, path_len, out_ptr,
@@ -187,6 +269,18 @@ pub(crate) fn execute_wasm_transform(
         linker
             .func_wrap("agentfs", "read_file", read_file_host)
             .map_err(|error| Error::Compute(format!("cannot register host effects: {error}")))?;
+        let has_writer = ACTIVE_EFFECTS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|context| context.writer.is_some())
+        });
+        if has_writer {
+            linker
+                .func_wrap("agentfs", "write_file", write_file_host)
+                .map_err(|error| {
+                    Error::Compute(format!("cannot register host effects: {error}"))
+                })?;
+        }
     }
     let instance = linker
         .instantiate_and_start(&mut store, &module)

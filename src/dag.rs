@@ -108,6 +108,14 @@ pub enum DagOp {
         effects: Vec<String>,
         #[serde(default)]
         max_file_bytes: Option<u64>,
+        /// Logical paths the guest may write via `agentfs.write_file`.
+        /// Non-empty makes the op a mutation (serialized, staged into the
+        /// overlay like `write` ops); writes are provenance-tagged with the
+        /// operation id. Bounded cumulatively by `max_write_bytes`.
+        #[serde(default)]
+        write_effects: Vec<String>,
+        #[serde(default)]
+        max_write_bytes: Option<u64>,
         #[serde(default)]
         depends_on: Vec<String>,
     },
@@ -225,20 +233,20 @@ impl DagOp {
     }
 
     fn is_pure(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            DagOp::Wasm { write_effects, .. } => write_effects.is_empty(),
             DagOp::Const { .. }
-                | DagOp::Read { .. }
-                | DagOp::Slice { .. }
-                | DagOp::Concat { .. }
-                | DagOp::Replace { .. }
-                | DagOp::Hash { .. }
-                | DagOp::HexEncode { .. }
-                | DagOp::HexDecode { .. }
-                | DagOp::Reverse { .. }
-                | DagOp::Wasm { .. }
-                | DagOp::Query { .. }
-        )
+            | DagOp::Read { .. }
+            | DagOp::Slice { .. }
+            | DagOp::Concat { .. }
+            | DagOp::Replace { .. }
+            | DagOp::Hash { .. }
+            | DagOp::HexEncode { .. }
+            | DagOp::HexDecode { .. }
+            | DagOp::Reverse { .. }
+            | DagOp::Query { .. } => true,
+            _ => false,
+        }
     }
 
     fn dependencies(&self) -> Vec<String> {
@@ -752,11 +760,21 @@ fn validate_mutation_conflicts(
                 reads.push((index, (worldline.to_string(), normalize_path(path)?)));
             }
             DagOp::Wasm {
-                module, worldline, ..
+                module,
+                worldline,
+                effects,
+                write_effects,
+                ..
             } => {
                 let worldline = worldline_or_main(worldline.as_deref());
                 validate_worldline_name(worldline)?;
                 reads.push((index, (worldline.to_string(), normalize_path(module)?)));
+                for path in effects {
+                    reads.push((index, (worldline.to_string(), normalize_path(path)?)));
+                }
+                for path in write_effects {
+                    mutations.push((index, (worldline.to_string(), normalize_path(path)?)));
+                }
             }
             DagOp::Query { worldline, .. } => {
                 let worldline = worldline_or_main(worldline.as_deref());
@@ -1092,94 +1110,13 @@ fn execute_pure(
                 format!("{} bytes", reversed.len()),
             )
         }
-        DagOp::Wasm {
-            input,
-            module,
-            worldline,
-            fuel,
-            max_memory,
-            max_output,
-            effects,
-            max_file_bytes,
-            ..
-        } => {
-            let input = input_bytes(input, values)?;
-            let module_bytes =
-                read_logical_blob(volume, overlay, worldline.as_deref(), module, spool)?
-                    .read_all()?;
-            let fuel = fuel.unwrap_or(crate::wasm_compute::DEFAULT_FUEL);
-            let max_memory = max_memory.unwrap_or(crate::wasm_compute::DEFAULT_MAX_MEMORY as u64);
-            let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
-            let run_effectful = |volume: &Volume,
-                                 overlay: &Overlay,
-                                 module_bytes: &[u8],
-                                 input: &[u8],
-                                 effects: &[String],
-                                 max_file_bytes: Option<u64>|
-             -> Result<Vec<u8>> {
-                let mut reader_ctx = WasmFileReader {
-                    volume,
-                    overlay,
-                    worldline: worldline_or_main(worldline.as_deref()).to_string(),
-                };
-                let effects = crate::wasm_compute::EffectsContext::new(
-                    effects.iter().cloned().collect(),
-                    max_file_bytes.unwrap_or(16 * 1024 * 1024),
-                    64,
-                    wasm_file_reader_trampoline,
-                    &mut reader_ctx as *mut WasmFileReader as *mut (),
-                );
-                crate::wasm_compute::execute_wasm_transform(
-                    module_bytes,
-                    input,
-                    Some(fuel),
-                    Some(max_memory),
-                    Some(max_output),
-                    Some(effects),
-                )
-            };
-            let (output, cache_detail) = if !effects.is_empty() {
-                // Outputs depend on mutable volume state: never memoize.
-                (
-                    run_effectful(
-                        volume,
-                        overlay,
-                        &module_bytes,
-                        &input,
-                        effects,
-                        *max_file_bytes,
-                    )?,
-                    "effects, uncached",
-                )
-            } else if let Some(output) =
-                volume.wasm_cache_get(&module_bytes, &input, fuel, max_memory, max_output)
-            {
-                (output, "memo hit")
-            } else {
-                let output = crate::wasm_compute::execute_wasm_transform(
-                    &module_bytes,
-                    &input,
-                    Some(fuel),
-                    Some(max_memory),
-                    Some(max_output),
-                    None,
-                )?;
-                volume.wasm_cache_insert(
-                    &module_bytes,
-                    &input,
-                    fuel,
-                    max_memory,
-                    max_output,
-                    &output,
-                )?;
-                (output, "memo miss")
-            };
-            let output_len = output.len();
-            (
-                OpValue::Bytes(Blob::from_bytes(spool, output)?),
-                format!("{output_len} bytes via wasm, {cache_detail}"),
-            )
-        }
+        DagOp::Wasm { .. } => execute_wasm_op(
+            volume,
+            overlay as *const Overlay as *mut Overlay,
+            values,
+            spool,
+            op,
+        )?,
         DagOp::Query {
             worldline,
             path_contains,
@@ -1225,6 +1162,112 @@ fn execute_pure(
             output_units,
             detail,
         },
+    ))
+}
+
+/// Shared WASM execution for pure (read-effects only) and mutation
+/// (write-effects) contexts. `overlay` is a raw pointer because the pure
+/// path holds it shared while the mutation path holds it exclusively; the
+/// writer trampoline is only installed when `write_effects` is non-empty,
+/// which classification guarantees never happens on the pure path.
+fn execute_wasm_op(
+    volume: &Volume,
+    overlay: *mut Overlay,
+    values: &HashMap<String, OpValue>,
+    spool: &Spool,
+    op: &DagOp,
+) -> Result<(OpValue, String)> {
+    let DagOp::Wasm {
+        input,
+        module,
+        worldline,
+        fuel,
+        max_memory,
+        max_output,
+        effects,
+        max_file_bytes,
+        write_effects,
+        max_write_bytes,
+        ..
+    } = op
+    else {
+        return Err(Error::InvalidDag(format!(
+            "operation `{}` is not a wasm operation",
+            op.id()
+        )));
+    };
+    let overlay_ref = unsafe { &*overlay };
+    let input = input_bytes(input, values)?;
+    let module_bytes =
+        read_logical_blob(volume, overlay_ref, worldline.as_deref(), module, spool)?.read_all()?;
+    let fuel = fuel.unwrap_or(crate::wasm_compute::DEFAULT_FUEL);
+    let max_memory = max_memory.unwrap_or(crate::wasm_compute::DEFAULT_MAX_MEMORY as u64);
+    let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
+    let has_read_effects = !effects.is_empty();
+    let has_write_effects = !write_effects.is_empty();
+    let (output, cache_detail) = if has_read_effects || has_write_effects {
+        // Outputs depend on mutable volume state: never memoize.
+        let worldline_name = worldline_or_main(worldline.as_deref()).to_string();
+        let mut reader_ctx = WasmFileReader {
+            volume,
+            overlay: overlay as *const Overlay,
+            worldline: worldline_name.clone(),
+        };
+        let mut writer_ctx = WasmFileWriter {
+            overlay,
+            worldline: worldline_name,
+            spool,
+            op_id: op.id().to_string(),
+        };
+        let mut effects_ctx = crate::wasm_compute::EffectsContext::new(
+            effects.iter().cloned().collect(),
+            max_file_bytes.unwrap_or(16 * 1024 * 1024),
+            64,
+            wasm_file_reader_trampoline,
+            &mut reader_ctx as *mut WasmFileReader as *mut (),
+        );
+        if has_write_effects {
+            effects_ctx = effects_ctx.with_writer(
+                write_effects.iter().cloned().collect(),
+                max_write_bytes.unwrap_or(16 * 1024 * 1024),
+                wasm_file_writer_trampoline,
+                &mut writer_ctx as *mut WasmFileWriter as *mut (),
+            );
+        }
+        let output = crate::wasm_compute::execute_wasm_transform(
+            &module_bytes,
+            &input,
+            Some(fuel),
+            Some(max_memory),
+            Some(max_output),
+            Some(effects_ctx),
+        )?;
+        let detail = if has_write_effects {
+            "read+write effects, uncached"
+        } else {
+            "effects, uncached"
+        };
+        (output, detail)
+    } else if let Some(output) =
+        volume.wasm_cache_get(&module_bytes, &input, fuel, max_memory, max_output)
+    {
+        (output, "memo hit")
+    } else {
+        let output = crate::wasm_compute::execute_wasm_transform(
+            &module_bytes,
+            &input,
+            Some(fuel),
+            Some(max_memory),
+            Some(max_output),
+            None,
+        )?;
+        volume.wasm_cache_insert(&module_bytes, &input, fuel, max_memory, max_output, &output)?;
+        (output, "memo miss")
+    };
+    let output_len = output.len();
+    Ok((
+        OpValue::Bytes(Blob::from_bytes(spool, output)?),
+        format!("{output_len} bytes via wasm, {cache_detail}"),
     ))
 }
 
@@ -1335,6 +1378,10 @@ fn execute_mutation(
                 transactions.push((target.clone(), tx));
             }
             Ok((OpValue::Empty, report(op, detail)))
+        }
+        DagOp::Wasm { .. } => {
+            let (value, detail) = execute_wasm_op(volume, overlay, values, spool, op)?;
+            Ok((value, report(op, detail)))
         }
         other => Err(Error::InvalidDag(format!(
             "operation `{}` is not a mutation",
@@ -1561,7 +1608,7 @@ fn read_logical_blob(
 /// execution that uses its pointer.
 struct WasmFileReader<'a> {
     volume: &'a Volume,
-    overlay: &'a Overlay,
+    overlay: *const Overlay,
     worldline: String,
 }
 
@@ -1569,7 +1616,45 @@ fn wasm_file_reader_trampoline(ctx: *mut (), path: &str) -> Result<Vec<u8>> {
     // SAFETY: `ctx` is the `WasmFileReader` owned by the calling
     // `execute_pure` frame, which outlives the synchronous guest execution.
     let reader = unsafe { &*ctx.cast::<WasmFileReader<'_>>() };
-    read_logical_bytes(reader.volume, reader.overlay, Some(&reader.worldline), path)
+    let overlay = unsafe { &*reader.overlay };
+    read_logical_bytes(reader.volume, overlay, Some(&reader.worldline), path)
+}
+
+/// Writer state behind the WASM `agentfs.write_file` trampoline. Stages
+/// guest writes into the DAG overlay (same provenance discipline as `write`
+/// ops) for the atomic flush that follows the graph.
+struct WasmFileWriter<'a> {
+    overlay: *mut Overlay,
+    worldline: String,
+    spool: &'a Spool,
+    op_id: String,
+}
+
+fn wasm_file_writer_trampoline(ctx: *mut (), path: &str, data: &[u8]) -> Result<()> {
+    // SAFETY: `ctx` is the `WasmFileWriter` owned by the calling mutation
+    // frame, which outlives the synchronous guest execution.
+    let writer = unsafe { &mut *ctx.cast::<WasmFileWriter<'_>>() };
+    let path = normalize_path(path)?;
+    let blob = Blob::from_bytes(writer.spool, data.to_vec())?;
+    let overlay = unsafe { &mut *writer.overlay };
+    overlay.entry(writer.worldline.clone()).or_default().insert(
+        path.clone(),
+        OverlayEntry::Upsert {
+            blob,
+            attrs: BTreeMap::new(),
+            provenance: vec![
+                Provenance {
+                    kind: "agentfs.operation".into(),
+                    reference: writer.op_id.clone(),
+                },
+                Provenance {
+                    kind: "agentfs.wasm_write".into(),
+                    reference: path,
+                },
+            ],
+        },
+    );
+    Ok(())
 }
 
 fn read_logical_bytes(

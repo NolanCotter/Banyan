@@ -1207,6 +1207,8 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
                 max_output: Some(1024),
                 effects: vec![],
                 max_file_bytes: None,
+                write_effects: vec![],
+                max_write_bytes: None,
                 depends_on: vec![],
             },
             agentfs::DagOp::Write {
@@ -1265,6 +1267,8 @@ fn wasm_transform_is_importless_and_fuel_limited() {
                 max_output: None,
                 effects: vec![],
                 max_file_bytes: None,
+                write_effects: vec![],
+                max_write_bytes: None,
                 depends_on: vec![],
             },
         ],
@@ -1354,6 +1358,8 @@ fn wasm_compute_memo_is_persistent_and_derived() {
                 max_output: Some(1024),
                 effects: vec![],
                 max_file_bytes: None,
+                write_effects: vec![],
+                max_write_bytes: None,
                 depends_on: vec![],
             },
         ]
@@ -2095,7 +2101,7 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
     let mut round = 0u64;
     // At least 8 rounds; under heavy host load a child may not commit within
     // the short kill delays, so allow longer-delay retries before giving up.
-    while round < 8 || (max_generation == 0 && round < 16) {
+    while round < 8 || (max_generation == 0 && round < 24) {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("volume");
         {
@@ -2126,8 +2132,10 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             .expect("spawn soak child");
         let delay_ms = if round < 8 {
             5 + (round * 37 + 11) % 55
-        } else {
+        } else if round < 16 {
             250
+        } else {
+            1000
         };
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         child.kill().expect("sigkill soak child");
@@ -2684,7 +2692,7 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
     let exe = std::env::current_exe().expect("current exe");
     let mut max_generation = 0u64;
     let mut round = 0u64;
-    while round < 6 || (max_generation == 0 && round < 12) {
+    while round < 6 || (max_generation == 0 && round < 18) {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("volume");
         {
@@ -2715,8 +2723,10 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
             .expect("spawn soak child");
         let delay_ms = if round < 6 {
             10 + (round * 53 + 7) % 70
-        } else {
+        } else if round < 12 {
             300
+        } else {
+            1000
         };
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         child.kill().expect("sigkill soak child");
@@ -2967,6 +2977,8 @@ fn wasm_effects_read_only_allowlisted_files() {
                 max_output: Some(1024 * 1024),
                 effects,
                 max_file_bytes: Some(4096),
+                write_effects: vec![],
+                max_write_bytes: None,
                 depends_on: vec![],
             },
             agentfs::DagOp::Write {
@@ -2998,6 +3010,110 @@ fn wasm_effects_read_only_allowlisted_files() {
     assert!(
         agentfs::execute_dag(&volume, &ops(vec!["input.bin".into()]), Default::default()).is_err()
     );
+}
+
+const WRITE_FILE_WAT: &str = r#"
+(module
+  (import "agentfs" "write_file" (func $write_file (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 2048) "written-by-guest.txt")
+  (data (i32.const 4096) "guest-payload-123")
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
+    (local $rc i32)
+    (local.set $rc
+      (call $write_file (i32.const 2048) (i32.const 20) (i32.const 4096) (i32.const 17)))
+    (i64.or
+      (i64.shl (i64.extend_i32_u (i32.const 1024)) (i64.const 32))
+      (i64.extend_i32_u (local.get $rc)))))
+"#;
+
+#[test]
+fn wasm_write_effects_stage_into_overlay() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put(
+            "main",
+            "modules/writer.wat",
+            WRITE_FILE_WAT.as_bytes().to_vec(),
+        )
+        .unwrap();
+
+    let ops = |write_effects: Vec<String>| {
+        vec![
+            agentfs::DagOp::Const {
+                id: "input".into(),
+                text: Some("go".into()),
+                hex: None,
+            },
+            agentfs::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/writer.wat".into(),
+                worldline: None,
+                fuel: Some(1_000_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024 * 1024),
+                effects: vec![],
+                max_file_bytes: None,
+                write_effects,
+                max_write_bytes: Some(4096),
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Read {
+                id: "read-back".into(),
+                path: "written-by-guest.txt".into(),
+                worldline: None,
+                depends_on: vec!["transform".into()],
+            },
+            agentfs::DagOp::Write {
+                id: "write".into(),
+                path: "output.txt".into(),
+                worldline: None,
+                input: Some("read-back".into()),
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: Vec::new(),
+                depends_on: vec![],
+            },
+        ]
+    };
+
+    // Undeclared write effect: the import cannot be satisfied.
+    assert!(agentfs::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
+    // Wrong allowlist entry: guest write is denied at runtime.
+    assert!(agentfs::execute_dag(
+        &volume,
+        &ops(vec!["somewhere-else.txt".into()]),
+        Default::default()
+    )
+    .is_err());
+    assert!(volume.get("main", "written-by-guest.txt").is_err());
+
+    // Declared write effect: guest write stages into the overlay, is
+    // visible to the dependent read, and commits with the graph flush.
+    agentfs::execute_dag(
+        &volume,
+        &ops(vec!["written-by-guest.txt".into()]),
+        Default::default(),
+    )
+    .expect("write-effect dag");
+    assert_eq!(
+        volume.get("main", "written-by-guest.txt").unwrap(),
+        b"guest-payload-123"
+    );
+    assert_eq!(
+        volume.get("main", "output.txt").unwrap(),
+        b"guest-payload-123"
+    );
+    let provenance = volume
+        .stat("main", "written-by-guest.txt")
+        .unwrap()
+        .provenance;
+    assert!(provenance.iter().any(
+        |entry| entry.kind == "agentfs.wasm_write" && entry.reference == "written-by-guest.txt"
+    ));
 }
 
 #[test]
