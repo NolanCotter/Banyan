@@ -24,6 +24,21 @@ impl JournalWriter {
         Ok(Self { id, file, len })
     }
 
+    /// Open without creating or requesting write access, so read-only
+    /// volume opens work on read-only media. A directory path is accepted
+    /// as a never-written placeholder (length 0) for volumes whose journal
+    /// has no segments yet.
+    pub(crate) fn open_readonly(id: u64, path: PathBuf) -> Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let metadata = file.metadata()?;
+        let len = if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        Ok(Self { id, file, len })
+    }
+
     pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
         let payload = bincode::serialize(event)?;
         if payload.len() > MAX_FRAME_LEN as usize {

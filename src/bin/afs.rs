@@ -54,7 +54,8 @@ enum Commands {
         #[arg(long, default_value = "main")]
         worldline: String,
     },
-    /// Mount one worldline as a blocking read-only POSIX/FUSE snapshot.
+    /// Mount one worldline as a blocking POSIX/FUSE projection (writable
+    /// unless --read-only or --at is given).
     Mount {
         volume: PathBuf,
         mountpoint: PathBuf,
