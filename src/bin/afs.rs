@@ -284,6 +284,10 @@ enum Commands {
         /// that has no volume.id. Never permits a conflicting volume.id.
         #[arg(long)]
         adopt_unidentified_replica: bool,
+        /// Seconds between replication rounds in watch mode (0 = one-shot).
+        /// Use --keep-generations to bound rollback storage in long-running watch mode.
+        #[arg(long, default_value_t = 0)]
+        watch: u64,
     },
     /// Restore the currently published SSH replica generation into a fresh
     /// local volume directory, verifying every chunk before atomic publication.
@@ -805,6 +809,7 @@ fn main() -> Result<()> {
             identity_file,
             keep_generations,
             adopt_unidentified_replica,
+            watch,
         } => {
             if at.is_some() {
                 return Err(agentfs::Error::InvalidInput(
@@ -812,9 +817,8 @@ fn main() -> Result<()> {
                 )
                 .into());
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&replicate_ssh_command(
+            loop {
+                let result = replicate_ssh_command(
                     &volume,
                     &destination,
                     SshReplicationConfig {
@@ -827,8 +831,22 @@ fn main() -> Result<()> {
                         adopt_unidentified_replica,
                     },
                     &options,
-                )?)?
-            );
+                );
+                match result {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    }
+                    Err(error) if watch == 0 => return Err(error),
+                    Err(error) => eprintln!("replicate-ssh failed: {error}"),
+                }
+                if watch == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(watch));
+            }
         }
         Commands::RestoreSsh {
             source,
@@ -1019,6 +1037,7 @@ struct SshReplicationReport {
     transfer_seconds: f64,
     verification_seconds: f64,
     pruned_generations: Vec<String>,
+    skipped_unchanged: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2004,6 +2023,57 @@ fn replicate_ssh_command(
     );
     run_output(&mut ssh, "remote capability probe")?;
 
+    // If the published generation is already at the currently committed
+    // source head, verify it without holding the writer-pausing snapshot
+    // lock. Re-read the head after verification: transaction ids are monotone,
+    // so equality proves no committed write was skipped by this no-op round.
+    // If anything changes or verification fails, fall through to a normal
+    // quiesced transfer so corruption can be repaired or fail closed.
+    if let Some(current_generation) = previous_generation.as_deref() {
+        let current_matches_unlocked_head = generation_link(&generation_base, current_generation)
+            == Some(Volume::open_read_only_with_options(&volume, options)?.head_tx());
+        if current_matches_unlocked_head {
+            let verification_start = Instant::now();
+            let mut doctor = remote_afs_command.clone();
+            if let Some(path) = remote_key_file {
+                doctor.push_str(" --key-file ");
+                doctor.push_str(&shell_quote_remote(path));
+            }
+            doctor.push_str(" doctor ");
+            doctor.push_str(&shell_quote(current_generation));
+            let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &doctor);
+            if let Ok(output) = run_output(&mut ssh, "current remote replica verification") {
+                let unlocked_head =
+                    Volume::open_read_only_with_options(&volume, options)?.head_tx();
+                let usable = parse_remote_doctor_verification(
+                    &output.stdout,
+                    unlocked_head,
+                    current_generation,
+                )
+                .and_then(|report| {
+                    validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())
+                        .map(|()| report)
+                });
+                if let Ok(report) = usable {
+                    return Ok(SshReplicationReport {
+                        target: destination.target,
+                        destination: destination.path,
+                        generation_path: current_generation.to_string(),
+                        source_last_tx: unlocked_head,
+                        destination_last_tx: report.destination_last_tx,
+                        healthy: report.healthy,
+                        verified_chunks: report.verified_chunks,
+                        bad_chunks: report.bad_chunks,
+                        transfer_seconds: 0.0,
+                        verification_seconds: verification_start.elapsed().as_secs_f64(),
+                        pruned_generations: Vec::new(),
+                        skipped_unchanged: true,
+                    });
+                }
+            }
+        }
+    }
+
     // Hold the same interprocess snapshot lock as live backups across the
     // network byte transfer. Writers can resume as soon as the stable
     // generation exists remotely; verification and symlink publication do not
@@ -2166,6 +2236,7 @@ fn replicate_ssh_command(
         transfer_seconds,
         verification_seconds,
         pruned_generations,
+        skipped_unchanged: false,
     })
 }
 
@@ -2778,12 +2849,15 @@ mod tests {
         let without_retention =
             Cli::try_parse_from(["afs", "replicate-ssh", "/volume", "host:/srv/replica"]).unwrap();
         let Commands::ReplicateSsh {
-            keep_generations, ..
+            keep_generations,
+            watch,
+            ..
         } = without_retention.command
         else {
             panic!("parsed wrong subcommand");
         };
         assert_eq!(keep_generations, None);
+        assert_eq!(watch, 0);
 
         let with_retention = Cli::try_parse_from([
             "afs",
@@ -2792,6 +2866,8 @@ mod tests {
             "host:/srv/replica",
             "--keep-generations",
             "3",
+            "--watch",
+            "5",
         ])
         .unwrap();
         let Commands::ReplicateSsh {
@@ -2801,6 +2877,10 @@ mod tests {
             panic!("parsed wrong subcommand");
         };
         assert_eq!(keep_generations, Some(3));
+        let Commands::ReplicateSsh { watch, .. } = with_retention.command else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(watch, 5);
     }
 
     #[test]
