@@ -864,6 +864,70 @@ fn garbage_collection_reclaims_dead_chunks_and_preserves_live_data() {
 }
 
 #[test]
+fn gc_repacks_victim_chunks_in_logical_file_order() {
+    fn slab_hash_order(root: &Path) -> Vec<[u8; 32]> {
+        let mut paths: Vec<_> = std::fs::read_dir(root.join("slabs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "slab"))
+            .collect();
+        paths.sort();
+        let mut hashes = Vec::new();
+        for path in paths {
+            let bytes = std::fs::read(path).unwrap();
+            let mut offset = 16usize;
+            while offset + 48 <= bytes.len() {
+                let len = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+                hashes.push(bytes[offset + 16..offset + 48].try_into().unwrap());
+                offset += 48 + len as usize;
+            }
+        }
+        hashes
+    }
+
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    let write_revision = |revision: u8| {
+        volume
+            .put_batch(
+                "main",
+                vec![
+                    WriteFile::new("z-last.txt", vec![b'z', revision]),
+                    WriteFile::new("a-first.txt", vec![b'a', revision]),
+                    WriteFile::new("m-middle.txt", vec![b'm', revision]),
+                ],
+            )
+            .unwrap();
+    };
+    write_revision(1);
+    write_revision(2);
+
+    let report = volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .expect("gc");
+    assert_eq!(report.copied_chunks, 3);
+
+    let order = slab_hash_order(&root);
+    let expected: Vec<[u8; 32]> = [[b'a', 2], [b'm', 2], [b'z', 2]]
+        .into_iter()
+        .map(|bytes| *blake3::hash(&bytes).as_bytes())
+        .collect();
+    let positions: Vec<usize> = expected
+        .iter()
+        .map(|hash| order.iter().position(|entry| entry == hash).unwrap())
+        .collect();
+    assert_eq!(
+        positions,
+        vec![0, 1, 2],
+        "logical file order should survive repacking; got hash order {order:?}"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
 fn scoped_volume_enforces_worldline_capabilities() {
     let (_temp, volume) = new_volume();
     volume
