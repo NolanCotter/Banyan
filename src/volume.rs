@@ -2985,13 +2985,17 @@ impl Volume {
         }
 
         // Capability key shape (absent is a legacy plaintext volume and
-        // is not penalized; a present key must be 32 bytes at mode 0600).
+        // is not penalized; a present key must parse — bare 32-byte legacy
+        // or CRC-checked 36-byte — at mode 0600).
         // A `.prev` key marks an in-flight/interrupted rotation window.
         let key_path = self.root.join("capability.key");
-        let capability_key_ok = match std::fs::metadata(&key_path) {
-            Ok(meta) => {
+        let capability_key_ok = match std::fs::read(&key_path) {
+            Ok(bytes) => {
                 use std::os::unix::fs::MetadataExt as _;
-                meta.len() == 32 && meta.mode() & 0o077 == 0
+                let mode_ok = std::fs::metadata(&key_path)
+                    .map(|meta| meta.mode() & 0o077 == 0)
+                    .unwrap_or(false);
+                mode_ok && crate::capability::parse_capability_key(&bytes).is_some()
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
@@ -3628,7 +3632,7 @@ impl Volume {
                 .truncate(true)
                 .mode(0o600)
                 .open(&next_path)?;
-            file.write_all(&next_bytes)?;
+            file.write_all(&crate::capability::serialize_capability_key(&next_bytes))?;
             file.sync_data()?;
         }
         sync_directory(root)?;
@@ -4810,12 +4814,12 @@ fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
 fn load_encryption_keys(root: &Path) -> Vec<[u8; 32]> {
     let mut keys = Vec::new();
     if let Ok(bytes) = std::fs::read(root.join("capability.key")) {
-        if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+        if let Some(key) = crate::capability::parse_capability_key(&bytes) {
             keys.push(derive_encryption_key(&key));
         }
     }
     if let Ok(bytes) = std::fs::read(root.join("capability.key.prev")) {
-        if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+        if let Some(key) = crate::capability::parse_capability_key(&bytes) {
             keys.push(derive_encryption_key(&key));
         }
     }

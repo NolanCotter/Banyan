@@ -3410,7 +3410,8 @@ fn rotate_encryption_key_reencrypts_and_preserves_data() {
     volume.put("main", "secret", data.clone()).unwrap();
     volume.put("main", "small", b"x".to_vec()).unwrap();
     let key_before = std::fs::read(root.join("capability.key")).unwrap();
-    assert_eq!(key_before.len(), 32);
+    // 32 raw key bytes + 4-byte CRC32 trailer.
+    assert_eq!(key_before.len(), 36);
 
     volume.rotate_encryption_key().unwrap();
     let key_after = std::fs::read(root.join("capability.key")).unwrap();
