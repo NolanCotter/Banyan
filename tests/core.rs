@@ -2101,6 +2101,68 @@ fn streaming_group_commit_is_atomic_across_worldlines() {
 }
 
 #[test]
+fn dag_large_values_spool_and_stream_to_writes() {
+    let (_temp, volume) = new_volume();
+    // 2 MiB pattern: above the 1 MiB DAG spool threshold on every path.
+    let big: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    volume.put("main", "big", big.clone()).unwrap();
+
+    let operations = vec![
+        agentfs::DagOp::Read {
+            id: "read-big".into(),
+            path: "big".into(),
+            worldline: None,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Slice {
+            id: "slice".into(),
+            input: "read-big".into(),
+            offset: 1000,
+            len: 500_000,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Concat {
+            id: "doubled".into(),
+            inputs: vec!["slice".into(), "slice".into()],
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Hash {
+            id: "hash".into(),
+            input: "doubled".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-doubled".into(),
+            path: "doubled".into(),
+            worldline: None,
+            input: Some("doubled".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-copy".into(),
+            path: "copy".into(),
+            worldline: None,
+            input: Some("read-big".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+
+    let mut expected = big[1000..501_000].to_vec();
+    expected.extend_from_slice(&big[1000..501_000]);
+    assert_eq!(volume.get("main", "doubled").unwrap(), expected);
+    assert_eq!(volume.get("main", "copy").unwrap(), big);
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

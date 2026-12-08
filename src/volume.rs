@@ -2055,6 +2055,19 @@ impl Volume {
         Ok(hits)
     }
 
+    /// Streaming content-match probe for one committed path: returns the
+    /// non-overlapping match count and ±48-byte snippet around the first
+    /// match, without materializing the file.
+    pub(crate) fn query_contains_path(
+        &self,
+        worldline: &str,
+        path: &str,
+        needle: &[u8],
+    ) -> Result<Option<(usize, String)>> {
+        let meta = self.meta(worldline, path)?;
+        self.stream_query_contains(&meta, needle)
+    }
+
     /// Streaming equivalent of counting non-overlapping `needle` matches and
     /// capturing the ±48-byte snippet around the first match. Memory stays
     /// bounded by one read block plus the needle, regardless of file size;

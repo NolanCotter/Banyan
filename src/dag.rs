@@ -1,11 +1,14 @@
 use crate::volume::{normalize_path, validate_worldline_name};
 use crate::{
-    Error, MergePreference, Provenance, QueryFilter, QueryHit, Result, Volume, WorldlineBatch,
-    WriteFile, WriteOptions,
+    Error, MergePreference, Provenance, QueryFilter, QueryHit, Result, StreamingWorldlineBatch,
+    StreamingWrite, Volume, WriteOptions,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -285,26 +288,167 @@ impl DagOp {
     }
 }
 
+/// Above this size, DAG byte values spill to temporary spool files instead
+/// of living entirely in memory.
+const SPOOL_THRESHOLD: u64 = 1024 * 1024;
+
+/// Per-execution spool directory for large DAG byte values. Files are removed
+/// when the execution finishes; blob paths are unique across parallel ops.
+struct Spool {
+    dir: tempfile::TempDir,
+    next: AtomicU64,
+}
+
+impl Spool {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir()?,
+            next: AtomicU64::new(1),
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.dir.path().join(format!("blob-{id}"))
+    }
+}
+
+/// A DAG byte value: either memory-resident (at most `SPOOL_THRESHOLD` bytes)
+/// or backed by a spool file for streaming reads, ranges, copies, and writes.
+#[derive(Clone, Debug)]
+enum Blob {
+    Memory(Vec<u8>),
+    Spooled { path: PathBuf, len: u64 },
+}
+
+impl Blob {
+    fn len(&self) -> u64 {
+        match self {
+            Blob::Memory(bytes) => bytes.len() as u64,
+            Blob::Spooled { len, .. } => *len,
+        }
+    }
+
+    fn from_bytes(spool: &Spool, bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() as u64 <= SPOOL_THRESHOLD {
+            return Ok(Blob::Memory(bytes));
+        }
+        let path = spool.path();
+        std::fs::write(&path, &bytes)?;
+        Ok(Blob::Spooled {
+            len: bytes.len() as u64,
+            path,
+        })
+    }
+
+    fn from_reader(
+        spool: &Spool,
+        mut reader: impl Read,
+        expected_len: Option<u64>,
+    ) -> Result<Self> {
+        if let Some(len) = expected_len {
+            if len <= SPOOL_THRESHOLD {
+                let mut bytes = Vec::with_capacity(len as usize);
+                reader.read_to_end(&mut bytes)?;
+                return Ok(Blob::Memory(bytes));
+            }
+        }
+        let path = spool.path();
+        let mut file = std::fs::File::create(&path)?;
+        let mut len = 0u64;
+        let mut block = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&block[..n])?;
+            len += n as u64;
+        }
+        file.sync_data()?;
+        Ok(Blob::Spooled { path, len })
+    }
+
+    fn read_all(&self) -> Result<Vec<u8>> {
+        match self {
+            Blob::Memory(bytes) => Ok(bytes.clone()),
+            Blob::Spooled { path, .. } => Ok(std::fs::read(path)?),
+        }
+    }
+
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        match self {
+            Blob::Memory(bytes) => Ok(bytes[offset as usize..(offset + len) as usize].to_vec()),
+            Blob::Spooled { path, .. } => {
+                use std::io::{Read as _, Seek, SeekFrom};
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut out = vec![0u8; len as usize];
+                file.read_exact(&mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    fn open_reader(&self) -> Result<Box<dyn Read + Send>> {
+        match self {
+            Blob::Memory(bytes) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
+            Blob::Spooled { path, .. } => {
+                Ok(Box::new(std::fs::File::open(path).map_err(Error::from)?))
+            }
+        }
+    }
+
+    fn copy_to(&self, out: &mut impl Write) -> std::io::Result<()> {
+        match self {
+            Blob::Memory(bytes) => out.write_all(bytes),
+            Blob::Spooled { path, .. } => {
+                let mut file = std::fs::File::open(path)?;
+                std::io::copy(&mut file, out)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn concat(spool: &Spool, inputs: &[Blob]) -> Result<Self> {
+        let total = inputs.iter().map(Blob::len).sum::<u64>();
+        if total <= SPOOL_THRESHOLD {
+            let mut bytes = Vec::with_capacity(total as usize);
+            for input in inputs {
+                input.copy_to(&mut bytes)?;
+            }
+            return Ok(Blob::Memory(bytes));
+        }
+        let path = spool.path();
+        let mut file = std::fs::File::create(&path)?;
+        for input in inputs {
+            input.copy_to(&mut file)?;
+        }
+        file.sync_data()?;
+        Ok(Blob::Spooled { path, len: total })
+    }
+}
+
 #[derive(Clone, Debug)]
 enum OpValue {
     Empty,
-    Bytes(Vec<u8>),
+    Bytes(Blob),
     Paths(Vec<String>),
 }
 
 impl OpValue {
-    fn as_bytes(&self) -> Vec<u8> {
+    fn as_bytes(&self) -> Result<Vec<u8>> {
         match self {
-            OpValue::Empty => Vec::new(),
-            OpValue::Bytes(bytes) => bytes.clone(),
-            OpValue::Paths(paths) => paths.join("\n").into_bytes(),
+            OpValue::Empty => Ok(Vec::new()),
+            OpValue::Bytes(blob) => blob.read_all(),
+            OpValue::Paths(paths) => Ok(paths.join("\n").into_bytes()),
         }
     }
 
     fn len(&self) -> usize {
         match self {
             OpValue::Empty => 0,
-            OpValue::Bytes(bytes) => bytes.len(),
+            OpValue::Bytes(blob) => blob.len() as usize,
             OpValue::Paths(paths) => paths.len(),
         }
     }
@@ -312,7 +456,11 @@ impl OpValue {
 
 #[derive(Clone, Debug)]
 enum OverlayEntry {
-    Upsert(WriteFile),
+    Upsert {
+        blob: Blob,
+        attrs: BTreeMap<String, String>,
+        provenance: Vec<Provenance>,
+    },
     Delete,
 }
 
@@ -346,6 +494,7 @@ pub fn execute_dag(
         return Err(Error::InvalidDag("operation list is empty".into()));
     }
     let levels = topological_levels(operations)?;
+    let spool = Spool::new()?;
     let mut values: HashMap<String, OpValue> = HashMap::new();
     let mut overlay = Overlay::new();
     let mut transactions = Vec::new();
@@ -361,7 +510,7 @@ pub fn execute_dag(
             .map(|index| {
                 (
                     *index,
-                    execute_pure(&operations[*index], volume, &values, &overlay),
+                    execute_pure(&operations[*index], volume, &values, &overlay, &spool),
                 )
             })
             .collect();
@@ -379,6 +528,7 @@ pub fn execute_dag(
                 &mut overlay,
                 &mut transactions,
                 options,
+                &spool,
             )?;
             values.insert(operations[index].id().to_string(), value);
             reports.push((index, report));
@@ -671,49 +821,52 @@ fn execute_pure(
     volume: &Volume,
     values: &HashMap<String, OpValue>,
     overlay: &Overlay,
+    spool: &Spool,
 ) -> Result<(OpValue, DagOperationReport)> {
     let (value, detail) = match op {
         DagOp::Const { text, hex, .. } => {
             let bytes = literal_bytes(text.as_deref(), hex.as_deref(), None, values)?;
+            let blob = Blob::from_bytes(spool, bytes)?;
             (
-                OpValue::Bytes(bytes.clone()),
-                format!("{} bytes", bytes.len()),
+                OpValue::Bytes(blob.clone()),
+                format!("{} bytes", blob.len()),
             )
         }
         DagOp::Read {
             path, worldline, ..
         } => {
-            let bytes = read_logical(volume, overlay, worldline.as_deref(), path)?;
+            let blob = read_logical_blob(volume, overlay, worldline.as_deref(), path, spool)?;
             (
-                OpValue::Bytes(bytes.clone()),
-                format!("{} bytes", bytes.len()),
+                OpValue::Bytes(blob.clone()),
+                format!("{} bytes", blob.len()),
             )
         }
         DagOp::Slice {
             input, offset, len, ..
         } => {
-            let bytes = input_bytes(input, values)?;
+            let blob = input_blob(input, values, spool)?;
             let end = offset.saturating_add(*len);
-            if *offset > bytes.len() as u64 || end > bytes.len() as u64 {
+            if end > blob.len() {
                 return Err(Error::InvalidDag(format!(
                     "slice `{input}` range [{offset}, {end}) exceeds {} bytes",
-                    bytes.len()
+                    blob.len()
                 )));
             }
-            let sliced = bytes[*offset as usize..end as usize].to_vec();
+            let sliced = Blob::from_bytes(spool, blob.read_range(*offset, *len)?)?;
             (
                 OpValue::Bytes(sliced.clone()),
                 format!("{} bytes", sliced.len()),
             )
         }
         DagOp::Concat { inputs, .. } => {
-            let mut bytes = Vec::new();
+            let mut blobs = Vec::with_capacity(inputs.len());
             for input in inputs {
-                bytes.extend_from_slice(&input_bytes(input, values)?);
+                blobs.push(input_blob(input, values, spool)?);
             }
+            let blob = Blob::concat(spool, &blobs)?;
             (
-                OpValue::Bytes(bytes.clone()),
-                format!("{} bytes", bytes.len()),
+                OpValue::Bytes(blob.clone()),
+                format!("{} bytes", blob.len()),
             )
         }
         DagOp::Replace {
@@ -734,15 +887,26 @@ fn execute_pure(
                 position = hit + needle.len();
             }
             replaced.extend_from_slice(&bytes[position..]);
+            let blob = Blob::from_bytes(spool, replaced)?;
             (
-                OpValue::Bytes(replaced.clone()),
-                format!("{} bytes", replaced.len()),
+                OpValue::Bytes(blob.clone()),
+                format!("{} bytes", blob.len()),
             )
         }
         DagOp::Hash { input, .. } => {
-            let bytes = input_bytes(input, values)?;
-            let digest = blake3::hash(&bytes).as_bytes().to_vec();
-            (OpValue::Bytes(digest), "32 bytes".to_string())
+            let blob = input_blob(input, values, spool)?;
+            let mut reader = blob.open_reader()?;
+            let mut hasher = blake3::Hasher::new();
+            let mut block = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut block)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&block[..n]);
+            }
+            let digest = hasher.finalize().as_bytes().to_vec();
+            (OpValue::Bytes(Blob::Memory(digest)), "32 bytes".to_string())
         }
         DagOp::HexEncode { input, .. } => {
             let bytes = input_bytes(input, values)?;
@@ -752,9 +916,10 @@ fn execute_pure(
                 encoded.push(HEX[(byte >> 4) as usize]);
                 encoded.push(HEX[(byte & 0x0f) as usize]);
             }
+            let len = encoded.len();
             (
-                OpValue::Bytes(encoded.clone()),
-                format!("{} bytes", encoded.len()),
+                OpValue::Bytes(Blob::from_bytes(spool, encoded)?),
+                format!("{len} bytes"),
             )
         }
         DagOp::HexDecode { input, .. } => {
@@ -762,17 +927,19 @@ fn execute_pure(
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| Error::InvalidDag("hex_decode input is not UTF-8".into()))?;
             let decoded = decode_hex(text)?;
+            let len = decoded.len();
             (
-                OpValue::Bytes(decoded.clone()),
-                format!("{} bytes", decoded.len()),
+                OpValue::Bytes(Blob::from_bytes(spool, decoded)?),
+                format!("{len} bytes"),
             )
         }
         DagOp::Reverse { input, .. } => {
             let mut bytes = input_bytes(input, values)?;
             bytes.reverse();
+            let len = bytes.len();
             (
-                OpValue::Bytes(bytes.clone()),
-                format!("{} bytes", bytes.len()),
+                OpValue::Bytes(Blob::from_bytes(spool, bytes)?),
+                format!("{len} bytes"),
             )
         }
         DagOp::Wasm {
@@ -785,7 +952,9 @@ fn execute_pure(
             ..
         } => {
             let input = input_bytes(input, values)?;
-            let module_bytes = read_logical(volume, overlay, worldline.as_deref(), module)?;
+            let module_bytes =
+                read_logical_blob(volume, overlay, worldline.as_deref(), module, spool)?
+                    .read_all()?;
             let fuel = fuel.unwrap_or(crate::wasm_compute::DEFAULT_FUEL);
             let max_memory = max_memory.unwrap_or(crate::wasm_compute::DEFAULT_MAX_MEMORY as u64);
             let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
@@ -811,9 +980,10 @@ fn execute_pure(
                 )?;
                 (output, "memo miss")
             };
+            let output_len = output.len();
             (
-                OpValue::Bytes(output.clone()),
-                format!("{} bytes via wasm, {cache_detail}", output.len()),
+                OpValue::Bytes(Blob::from_bytes(spool, output)?),
+                format!("{output_len} bytes via wasm, {cache_detail}"),
             )
         }
         DagOp::Query {
@@ -871,6 +1041,7 @@ fn execute_mutation(
     overlay: &mut Overlay,
     transactions: &mut Vec<(String, u64)>,
     options: WriteOptions,
+    spool: &Spool,
 ) -> Result<(OpValue, DagOperationReport)> {
     match op {
         DagOp::Write {
@@ -886,25 +1057,33 @@ fn execute_mutation(
             let worldline = worldline_or_main(worldline.as_deref());
             validate_worldline_name(worldline)?;
             let path = normalize_path(path)?;
-            let data = literal_bytes(text.as_deref(), hex.as_deref(), input.as_deref(), values)?;
-            let mut write = WriteFile::new(path.clone(), data.clone());
-            write.attrs = attrs.clone();
-            write.provenance = provenance.clone();
-            write.provenance.push(Provenance {
+            let blob = match input {
+                Some(input) => input_blob(input, values, spool)?,
+                None => Blob::from_bytes(
+                    spool,
+                    literal_bytes(text.as_deref(), hex.as_deref(), None, values)?,
+                )?,
+            };
+            let mut provenance = provenance.clone();
+            provenance.push(Provenance {
                 kind: "agentfs.operation".into(),
                 reference: op.id().to_string(),
             });
             if let Some(input) = input {
-                write.provenance.push(Provenance {
+                provenance.push(Provenance {
                     kind: "agentfs.derived_from".into(),
                     reference: input.clone(),
                 });
             }
-            overlay
-                .entry(worldline.to_string())
-                .or_default()
-                .insert(path.clone(), OverlayEntry::Upsert(write));
-            Ok((OpValue::Bytes(data), report(op, format!("staged {path}"))))
+            overlay.entry(worldline.to_string()).or_default().insert(
+                path.clone(),
+                OverlayEntry::Upsert {
+                    blob: blob.clone(),
+                    attrs: attrs.clone(),
+                    provenance,
+                },
+            );
+            Ok((OpValue::Bytes(blob), report(op, format!("staged {path}"))))
         }
         DagOp::Delete {
             path, worldline, ..
@@ -919,10 +1098,10 @@ fn execute_mutation(
             };
             let entries = overlay.entry(worldline.to_string()).or_default();
             match entries.get(&path) {
-                Some(OverlayEntry::Upsert(_)) if !committed_exists => {
+                Some(OverlayEntry::Upsert { .. }) if !committed_exists => {
                     entries.remove(&path);
                 }
-                Some(OverlayEntry::Upsert(_)) => {
+                Some(OverlayEntry::Upsert { .. }) => {
                     entries.insert(path.clone(), OverlayEntry::Delete);
                 }
                 Some(OverlayEntry::Delete) => {
@@ -977,27 +1156,61 @@ fn flush_overlay(
     transactions: &mut Vec<(String, u64)>,
 ) -> Result<()> {
     let pending = std::mem::take(overlay);
-    let mut batches = Vec::new();
-    let mut affected_worldlines = Vec::new();
+    // Phase 1: plan batches and open every blob reader. Readers must outlive
+    // the streaming commit call, so they stay in this scope.
+    type StagedWrite = (String, BTreeMap<String, String>, Vec<Provenance>);
+    let mut plan: Vec<(String, Vec<StagedWrite>, Vec<String>)> = Vec::new();
+    let mut blobs: Vec<Blob> = Vec::new();
     for (worldline, entries) in pending {
-        let mut writes = Vec::new();
+        let mut staged: Vec<(String, BTreeMap<String, String>, Vec<Provenance>)> = Vec::new();
         let mut deletes = Vec::new();
         for (path, entry) in entries {
             match entry {
-                OverlayEntry::Upsert(write) => writes.push(write),
+                OverlayEntry::Upsert {
+                    blob,
+                    attrs,
+                    provenance,
+                } => {
+                    blobs.push(blob);
+                    staged.push((path, attrs, provenance));
+                }
                 OverlayEntry::Delete => deletes.push(path),
             }
         }
-        if writes.is_empty() && deletes.is_empty() {
+        if staged.is_empty() && deletes.is_empty() {
             continue;
         }
+        plan.push((worldline, staged, deletes));
+    }
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let mut readers: Vec<Box<dyn Read + Send>> = Vec::with_capacity(blobs.len());
+    for blob in &blobs {
+        readers.push(blob.open_reader()?);
+    }
+    drop(blobs);
+
+    // Phase 2: build writes borrowing the readers disjointly.
+    let mut batches = Vec::with_capacity(plan.len());
+    let mut affected_worldlines = Vec::with_capacity(plan.len());
+    let mut reader_iter = readers.iter_mut();
+    for (worldline, staged, deletes) in plan {
         affected_worldlines.push(worldline.clone());
-        batches.push(WorldlineBatch::new(worldline, writes, deletes));
+        let mut writes = Vec::with_capacity(staged.len());
+        for (path, attrs, provenance) in staged {
+            let reader = reader_iter.next().expect("one reader per staged write");
+            let mut write = StreamingWrite::new(path, reader.as_mut());
+            write.attrs = attrs;
+            write.provenance = provenance;
+            writes.push(write);
+        }
+        batches.push(StreamingWorldlineBatch::new(worldline, writes, deletes));
     }
     if batches.is_empty() {
         return Ok(());
     }
-    let tx = volume.commit_group_with_options(batches, options)?;
+    let tx = volume.commit_streaming_group_with_options(batches, options)?;
     for worldline in affected_worldlines {
         transactions.push((worldline, tx));
     }
@@ -1020,13 +1233,13 @@ fn query_logical(
     if let Some(entries) = overlay.get(worldline) {
         for (path, entry) in entries {
             match entry {
-                OverlayEntry::Upsert(write) => {
-                    let mut attrs = logical
+                OverlayEntry::Upsert { blob, attrs, .. } => {
+                    let mut merged = logical
                         .get(path)
-                        .map(|(_, attrs)| attrs.clone())
+                        .map(|(_, existing)| existing.clone())
                         .unwrap_or_default();
-                    attrs.extend(write.attrs.clone());
-                    logical.insert(path.clone(), (write.data.len() as u64, attrs));
+                    merged.extend(attrs.clone());
+                    logical.insert(path.clone(), (blob.len(), merged));
                 }
                 OverlayEntry::Delete => {
                     logical.remove(path);
@@ -1072,7 +1285,22 @@ fn query_logical(
                         snippet: None,
                     }));
                 }
-                let bytes = read_logical(volume, overlay, Some(worldline), path)?;
+                // Committed paths stream through the volume's bounded matcher;
+                // only overlay-staged blobs are materialized here.
+                if !overlay
+                    .get(worldline)
+                    .is_some_and(|entries| entries.contains_key(path))
+                {
+                    return Ok(volume.query_contains_path(worldline, path, needle)?.map(
+                        |(score, snippet)| QueryHit {
+                            path: path.clone(),
+                            size: *size,
+                            score,
+                            snippet: Some(snippet),
+                        },
+                    ));
+                }
+                let bytes = read_logical_bytes(volume, overlay, Some(worldline), path)?;
                 let matches: Vec<usize> = memchr::memmem::find_iter(&bytes, needle).collect();
                 if matches.is_empty() {
                     return Ok(None);
@@ -1110,7 +1338,31 @@ fn query_logical(
     Ok(hits)
 }
 
-fn read_logical(
+fn read_logical_blob(
+    volume: &Volume,
+    overlay: &Overlay,
+    worldline: Option<&str>,
+    path: &str,
+    spool: &Spool,
+) -> Result<Blob> {
+    let worldline = worldline_or_main(worldline);
+    validate_worldline_name(worldline)?;
+    let path = normalize_path(path)?;
+    if let Some(entry) = overlay
+        .get(worldline)
+        .and_then(|entries| entries.get(&path))
+    {
+        return match entry {
+            OverlayEntry::Upsert { blob, .. } => Ok(blob.clone()),
+            OverlayEntry::Delete => Err(Error::FileNotFound(path, worldline.into())),
+        };
+    }
+    let meta = volume.meta(worldline, &path)?;
+    let reader = crate::VolumeReader::new(volume, meta.clone());
+    Blob::from_reader(spool, reader, Some(meta.size))
+}
+
+fn read_logical_bytes(
     volume: &Volume,
     overlay: &Overlay,
     worldline: Option<&str>,
@@ -1124,18 +1376,31 @@ fn read_logical(
         .and_then(|entries| entries.get(&path))
     {
         return match entry {
-            OverlayEntry::Upsert(write) => Ok(write.data.clone()),
+            OverlayEntry::Upsert { blob, .. } => blob.read_all(),
             OverlayEntry::Delete => Err(Error::FileNotFound(path, worldline.into())),
         };
     }
     volume.get(worldline, &path)
 }
 
+fn input_blob(input: &str, values: &HashMap<String, OpValue>, spool: &Spool) -> Result<Blob> {
+    match values.get(input) {
+        Some(OpValue::Bytes(blob)) => Ok(blob.clone()),
+        Some(OpValue::Paths(paths)) => Blob::from_bytes(spool, paths.join("\n").into_bytes()),
+        Some(OpValue::Empty) => Ok(Blob::Memory(Vec::new())),
+        None => Err(Error::InvalidDag(format!(
+            "operation input `{input}` has no value"
+        ))),
+    }
+}
+
 fn input_bytes(input: &str, values: &HashMap<String, OpValue>) -> Result<Vec<u8>> {
-    values
-        .get(input)
-        .map(OpValue::as_bytes)
-        .ok_or_else(|| Error::InvalidDag(format!("operation input `{input}` has no value")))
+    match values.get(input) {
+        Some(value) => value.as_bytes(),
+        None => Err(Error::InvalidDag(format!(
+            "operation input `{input}` has no value"
+        ))),
+    }
 }
 
 fn literal_bytes(
