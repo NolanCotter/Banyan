@@ -243,12 +243,14 @@ pub(crate) fn encode_chunk_payload(data: &[u8], enc_key: Option<&[u8; 32]>) -> R
 }
 
 /// Decode a version-2 tagged payload back to logical chunk bytes.
-/// `enc_key` is required only for tag-2 (encrypted) payloads.
+/// `enc_keys` are tried in order for tag-2 (encrypted) payloads (the
+/// rotation window holds current + previous keys); empty means encrypted
+/// payloads cannot be decoded.
 pub(crate) fn decode_chunk_payload(
     stored: &[u8],
     slab_id: u64,
     offset: u64,
-    enc_key: Option<&[u8; 32]>,
+    enc_keys: &[[u8; 32]],
 ) -> Result<Vec<u8>> {
     let corrupt = |reason: String| Error::CorruptSlab {
         slab_id,
@@ -259,11 +261,11 @@ pub(crate) fn decode_chunk_payload(
         return Err(corrupt("tagged payload shorter than prefix".into()));
     }
     if stored[0] == TAG_ENCRYPTED {
-        let Some(key) = enc_key else {
+        if enc_keys.is_empty() {
             return Err(corrupt(
                 "encrypted chunk but volume key is unavailable".into(),
             ));
-        };
+        }
         if stored.len() < ENCRYPTED_PREFIX_LEN {
             return Err(corrupt("encrypted payload shorter than nonce".into()));
         }
@@ -271,15 +273,20 @@ pub(crate) fn decode_chunk_payload(
         let nonce: [u8; 24] = stored[5..ENCRYPTED_PREFIX_LEN]
             .try_into()
             .expect("slice len");
-        let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-            .map_err(|_| corrupt("chunk encryption key rejected".into()))?;
-        let inner = cipher
-            .decrypt(
+        let mut last_error = None;
+        for key in enc_keys {
+            let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+                .map_err(|_| corrupt("chunk encryption key rejected".into()))?;
+            match cipher.decrypt(
                 chacha20poly1305::XNonce::from_slice(&nonce),
                 &stored[ENCRYPTED_PREFIX_LEN..],
-            )
-            .map_err(|_| corrupt("chunk authentication failed".into()))?;
-        return decode_tagged_body(&inner, slab_id, offset);
+            ) {
+                Ok(inner) => return decode_tagged_body(&inner, slab_id, offset),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let _ = last_error;
+        return Err(corrupt("chunk authentication failed".into()));
     }
     decode_tagged_body(stored, slab_id, offset)
 }
@@ -444,7 +451,7 @@ mod tests {
         assert!(v2_ref.compressed);
         assert_eq!(v2_ref.len as usize, payload.len());
         assert_eq!(
-            decode_chunk_payload(&payload, 1, v2_ref.offset, None).unwrap(),
+            decode_chunk_payload(&payload, 1, v2_ref.offset, &[]).unwrap(),
             v2_data
         );
     }

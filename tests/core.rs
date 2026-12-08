@@ -3261,12 +3261,9 @@ fn random_corruption_never_panics_or_returns_wrong_bytes() {
                 let at = (next() as usize) % bytes.len();
                 bytes[at] ^= (next() as u8) | 1;
             }
-            match next() % 4 {
-                0 => {
-                    let keep = (next() as usize) % (bytes.len() + 1);
-                    bytes.truncate(keep);
-                }
-                _ => {}
+            if next() % 4 == 0 {
+                let keep = (next() as usize) % (bytes.len() + 1);
+                bytes.truncate(keep);
             }
             std::fs::write(&target, &bytes).unwrap();
         }
@@ -3277,14 +3274,13 @@ fn random_corruption_never_panics_or_returns_wrong_bytes() {
             Ok(volume) => {
                 // verify must complete (report) or error cleanly — never panic.
                 let _ = volume.verify();
-                match volume.get("main", "f") {
-                    Ok(got) => assert!(
-                        allowed.iter().any(|v| *v == got.as_slice()),
+                if let Ok(got) = volume.get("main", "f") {
+                    assert!(
+                        allowed.contains(&got.as_slice()),
                         "iteration {iteration}: silently wrong bytes ({} bytes): {:02x?}",
                         got.len(),
                         &got[..got.len().min(16)]
-                    ),
-                    Err(_) => {}
+                    );
                 }
             }
         }
@@ -3381,6 +3377,45 @@ fn journal_rotation_inner() -> Result<(), Box<dyn std::error::Error>> {
     let volume = Volume::open(&root)?;
     assert_eq!(volume.get("main", "dir/file-0-0")?.len(), 512);
     Ok(())
+}
+
+#[test]
+fn rotate_encryption_key_reencrypts_and_preserves_data() {
+    let (_temp, volume) = new_volume();
+    let root = _temp.path().join("volume");
+    let data = b"rotate-me-please-0123456789".repeat(100);
+    volume.put("main", "secret", data.clone()).unwrap();
+    volume.put("main", "small", b"x".to_vec()).unwrap();
+    let key_before = std::fs::read(root.join("capability.key")).unwrap();
+    assert_eq!(key_before.len(), 32);
+
+    volume.rotate_encryption_key().unwrap();
+    let key_after = std::fs::read(root.join("capability.key")).unwrap();
+    assert_ne!(key_before, key_after, "key file must change on rotation");
+    assert!(!root.join("capability.key.prev").exists());
+    assert!(!root.join("capability.key.next").exists());
+    assert_eq!(volume.get("main", "secret").unwrap(), data);
+    assert_eq!(volume.get("main", "small").unwrap(), b"x");
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    drop(volume);
+
+    // Reopen derives the new key and reads everything; rotate again.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "secret").unwrap(), data);
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(volume.get("main", "secret").unwrap(), data);
+    let key_third = std::fs::read(root.join("capability.key")).unwrap();
+    assert_ne!(key_after, key_third);
+    drop(volume);
+
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "secret").unwrap(), data);
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    // New writes after rotation use the new key transparently.
+    volume
+        .put("main", "after", b"post-rotation".to_vec())
+        .unwrap();
+    assert_eq!(volume.get("main", "after").unwrap(), b"post-rotation");
 }
 
 #[test]
