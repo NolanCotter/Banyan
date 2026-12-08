@@ -2830,6 +2830,55 @@ fn long_soak_survives_repeated_sigkill_rounds() {
 }
 
 #[test]
+fn promote_replica_requires_quiesced_source_and_clean_replica() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"alpha".to_vec()).unwrap();
+    let root = _temp.path().join("volume");
+    let dest = _temp.path().join("replica");
+    volume.replicate_to(&dest).unwrap();
+
+    // Source still held open by this process (writer lock): promotion must
+    // refuse rather than create a divergent second writer.
+    let refused = Volume::promote_replica(&root, &dest);
+    assert!(
+        matches!(refused, Err(Error::InvalidInput(_))),
+        "{refused:?}"
+    );
+    drop(volume);
+
+    // Corrupt a replica slab byte: promotion must refuse on verification.
+    let slab_path = std::fs::read_dir(dest.join("slabs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&slab_path).unwrap();
+    let at = bytes.len() / 2;
+    bytes[at] ^= 0xff;
+    std::fs::write(&slab_path, &bytes).unwrap();
+    let refused = Volume::promote_replica(&root, &dest);
+    assert!(refused.is_err(), "{refused:?}");
+
+    // Repair by removing the corrupt replica slab (backup sync is
+    // size-based, so same-size corruption is detected, not auto-healed)
+    // and re-replicating from a fresh source handle, then promote.
+    std::fs::remove_file(&slab_path).unwrap();
+    let volume = Volume::open(&root).unwrap();
+    volume.replicate_to(&dest).unwrap();
+    drop(volume);
+    let report = Volume::promote_replica(&root, &dest).unwrap();
+    assert_eq!(report.bad_chunks, 0);
+    assert!(report.tx >= 1);
+    let promoted = Volume::open(&dest).unwrap();
+    assert_eq!(promoted.get("main", "a").unwrap(), b"alpha");
+    promoted
+        .put("main", "b", b"after-promotion".to_vec())
+        .unwrap();
+    assert_eq!(promoted.get("main", "b").unwrap(), b"after-promotion");
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

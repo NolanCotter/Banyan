@@ -227,6 +227,13 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         watch: u64,
     },
+    /// Promote a verified replica to live, refusing while the source is
+    /// still writable by another process.
+    Promote {
+        replica: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+    },
     /// Write a namespace manifest and rotate the journal.
     Checkpoint { volume: PathBuf },
     /// Benchmark batch ingest, parallel reads, query, and optionally host-file baseline.
@@ -606,6 +613,12 @@ fn main() -> Result<()> {
                 }
                 std::thread::sleep(std::time::Duration::from_secs(watch));
             }
+        }
+        Commands::Promote { replica, source } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Volume::promote_replica(&source, &replica)?)?
+            );
         }
         Commands::Checkpoint { volume } => {
             let volume = open_volume(&volume, at)?;
