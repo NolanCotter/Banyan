@@ -451,7 +451,7 @@ fn main() -> Result<()> {
             out,
             worldline,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let mut reader = volume.open_reader(&worldline, &path)?;
             write_stream_output(out, &mut reader)?;
         }
@@ -483,7 +483,7 @@ fn main() -> Result<()> {
             out,
             worldline,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let data = volume.read_range(&worldline, &path, offset, len)?;
             write_output(out, &data)?;
         }
@@ -533,7 +533,7 @@ fn main() -> Result<()> {
             worldline,
             json,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let files = volume.list(&worldline, &prefix)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&files)?);
@@ -548,7 +548,7 @@ fn main() -> Result<()> {
             path,
             worldline,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let info = volume.stat(&worldline, &path)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
@@ -582,7 +582,7 @@ fn main() -> Result<()> {
             worldline,
             json,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let (tag_key, tag_value) = parse_tag(tag)?;
             let hits = volume.query(
                 &worldline,
@@ -645,7 +645,7 @@ fn main() -> Result<()> {
             println!("tx {}", volume.revoke_token(&token)?);
         }
         Commands::DagHistory { volume } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.dag_history()?)?);
         }
         Commands::Fork {
@@ -658,7 +658,7 @@ fn main() -> Result<()> {
             println!("tx {tx}");
         }
         Commands::Worldlines { volume, json } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let names = volume.worldlines();
             if json {
                 let mut out = Vec::new();
@@ -681,7 +681,7 @@ fn main() -> Result<()> {
             right,
             json,
         } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             let diff = volume.diff(&left, &right)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff)?);
@@ -710,11 +710,7 @@ fn main() -> Result<()> {
         }
         Commands::Inspect { volume } => {
             let path = volume.clone();
-            let volume = if let Some(tx) = at {
-                Volume::open_at_with_options(&volume, tx, &options)?
-            } else {
-                Volume::open_read_only_with_options(&volume, &options)?
-            };
+            let volume = open_read_volume(&volume, at, &options)?;
             let last_tx = volume.head_tx();
             let state_digest = volume.state_digest();
             drop(volume);
@@ -732,14 +728,14 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Stats { volume, worldline } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volume.stats(&worldline)?)?
             );
         }
         Commands::Verify { volume } => {
-            let volume = open_volume(&volume, at, &options)?;
+            let volume = open_read_volume(&volume, at, &options)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
         Commands::Doctor { volume } => {
@@ -2535,6 +2531,18 @@ fn open_volume(
     }
 }
 
+fn open_read_volume(
+    path: &Path,
+    at: Option<u64>,
+    options: &VolumeOpenOptions,
+) -> agentfs::Result<Volume> {
+    if let Some(tx) = at {
+        Volume::open_at_with_options(path, tx, options)
+    } else {
+        Volume::open_read_only_with_options(path, options)
+    }
+}
+
 fn write_options(relaxed: bool) -> WriteOptions {
     WriteOptions {
         durability: if relaxed {
@@ -2805,7 +2813,7 @@ fn export_command(
     force: bool,
     access: VolumeAccess<'_>,
 ) -> Result<()> {
-    let volume = open_volume(volume_path, access.at, access.options)?;
+    let volume = open_read_volume(volume_path, access.at, access.options)?;
     let files = volume.list(worldline, prefix)?;
     fs::create_dir_all(output)?;
     let results: Vec<Result<()>> = files
@@ -3079,13 +3087,14 @@ fn print_bench_report(report: &BenchReport) {
 mod tests {
     use super::{
         generation_link, managed_generation_leaf, newest_appendable_replication_files,
-        newest_hex_managed_file, parse_pruned_generation_output, parse_remote_doctor_verification,
-        parse_ssh_destination, parse_volume_inspection, read_bounded, remote_doctor_identity,
-        remote_parent, rename_noreplace, shell_quote, shell_quote_remote,
-        ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
+        newest_hex_managed_file, open_read_volume, open_volume, parse_pruned_generation_output,
+        parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
+        read_bounded, remote_doctor_identity, remote_parent, rename_noreplace, shell_quote,
+        shell_quote_remote, ssh_allocate_sequence_script, ssh_break_appendable_hardlinks_script,
         ssh_capability_probe_script, ssh_prune_generations_script, ssh_publish_script,
         ssh_replication_rsync_rules, validate_remote_doctor_identity, Cli, Commands,
     };
+    use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
 
     #[test]
@@ -3195,6 +3204,17 @@ mod tests {
         assert_eq!(destination, std::path::PathBuf::from("/restore/output"));
         assert_eq!(remote_key_file.as_deref(), Some("$HOME/operator/key"));
         assert_eq!(ssh_port, Some(2222));
+    }
+
+    #[test]
+    fn read_only_open_helper_tolerates_live_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        let writer = Volume::create(&root).unwrap();
+        writer.put("main", "live.txt", b"live".to_vec()).unwrap();
+        let snapshot = open_read_volume(&root, None, &VolumeOpenOptions::default()).unwrap();
+        assert_eq!(snapshot.get("main", "live.txt").unwrap(), b"live");
+        assert!(open_volume(&root, None, &VolumeOpenOptions::default()).is_err());
     }
 
     #[test]
