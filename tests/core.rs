@@ -2753,6 +2753,82 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
     );
 }
 
+/// Extended endurance soak (ignored by default; run with
+/// `forge test -- --ignored long_soak`): alternates the batch and DAG
+/// SIGKILL harnesses for roughly two minutes, verifying full consistency
+/// after every kill. Intended as a pre-deployment gate on the build host.
+#[test]
+#[ignore = "long-running endurance soak"]
+fn long_soak_survives_repeated_sigkill_rounds() {
+    let exe = std::env::current_exe().expect("current exe");
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(120);
+    let mut round = 0u64;
+    while started.elapsed() < budget {
+        round += 1;
+        let use_dag = round % 2 == 0;
+        let (test_name, env_key) = if use_dag {
+            (
+                "sigkill_during_dag_execution_keeps_history_consistent",
+                "AGENTFS_SOAK_DAG_VOLUME",
+            )
+        } else {
+            (
+                "sigkill_during_atomic_batches_always_reopens_consistent",
+                "AGENTFS_SOAK_VOLUME",
+            )
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        {
+            let volume = Volume::create(&root).expect("create volume");
+            let payload = soak_payload(0);
+            volume
+                .put_batch(
+                    "main",
+                    vec![
+                        WriteFile::new("gen-a", payload.clone()),
+                        WriteFile::new("gen-b", payload),
+                    ],
+                )
+                .expect("initial batch");
+        }
+        let mut child = std::process::Command::new(&exe)
+            .args([test_name, "--exact", "--nocapture"])
+            .env(env_key, &root)
+            .env("AGENTFS_SOAK_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn soak child");
+        let delay_ms = 15 + (round * 71) % 400;
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        child.kill().expect("sigkill soak child");
+        let _ = child.wait();
+
+        let volume = Volume::open(&root).expect("reopen after kill");
+        assert_eq!(
+            volume.verify().unwrap().bad_chunks,
+            0,
+            "bad chunks in long soak round {round}"
+        );
+        let a = volume.get("main", "gen-a").expect("read gen-a");
+        let b = volume.get("main", "gen-b").expect("read gen-b");
+        assert_eq!(a, b, "split generation in long soak round {round}");
+        parse_soak_generation(&a);
+        let head = volume.stats("main").unwrap().last_tx;
+        for record in volume.dag_history().unwrap() {
+            assert!(record.tx <= head, "history beyond head in round {round}");
+        }
+        eprintln!(
+            "long soak round {round} ({}) ok at {:?}",
+            if use_dag { "dag" } else { "batch" },
+            started.elapsed()
+        );
+    }
+    assert!(round >= 10, "long soak completed only {round} rounds");
+}
+
 #[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
