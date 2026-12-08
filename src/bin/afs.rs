@@ -925,21 +925,31 @@ fn main() -> Result<()> {
             ssh_port,
             identity_file,
         } => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status_ssh_command(
-                    &volume,
-                    &destination,
-                    SshRestoreConfig {
-                        remote_afs: &remote_afs,
-                        remote_key_file: remote_key_file.as_deref(),
-                        ssh_port,
-                        identity_file: identity_file.as_deref(),
-                        local_external_key: key_file.is_some(),
-                    },
-                    &options,
-                )?)?
-            );
+            let report = status_ssh_command(
+                &volume,
+                &destination,
+                SshRestoreConfig {
+                    remote_afs: &remote_afs,
+                    remote_key_file: remote_key_file.as_deref(),
+                    ssh_port,
+                    identity_file: identity_file.as_deref(),
+                    local_external_key: key_file.is_some(),
+                },
+                &options,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            let writer_risk = report.writer_locked != Some(false);
+            if report.published_generation_mutated
+                || report.same_height_state_divergent
+                || writer_risk
+            {
+                return Err(anyhow!(
+                    "remote replica is not a clean immutable asynchronous copy (published_generation_mutated={}, same_height_state_divergent={}, writer_locked={:?})",
+                    report.published_generation_mutated,
+                    report.same_height_state_divergent,
+                    report.writer_locked
+                ));
+            }
         }
         Commands::Promote { replica, source } => {
             println!(
@@ -1139,6 +1149,9 @@ struct SshStatusReport {
     target: String,
     destination: String,
     generation_path: String,
+    published_tx: u64,
+    published_generation_mutated: bool,
+    writer_locked: Option<bool>,
     source_last_tx: u64,
     replica_last_tx: u64,
     lag_transactions: u64,
@@ -1872,11 +1885,24 @@ fn status_ssh_command(
     let output = run_output(&mut ssh, "remote replica status verification")?;
     let health = parse_remote_doctor_health(&output.stdout, &generation)?;
     validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())?;
+    let inspection = remote_volume_inspection(
+        &remote.target,
+        ssh_port,
+        identity_file,
+        &remote_afs_command,
+        remote_key_file,
+        &generation,
+    )?;
+    let published_tx =
+        generation_link(&generation_base, &generation).expect("validated generation link");
 
     Ok(SshStatusReport {
         target: remote.target,
         destination: remote.path,
         generation_path: generation,
+        published_tx,
+        published_generation_mutated: inspection.last_tx != published_tx,
+        writer_locked: inspection.writer_locked,
         source_last_tx: source_head,
         replica_last_tx: health.destination_last_tx,
         lag_transactions: source_head.saturating_sub(health.destination_last_tx),
