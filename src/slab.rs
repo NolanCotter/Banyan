@@ -306,6 +306,13 @@ fn decode_tagged_body(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8
         return Err(corrupt("tagged payload shorter than prefix".into()));
     }
     let logical_len = u32::from_le_bytes(stored[1..5].try_into().expect("slice len")) as usize;
+    // Logical chunk lengths are bounded by the chunker; anything larger is
+    // corruption, and must not drive decompression allocation sizes.
+    if logical_len > MAX_CHUNK_SIZE {
+        return Err(corrupt(format!(
+            "logical chunk length {logical_len} exceeds maximum {MAX_CHUNK_SIZE}"
+        )));
+    }
     match stored[0] {
         TAG_RAW => {
             let body = &stored[PAYLOAD_PREFIX_LEN..];
@@ -459,5 +466,13 @@ mod tests {
             decode_chunk_payload(&payload, 1, v2_ref.offset, &[]).unwrap(),
             v2_data
         );
+    }
+
+    #[test]
+    fn decode_rejects_absurd_logical_length() {
+        let mut payload = encode_chunk_payload(b"hello chunk", None).unwrap();
+        payload[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = decode_chunk_payload(&payload, 1, 0, &[]).unwrap_err();
+        assert!(matches!(error, crate::Error::CorruptSlab { .. }), "{error}");
     }
 }

@@ -136,6 +136,7 @@ pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>
 /// committed byte offset.
 pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) -> Result<u64> {
     let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut reader = std::io::BufReader::new(file);
     let mut committed_end = 0u64;
     loop {
@@ -145,7 +146,9 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
         }
         let len = u32::from_le_bytes(header[0..4].try_into().expect("slice len")) as usize;
         let checksum = u32::from_le_bytes(header[4..8].try_into().expect("slice len"));
-        if len == 0 || len > MAX_FRAME_LEN as usize {
+        // Bound the payload allocation by what the file actually holds: a
+        // corrupt header must not be able to force a huge allocation.
+        if len == 0 || len > MAX_FRAME_LEN as usize || committed_end + 8 + len as u64 > file_len {
             break;
         }
         let mut payload = vec![0u8; len];
@@ -165,4 +168,28 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
         committed_end += 8 + len as u64;
     }
     Ok(committed_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::for_each_journal_event;
+    use std::io::Write as _;
+
+    #[test]
+    fn oversized_frame_header_stops_without_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("segment.journal");
+        let mut file = std::fs::File::create(&path).unwrap();
+        // Header claims a 400 MiB frame; the file holds almost nothing.
+        file.write_all(&(400u32 * 1024 * 1024).to_le_bytes())
+            .unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+        file.write_all(b"x").unwrap();
+        drop(file);
+
+        let mut count = 0usize;
+        let end = for_each_journal_event(&path, &mut |_| count += 1).unwrap();
+        assert_eq!(end, 0);
+        assert_eq!(count, 0);
+    }
 }
