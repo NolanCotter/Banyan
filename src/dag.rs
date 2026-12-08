@@ -1527,7 +1527,8 @@ fn query_logical(
                     }));
                 }
                 // Committed paths stream through the volume's bounded matcher;
-                // only overlay-staged blobs are materialized here.
+                // overlay-staged blobs stream through the same generic
+                // matcher over their blob reader (no materialization).
                 if !overlay
                     .get(worldline)
                     .is_some_and(|entries| entries.contains_key(path))
@@ -1541,19 +1542,29 @@ fn query_logical(
                         },
                     ));
                 }
-                let bytes = read_logical_bytes(volume, overlay, Some(worldline), path)?;
-                let matches: Vec<usize> = memchr::memmem::find_iter(&bytes, needle).collect();
-                if matches.is_empty() {
-                    return Ok(None);
-                }
-                let first = matches[0];
-                let start = first.saturating_sub(48);
-                let end = (first + needle.len() + 48).min(bytes.len());
-                Ok(Some(QueryHit {
+                let blob = match overlay.get(worldline).and_then(|entries| entries.get(path)) {
+                    Some(OverlayEntry::Upsert { blob, .. }) => blob.clone(),
+                    Some(OverlayEntry::Delete) => {
+                        return Err(Error::FileNotFound(path.clone(), worldline.into()))
+                    }
+                    None => {
+                        return Ok(volume.query_contains_path(worldline, path, needle)?.map(
+                            |(score, snippet)| QueryHit {
+                                path: path.clone(),
+                                size: *size,
+                                score,
+                                snippet: Some(snippet),
+                            },
+                        ));
+                    }
+                };
+                let mut blob_reader = blob.open_reader()?;
+                let found = crate::reader::stream_contains(&mut blob_reader, needle)?;
+                Ok(found.map(|(score, snippet)| QueryHit {
                     path: path.clone(),
                     size: *size,
-                    score: matches.len(),
-                    snippet: Some(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
+                    score,
+                    snippet: Some(snippet),
                 }))
             } else {
                 Ok(Some(QueryHit {
