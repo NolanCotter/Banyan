@@ -1,0 +1,254 @@
+use crate::types::{Hash, MAX_CHUNK_SIZE};
+use crate::uring;
+use crate::{Error, Result};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub(crate) const SLAB_HEADER_LEN: u64 = 16;
+pub(crate) const ENTRY_HEADER_LEN: u64 = 48;
+pub(crate) const MAX_SLAB_BYTES: u64 = 1024 * 1024 * 1024;
+
+const SLAB_MAGIC: u64 = u64::from_le_bytes(*b"AFSLAB01");
+const SLAB_VERSION: u64 = 1;
+const ENTRY_MAGIC: u32 = u32::from_le_bytes(*b"AFC1");
+const ENTRY_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChunkRef {
+    pub slab_id: u64,
+    pub offset: u64,
+    pub len: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct SlabScan {
+    pub files: BTreeMap<u64, Arc<File>>,
+    pub chunks: HashMap<Hash, ChunkRef>,
+    pub end_offsets: BTreeMap<u64, u64>,
+}
+
+pub(crate) fn slab_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:016x}.slab"))
+}
+
+pub(crate) fn slab_id_from_path(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".slab")?;
+    u64::from_str_radix(stem, 16).ok()
+}
+
+fn open_slab(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).append(true).open(path)
+}
+
+pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
+    let path = slab_path(dir, id);
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)?;
+    if file.metadata()?.len() == 0 {
+        let mut header = Vec::with_capacity(SLAB_HEADER_LEN as usize);
+        header.extend_from_slice(&SLAB_MAGIC.to_le_bytes());
+        header.extend_from_slice(&SLAB_VERSION.to_le_bytes());
+        let mut writer = &file;
+        writer.write_all(&header)?;
+    }
+    if !existed {
+        // File data durability does not necessarily include the directory entry that
+        // names the file. Persist both before the slab can carry committed chunks.
+        file.sync_data()?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(Arc::new(file))
+}
+
+pub(crate) fn scan_slabs(dir: &Path) -> Result<SlabScan> {
+    let mut ids = Vec::new();
+    if dir.exists() {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if let Some(id) = slab_id_from_path(&path) {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+
+    let mut files = BTreeMap::new();
+    let mut chunks = HashMap::new();
+    let mut end_offsets = BTreeMap::new();
+
+    for id in ids {
+        let path = slab_path(dir, id);
+        let file = open_slab(&path)?;
+        let end = scan_slab_file(id, &file, &mut chunks)?;
+        end_offsets.insert(id, end);
+        files.insert(id, Arc::new(file));
+    }
+
+    Ok(SlabScan {
+        files,
+        chunks,
+        end_offsets,
+    })
+}
+
+fn scan_slab_file(slab_id: u64, file: &File, chunks: &mut HashMap<Hash, ChunkRef>) -> Result<u64> {
+    let file_len = file.metadata()?.len();
+    if file_len < SLAB_HEADER_LEN {
+        return Err(Error::CorruptSlab {
+            slab_id,
+            offset: 0,
+            reason: "missing slab header".into(),
+        });
+    }
+
+    let mut header = [0u8; SLAB_HEADER_LEN as usize];
+    read_exact_at(file, &mut header, 0)?;
+    let magic = u64::from_le_bytes(header[0..8].try_into().expect("slice len"));
+    let version = u64::from_le_bytes(header[8..16].try_into().expect("slice len"));
+    if magic != SLAB_MAGIC || version != SLAB_VERSION {
+        return Err(Error::CorruptSlab {
+            slab_id,
+            offset: 0,
+            reason: format!("bad header magic/version {magic:x}/{version}"),
+        });
+    }
+
+    let mut offset = SLAB_HEADER_LEN;
+    while offset + ENTRY_HEADER_LEN <= file_len {
+        let mut entry_header = [0u8; ENTRY_HEADER_LEN as usize];
+        read_exact_at(file, &mut entry_header, offset)?;
+        let magic = u32::from_le_bytes(entry_header[0..4].try_into().expect("slice len"));
+        let version = u32::from_le_bytes(entry_header[4..8].try_into().expect("slice len"));
+        let len = u64::from_le_bytes(entry_header[8..16].try_into().expect("slice len"));
+        if magic != ENTRY_MAGIC || version != ENTRY_VERSION {
+            // A crash can leave an incomplete trailing entry. Recovery truncates it.
+            break;
+        }
+        if len == 0 || len > MAX_CHUNK_SIZE as u64 {
+            return Err(Error::CorruptSlab {
+                slab_id,
+                offset,
+                reason: format!("implausible chunk length {len}"),
+            });
+        }
+        let end = offset + ENTRY_HEADER_LEN + len;
+        if end > file_len {
+            // Partial append at the tail.
+            break;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&entry_header[16..48]);
+        chunks.entry(hash).or_insert(ChunkRef {
+            slab_id,
+            offset,
+            len: len as u32,
+        });
+        offset = end;
+    }
+
+    Ok(offset)
+}
+
+pub(crate) fn encode_entry_header(hash: &Hash, len: u32) -> [u8; ENTRY_HEADER_LEN as usize] {
+    let mut header = [0u8; ENTRY_HEADER_LEN as usize];
+    header[0..4].copy_from_slice(&ENTRY_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&ENTRY_VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+    header[16..48].copy_from_slice(hash);
+    header
+}
+
+pub(crate) fn append_vectored_at(
+    file: &File,
+    pieces: &[&[u8]],
+    offset: u64,
+) -> std::io::Result<()> {
+    if uring::writev_at(file, pieces, offset)? {
+        return Ok(());
+    }
+    append_vectored(file, pieces)
+}
+
+pub(crate) fn append_vectored(file: &File, pieces: &[&[u8]]) -> std::io::Result<()> {
+    const MAX_IOV_PER_WRITE: usize = 1024;
+
+    let mut writer = file;
+    let mut first_piece = 0usize;
+    let mut first_offset = 0usize;
+    while first_piece < pieces.len() {
+        while first_piece < pieces.len() && pieces[first_piece].len() == first_offset {
+            first_piece += 1;
+            first_offset = 0;
+        }
+        if first_piece >= pieces.len() {
+            break;
+        }
+        let mut slices = Vec::with_capacity(MAX_IOV_PER_WRITE);
+        for (index, piece) in pieces
+            .iter()
+            .enumerate()
+            .skip(first_piece)
+            .take(MAX_IOV_PER_WRITE)
+        {
+            let piece = if index == first_piece && first_offset != 0 {
+                &piece[first_offset..]
+            } else {
+                *piece
+            };
+            if !piece.is_empty() {
+                slices.push(std::io::IoSlice::new(piece));
+            }
+        }
+        if slices.is_empty() {
+            break;
+        }
+
+        let mut written = writer.write_vectored(&slices)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short vectored slab write",
+            ));
+        }
+        while written > 0 {
+            let available = pieces[first_piece].len() - first_offset;
+            if written < available {
+                first_offset += written;
+                written = 0;
+            } else {
+                written -= available;
+                first_piece += 1;
+                first_offset = 0;
+                if first_piece >= pieces.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let read = file.read_at(&mut buf[done..], offset)?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short slab read",
+            ));
+        }
+        done += read;
+        offset += read as u64;
+    }
+    Ok(())
+}

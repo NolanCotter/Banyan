@@ -1,0 +1,476 @@
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{
+    DagOp, DagReport, Error, FileInfo, MergePreference, MergeReport, QueryFilter, QueryHit, Result,
+    Volume, WriteFile, WriteOptions,
+};
+
+/// Object-capability authority over one worldline.
+///
+/// Capabilities are intentionally in-process object capabilities: code that only receives
+/// a `ScopedVolume` cannot escalate back to the parent `Volume` or mutate the capability.
+/// They are not yet serialized tokens or a multi-process security boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capability {
+    worldline: String,
+    read: bool,
+    write: bool,
+    query: bool,
+    fork: bool,
+    merge: bool,
+}
+
+impl Capability {
+    pub fn none(worldline: impl Into<String>) -> Self {
+        Self {
+            worldline: worldline.into(),
+            read: false,
+            write: false,
+            query: false,
+            fork: false,
+            merge: false,
+        }
+    }
+
+    pub fn read_only(worldline: impl Into<String>) -> Self {
+        Self::none(worldline).with_read().with_query()
+    }
+
+    pub fn full(worldline: impl Into<String>) -> Self {
+        Self::none(worldline)
+            .with_read()
+            .with_write()
+            .with_query()
+            .with_fork()
+            .with_merge()
+    }
+
+    pub fn with_read(mut self) -> Self {
+        self.read = true;
+        self
+    }
+
+    pub fn with_write(mut self) -> Self {
+        self.write = true;
+        self
+    }
+
+    pub fn with_query(mut self) -> Self {
+        self.query = true;
+        self
+    }
+
+    pub fn with_fork(mut self) -> Self {
+        self.fork = true;
+        self
+    }
+
+    pub fn with_merge(mut self) -> Self {
+        self.merge = true;
+        self
+    }
+
+    pub fn worldline(&self) -> &str {
+        &self.worldline
+    }
+
+    pub fn can_read(&self) -> bool {
+        self.read
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.write
+    }
+
+    pub fn can_query(&self) -> bool {
+        self.query
+    }
+
+    pub fn can_fork(&self) -> bool {
+        self.fork
+    }
+
+    pub fn can_merge(&self) -> bool {
+        self.merge
+    }
+}
+
+/// A capability-checked view of a volume restricted to one worldline.
+pub struct ScopedVolume<'v> {
+    volume: &'v Volume,
+    capability: Capability,
+}
+
+impl<'v> ScopedVolume<'v> {
+    pub(crate) fn new(volume: &'v Volume, capability: Capability) -> Self {
+        Self { volume, capability }
+    }
+
+    pub fn worldline(&self) -> &str {
+        self.capability.worldline()
+    }
+
+    fn require(&self, allowed: bool, action: &str) -> Result<()> {
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::CapabilityDenied(format!(
+                "{action} on worldline `{}`",
+                self.capability.worldline()
+            )))
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Result<Vec<u8>> {
+        self.require(self.capability.read, "read")?;
+        self.volume.get(self.worldline(), path)
+    }
+
+    pub fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.require(self.capability.read, "read range")?;
+        self.volume.read_range(self.worldline(), path, offset, len)
+    }
+
+    pub fn stat(&self, path: &str) -> Result<FileInfo> {
+        self.require(self.capability.read, "stat")?;
+        self.volume.stat(self.worldline(), path)
+    }
+
+    pub fn list(&self, prefix: &str) -> Result<Vec<FileInfo>> {
+        self.require(self.capability.read, "list")?;
+        self.volume.list(self.worldline(), prefix)
+    }
+
+    pub fn query(&self, filter: QueryFilter) -> Result<Vec<QueryHit>> {
+        self.require(self.capability.query, "query")?;
+        self.volume.query(self.worldline(), filter)
+    }
+
+    pub fn put_batch_with_options(
+        &self,
+        writes: Vec<WriteFile>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.require(self.capability.write, "write")?;
+        self.volume
+            .put_batch_with_options(self.worldline(), writes, options)
+    }
+
+    pub fn commit_batch_with_options(
+        &self,
+        writes: Vec<WriteFile>,
+        deletes: Vec<String>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.require(self.capability.write, "commit")?;
+        self.volume
+            .commit_batch_with_options(self.worldline(), writes, deletes, options)
+    }
+
+    pub fn delete_batch(&self, paths: &[String]) -> Result<u64> {
+        self.require(self.capability.write, "delete")?;
+        self.volume.delete_batch(self.worldline(), paths)
+    }
+
+    /// Execute a DAG with unqualified worldlines interpreted as this capability's worldline.
+    ///
+    /// Validation is conservative: reads, queries, writes, and deletes must stay inside the
+    /// capability worldline. Forks may only fork this worldline; merges may only merge into
+    /// it. Operations on a forked child require a separate capability derived by the parent.
+    pub fn execute_dag(&self, operations: &[DagOp], options: WriteOptions) -> Result<DagReport> {
+        let mut scoped = operations.to_vec();
+        for op in &mut scoped {
+            match op {
+                DagOp::Read { worldline, .. } => {
+                    self.scope_worldline(worldline)?;
+                    self.require(self.capability.read, "dag read")?;
+                }
+                DagOp::Query { worldline, .. } => {
+                    self.scope_worldline(worldline)?;
+                    self.require(self.capability.query, "dag query")?;
+                }
+                DagOp::Wasm { worldline, .. } => {
+                    self.scope_worldline(worldline)?;
+                    self.require(self.capability.read, "dag wasm module read")?;
+                }
+                DagOp::Write { worldline, .. } => {
+                    self.scope_worldline(worldline)?;
+                    self.require(self.capability.write, "dag write")?;
+                }
+                DagOp::Delete { worldline, .. } => {
+                    self.scope_worldline(worldline)?;
+                    self.require(self.capability.write, "dag delete")?;
+                }
+                DagOp::Fork { source, .. } => {
+                    if source != self.worldline() {
+                        return Err(Error::CapabilityDenied(format!(
+                            "dag fork source `{source}` outside worldline `{}`",
+                            self.worldline()
+                        )));
+                    }
+                    self.require(self.capability.fork, "dag fork")?;
+                }
+                DagOp::Merge { target, .. } => {
+                    if target != self.worldline() {
+                        return Err(Error::CapabilityDenied(format!(
+                            "dag merge target `{target}` outside worldline `{}`",
+                            self.worldline()
+                        )));
+                    }
+                    self.require(self.capability.merge, "dag merge")?;
+                }
+                DagOp::Const { .. }
+                | DagOp::Slice { .. }
+                | DagOp::Concat { .. }
+                | DagOp::Replace { .. }
+                | DagOp::Hash { .. }
+                | DagOp::HexEncode { .. }
+                | DagOp::HexDecode { .. }
+                | DagOp::Reverse { .. } => {}
+            }
+        }
+        crate::execute_dag(self.volume, &scoped, options)
+    }
+
+    fn scope_worldline(&self, worldline: &mut Option<String>) -> Result<()> {
+        match worldline {
+            None => {
+                *worldline = Some(self.worldline().to_string());
+                Ok(())
+            }
+            Some(explicit) if explicit == self.worldline() => Ok(()),
+            Some(explicit) => Err(Error::CapabilityDenied(format!(
+                "worldline `{explicit}` outside capability `{}`",
+                self.worldline()
+            ))),
+        }
+    }
+
+    /// Fork this capability's worldline. Fork authority implicitly permits creating
+    /// the target namespace; it does not grant any authority over that target.
+    pub fn fork(&self, target: &str) -> Result<u64> {
+        self.require(self.capability.fork, "fork")?;
+        self.volume.fork(self.worldline(), target)
+    }
+
+    /// Merge into this capability's worldline. Merge authority means the holder is
+    /// allowed to accept source content into the target they control.
+    pub fn merge_from(&self, source: &str, preference: MergePreference) -> Result<MergeReport> {
+        self.require(self.capability.merge, "merge")?;
+        self.volume.merge(source, self.worldline(), preference)
+    }
+}
+
+const TOKEN_PREFIX: &str = "afs1";
+const CAPABILITY_KEY_FILE: &str = "capability.key";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CapabilityTokenPayload {
+    version: u32,
+    token_id: u64,
+    worldline: String,
+    read: bool,
+    write: bool,
+    query: bool,
+    fork: bool,
+    merge: bool,
+    expires_at_unix: Option<u64>,
+}
+
+impl Volume {
+    /// Issue a signed bearer capability token for a worldline.
+    ///
+    /// The token is a secret. It is not journaled; possession of the token is the
+    /// authority. Tokens can expire, but immediate revocation is not implemented yet.
+    pub fn issue_token(
+        &self,
+        capability: Capability,
+        expires_at: Option<SystemTime>,
+    ) -> Result<String> {
+        self.scope(capability.clone())?;
+        let expires_at_unix = expires_at
+            .map(|time| {
+                time.duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .map_err(|_| Error::InvalidCapabilityToken("expiry predates Unix epoch".into()))
+            })
+            .transpose()?;
+        let payload = CapabilityTokenPayload {
+            version: 1,
+            token_id: random_u64()?,
+            worldline: capability.worldline().to_string(),
+            read: capability.can_read(),
+            write: capability.can_write(),
+            query: capability.can_query(),
+            fork: capability.can_fork(),
+            merge: capability.can_merge(),
+            expires_at_unix,
+        };
+        let payload_bytes = bincode::serialize(&payload)?;
+        let key = self.capability_key()?;
+        let mac = keyed_mac(&key, &payload_bytes);
+        Ok(format!(
+            "{TOKEN_PREFIX}:{}:{}",
+            hex_encode_bytes(&payload_bytes),
+            hex_encode_bytes(&mac)
+        ))
+    }
+
+    /// Verify a bearer token and open its corresponding scoped worldline view.
+    pub fn open_token(&self, token: &str) -> Result<ScopedVolume<'_>> {
+        let payload = self.decode_token(token)?;
+        if self.state_revoked_tokens().contains(&payload.token_id) {
+            return Err(Error::InvalidCapabilityToken("token revoked".into()));
+        }
+        let mut capability = Capability::none(payload.worldline);
+        if payload.read {
+            capability = capability.with_read();
+        }
+        if payload.write {
+            capability = capability.with_write();
+        }
+        if payload.query {
+            capability = capability.with_query();
+        }
+        if payload.fork {
+            capability = capability.with_fork();
+        }
+        if payload.merge {
+            capability = capability.with_merge();
+        }
+        self.scope(capability)
+    }
+
+    /// Revoke a bearer token in one journaled transaction.
+    ///
+    /// Revocation is part of volume state, survives replay/checkpoint/reopen, and is
+    /// checked before a token is converted back into a scoped object capability.
+    pub fn revoke_token(&self, token: &str) -> Result<u64> {
+        let payload = self.decode_token(token)?;
+        if self.state_revoked_tokens().contains(&payload.token_id) {
+            return Err(Error::InvalidCapabilityToken(
+                "token already revoked".into(),
+            ));
+        }
+        self.revoke_token_id(payload.token_id)
+    }
+
+    fn decode_token(&self, token: &str) -> Result<CapabilityTokenPayload> {
+        let mut parts = token.split(':');
+        let prefix = parts.next().unwrap_or_default();
+        let payload_hex = parts.next().unwrap_or_default();
+        let mac_hex = parts.next().unwrap_or_default();
+        if prefix != TOKEN_PREFIX
+            || parts.next().is_some()
+            || payload_hex.is_empty()
+            || mac_hex.is_empty()
+        {
+            return Err(Error::InvalidCapabilityToken("malformed token".into()));
+        }
+        let payload_bytes = hex_decode_bytes(payload_hex)?;
+        let expected_mac = hex_decode_bytes(mac_hex)?;
+        if expected_mac.len() != 32 {
+            return Err(Error::InvalidCapabilityToken("bad MAC length".into()));
+        }
+        let key = self.capability_key()?;
+        let actual_mac = keyed_mac(&key, &payload_bytes);
+        if !constant_time_eq(&actual_mac, &expected_mac) {
+            return Err(Error::InvalidCapabilityToken("signature mismatch".into()));
+        }
+        let payload: CapabilityTokenPayload = bincode::deserialize(&payload_bytes)
+            .map_err(|_| Error::InvalidCapabilityToken("corrupt payload".into()))?;
+        if payload.version != 1 {
+            return Err(Error::InvalidCapabilityToken("unsupported version".into()));
+        }
+        if let Some(expiry) = payload.expires_at_unix {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| {
+                    Error::InvalidCapabilityToken("system clock predates Unix epoch".into())
+                })?
+                .as_secs();
+            if now >= expiry {
+                return Err(Error::InvalidCapabilityToken("token expired".into()));
+            }
+        }
+        Ok(payload)
+    }
+
+    fn capability_key(&self) -> Result<[u8; 32]> {
+        let bytes = std::fs::read(self.root().join(CAPABILITY_KEY_FILE)).map_err(|_| {
+            Error::InvalidCapabilityToken("volume capability key is missing".into())
+        })?;
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| Error::InvalidCapabilityToken("volume capability key is corrupt".into()))
+    }
+}
+
+pub(crate) fn write_capability_key(path: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path.exists() {
+        return Ok(());
+    }
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&key)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn random_u64() -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn keyed_mac(key: &[u8; 32], payload: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_bytes(hex: &str) -> Result<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return Err(Error::InvalidCapabilityToken(
+            "hex payload has odd length".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for index in (0..hex.len()).step_by(2) {
+        out.push(
+            u8::from_str_radix(&hex[index..index + 2], 16)
+                .map_err(|_| Error::InvalidCapabilityToken("invalid hex payload".into()))?,
+        );
+    }
+    Ok(out)
+}

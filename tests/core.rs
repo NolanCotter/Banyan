@@ -1,0 +1,1835 @@
+use agentfs::{Capability, Error, MergePreference, QueryFilter, Volume, WriteFile, WriteOptions};
+use tempfile::TempDir;
+
+fn new_volume() -> (TempDir, Volume) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).expect("create volume");
+    (temp, volume)
+}
+
+#[test]
+fn put_get_and_reopen() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "notes/hello.txt", b"hello agents".to_vec())
+        .expect("put");
+    assert_eq!(
+        volume.get("main", "notes/hello.txt").expect("get"),
+        b"hello agents"
+    );
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    assert_eq!(
+        reopened
+            .get("main", "notes/hello.txt")
+            .expect("get after reopen"),
+        b"hello agents"
+    );
+}
+
+#[test]
+fn duplicate_content_is_stored_once() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("a.bin", b"same bytes".to_vec()),
+                WriteFile::new("b.bin", b"same bytes".to_vec()),
+            ],
+        )
+        .expect("batch");
+    let stats = volume.stats("main").expect("stats");
+    assert_eq!(stats.unique_chunks, 1);
+    assert_eq!(volume.get("main", "a.bin").expect("a"), b"same bytes");
+    assert_eq!(volume.get("main", "b.bin").expect("b"), b"same bytes");
+}
+
+#[test]
+fn large_file_roundtrip_and_range_read() {
+    let (_temp, volume) = new_volume();
+    let mut data = Vec::new();
+    for index in 0..700_000u32 {
+        data.extend_from_slice(&index.to_le_bytes());
+    }
+    volume
+        .put("main", "large.bin", data.clone())
+        .expect("put large");
+    assert_eq!(volume.get("main", "large.bin").expect("get large"), data);
+    let range = volume
+        .read_range("main", "large.bin", 1_000_000, 65_536)
+        .expect("range");
+    assert_eq!(range, data[1_000_000..1_065_536]);
+}
+
+#[test]
+fn large_shifted_files_reuse_content_defined_chunks() {
+    let (_temp, volume) = new_volume();
+    let mut base = vec![0u8; 3 * 1024 * 1024];
+    let mut state = 0x9e3779b97f4a7c15u64;
+    for byte in &mut base {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    let insertion_at = 1536 * 1024;
+    let mut shifted = Vec::with_capacity(base.len() + 7);
+    shifted.extend_from_slice(&base[..insertion_at]);
+    shifted.extend_from_slice(b"insert!");
+    shifted.extend_from_slice(&base[insertion_at..]);
+
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("base.bin", base),
+                WriteFile::new("shifted.bin", shifted),
+            ],
+        )
+        .expect("write large files");
+    let stats = volume.stats("main").expect("stats");
+    let logical_chunks = volume
+        .stat("main", "base.bin")
+        .expect("base stat")
+        .chunk_count
+        + volume
+            .stat("main", "shifted.bin")
+            .expect("shifted stat")
+            .chunk_count;
+    assert!(
+        stats.unique_chunks < logical_chunks * 3 / 4,
+        "expected substantial CDC reuse: unique={}, logical={}",
+        stats.unique_chunks,
+        logical_chunks
+    );
+}
+
+#[test]
+fn worldline_fork_is_copy_on_write() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "file.txt", b"base".to_vec())
+        .expect("base");
+    volume.fork("main", "experiment").expect("fork");
+    volume
+        .put("experiment", "file.txt", b"changed".to_vec())
+        .expect("change experiment");
+
+    assert_eq!(volume.get("main", "file.txt").expect("main"), b"base");
+    assert_eq!(
+        volume.get("experiment", "file.txt").expect("experiment"),
+        b"changed"
+    );
+}
+
+#[test]
+fn merge_applies_non_conflicting_changes() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "shared.txt", b"base".to_vec())
+        .expect("base");
+    volume.fork("main", "experiment").expect("fork");
+    volume
+        .put("main", "main-only.txt", b"main".to_vec())
+        .expect("main write");
+    volume
+        .put("experiment", "experiment-only.txt", b"experiment".to_vec())
+        .expect("experiment write");
+
+    let report = volume
+        .merge("experiment", "main", MergePreference::Strict)
+        .expect("merge");
+    assert!(report.conflicts.is_empty());
+    assert!(report.tx.is_some());
+    assert_eq!(
+        volume.get("main", "main-only.txt").expect("main-only"),
+        b"main"
+    );
+    assert_eq!(
+        volume
+            .get("main", "experiment-only.txt")
+            .expect("experiment-only"),
+        b"experiment"
+    );
+}
+
+#[test]
+fn strict_merge_reports_conflicts_and_source_preference_resolves() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "shared.txt", b"base".to_vec())
+        .expect("base");
+    volume.fork("main", "experiment").expect("fork");
+    volume
+        .put("main", "shared.txt", b"main".to_vec())
+        .expect("main write");
+    volume
+        .put("experiment", "shared.txt", b"experiment".to_vec())
+        .expect("experiment write");
+
+    let strict = volume
+        .merge("experiment", "main", MergePreference::Strict)
+        .expect("strict merge");
+    assert_eq!(strict.tx, None);
+    assert_eq!(strict.conflicts, vec!["shared.txt".to_string()]);
+    assert_eq!(
+        volume.get("main", "shared.txt").expect("unchanged"),
+        b"main"
+    );
+
+    let resolved = volume
+        .merge("experiment", "main", MergePreference::Source)
+        .expect("preferred merge");
+    assert!(resolved.tx.is_some());
+    assert_eq!(
+        volume.get("main", "shared.txt").expect("resolved"),
+        b"experiment"
+    );
+}
+
+#[test]
+fn query_matches_tags_and_content() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put(
+            "main",
+            "docs/a.txt",
+            b"the cortex lattice remembers".to_vec(),
+        )
+        .expect("put");
+    volume
+        .set_attr("main", "docs/a.txt", "kind", "note")
+        .expect("tag");
+    volume
+        .put("main", "docs/b.bin", vec![0, 1, 2, 3])
+        .expect("put binary");
+
+    let hits = volume
+        .query(
+            "main",
+            QueryFilter {
+                path_contains: Some("docs".into()),
+                tag_key: Some("kind".into()),
+                tag_value: Some("note".into()),
+                contains: Some(b"lattice".to_vec()),
+                identifier: None,
+                limit: None,
+            },
+        )
+        .expect("query");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "docs/a.txt");
+    assert!(hits[0]
+        .snippet
+        .as_ref()
+        .expect("snippet")
+        .contains("lattice"));
+}
+
+#[test]
+fn historical_open_replays_to_transaction_and_is_read_only() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    let tx1 = volume
+        .put("main", "file.txt", b"before".to_vec())
+        .expect("tx1");
+    volume
+        .put("main", "file.txt", b"after".to_vec())
+        .expect("tx2");
+    drop(volume);
+
+    let historical = Volume::open_at(&root, tx1).expect("open historical");
+    assert!(historical.is_read_only());
+    assert_eq!(
+        historical.get("main", "file.txt").expect("historical get"),
+        b"before"
+    );
+    assert!(historical
+        .put("main", "blocked.txt", b"nope".to_vec())
+        .is_err());
+
+    let current = Volume::open(&root).expect("open current");
+    assert_eq!(
+        current.get("main", "file.txt").expect("current get"),
+        b"after"
+    );
+}
+
+#[test]
+fn checkpoint_reopens_without_replaying_tail() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a.txt", b"a".to_vec()).expect("put a");
+    volume.fork("main", "branch").expect("fork");
+    volume.put("branch", "b.txt", b"b".to_vec()).expect("put b");
+    let tx = volume.checkpoint().expect("checkpoint");
+    assert!(tx >= 3);
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    assert_eq!(reopened.get("main", "a.txt").expect("a"), b"a");
+    assert_eq!(reopened.get("branch", "b.txt").expect("b"), b"b");
+    assert!(reopened.worldlines().contains(&"branch".to_string()));
+}
+
+#[test]
+fn verify_checks_all_chunks() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("a.txt", b"aaaa".to_vec()),
+                WriteFile::new("b.txt", b"bbbb".to_vec()),
+            ],
+        )
+        .expect("batch");
+    let report = volume.verify().expect("verify");
+    assert_eq!(report.chunks_checked, 2);
+    assert_eq!(report.bad_chunks, 0);
+}
+
+#[test]
+fn mixed_commit_is_atomic_and_single_transaction() {
+    let (_temp, volume) = new_volume();
+    let first = volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("keep.txt", b"old".to_vec()),
+                WriteFile::new("remove.txt", b"gone".to_vec()),
+            ],
+        )
+        .expect("initial batch");
+
+    assert!(volume
+        .commit_batch(
+            "main",
+            vec![WriteFile::new("side-effect.txt", b"nope".to_vec())],
+            vec!["missing.txt".into()],
+        )
+        .is_err());
+    assert!(volume.get("main", "side-effect.txt").is_err());
+
+    let tx = volume
+        .commit_batch(
+            "main",
+            vec![
+                WriteFile::new("keep.txt", b"new".to_vec()),
+                WriteFile::new("created.txt", b"created".to_vec()),
+            ],
+            vec!["remove.txt".into()],
+        )
+        .expect("mixed commit");
+    assert_eq!(tx, first + 1);
+    assert_eq!(volume.get("main", "keep.txt").expect("keep"), b"new");
+    assert_eq!(
+        volume.get("main", "created.txt").expect("created"),
+        b"created"
+    );
+    assert!(volume.get("main", "remove.txt").is_err());
+}
+
+#[test]
+fn mixed_commit_rejects_conflicting_paths_before_writing() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "file.txt", b"before".to_vec())
+        .expect("put");
+    let error = volume
+        .commit_batch(
+            "main",
+            vec![WriteFile::new("file.txt", b"after".to_vec())],
+            vec!["file.txt".into()],
+        )
+        .expect_err("conflicting batch");
+    assert!(error
+        .to_string()
+        .contains("cannot be both upserted and deleted"));
+    assert_eq!(
+        volume.get("main", "file.txt").expect("unchanged"),
+        b"before"
+    );
+}
+
+#[test]
+fn dag_stages_overlay_and_flushes_one_atomic_batch() {
+    let (_temp, volume) = new_volume();
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "hello".into(),
+            text: Some("hello ".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Const {
+            id: "world".into(),
+            text: Some("world".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Write {
+            id: "write-a".into(),
+            path: "scratch/a.txt".into(),
+            worldline: None,
+            input: Some("hello".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-b".into(),
+            path: "scratch/b.txt".into(),
+            worldline: None,
+            input: Some("world".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Read {
+            id: "read-a".into(),
+            path: "scratch/a.txt".into(),
+            worldline: None,
+            depends_on: vec!["write-a".into()],
+        },
+        agentfs::DagOp::Read {
+            id: "read-b".into(),
+            path: "scratch/b.txt".into(),
+            worldline: None,
+            depends_on: vec!["write-b".into()],
+        },
+        agentfs::DagOp::Concat {
+            id: "combined".into(),
+            inputs: vec!["read-a".into(), "read-b".into()],
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-output".into(),
+            path: "out.txt".into(),
+            worldline: None,
+            input: Some("combined".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Delete {
+            id: "delete-b".into(),
+            path: "scratch/b.txt".into(),
+            worldline: None,
+            depends_on: vec!["read-b".into()],
+        },
+    ];
+
+    let report =
+        agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+    assert_eq!(report.transactions.len(), 1);
+    assert_eq!(report.transactions[0].0, "main");
+    assert_eq!(volume.get("main", "out.txt").expect("out"), b"hello world");
+    assert_eq!(volume.get("main", "scratch/a.txt").expect("a"), b"hello ");
+    assert!(volume.get("main", "scratch/b.txt").is_err());
+}
+
+#[test]
+fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
+    let (_temp, volume) = new_volume();
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "seed".into(),
+            text: Some("seed".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Write {
+            id: "write-seed".into(),
+            path: "seed.txt".into(),
+            worldline: None,
+            input: Some("seed".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Fork {
+            id: "fork-exp".into(),
+            source: "main".into(),
+            target: "exp".into(),
+            depends_on: vec!["write-seed".into()],
+        },
+        agentfs::DagOp::Const {
+            id: "branch-data".into(),
+            text: Some("branch".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Write {
+            id: "write-branch".into(),
+            path: "branch.txt".into(),
+            worldline: Some("exp".into()),
+            input: Some("branch-data".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: vec!["fork-exp".into()],
+        },
+        agentfs::DagOp::Merge {
+            id: "merge-exp".into(),
+            source: "exp".into(),
+            target: "main".into(),
+            preference: MergePreference::Strict,
+            depends_on: vec!["write-branch".into()],
+        },
+    ];
+
+    let report =
+        agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+    assert!(report
+        .transactions
+        .iter()
+        .any(|(worldline, _)| worldline == "exp"));
+    assert_eq!(volume.get("main", "seed.txt").expect("seed"), b"seed");
+    assert_eq!(
+        volume.get("main", "branch.txt").expect("merged branch"),
+        b"branch"
+    );
+    assert_eq!(volume.get("exp", "seed.txt").expect("exp seed"), b"seed");
+}
+
+#[test]
+fn dag_rejects_unordered_writes_to_same_path() {
+    let (_temp, volume) = new_volume();
+    let write = |id: &str| agentfs::DagOp::Write {
+        id: id.into(),
+        path: "same.txt".into(),
+        worldline: None,
+        input: None,
+        text: Some("x".into()),
+        hex: None,
+        attrs: Default::default(),
+        provenance: Vec::new(),
+        depends_on: Vec::new(),
+    };
+    let operations = vec![write("one"), write("two")];
+    let error = agentfs::execute_dag(&volume, &operations, Default::default())
+        .expect_err("unordered write conflict");
+    assert!(error.to_string().contains("without a dependency ordering"));
+    assert!(volume.get("main", "same.txt").is_err());
+}
+
+#[test]
+fn dag_rejects_unordered_read_write_same_path() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "same.txt", b"before".to_vec())
+        .expect("put");
+    let operations = vec![
+        agentfs::DagOp::Read {
+            id: "read".into(),
+            path: "same.txt".into(),
+            worldline: None,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write".into(),
+            path: "same.txt".into(),
+            worldline: None,
+            input: None,
+            text: Some("after".into()),
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    let error = agentfs::execute_dag(&volume, &operations, Default::default())
+        .expect_err("unordered read/write conflict");
+    assert!(error.to_string().contains("without a dependency ordering"));
+    assert_eq!(
+        volume.get("main", "same.txt").expect("unchanged"),
+        b"before"
+    );
+}
+
+#[test]
+fn commit_group_is_atomic_across_worldlines_and_replays() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "seed.txt", b"seed".to_vec())
+        .expect("seed");
+    volume.fork("main", "branch").expect("fork");
+
+    assert!(volume
+        .commit_group(vec![
+            agentfs::WorldlineBatch::new(
+                "main",
+                vec![WriteFile::new(
+                    "main-write.txt",
+                    b"must not commit".to_vec()
+                )],
+                Vec::new(),
+            ),
+            agentfs::WorldlineBatch::new("branch", Vec::new(), vec!["missing.txt".into()],),
+        ])
+        .is_err());
+    assert!(volume.get("main", "main-write.txt").is_err());
+
+    let tx = volume
+        .commit_group(vec![
+            agentfs::WorldlineBatch::new(
+                "main",
+                vec![WriteFile::new("main-write.txt", b"main".to_vec())],
+                Vec::new(),
+            ),
+            agentfs::WorldlineBatch::new(
+                "branch",
+                vec![WriteFile::new("branch-write.txt", b"branch".to_vec())],
+                vec!["seed.txt".into()],
+            ),
+        ])
+        .expect("group commit");
+    assert_eq!(volume.get("main", "main-write.txt").expect("main"), b"main");
+    assert_eq!(
+        volume.get("branch", "branch-write.txt").expect("branch"),
+        b"branch"
+    );
+    assert!(volume.get("branch", "seed.txt").is_err());
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen group");
+    assert_eq!(reopened.stats("main").expect("stats").last_tx, tx);
+    assert_eq!(
+        reopened
+            .get("main", "main-write.txt")
+            .expect("replayed main"),
+        b"main"
+    );
+    assert_eq!(
+        reopened
+            .get("branch", "branch-write.txt")
+            .expect("replayed branch"),
+        b"branch"
+    );
+    assert!(reopened.get("branch", "seed.txt").is_err());
+}
+
+#[test]
+fn dag_multi_worldline_flush_uses_one_group_transaction() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "seed.txt", b"seed".to_vec())
+        .expect("seed");
+    volume.fork("main", "branch").expect("fork");
+    let operations = vec![
+        agentfs::DagOp::Write {
+            id: "write-main".into(),
+            path: "main.txt".into(),
+            worldline: Some("main".into()),
+            input: None,
+            text: Some("main".into()),
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-branch".into(),
+            path: "branch.txt".into(),
+            worldline: Some("branch".into()),
+            input: None,
+            text: Some("branch".into()),
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    let report = agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    assert_eq!(report.transactions.len(), 2);
+    assert_eq!(report.transactions[0].1, report.transactions[1].1);
+    assert_eq!(volume.get("main", "main.txt").expect("main"), b"main");
+    assert_eq!(
+        volume.get("branch", "branch.txt").expect("branch"),
+        b"branch"
+    );
+}
+
+#[test]
+fn dag_query_sees_logical_overlay_state() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "old.txt", b"needle committed".to_vec())
+        .expect("old");
+
+    let operations = vec![
+        agentfs::DagOp::Write {
+            id: "write-new".into(),
+            path: "new.txt".into(),
+            worldline: None,
+            input: None,
+            text: Some("needle staged".into()),
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Delete {
+            id: "delete-old".into(),
+            path: "old.txt".into(),
+            worldline: None,
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Query {
+            id: "query-overlay".into(),
+            worldline: None,
+            path_contains: Some(".txt".into()),
+            tag_key: None,
+            tag_value: None,
+            contains: Some("needle".into()),
+            identifier: None,
+            limit: None,
+            depends_on: vec!["write-new".into(), "delete-old".into()],
+        },
+        agentfs::DagOp::Write {
+            id: "write-query-result".into(),
+            path: "query-result.txt".into(),
+            worldline: None,
+            input: Some("query-overlay".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    assert_eq!(
+        volume
+            .get("main", "query-result.txt")
+            .expect("query result"),
+        b"new.txt"
+    );
+    assert!(volume.get("main", "old.txt").is_err());
+    assert_eq!(
+        volume.get("main", "new.txt").expect("new"),
+        b"needle staged"
+    );
+}
+
+#[test]
+fn dag_computation_operators_are_deterministic() {
+    let (_temp, volume) = new_volume();
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "input".into(),
+            text: Some("abc".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Replace {
+            id: "replaced".into(),
+            input: "input".into(),
+            needle: "b".into(),
+            replacement: "X".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Reverse {
+            id: "reversed".into(),
+            input: "replaced".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::HexEncode {
+            id: "encoded".into(),
+            input: "input".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::HexDecode {
+            id: "roundtrip".into(),
+            input: "encoded".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Hash {
+            id: "digest".into(),
+            input: "input".into(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-reversed".into(),
+            path: "reversed.bin".into(),
+            worldline: None,
+            input: Some("reversed".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-roundtrip".into(),
+            path: "roundtrip.bin".into(),
+            worldline: None,
+            input: Some("roundtrip".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        agentfs::DagOp::Write {
+            id: "write-digest".into(),
+            path: "digest.bin".into(),
+            worldline: None,
+            input: Some("digest".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    assert_eq!(
+        volume.get("main", "reversed.bin").expect("reversed"),
+        b"cXa"
+    );
+    assert_eq!(
+        volume.get("main", "roundtrip.bin").expect("roundtrip"),
+        b"abc"
+    );
+    assert_eq!(
+        volume.get("main", "digest.bin").expect("digest"),
+        blake3::hash(b"abc").as_bytes().to_vec()
+    );
+}
+
+#[test]
+fn garbage_collection_reclaims_dead_chunks_and_preserves_live_data() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("keep.txt", b"keep this".to_vec()),
+                WriteFile::new("dead.txt", b"dead bytes".to_vec()),
+            ],
+        )
+        .expect("write");
+    volume
+        .delete_batch("main", &["dead.txt".into()])
+        .expect("delete");
+    assert_eq!(volume.stats("main").expect("stats").unique_chunks, 2);
+
+    let report = volume.collect_garbage().expect("gc");
+    assert_eq!(report.live_chunks, 1);
+    assert_eq!(report.copied_chunks, 1);
+    assert_eq!(report.dead_chunks, 1);
+    assert_eq!(volume.stats("main").expect("stats").unique_chunks, 1);
+    assert_eq!(
+        volume.get("main", "keep.txt").expect("live read"),
+        b"keep this"
+    );
+    volume
+        .put("main", "after-gc.txt", b"still writable".to_vec())
+        .expect("write after gc");
+    assert_eq!(volume.verify().expect("verify after gc").bad_chunks, 0);
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen after gc");
+    assert_eq!(
+        reopened.get("main", "keep.txt").expect("reopened read"),
+        b"keep this"
+    );
+    assert_eq!(
+        reopened.get("main", "after-gc.txt").expect("post-gc write"),
+        b"still writable"
+    );
+    assert_eq!(
+        reopened.verify().expect("reopened verify").chunks_checked,
+        2
+    );
+}
+
+#[test]
+fn scoped_volume_enforces_worldline_capabilities() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "file.txt", b"capability test".to_vec())
+        .expect("put");
+
+    let read_only = volume
+        .scope(agentfs::Capability::read_only("main"))
+        .expect("read scope");
+    assert_eq!(
+        read_only.get("file.txt").expect("scoped read"),
+        b"capability test"
+    );
+    assert!(read_only
+        .commit_batch_with_options(
+            vec![WriteFile::new("denied.txt", b"denied".to_vec())],
+            Vec::new(),
+            Default::default(),
+        )
+        .is_err());
+    assert!(volume.get("main", "denied.txt").is_err());
+
+    let write_only = volume
+        .scope(agentfs::Capability::none("main").with_write())
+        .expect("write scope");
+    assert!(write_only.get("file.txt").is_err());
+    write_only
+        .commit_batch_with_options(
+            vec![WriteFile::new("allowed.txt", b"allowed".to_vec())],
+            Vec::new(),
+            Default::default(),
+        )
+        .expect("scoped write");
+    assert_eq!(
+        volume.get("main", "allowed.txt").expect("written"),
+        b"allowed"
+    );
+    assert!(volume.scope(agentfs::Capability::full("missing")).is_err());
+}
+
+#[test]
+fn scoped_fork_does_not_grant_target_worldline() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "seed.txt", b"seed".to_vec())
+        .expect("put");
+    let scoped = volume
+        .scope(agentfs::Capability::full("main"))
+        .expect("scope");
+    scoped.fork("child").expect("scoped fork");
+    assert!(volume.worldlines().contains(&"child".to_string()));
+    assert_eq!(
+        volume.get("child", "seed.txt").expect("fork content"),
+        b"seed"
+    );
+}
+
+#[test]
+fn scoped_dag_defaults_to_capability_worldline_and_denies_escape() {
+    let (_temp, volume) = new_volume();
+    volume.fork("main", "agent").expect("fork");
+    let scoped = volume
+        .scope(agentfs::Capability::full("agent"))
+        .expect("scope");
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "data".into(),
+            text: Some("scoped".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Write {
+            id: "write".into(),
+            path: "result.txt".into(),
+            worldline: None,
+            input: Some("data".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    scoped
+        .execute_dag(&operations, Default::default())
+        .expect("scoped dag");
+    assert_eq!(
+        volume.get("agent", "result.txt").expect("agent write"),
+        b"scoped"
+    );
+    assert!(volume.get("main", "result.txt").is_err());
+
+    let escape = vec![agentfs::DagOp::Write {
+        id: "escape".into(),
+        path: "escape.txt".into(),
+        worldline: Some("main".into()),
+        input: None,
+        text: Some("nope".into()),
+        hex: None,
+        attrs: Default::default(),
+        provenance: Vec::new(),
+        depends_on: Vec::new(),
+    }];
+    assert!(scoped.execute_dag(&escape, Default::default()).is_err());
+    assert!(volume.get("main", "escape.txt").is_err());
+}
+
+#[test]
+fn trigram_index_is_persistent_and_correct_across_reopen() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("docs/match.txt", b"alpha needle omega".to_vec()),
+                WriteFile::new("docs/other.txt", b"needle".to_vec()),
+                WriteFile::new("docs/miss.txt", b"completely different".to_vec()),
+            ],
+        )
+        .expect("write");
+    let filter = QueryFilter {
+        path_contains: Some("docs".into()),
+        tag_key: None,
+        tag_value: None,
+        contains: Some(b"needle".to_vec()),
+        identifier: None,
+        limit: None,
+    };
+    let first = volume.query("main", filter.clone()).expect("first query");
+    assert_eq!(first.len(), 2);
+    assert!(root.join("indexes/trigram.bin").exists());
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    let second = reopened.query("main", filter).expect("second query");
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().any(|hit| hit.path == "docs/match.txt"));
+    assert!(second.iter().any(|hit| hit.path == "docs/other.txt"));
+}
+
+#[test]
+fn dag_writes_record_operation_provenance() {
+    let (_temp, volume) = new_volume();
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "source".into(),
+            text: Some("tracked".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Write {
+            id: "write-output".into(),
+            path: "tracked.txt".into(),
+            worldline: None,
+            input: Some("source".into()),
+            text: None,
+            hex: None,
+            attrs: Default::default(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+    ];
+    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    let info = volume.stat("main", "tracked.txt").expect("stat");
+    assert!(info
+        .provenance
+        .iter()
+        .any(|entry| { entry.kind == "agentfs.operation" && entry.reference == "write-output" }));
+    assert!(info
+        .provenance
+        .iter()
+        .any(|entry| { entry.kind == "agentfs.derived_from" && entry.reference == "source" }));
+}
+
+#[test]
+fn streaming_put_roundtrips_large_file_after_reopen() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    let mut data = vec![0u8; 3 * 1024 * 1024 + 123];
+    let mut state = 0x9e3779b97f4a7c15u64;
+    for byte in &mut data {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    let mut cursor = std::io::Cursor::new(data.clone());
+    volume
+        .put_reader("main", "streamed.bin", &mut cursor)
+        .expect("streaming put");
+    assert_eq!(
+        volume.get("main", "streamed.bin").expect("streamed read"),
+        data
+    );
+    assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    let range = reopened
+        .read_range("main", "streamed.bin", 1_000_000, 65_536)
+        .expect("range");
+    assert_eq!(range, data[1_000_000..1_065_536]);
+}
+
+#[test]
+fn capability_tokens_roundtrip_and_reject_tampering_or_expiry() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "secret", b"classified".to_vec())
+        .unwrap();
+    let token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .expect("issue token");
+    let scoped = volume.open_token(&token).expect("open token");
+    assert_eq!(scoped.get("secret").expect("token read"), b"classified");
+    assert!(matches!(
+        scoped.put_batch_with_options(
+            vec![agentfs::WriteFile::new("x", b"x".to_vec())],
+            agentfs::WriteOptions::default(),
+        ),
+        Err(Error::CapabilityDenied(_))
+    ));
+
+    let mut tampered = token.clone();
+    let last = tampered.len() - 1;
+    let replacement = if tampered.as_bytes()[last] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    tampered.replace_range(last..=last, std::str::from_utf8(&[replacement]).unwrap());
+    assert!(matches!(
+        volume.open_token(&tampered),
+        Err(Error::InvalidCapabilityToken(_))
+    ));
+
+    let expired = volume
+        .issue_token(
+            Capability::read_only("main"),
+            Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .expect("issue expired token");
+    assert!(matches!(
+        volume.open_token(&expired),
+        Err(Error::InvalidCapabilityToken(_))
+    ));
+}
+
+#[test]
+fn dag_execution_is_journaled_as_intent_metadata() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "input.txt", b"abc".to_vec()).unwrap();
+    let report = agentfs::execute_dag(
+        &volume,
+        &[
+            agentfs::DagOp::Read {
+                id: "read".into(),
+                path: "input.txt".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Reverse {
+                id: "reverse".into(),
+                input: "read".into(),
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Write {
+                id: "write".into(),
+                path: "output.txt".into(),
+                input: Some("reverse".into()),
+                worldline: None,
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: vec![],
+                depends_on: vec![],
+            },
+        ],
+        agentfs::WriteOptions::default(),
+    )
+    .expect("execute dag");
+
+    let history = volume.dag_history().expect("dag history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].transactions, report.transactions);
+    assert!(history[0].graph_json.contains("\"op\":\"reverse\""));
+    assert_eq!(
+        history[0].graph_hash,
+        blake3::hash(history[0].graph_json.as_bytes())
+            .to_hex()
+            .to_string()
+    );
+    assert!(history[0].tx > report.transactions[0].1);
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    assert_eq!(
+        reopened.dag_history().expect("history after reopen").len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .get("main", "output.txt")
+            .expect("output after replay"),
+        b"cba"
+    );
+}
+
+const XOR_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32)
+    (i32.const 1024))
+  (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
+    (i32.store8
+      (local.get $ptr)
+      (i32.xor (i32.load8_u (local.get $ptr)) (i32.const 1)))
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $len)))))
+"#;
+
+#[test]
+fn wasm_transform_executes_metered_sandboxed_compute() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "modules/xor.wat", XOR_WAT.as_bytes().to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
+
+    agentfs::execute_dag(
+        &volume,
+        &[
+            agentfs::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/xor.wat".into(),
+                worldline: None,
+                fuel: Some(100_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024),
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Write {
+                id: "write".into(),
+                path: "output.bin".into(),
+                worldline: None,
+                input: Some("transform".into()),
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: vec![],
+                depends_on: vec![],
+            },
+        ],
+        agentfs::WriteOptions::default(),
+    )
+    .expect("wasm dag");
+
+    assert_eq!(
+        volume.get("main", "output.bin").expect("wasm output"),
+        b"`bc"
+    );
+}
+
+#[test]
+fn wasm_transform_is_importless_and_fuel_limited() {
+    let (_temp, volume) = new_volume();
+    let looping = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "transform") (param i32 i32) (result i64)
+    (loop $again (br $again))
+    (i64.const 0)))
+"#;
+    volume
+        .put("main", "modules/loop.wat", looping.as_bytes().to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
+    let error = agentfs::execute_dag(
+        &volume,
+        &[
+            agentfs::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/loop.wat".into(),
+                worldline: None,
+                fuel: Some(1_000),
+                max_memory: None,
+                max_output: None,
+                depends_on: vec![],
+            },
+        ],
+        agentfs::WriteOptions::default(),
+    )
+    .expect_err("infinite loop must exhaust fuel");
+    assert!(error.to_string().contains("sandboxed computation"));
+}
+
+#[test]
+fn streaming_batch_commits_multiple_readers_and_deletes_atomically() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "delete-me", b"old".to_vec()).unwrap();
+    let first = vec![b'a'; 300_000];
+    let second = vec![b'b'; 700_000];
+    let mut first_reader = std::io::Cursor::new(first.clone());
+    let mut second_reader = std::io::Cursor::new(second.clone());
+    let writes = vec![
+        agentfs::StreamingWrite::new("first.bin", &mut first_reader),
+        agentfs::StreamingWrite::new("second.bin", &mut second_reader),
+    ];
+    let tx = volume
+        .commit_streaming_batch_with_options(
+            "main",
+            writes,
+            vec!["delete-me".into()],
+            agentfs::WriteOptions::default(),
+        )
+        .expect("streaming batch");
+    assert_eq!(
+        volume.stat("main", "first.bin").expect("first").modified_tx,
+        tx
+    );
+    assert_eq!(
+        volume
+            .stat("main", "second.bin")
+            .expect("second")
+            .modified_tx,
+        tx
+    );
+    assert_eq!(volume.get("main", "first.bin").expect("first bytes"), first);
+    assert_eq!(
+        volume.get("main", "second.bin").expect("second bytes"),
+        second
+    );
+    assert!(matches!(
+        volume.get("main", "delete-me"),
+        Err(Error::FileNotFound(_, _))
+    ));
+}
+
+#[test]
+fn writable_volume_open_uses_cross_process_advisory_lock() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    assert!(matches!(Volume::open(&root), Err(Error::VolumeLocked(_))));
+    let historical = Volume::open_at(&root, 0).expect("read-only open does not need writer lock");
+    assert!(historical.is_read_only());
+    drop(volume);
+    let reopened = Volume::open(&root).expect("open after dropping lock owner");
+    assert!(!reopened.is_read_only());
+}
+
+#[test]
+fn wasm_compute_memo_is_persistent_and_derived() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "modules/xor.wat", XOR_WAT.as_bytes().to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
+    let ops = || {
+        vec![
+            agentfs::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            agentfs::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/xor.wat".into(),
+                worldline: None,
+                fuel: Some(100_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024),
+                depends_on: vec![],
+            },
+        ]
+    };
+    let first = agentfs::execute_dag(&volume, &ops(), agentfs::WriteOptions::default())
+        .expect("first wasm execution");
+    assert!(first
+        .operations
+        .iter()
+        .find(|op| op.id == "transform")
+        .expect("transform report")
+        .detail
+        .contains("memo miss"));
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    let second = agentfs::execute_dag(&reopened, &ops(), agentfs::WriteOptions::default())
+        .expect("second wasm execution");
+    assert!(second
+        .operations
+        .iter()
+        .find(|op| op.id == "transform")
+        .expect("transform report")
+        .detail
+        .contains("memo hit"));
+}
+
+#[test]
+fn text_merge_combines_non_overlapping_line_edits() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "doc.txt", b"alpha\nbeta\ngamma\n".to_vec())
+        .unwrap();
+    volume.fork("main", "branch").unwrap();
+    volume
+        .put("main", "doc.txt", b"ALPHA\nbeta\ngamma\n".to_vec())
+        .unwrap();
+    volume
+        .put("branch", "doc.txt", b"alpha\nbeta\nGAMMA\n".to_vec())
+        .unwrap();
+
+    let report = volume
+        .merge("branch", "main", MergePreference::Text)
+        .expect("text merge");
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.upserts, 1);
+    assert_eq!(
+        volume.get("main", "doc.txt").expect("merged text"),
+        b"ALPHA\nbeta\nGAMMA\n"
+    );
+    let provenance = volume
+        .stat("main", "doc.txt")
+        .expect("merged stat")
+        .provenance;
+    assert!(provenance
+        .iter()
+        .any(|entry| entry.kind == "agentfs.merge" && entry.reference == "branch->main"));
+}
+
+#[test]
+fn text_merge_preserves_overlapping_edit_conflicts() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "doc.txt", b"base\n".to_vec()).unwrap();
+    volume.fork("main", "branch").unwrap();
+    volume.put("main", "doc.txt", b"target\n".to_vec()).unwrap();
+    volume
+        .put("branch", "doc.txt", b"source\n".to_vec())
+        .unwrap();
+
+    let report = volume
+        .merge("branch", "main", MergePreference::Text)
+        .expect("text merge report");
+    assert_eq!(report.conflicts, vec!["doc.txt"]);
+    assert_eq!(report.tx, None);
+    assert_eq!(
+        volume.get("main", "doc.txt").expect("target unchanged"),
+        b"target\n"
+    );
+}
+
+#[test]
+fn revoked_capability_tokens_stay_revoked_after_reopen_and_checkpoint() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "secret", b"classified".to_vec())
+        .unwrap();
+    let token = volume
+        .issue_token(Capability::read_only("main"), None)
+        .expect("issue");
+    assert!(volume.open_token(&token).is_ok());
+    volume.revoke_token(&token).expect("revoke");
+    assert!(matches!(
+        volume.open_token(&token),
+        Err(Error::InvalidCapabilityToken(_))
+    ));
+    volume.checkpoint().expect("checkpoint");
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    assert!(matches!(
+        reopened.open_token(&token),
+        Err(Error::InvalidCapabilityToken(_))
+    ));
+}
+
+#[test]
+fn identifier_index_is_persistent_and_exact() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put(
+            "main",
+            "src/lib.rs",
+            b"fn compute_alpha() -> u64 { 41 }\n".to_vec(),
+        )
+        .unwrap();
+    volume
+        .put("main", "src/other.rs", b"fn beta() -> u64 { 1 }\n".to_vec())
+        .unwrap();
+    let filter = agentfs::QueryFilter {
+        identifier: Some("compute_alpha".into()),
+        ..Default::default()
+    };
+    let hits = volume
+        .query("main", filter.clone())
+        .expect("identifier query");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "src/lib.rs");
+    drop(volume);
+
+    let reopened = Volume::open(&root).expect("reopen");
+    let hits = reopened
+        .query("main", filter)
+        .expect("identifier query after reopen");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "src/lib.rs");
+}
+
+#[test]
+fn streaming_reader_reads_large_files_incrementally() {
+    let (_temp, volume) = new_volume();
+    let mut data = vec![0u8; 2 * 1024 * 1024 + 77];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index * 31 + 7) as u8;
+    }
+    let mut input = std::io::Cursor::new(data.clone());
+    volume
+        .put_reader("main", "large.bin", &mut input)
+        .expect("put large");
+    let mut reader = volume
+        .open_reader("main", "large.bin")
+        .expect("open reader");
+    assert_eq!(reader.size(), data.len() as u64);
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8191];
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut buffer).expect("stream read");
+        if read == 0 {
+            break;
+        }
+        assert!(read <= buffer.len());
+        output.extend_from_slice(&buffer[..read]);
+    }
+    assert_eq!(reader.position(), data.len() as u64);
+    assert_eq!(output, data);
+}
+
+fn corrupt_second_journal_frame(root: &std::path::Path) {
+    let journal = root.join("journal/0000000000000001.journal");
+    let mut bytes = std::fs::read(&journal).expect("read journal");
+    let first_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let second = 8 + first_len;
+    assert!(bytes.len() > second + 9, "second journal frame exists");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    std::fs::write(&journal, bytes).expect("write corrupted journal");
+}
+
+#[test]
+fn reopen_recovers_from_corrupt_journal_tail() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "committed.txt", b"one".to_vec())
+        .unwrap();
+    volume.put("main", "tail.txt", b"two".to_vec()).unwrap();
+    drop(volume);
+    corrupt_second_journal_frame(&root);
+
+    let reopened = Volume::open(&root).expect("recover journal tail");
+    assert_eq!(
+        reopened.get("main", "committed.txt").expect("first commit"),
+        b"one"
+    );
+    assert!(matches!(
+        reopened.get("main", "tail.txt"),
+        Err(Error::FileNotFound(_, _))
+    ));
+    reopened
+        .put("main", "after.txt", b"three".to_vec())
+        .expect("write after recovery");
+}
+
+#[test]
+fn reopen_truncates_incomplete_slab_tail() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "stable.txt", b"stable".to_vec())
+        .unwrap();
+    drop(volume);
+    let slab = root.join("slabs/0000000000000001.slab");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&slab)
+        .expect("open slab");
+    use std::io::Write as _;
+    file.write_all(&[0xde, 0xad, 0xbe]).expect("append garbage");
+    drop(file);
+
+    let reopened = Volume::open(&root).expect("recover slab tail");
+    assert_eq!(
+        reopened.get("main", "stable.txt").expect("stable data"),
+        b"stable"
+    );
+    reopened
+        .put("main", "after.txt", b"after".to_vec())
+        .expect("write after slab recovery");
+    assert_eq!(reopened.verify().expect("verify").bad_chunks, 0);
+}
+
+#[test]
+fn verify_detects_committed_chunk_corruption() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "data.txt", b"corrupt me".to_vec())
+        .unwrap();
+    drop(volume);
+    let slab = root.join("slabs/0000000000000001.slab");
+    let mut bytes = std::fs::read(&slab).expect("read slab");
+    // Slab header is 16 bytes and the first entry header is 48 bytes.
+    bytes[16 + 48] ^= 0x01;
+    std::fs::write(&slab, bytes).expect("corrupt slab");
+
+    let reopened = Volume::open(&root).expect("reopen");
+    assert!(reopened.verify().expect("verify").bad_chunks > 0);
+}
+
+#[test]
+fn high_entropy_binary_queries_fall_back_to_exact_scan() {
+    let (_temp, volume) = new_volume();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"needle-token-binary");
+    for index in 0..4096u32 {
+        bytes.extend_from_slice(&index.wrapping_mul(16777619).to_le_bytes());
+    }
+    volume.put("main", "blob.bin", bytes).unwrap();
+    let hits = volume
+        .query(
+            "main",
+            QueryFilter {
+                contains: Some(b"needle-token-binary".to_vec()),
+                ..QueryFilter::default()
+            },
+        )
+        .expect("query");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "blob.bin");
+}
+
+#[test]
+fn garbage_collection_replaces_dead_only_active_slab_and_remains_writable() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "dead.txt", b"dead".to_vec()).unwrap();
+    volume.delete_batch("main", &["dead.txt".into()]).unwrap();
+    let report = volume.collect_garbage().expect("gc");
+    assert_eq!(report.live_chunks, 0);
+    assert_eq!(report.copied_chunks, 0);
+    assert_eq!(report.dead_chunks, 1);
+    volume.put("main", "after.txt", b"after".to_vec()).unwrap();
+    drop(volume);
+    let reopened = Volume::open(&root).expect("reopen");
+    assert_eq!(reopened.get("main", "after.txt").unwrap(), b"after");
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn copy_on_write_range_overwrite_preserves_prefix_suffix_and_extends() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "random.bin", b"abcdefgh".to_vec())
+        .unwrap();
+    volume
+        .write_range("main", "random.bin", 2, b"XYZ")
+        .expect("overwrite");
+    assert_eq!(volume.get("main", "random.bin").unwrap(), b"abXYZfgh");
+    volume
+        .write_range("main", "random.bin", 6, b"12345")
+        .expect("extending overwrite");
+    assert_eq!(volume.get("main", "random.bin").unwrap(), b"abXYZf12345");
+}
+
+#[test]
+fn copy_on_write_range_crosses_chunk_boundary_and_writes_sparse_gap() {
+    let (_temp, volume) = new_volume();
+    let mut data = vec![0u8; 2 * 1024 * 1024 + 128];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index * 17 + 3) as u8;
+    }
+    volume.put("main", "large.bin", data.clone()).unwrap();
+    let midpoint = 1024 * 1024 + 37;
+    let patch = vec![0xa5u8; 300_000];
+    volume
+        .write_range("main", "large.bin", midpoint, &patch)
+        .expect("large patch");
+    for (index, byte) in patch.iter().enumerate() {
+        data[midpoint as usize + index] = *byte;
+    }
+    assert_eq!(volume.get("main", "large.bin").unwrap(), data);
+
+    volume
+        .write_range("main", "sparse.bin", 1024 * 1024, b"end")
+        .expect("sparse write");
+    let meta_size = volume.open_reader("main", "sparse.bin").unwrap().size();
+    assert_eq!(meta_size, 1024 * 1024 + 3);
+    assert_eq!(
+        volume.read_range("main", "sparse.bin", 0, 16).unwrap(),
+        vec![0u8; 16]
+    );
+    assert_eq!(
+        volume
+            .read_range("main", "sparse.bin", 1024 * 1024, 3)
+            .unwrap(),
+        b"end"
+    );
+}
+
+#[test]
+fn rename_is_atomic_and_preserves_content_and_metadata() {
+    let (_temp, volume) = new_volume();
+    let mut write = WriteFile::new("old.txt", b"rename me".to_vec());
+    write.attrs.insert("kind".into(), "test".into());
+    volume.put_batch("main", vec![write]).unwrap();
+    volume.rename_file("main", "old.txt", "new.txt").unwrap();
+    assert!(matches!(
+        volume.get("main", "old.txt"),
+        Err(Error::FileNotFound(_, _))
+    ));
+    assert_eq!(volume.get("main", "new.txt").unwrap(), b"rename me");
+    let listed = volume.list("main", "new.txt").unwrap();
+    assert_eq!(listed[0].attrs.get("kind").unwrap(), "test");
+}
+
+#[test]
+fn truncate_shrinks_extends_and_preserves_zero_gap() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "file.bin", b"abcdef".to_vec()).unwrap();
+    volume
+        .truncate_file_with_options("main", "file.bin", 3, WriteOptions::default())
+        .unwrap();
+    assert_eq!(volume.get("main", "file.bin").unwrap(), b"abc");
+    volume
+        .truncate_file_with_options("main", "file.bin", 8, WriteOptions::default())
+        .unwrap();
+    assert_eq!(volume.get("main", "file.bin").unwrap(), b"abc\0\0\0\0\0");
+}
+
+#[test]
+fn rename_prefix_moves_directory_tree_atomically() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("tree/one.txt", b"one".to_vec()),
+                WriteFile::new("tree/nested/two.txt", b"two".to_vec()),
+                WriteFile::new("outside.txt", b"outside".to_vec()),
+            ],
+        )
+        .unwrap();
+    volume.rename_prefix("main", "tree", "moved").unwrap();
+    assert!(matches!(
+        volume.get("main", "tree/one.txt"),
+        Err(Error::FileNotFound(_, _))
+    ));
+    assert_eq!(volume.get("main", "moved/one.txt").unwrap(), b"one");
+    assert_eq!(volume.get("main", "moved/nested/two.txt").unwrap(), b"two");
+    assert_eq!(volume.get("main", "outside.txt").unwrap(), b"outside");
+    assert!(volume
+        .rename_prefix("main", "moved", "moved/inside")
+        .is_err());
+}
+
+#[test]
+fn write_range_creates_multi_mebibyte_file_on_empty_object() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "large.bin", Vec::new()).unwrap();
+    let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    volume.write_range("main", "large.bin", 0, &data).unwrap();
+    assert_eq!(volume.get("main", "large.bin").unwrap(), data);
+}
+
+#[test]
+fn rename_preserves_replaced_target_at_orphan_atomically() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("source", b"new".to_vec()),
+                WriteFile::new("target", b"old".to_vec()),
+            ],
+        )
+        .unwrap();
+    volume
+        .rename_prefix_with_target_orphan("main", "source", "target", Some("\u{1}agentfs/orphan/1"))
+        .unwrap();
+    assert_eq!(volume.get("main", "target").unwrap(), b"new");
+    assert_eq!(volume.get("main", "\u{1}agentfs/orphan/1").unwrap(), b"old");
+    assert!(matches!(
+        volume.get("main", "source"),
+        Err(Error::FileNotFound(_, _))
+    ));
+}
+
+#[test]
+fn backup_is_incremental_and_restores_exact_worldline_state() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put_batch(
+            "main",
+            vec![
+                WriteFile::new("a.txt", b"alpha".to_vec()),
+                WriteFile::new("dir/b.txt", b"beta".to_vec()),
+            ],
+        )
+        .unwrap();
+    volume.fork("main", "experiment").unwrap();
+    volume
+        .put("experiment", "exp.txt", b"experiment".to_vec())
+        .unwrap();
+    volume.checkpoint().unwrap();
+
+    let backup_root = volume.root().with_file_name("backup-volume");
+    if backup_root.exists() {
+        std::fs::remove_dir_all(&backup_root).unwrap();
+    }
+    let first = volume.backup_to(&backup_root).unwrap();
+    assert!(first.files_copied > 0);
+    assert_eq!(
+        Volume::open_read_only(&backup_root)
+            .unwrap()
+            .get("experiment", "exp.txt")
+            .unwrap(),
+        b"experiment"
+    );
+
+    volume.put("main", "later.txt", b"later".to_vec()).unwrap();
+    let second = volume.backup_to(&backup_root).unwrap();
+    assert!(second.files_unchanged > 0);
+    let backup = Volume::open_read_only(&backup_root).unwrap();
+    assert_eq!(backup.get("main", "later.txt").unwrap(), b"later");
+    assert_eq!(backup.get("main", "a.txt").unwrap(), b"alpha");
+}
+
+#[test]
+fn update_file_attrs_commits_without_rewriting_content() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "file", b"content".to_vec()).unwrap();
+    let mut changes = std::collections::BTreeMap::new();
+    changes.insert("agentfs.posix.mode".to_string(), Some("600".to_string()));
+    changes.insert("user.note".to_string(), Some("6869".to_string()));
+    volume.update_file_attrs("main", "file", changes).unwrap();
+    let info = volume
+        .list("main", "file")
+        .unwrap()
+        .into_iter()
+        .find(|file| file.path == "file")
+        .unwrap();
+    assert_eq!(info.attrs.get("agentfs.posix.mode").unwrap(), "600");
+    assert_eq!(volume.get("main", "file").unwrap(), b"content");
+}

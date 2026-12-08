@@ -1,0 +1,292 @@
+use agentfs::Volume;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn c_string(bytes: &[u8]) -> CString {
+    CString::new(bytes).unwrap()
+}
+
+fn path_cstring(path: &Path) -> CString {
+    c_string(path.as_os_str().as_bytes())
+}
+
+fn set_user_xattr(path: &Path, name: &str, value: &[u8]) {
+    let path = path_cstring(path);
+    let name = c_string(name.as_bytes());
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr() as *const libc::c_void,
+            value.len(),
+            0,
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "setxattr failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn get_user_xattr(path: &Path, name: &str) -> Vec<u8> {
+    let path = path_cstring(path);
+    let name = c_string(name.as_bytes());
+    let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    assert!(
+        size >= 0,
+        "getxattr size failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut value = vec![0u8; size as usize];
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr() as *mut libc::c_void,
+            value.len(),
+        )
+    };
+    assert_eq!(read, size);
+    value
+}
+
+fn list_user_xattrs(path: &Path) -> Vec<Vec<u8>> {
+    let path = path_cstring(path);
+    let size = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+    assert!(
+        size >= 0,
+        "listxattr size failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut raw = vec![0u8; size as usize];
+    let read = unsafe { libc::listxattr(path.as_ptr(), raw.as_mut_ptr() as *mut i8, raw.len()) };
+    assert_eq!(read, size);
+    raw.split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_vec())
+        .collect()
+}
+
+fn fuse_available() -> bool {
+    Path::new("/dev/fuse").exists()
+        && Command::new("fusermount")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+}
+
+struct MountGuard {
+    child: Child,
+    mountpoint: PathBuf,
+}
+
+impl MountGuard {
+    fn unmount(mut self) {
+        let _ = Command::new("fusermount")
+            .arg("-u")
+            .arg(&self.mountpoint)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("fusermount")
+            .arg("-u")
+            .arg(&self.mountpoint)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn mount(volume: &Path, mountpoint: &Path) -> Option<MountGuard> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_afs"))
+        .arg("mount")
+        .arg(volume)
+        .arg(mountpoint)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        if mounts.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            parts.next() == Some("agentfs")
+                && parts.next() == Some(mountpoint.to_str().unwrap_or(""))
+                && parts.next().is_some_and(|kind| kind.starts_with("fuse"))
+        }) {
+            return Some(MountGuard {
+                child,
+                mountpoint: mountpoint.to_path_buf(),
+            });
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn init_volume() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    Volume::create(&root).unwrap();
+    (temp, root)
+}
+
+#[test]
+fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path().to_path_buf();
+
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/file"), b"hello").unwrap();
+    fs::rename(root.join("dir/file"), root.join("dir/renamed")).unwrap();
+    assert_eq!(fs::read(root.join("dir/renamed")).unwrap(), b"hello");
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("dir/renamed"))
+        .unwrap();
+    fs::remove_file(root.join("dir/renamed")).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).unwrap();
+    assert_eq!(contents, "hello");
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(b"+open").unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    // Renames retarget open handles to the moved object.
+    let mut moved = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(root.join("move-src"))
+        .unwrap();
+    moved.write_all(b"abc").unwrap();
+    fs::rename(root.join("move-src"), root.join("move-dst")).unwrap();
+    moved.seek(SeekFrom::End(0)).unwrap();
+    moved.write_all(b"def").unwrap();
+    moved.sync_data().unwrap();
+    drop(moved);
+    assert_eq!(fs::read(root.join("move-dst")).unwrap(), b"abcdef");
+
+    // Replacing an open target preserves the target handle's original object.
+    fs::write(root.join("replace-a"), b"new").unwrap();
+    fs::write(root.join("replace-b"), b"old").unwrap();
+    let mut replaced = File::open(root.join("replace-b")).unwrap();
+    fs::rename(root.join("replace-a"), root.join("replace-b")).unwrap();
+    let mut old = String::new();
+    replaced.read_to_string(&mut old).unwrap();
+    assert_eq!(old, "old");
+    drop(replaced);
+    assert_eq!(fs::read(root.join("replace-b")).unwrap(), b"new");
+
+    set_user_xattr(&root.join("replace-b"), "user.agent-note", b"binary\0value");
+    assert_eq!(
+        get_user_xattr(&root.join("replace-b"), "user.agent-note"),
+        b"binary\0value"
+    );
+    assert!(list_user_xattrs(&root.join("replace-b"))
+        .iter()
+        .any(|name| name == b"user.agent-note"));
+
+    fs::set_permissions(root.join("replace-b"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::metadata(root.join("replace-b"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    fs::remove_file(root.join("move-dst")).unwrap();
+    fs::remove_file(root.join("replace-b")).unwrap();
+    fs::remove_dir(root.join("dir")).unwrap();
+    assert!(fs::read_dir(root).unwrap().next().is_none());
+    mount.unmount();
+
+    let volume = Volume::open(&volume).unwrap();
+    assert!(volume
+        .list("main", "\u{1}agentfs/orphan")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn writable_mount_fsync_survives_mount_process_kill() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(mut mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let path = mountpoint.path().join("durable");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    let expected = vec![0x5au8; 256 * 1024];
+    file.write_all(&expected).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    let pid = mount.child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    let _ = mount.child.wait();
+    let _ = Command::new("fusermount")
+        .arg("-u")
+        .arg(mountpoint.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let volume = Volume::open(&volume).unwrap();
+    assert_eq!(volume.get("main", "durable").unwrap(), expected);
+}

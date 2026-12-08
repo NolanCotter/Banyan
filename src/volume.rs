@@ -1,0 +1,2780 @@
+use crate::capability::{Capability, ScopedVolume};
+use crate::chunker::{prepare_files, PreparedChunk, StreamingChunker};
+use crate::compute_cache::ComputeCache;
+use crate::index::{contains_identifier, content_key, TrigramIndex};
+use crate::journal::{journal_path, journal_segments, scan_journal, JournalWriter};
+use crate::slab::{
+    append_vectored_at, create_slab, encode_entry_header, read_exact_at, scan_slabs, slab_path,
+    ChunkRef, ENTRY_HEADER_LEN, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
+};
+use crate::types::{
+    BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
+    Event, FileInfo, FileMeta, ForkPoint, GcReport, Hash, MergePreference, MergeReport,
+    QueryFilter, QueryHit, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
+    WriteOptions, CHUNK_SIZE,
+};
+use crate::{Error, Result};
+use im::OrdMap;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+const VOLUME_FILE: &str = "VOLUME";
+const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
+const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
+const MANIFEST_VERSION: u64 = 1;
+
+#[derive(Clone)]
+struct Worldline {
+    files: OrdMap<String, FileMeta>,
+    base: OrdMap<String, FileMeta>,
+    forked_from: Option<ForkPoint>,
+    generation: u64,
+}
+
+struct State {
+    last_tx: u64,
+    next_object: u64,
+    worldlines: BTreeMap<String, Worldline>,
+    revoked_tokens: BTreeSet<u64>,
+}
+
+struct ActiveSlab {
+    id: u64,
+    len: u64,
+    max_bytes: u64,
+}
+
+/// An agent-native copy-on-write volume.
+///
+/// The type is internally synchronized. Batch writes are serialized, while reads,
+/// queries, and metadata snapshots can proceed concurrently.
+pub struct Volume {
+    root: PathBuf,
+    state: RwLock<State>,
+    chunks: RwLock<HashMap<Hash, ChunkRef>>,
+    trigram_index: RwLock<TrigramIndex>,
+    compute_cache: RwLock<ComputeCache>,
+    slabs: RwLock<BTreeMap<u64, Arc<File>>>,
+    active_slab: Mutex<ActiveSlab>,
+    journal: Mutex<JournalWriter>,
+    write_lock: Mutex<()>,
+    read_only: bool,
+    _process_lock: Option<File>,
+}
+
+impl Volume {
+    pub fn create(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref();
+        if root.join(VOLUME_FILE).exists() {
+            return Err(Error::VolumeExists(root.display().to_string()));
+        }
+        if root.exists() && std::fs::read_dir(root)?.next().is_some() {
+            return Err(Error::RootNotEmpty(root.display().to_string()));
+        }
+
+        std::fs::create_dir_all(root.join("slabs"))?;
+        std::fs::create_dir_all(root.join("journal"))?;
+        std::fs::create_dir_all(root.join("manifests"))?;
+        std::fs::write(root.join(VOLUME_FILE), VOLUME_MAGIC)?;
+        crate::capability::write_capability_key(&root.join("capability.key"))?;
+        create_slab(&root.join("slabs"), 1)?;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal_path(&root.join("journal"), 1))?;
+        Self::open(root)
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(root, None, false)
+    }
+
+    /// Open a read-only snapshot without taking the writer lock. The snapshot is the
+    /// newest consistently replayed journal prefix visible to this process.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(root, None, true)
+    }
+
+    /// Open a read-only view of the volume at or before a historical transaction.
+    ///
+    /// This replays the immutable journal from the beginning and therefore depends on
+    /// journal segments being retained. It never writes or truncates recovery tails.
+    pub fn open_at(root: impl AsRef<Path>, tx: u64) -> Result<Self> {
+        Self::open_internal(root, Some(tx), true)
+    }
+
+    fn open_internal(root: impl AsRef<Path>, at_tx: Option<u64>, read_only: bool) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let volume_file = root.join(VOLUME_FILE);
+        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+            return Err(Error::NotVolume(root.display().to_string()));
+        }
+
+        let process_lock = if read_only {
+            None
+        } else {
+            crate::capability::write_capability_key(&root.join("capability.key"))?;
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join("writer.lock"))?;
+            rustix::fs::flock(
+                &lock_file,
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )
+            .map_err(|_| Error::VolumeLocked(root.display().to_string()))?;
+            Some(lock_file)
+        };
+        let slab_dir = root.join("slabs");
+        let journal_dir = root.join("journal");
+        std::fs::create_dir_all(&slab_dir)?;
+        std::fs::create_dir_all(&journal_dir)?;
+        std::fs::create_dir_all(root.join("manifests"))?;
+
+        let scan = scan_slabs(&slab_dir)?;
+        let mut slab_files = scan.files;
+        let mut end_offsets = scan.end_offsets;
+        let chunk_index = scan.chunks;
+        if slab_files.is_empty() {
+            let file = create_slab(&slab_dir, 1)?;
+            slab_files.insert(1, file);
+            end_offsets.insert(1, SLAB_HEADER_LEN);
+        }
+
+        let active_id = *slab_files
+            .keys()
+            .next_back()
+            .expect("slab map is not empty");
+        let active_file_len = slab_files
+            .get(&active_id)
+            .expect("active slab exists")
+            .metadata()?
+            .len();
+        let active_len = *end_offsets.get(&active_id).unwrap_or(&SLAB_HEADER_LEN);
+        if active_len < active_file_len && !read_only {
+            // Incomplete trailing appends were never journal-committed. Remove them before reuse.
+            slab_files
+                .get(&active_id)
+                .expect("active slab exists")
+                .set_len(active_len)?;
+        }
+
+        let mut state = if read_only {
+            fresh_state()
+        } else {
+            load_latest_manifest(&root)?.unwrap_or_else(fresh_state)
+        };
+        let mut segments = journal_segments(&journal_dir)?;
+        if segments.is_empty() {
+            let path = journal_path(&journal_dir, 1);
+            OpenOptions::new().create(true).append(true).open(&path)?;
+            segments = journal_segments(&journal_dir)?;
+        }
+
+        let mut active_journal_tail = None;
+        let active_journal_id = segments
+            .last()
+            .map(|(id, _)| *id)
+            .expect("journal segment exists");
+        for (id, path) in &segments {
+            let scan = scan_journal(path)?;
+            for event in &scan.events {
+                let included = at_tx.is_none_or(|limit| event.tx() <= limit);
+                if included && event.tx() > state.last_tx {
+                    apply_event(&mut state, event)?;
+                }
+            }
+            let disk_len = std::fs::metadata(path)?.len();
+            if !read_only && *id == active_journal_id && scan.end_offset < disk_len {
+                active_journal_tail = Some(scan.end_offset);
+            }
+        }
+
+        let (_, active_journal_path) = segments.last().expect("journal segment exists").clone();
+        let journal = JournalWriter::open(active_journal_id, active_journal_path)?;
+        if let Some(end) = active_journal_tail {
+            journal.truncate(end)?;
+        }
+
+        let trigram_index = TrigramIndex::load(&root);
+        let compute_cache = ComputeCache::load(&root);
+        Ok(Self {
+            root,
+            state: RwLock::new(state),
+            chunks: RwLock::new(chunk_index),
+            trigram_index: RwLock::new(trigram_index),
+            compute_cache: RwLock::new(compute_cache),
+            slabs: RwLock::new(slab_files),
+            active_slab: Mutex::new(ActiveSlab {
+                id: active_id,
+                len: active_len,
+                max_bytes: MAX_SLAB_BYTES,
+            }),
+            journal: Mutex::new(journal),
+            write_lock: Mutex::new(()),
+            read_only,
+            _process_lock: process_lock,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Return the intent-bearing DAG execution records preserved in the journal.
+    ///
+    /// These records are audit metadata. Namespace truth remains defined by commit,
+    /// group-commit, and fork events.
+    pub fn dag_history(&self) -> Result<Vec<DagExecutionRecord>> {
+        let mut records = Vec::new();
+        for (_, path) in journal_segments(&self.root.join("journal"))? {
+            let scan = scan_journal(&path)?;
+            for event in scan.events {
+                if let Event::DagExecution {
+                    tx,
+                    graph_hash,
+                    graph_json,
+                    transactions,
+                } = event
+                {
+                    records.push(DagExecutionRecord {
+                        tx,
+                        graph_hash,
+                        graph_json,
+                        transactions,
+                    });
+                }
+            }
+        }
+        records.sort_by_key(|record| record.tx);
+        Ok(records)
+    }
+
+    pub(crate) fn record_dag_execution(
+        &self,
+        graph_hash: String,
+        graph_json: String,
+        transactions: Vec<(String, u64)>,
+        durability: Durability,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let tx = self.state.read().expect("state lock poisoned").last_tx + 1;
+        let event = Event::DagExecution {
+            tx,
+            graph_hash,
+            graph_json,
+            transactions,
+        };
+        self.append_journal(&event, durability)?;
+        let mut state = self.state.write().expect("state lock poisoned");
+        state.last_tx = state.last_tx.max(tx);
+        Ok(tx)
+    }
+
+    pub(crate) fn state_revoked_tokens(&self) -> BTreeSet<u64> {
+        self.state
+            .read()
+            .expect("state lock poisoned")
+            .revoked_tokens
+            .clone()
+    }
+
+    pub(crate) fn revoke_token_id(&self, token_id: u64) -> Result<u64> {
+        self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        if self
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .revoked_tokens
+            .contains(&token_id)
+        {
+            return Err(Error::InvalidCapabilityToken(
+                "token already revoked".into(),
+            ));
+        }
+        let tx = self.state.read().expect("state lock poisoned").last_tx + 1;
+        let event = Event::RevokeCapability { tx, token_id };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        let mut state = self.state.write().expect("state lock poisoned");
+        state.revoked_tokens.insert(token_id);
+        state.last_tx = state.last_tx.max(tx);
+        Ok(tx)
+    }
+
+    pub(crate) fn wasm_cache_get(
+        &self,
+        module_bytes: &[u8],
+        input: &[u8],
+        fuel: u64,
+        max_memory: u64,
+        max_output: u64,
+    ) -> Option<Vec<u8>> {
+        let key = ComputeCache::key(module_bytes, input, fuel, max_memory, max_output);
+        self.compute_cache
+            .write()
+            .expect("compute cache lock poisoned")
+            .get(&key)
+    }
+
+    pub(crate) fn wasm_cache_insert(
+        &self,
+        module_bytes: &[u8],
+        input: &[u8],
+        fuel: u64,
+        max_memory: u64,
+        max_output: u64,
+        output: &[u8],
+    ) -> Result<()> {
+        let key = ComputeCache::key(module_bytes, input, fuel, max_memory, max_output);
+        {
+            let mut cache = self
+                .compute_cache
+                .write()
+                .expect("compute cache lock poisoned");
+            if cache.insert(key, output.to_vec()) {
+                cache.save(&self.root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Create an in-process object-capability view restricted to one worldline.
+    pub fn scope(&self, capability: Capability) -> Result<ScopedVolume<'_>> {
+        validate_worldline_name(capability.worldline())?;
+        if !self
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .worldlines
+            .contains_key(capability.worldline())
+        {
+            return Err(Error::WorldlineNotFound(capability.worldline().to_string()));
+        }
+        Ok(ScopedVolume::new(self, capability))
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Stream one file through incremental content-defined chunking without materializing it.
+    ///
+    /// Memory use is bounded by one maximum-size chunk plus a small read buffer. Chunks
+    /// reach slab storage before the namespace commit, preserving the same crash ordering
+    /// as batch writes. Orphaned chunks after a crash are immutable unreferenced data and
+    /// are reclaimable by GC.
+    pub fn put_reader(&self, worldline: &str, path: &str, reader: &mut impl Read) -> Result<u64> {
+        self.put_reader_with_options(worldline, path, reader, WriteOptions::default())
+    }
+
+    pub fn put_reader_with_options(
+        &self,
+        worldline: &str,
+        path: &str,
+        reader: &mut impl Read,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        let reader: &mut dyn Read = reader;
+        self.commit_streaming_batch_with_options(
+            worldline,
+            vec![StreamingWrite::new(path, reader)],
+            Vec::new(),
+            options,
+        )
+    }
+
+    /// Commit a mixed batch whose file contents are streamed through CDC ingestion.
+    ///
+    /// Like memory-resident batch commits, all upserts and deletes are represented by one
+    /// journal transaction. Unlike those commits, file contents are never materialized as
+    /// whole files in memory. Readers are consumed sequentially while the write lock is held;
+    /// use memory-resident commits for tiny latency-sensitive batches and streaming commits
+    /// for large artifacts.
+    pub fn commit_streaming_batch_with_options(
+        &self,
+        worldline: &str,
+        mut writes: Vec<StreamingWrite<'_>>,
+        deletes: Vec<String>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        if writes.is_empty() && deletes.is_empty() {
+            return Err(Error::EmptyBatch);
+        }
+
+        let mut seen_paths = BTreeSet::new();
+        for write in &mut writes {
+            write.path = normalize_path(&write.path)?;
+            if !seen_paths.insert(write.path.clone()) {
+                return Err(Error::DuplicatePath(write.path.clone()));
+            }
+        }
+        let mut normalized_deletes = Vec::with_capacity(deletes.len());
+        let mut seen_deletes = BTreeSet::new();
+        for path in deletes {
+            let path = normalize_path(&path)?;
+            if seen_paths.contains(&path) {
+                return Err(Error::ConflictingBatchPath(path));
+            }
+            if !seen_deletes.insert(path.clone()) {
+                return Err(Error::DuplicatePath(path));
+            }
+            normalized_deletes.push(path);
+        }
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            let world = state
+                .worldlines
+                .get(worldline)
+                .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+            for path in &normalized_deletes {
+                if !world.files.contains_key(path) {
+                    return Err(Error::FileNotFound(path.clone(), worldline.into()));
+                }
+            }
+        }
+
+        let mut touched_slabs = BTreeMap::new();
+        let mut streamed = Vec::with_capacity(writes.len());
+        for write in writes {
+            let (size, chunks) =
+                self.ingest_reader(write.reader, options.durability, &mut touched_slabs)?;
+            streamed.push((write.path, size, chunks, write.attrs, write.provenance));
+        }
+        if options.durability == Durability::DataAndJournal {
+            for file in touched_slabs.values() {
+                file.sync_data()?;
+            }
+        }
+
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tx = state.last_tx + 1;
+        let mut next_object = state.next_object;
+        let current_files = state
+            .worldlines
+            .get(worldline)
+            .expect("validated before streaming")
+            .files
+            .clone();
+        let mut upserts = Vec::with_capacity(streamed.len());
+        for (path, size, chunks, file_attrs, file_provenance) in streamed {
+            let existing = current_files.get(&path).cloned();
+            let object = if let Some(existing) = &existing {
+                existing.object
+            } else {
+                let object = next_object;
+                next_object += 1;
+                object
+            };
+            let mut attrs = existing
+                .as_ref()
+                .map(|meta| meta.attrs.clone())
+                .unwrap_or_default();
+            attrs.extend(file_attrs);
+            let provenance = if file_provenance.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|meta| meta.provenance.clone())
+                    .unwrap_or_default()
+            } else {
+                file_provenance
+            };
+            upserts.push((
+                path,
+                FileMeta {
+                    object,
+                    size,
+                    chunks,
+                    attrs,
+                    provenance,
+                    created_tx: existing.as_ref().map(|meta| meta.created_tx).unwrap_or(tx),
+                    modified_tx: tx,
+                },
+            ));
+        }
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: normalized_deletes.clone(),
+        };
+        self.append_journal(&event, options.durability)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &normalized_deletes)?;
+        state.last_tx = tx;
+        state.next_object = next_object;
+        Ok(tx)
+    }
+
+    /// Atomically update file metadata attributes without rewriting chunk content.
+    ///
+    /// Values of `None` remove an attribute. This is used by the POSIX projection
+    /// for chmod/chown/xattr metadata and is committed as one journal transaction.
+    pub fn update_file_attrs(
+        &self,
+        worldline: &str,
+        path: &str,
+        changes: BTreeMap<String, Option<String>>,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        if changes.is_empty() {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let mut meta = world
+            .files
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?;
+        let tx = state.last_tx + 1;
+        for (key, value) in changes {
+            match value {
+                Some(value) => {
+                    meta.attrs.insert(key, value);
+                }
+                None => {
+                    meta.attrs.remove(&key);
+                }
+            }
+        }
+        meta.modified_tx = tx;
+        let upserts = vec![(path, meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    /// Atomically rename one object key and every descendant key beneath it.
+    ///
+    /// AgentFS namespaces are flat, so POSIX directory rename is represented as one
+    /// atomic prefix rewrite. Immutable chunks are shared by the old and new metadata
+    /// in the same transaction; no file bytes are copied.
+    pub fn rename_prefix(&self, worldline: &str, from: &str, to: &str) -> Result<u64> {
+        self.rename_prefix_with_target_orphan(worldline, from, to, None)
+    }
+
+    /// Atomically rename a prefix while moving an existing exact target object to
+    /// an internal orphan key in the same transaction. The FUSE layer uses this
+    /// to preserve the POSIX open-unlinked-file object without exposing it in
+    /// the namespace.
+    pub fn rename_prefix_with_target_orphan(
+        &self,
+        worldline: &str,
+        from: &str,
+        to: &str,
+        target_orphan: Option<&str>,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let from = normalize_path(from)?;
+        let to = normalize_path(to)?;
+        if from == to {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+        if to == from || to.starts_with(&format!("{from}/")) {
+            return Err(Error::InvalidInput(
+                "cannot rename a prefix into itself".into(),
+            ));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let prefix = format!("{from}/");
+        let mut moves: Vec<(String, String, FileMeta)> = world
+            .files
+            .iter()
+            .filter(|(path, _)| path.as_str() == from || path.starts_with(&prefix))
+            .map(|(path, meta)| {
+                let suffix = path.strip_prefix(&from).expect("prefix checked");
+                (path.clone(), format!("{to}{suffix}"), meta.clone())
+            })
+            .collect();
+        if moves.is_empty() {
+            return Err(Error::FileNotFound(from, worldline.into()));
+        }
+        moves.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let target_prefix = format!("{to}/");
+        let target_has_descendants = world
+            .files
+            .iter()
+            .any(|(path, _)| path.starts_with(&target_prefix));
+        if target_has_descendants {
+            return Err(Error::InvalidInput(
+                "rename target directory is not empty".into(),
+            ));
+        }
+        let preserved_target = match target_orphan {
+            Some(orphan) => {
+                let orphan = normalize_path(orphan)?;
+                if world.files.contains_key(&orphan) {
+                    return Err(Error::InvalidInput("orphan target already exists".into()));
+                }
+                world.files.get(&to).cloned().map(|meta| (orphan, meta))
+            }
+            None => None,
+        };
+
+        let tx = state.last_tx + 1;
+        let mut upserts = Vec::with_capacity(moves.len() + usize::from(preserved_target.is_some()));
+        let mut deletes = Vec::with_capacity(moves.len());
+        if let Some((orphan, mut meta)) = preserved_target {
+            meta.modified_tx = tx;
+            upserts.push((orphan, meta));
+        }
+        for (old, new, mut meta) in moves {
+            meta.modified_tx = tx;
+            deletes.push(old);
+            upserts.push((new, meta));
+        }
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: deletes.clone(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    /// Atomically rename one file while preserving immutable chunk references.
+    /// An existing target file is replaced in the same journal transaction.
+    pub fn rename_file(&self, worldline: &str, from: &str, to: &str) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let from = normalize_path(from)?;
+        let to = normalize_path(to)?;
+        if from == to {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let meta = world
+            .files
+            .get(&from)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(from.clone(), worldline.into()))?;
+        let tx = state.last_tx + 1;
+        let mut moved = meta;
+        moved.modified_tx = tx;
+        let upserts = vec![(to, moved)];
+        let deletes = vec![from];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: deletes.clone(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &deletes)?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    /// Resize one file with copy-on-write chunk semantics. Shrinking reuses whole
+    /// prefix chunks and rewrites at most one boundary chunk. Growth appends
+    /// deduplicated zero-filled chunks without materializing the whole file.
+    pub fn truncate_file_with_options(
+        &self,
+        worldline: &str,
+        path: &str,
+        len: u64,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let existing = {
+            let state = self.state.read().expect("state lock poisoned");
+            let world = state
+                .worldlines
+                .get(worldline)
+                .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+            world
+                .files
+                .get(&path)
+                .cloned()
+                .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?
+        };
+        if len == existing.size {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+
+        let mut chunks = Vec::new();
+        let mut touched_slabs = BTreeMap::new();
+        if len < existing.size {
+            let mut position = 0u64;
+            for desc in &existing.chunks {
+                let end = position + desc.len as u64;
+                if end <= len {
+                    chunks.push(desc.clone());
+                } else if position < len {
+                    let keep = len - position;
+                    let bytes = self.read_chunk_part(desc, 0, keep)?;
+                    chunks.push(self.ingest_stream_chunk(
+                        &bytes,
+                        options.durability,
+                        &mut touched_slabs,
+                    )?);
+                    break;
+                } else {
+                    break;
+                }
+                position = end;
+            }
+        } else {
+            chunks = existing.chunks.clone();
+            let mut remaining = len - existing.size;
+            while remaining > 0 {
+                let zero_len = remaining.min(CHUNK_SIZE as u64) as usize;
+                let zeros = vec![0u8; zero_len];
+                chunks.push(self.ingest_stream_chunk(
+                    &zeros,
+                    options.durability,
+                    &mut touched_slabs,
+                )?);
+                remaining -= zero_len as u64;
+            }
+        }
+
+        if options.durability == Durability::DataAndJournal {
+            for file in touched_slabs.values() {
+                file.sync_data()?;
+            }
+        }
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tx = state.last_tx + 1;
+        let mut meta = existing;
+        meta.size = len;
+        meta.chunks = chunks;
+        meta.modified_tx = tx;
+        let upserts = vec![(path, meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, options.durability)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    /// Overwrite a byte range using copy-on-write chunks.
+    ///
+    /// Existing chunks outside the written range retain their content identity and
+    /// placement. Only intersected existing chunks are reconstructed, while gaps and
+    /// extensions are chunked incrementally. The input buffer itself is memory-resident;
+    /// the surrounding file is not.
+    pub fn write_range_with_options(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::InvalidInput("write range overflows u64".into()))?;
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let existing = {
+            let state = self.state.read().expect("state lock poisoned");
+            let world = state
+                .worldlines
+                .get(worldline)
+                .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+            world.files.get(&path).cloned()
+        };
+        let old_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
+        if data.is_empty() {
+            return Ok(self.state.read().expect("state lock poisoned").last_tx);
+        }
+
+        let mut chunks = Vec::new();
+        let mut touched_slabs = BTreeMap::new();
+        let existing_end = end.min(old_size);
+        let mut logical_start = 0u64;
+        if let Some(meta) = &existing {
+            for desc in &meta.chunks {
+                let logical_end = logical_start + desc.len as u64;
+                let overlaps_write = logical_end > offset && logical_start < existing_end;
+                if overlaps_write {
+                    let mut replacement = self.read_chunk(desc)?;
+                    let overwrite_start = offset.max(logical_start);
+                    let overwrite_end = end.min(logical_end);
+                    let source_start = (overwrite_start - offset) as usize;
+                    let source_end = (overwrite_end - offset) as usize;
+                    let target_start = (overwrite_start - logical_start) as usize;
+                    let target_end = target_start + (source_end - source_start);
+                    replacement[target_start..target_end]
+                        .copy_from_slice(&data[source_start..source_end]);
+                    chunks.push(self.ingest_stream_chunk(
+                        &replacement,
+                        options.durability,
+                        &mut touched_slabs,
+                    )?);
+                } else {
+                    chunks.push(desc.clone());
+                }
+                logical_start = logical_end;
+            }
+        }
+
+        if end > old_size {
+            if offset > old_size {
+                let mut remaining_gap = offset - old_size;
+                while remaining_gap > 0 {
+                    let zero_len = remaining_gap.min(CHUNK_SIZE as u64) as usize;
+                    let zeros = vec![0u8; zero_len];
+                    chunks.push(self.ingest_stream_chunk(
+                        &zeros,
+                        options.durability,
+                        &mut touched_slabs,
+                    )?);
+                    remaining_gap -= zero_len as u64;
+                }
+            }
+            let tail_source_start = if offset >= old_size {
+                0usize
+            } else {
+                (old_size - offset) as usize
+            };
+            let tail = &data[tail_source_start..];
+            if !tail.is_empty() {
+                let mut chunker = StreamingChunker::new();
+                for chunk in chunker.push(tail) {
+                    chunks.push(self.ingest_stream_chunk(
+                        &chunk,
+                        options.durability,
+                        &mut touched_slabs,
+                    )?);
+                }
+                if let Some(chunk) = chunker.finish() {
+                    chunks.push(self.ingest_stream_chunk(
+                        &chunk,
+                        options.durability,
+                        &mut touched_slabs,
+                    )?);
+                }
+            }
+        }
+
+        if options.durability == Durability::DataAndJournal {
+            for file in touched_slabs.values() {
+                file.sync_data()?;
+            }
+        }
+
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tx = state.last_tx + 1;
+        let mut next_object = state.next_object;
+        let object = if let Some(existing) = &existing {
+            existing.object
+        } else {
+            let object = next_object;
+            next_object += 1;
+            object
+        };
+        let meta = FileMeta {
+            object,
+            size: end.max(old_size),
+            chunks,
+            attrs: existing
+                .as_ref()
+                .map(|meta| meta.attrs.clone())
+                .unwrap_or_default(),
+            provenance: existing
+                .as_ref()
+                .map(|meta| meta.provenance.clone())
+                .unwrap_or_default(),
+            created_tx: existing.as_ref().map(|meta| meta.created_tx).unwrap_or(tx),
+            modified_tx: tx,
+        };
+        let upserts = vec![(path, meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, options.durability)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        state.next_object = next_object;
+        Ok(tx)
+    }
+
+    pub fn write_range(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        self.write_range_with_options(worldline, path, offset, data, WriteOptions::default())
+    }
+
+    pub fn put(&self, worldline: &str, path: &str, data: Vec<u8>) -> Result<u64> {
+        self.put_batch(worldline, vec![WriteFile::new(path, data)])
+    }
+
+    pub fn put_batch(&self, worldline: &str, writes: Vec<WriteFile>) -> Result<u64> {
+        self.put_batch_with_options(worldline, writes, WriteOptions::default())
+    }
+
+    pub fn put_batch_with_options(
+        &self,
+        worldline: &str,
+        writes: Vec<WriteFile>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.commit_batch_with_options(worldline, writes, Vec::new(), options)
+    }
+
+    /// Atomically apply upserts and deletes to one worldline in a single journal transaction.
+    pub fn commit_batch(
+        &self,
+        worldline: &str,
+        writes: Vec<WriteFile>,
+        deletes: Vec<String>,
+    ) -> Result<u64> {
+        self.commit_batch_with_options(worldline, writes, deletes, WriteOptions::default())
+    }
+
+    /// Atomically apply upserts and deletes with explicit durability.
+    pub fn commit_batch_with_options(
+        &self,
+        worldline: &str,
+        writes: Vec<WriteFile>,
+        deletes: Vec<String>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.commit_group_with_options(
+            vec![WorldlineBatch::new(worldline, writes, deletes)],
+            options,
+        )
+    }
+
+    /// Atomically apply writes and deletes across multiple worldlines in one journal transaction.
+    pub fn commit_group(&self, batches: Vec<WorldlineBatch>) -> Result<u64> {
+        self.commit_group_with_options(batches, WriteOptions::default())
+    }
+
+    /// Atomically apply a multi-worldline commit with explicit durability.
+    ///
+    /// All namespace validation happens before the journal commit. A multi-worldline
+    /// group is represented by one immutable `CommitGroup` event, so replay either
+    /// observes every worldline in the group or none of them.
+    pub fn commit_group_with_options(
+        &self,
+        batches: Vec<WorldlineBatch>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        if batches.is_empty() {
+            return Err(Error::EmptyBatch);
+        }
+
+        let timing = std::env::var_os("AFS_TIMING").is_some();
+        let prepare_start = Instant::now();
+        let mut seen_worldlines = BTreeSet::new();
+        let mut prepared_batches = Vec::with_capacity(batches.len());
+        let mut all_prepared = Vec::new();
+
+        for batch in batches {
+            let WorldlineBatch {
+                worldline,
+                writes,
+                deletes,
+            } = batch;
+            validate_worldline_name(&worldline)?;
+            if !seen_worldlines.insert(worldline.clone()) {
+                return Err(Error::InvalidName(format!(
+                    "duplicate worldline `{worldline}` in commit group"
+                )));
+            }
+            if writes.is_empty() && deletes.is_empty() {
+                return Err(Error::EmptyBatch);
+            }
+
+            let mut seen_paths = BTreeSet::new();
+            let mut normalized = Vec::with_capacity(writes.len());
+            for mut write in writes {
+                write.path = normalize_path(&write.path)?;
+                if !seen_paths.insert(write.path.clone()) {
+                    return Err(Error::DuplicatePath(write.path));
+                }
+                normalized.push(write);
+            }
+
+            let mut normalized_deletes = Vec::with_capacity(deletes.len());
+            let mut seen_deletes = BTreeSet::new();
+            for path in deletes {
+                let path = normalize_path(&path)?;
+                if seen_paths.contains(&path) {
+                    return Err(Error::ConflictingBatchPath(path));
+                }
+                if !seen_deletes.insert(path.clone()) {
+                    return Err(Error::DuplicatePath(path));
+                }
+                normalized_deletes.push(path);
+            }
+
+            let prepared = prepare_files(normalized);
+            all_prepared.extend(prepared.iter().cloned());
+            prepared_batches.push((worldline, prepared, normalized_deletes));
+        }
+        let prepare_elapsed = prepare_start.elapsed();
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            for (worldline, _, deletes) in &prepared_batches {
+                let world = state
+                    .worldlines
+                    .get(worldline)
+                    .ok_or_else(|| Error::WorldlineNotFound(worldline.clone()))?;
+                for path in deletes {
+                    if !world.files.contains_key(path) {
+                        return Err(Error::FileNotFound(path.clone(), worldline.clone()));
+                    }
+                }
+            }
+        }
+
+        let append_start = Instant::now();
+        self.append_missing_chunks(&all_prepared, options.durability)?;
+        let append_elapsed = append_start.elapsed();
+
+        let metadata_start = Instant::now();
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tx = state.last_tx + 1;
+        let mut next_object = state.next_object;
+        let mut commit_batches = Vec::with_capacity(prepared_batches.len());
+
+        for (worldline, prepared, deletes) in prepared_batches {
+            let current_files = state
+                .worldlines
+                .get(&worldline)
+                .expect("validated before append")
+                .files
+                .clone();
+            let mut upserts = Vec::with_capacity(prepared.len());
+
+            for file in prepared {
+                let existing = current_files.get(&file.path).cloned();
+                let object = if let Some(existing) = &existing {
+                    existing.object
+                } else {
+                    let object = next_object;
+                    next_object += 1;
+                    object
+                };
+                let mut attrs = existing
+                    .as_ref()
+                    .map(|meta| meta.attrs.clone())
+                    .unwrap_or_default();
+                attrs.extend(file.attrs);
+                let provenance = if file.provenance.is_empty() {
+                    existing
+                        .as_ref()
+                        .map(|meta| meta.provenance.clone())
+                        .unwrap_or_default()
+                } else {
+                    file.provenance
+                };
+                let meta = FileMeta {
+                    object,
+                    size: file.size,
+                    chunks: file
+                        .chunks
+                        .iter()
+                        .map(|chunk| ChunkDesc {
+                            hash: chunk.hash,
+                            len: chunk.len,
+                        })
+                        .collect(),
+                    attrs,
+                    provenance,
+                    created_tx: existing.as_ref().map(|meta| meta.created_tx).unwrap_or(tx),
+                    modified_tx: tx,
+                };
+                upserts.push((file.path, meta));
+            }
+            commit_batches.push(CommitBatchData {
+                worldline,
+                upserts,
+                deletes,
+            });
+        }
+
+        let event = if commit_batches.len() == 1 {
+            let batch = commit_batches.pop().expect("one batch");
+            Event::CommitBatch {
+                tx,
+                worldline: batch.worldline,
+                upserts: batch.upserts,
+                deletes: batch.deletes,
+            }
+        } else {
+            Event::CommitGroup {
+                tx,
+                batches: commit_batches,
+            }
+        };
+        let metadata_elapsed = metadata_start.elapsed();
+        let journal_start = Instant::now();
+        self.append_journal(&event, options.durability)?;
+        let journal_elapsed = journal_start.elapsed();
+
+        match event {
+            Event::CommitBatch {
+                worldline,
+                upserts,
+                deletes,
+                ..
+            } => apply_commit_parts(&mut state, &worldline, &upserts, &deletes)?,
+            Event::CommitGroup { batches, .. } => {
+                for batch in &batches {
+                    apply_commit_parts(
+                        &mut state,
+                        &batch.worldline,
+                        &batch.upserts,
+                        &batch.deletes,
+                    )?;
+                }
+            }
+            Event::Fork { .. } | Event::DagExecution { .. } | Event::RevokeCapability { .. } => {
+                unreachable!("commit group never creates non-commit events")
+            }
+        }
+        state.last_tx = tx;
+        state.next_object = next_object;
+        if timing {
+            eprintln!(
+                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?}"
+            );
+        }
+        Ok(tx)
+    }
+
+    pub fn delete_batch(&self, worldline: &str, paths: &[String]) -> Result<u64> {
+        self.delete_batch_with_options(worldline, paths, WriteOptions::default())
+    }
+
+    pub fn delete_batch_with_options(
+        &self,
+        worldline: &str,
+        paths: &[String],
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.commit_batch_with_options(worldline, Vec::new(), paths.to_vec(), options)
+    }
+
+    pub fn set_attr(
+        &self,
+        worldline: &str,
+        path: &str,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        let key = key.into();
+        if key.is_empty() {
+            return Err(Error::InvalidName(key));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let mut meta = world
+            .files
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?;
+        let tx = state.last_tx + 1;
+        meta.attrs.insert(key, value.into());
+        meta.modified_tx = tx;
+        let mut files = world.files.clone();
+        files.insert(path.clone(), meta.clone());
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: vec![(path, meta)],
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, WriteOptions::default().durability)?;
+        let world = state
+            .worldlines
+            .get_mut(worldline)
+            .expect("existence checked");
+        world.files = files;
+        world.generation += 1;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    pub fn fork(&self, source: &str, target: &str) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(source)?;
+        validate_worldline_name(target)?;
+        if source == target {
+            return Err(Error::InvalidName(target.into()));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        if !state.worldlines.contains_key(source) {
+            return Err(Error::WorldlineNotFound(source.into()));
+        }
+        if state.worldlines.contains_key(target) {
+            return Err(Error::WorldlineExists(target.into()));
+        }
+        let tx = state.last_tx + 1;
+        let event = Event::Fork {
+            tx,
+            source: source.into(),
+            target: target.into(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+
+        let source_world = state
+            .worldlines
+            .get(source)
+            .expect("existence checked")
+            .clone();
+        let files = source_world.files.clone();
+        state.worldlines.insert(
+            target.into(),
+            Worldline {
+                files: files.clone(),
+                base: files,
+                forked_from: Some(ForkPoint {
+                    source: source.into(),
+                    tx,
+                }),
+                generation: 0,
+            },
+        );
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
+    pub fn merge(
+        &self,
+        source: &str,
+        target: &str,
+        preference: MergePreference,
+    ) -> Result<MergeReport> {
+        self.ensure_writable()?;
+        validate_worldline_name(source)?;
+        validate_worldline_name(target)?;
+        if source == target {
+            return Err(Error::InvalidName(source.into()));
+        }
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let source_world = state
+            .worldlines
+            .get(source)
+            .ok_or_else(|| Error::WorldlineNotFound(source.into()))?
+            .clone();
+        let target_world = state
+            .worldlines
+            .get(target)
+            .ok_or_else(|| Error::WorldlineNotFound(target.into()))?
+            .clone();
+
+        let mut keys = BTreeSet::new();
+        for key in source_world.files.iter().map(|(key, _)| key.clone()) {
+            keys.insert(key);
+        }
+        for key in target_world.files.iter().map(|(key, _)| key.clone()) {
+            keys.insert(key);
+        }
+        for key in source_world.base.iter().map(|(key, _)| key.clone()) {
+            keys.insert(key);
+        }
+
+        let mut conflicts = Vec::new();
+        let mut upserts: Vec<(String, FileMeta)> = Vec::new();
+        let mut deletes = Vec::new();
+        let tx = state.last_tx + 1;
+
+        for path in keys {
+            let base = source_world.base.get(&path);
+            let src = source_world.files.get(&path);
+            let dst = target_world.files.get(&path);
+
+            if same_entry(src, dst) {
+                continue;
+            }
+            if same_entry(base, src) {
+                // Only the target changed; keep it.
+                continue;
+            }
+            if same_entry(base, dst) {
+                // Only the source changed; apply it.
+                if let Some(meta) = src {
+                    upserts.push((path.clone(), meta.clone()));
+                } else {
+                    deletes.push(path.clone());
+                }
+                continue;
+            }
+
+            let mut resolved_by_text = false;
+            if preference == MergePreference::Text {
+                if let (Some(base), Some(src), Some(dst)) = (base, src, dst) {
+                    const MAX_TEXT_MERGE_BYTES: u64 = 16 * 1024 * 1024;
+                    if base.size <= MAX_TEXT_MERGE_BYTES
+                        && src.size <= MAX_TEXT_MERGE_BYTES
+                        && dst.size <= MAX_TEXT_MERGE_BYTES
+                    {
+                        let base_bytes = self.read_file_meta(base)?;
+                        let source_bytes = self.read_file_meta(src)?;
+                        let target_bytes = self.read_file_meta(dst)?;
+                        if let Ok(merged) =
+                            diffy::merge_bytes(&base_bytes, &target_bytes, &source_bytes)
+                        {
+                            let prepared =
+                                prepare_files(vec![WriteFile::new(path.clone(), merged)]);
+                            self.append_missing_chunks(&prepared, Durability::DataAndJournal)?;
+                            let prepared = prepared.into_iter().next().expect("one merge file");
+                            let mut meta = dst.clone();
+                            meta.size = prepared.size;
+                            meta.chunks = prepared
+                                .chunks
+                                .iter()
+                                .map(|chunk| ChunkDesc {
+                                    hash: chunk.hash,
+                                    len: chunk.len,
+                                })
+                                .collect();
+                            meta.provenance.push(crate::types::Provenance {
+                                kind: "agentfs.merge".into(),
+                                reference: format!("{source}->{target}"),
+                            });
+                            meta.modified_tx = tx;
+                            upserts.push((path.clone(), meta));
+                            resolved_by_text = true;
+                        }
+                    }
+                }
+            }
+
+            if !resolved_by_text {
+                conflicts.push(path.clone());
+                match preference {
+                    MergePreference::Strict | MergePreference::Text => {}
+                    MergePreference::Source => {
+                        if let Some(meta) = src {
+                            upserts.push((path.clone(), meta.clone()));
+                        } else {
+                            deletes.push(path.clone());
+                        }
+                    }
+                    MergePreference::Target => {}
+                }
+            }
+        }
+
+        if preference == MergePreference::Strict && !conflicts.is_empty() {
+            return Ok(MergeReport {
+                tx: None,
+                conflicts,
+                upserts: 0,
+                deletes: 0,
+            });
+        }
+        if upserts.is_empty() && deletes.is_empty() {
+            return Ok(MergeReport {
+                tx: None,
+                conflicts,
+                upserts: 0,
+                deletes: 0,
+            });
+        }
+
+        let mut files = target_world.files.clone();
+        for (path, meta) in &upserts {
+            files.insert(path.clone(), meta.clone());
+        }
+        for path in &deletes {
+            files.remove(path);
+        }
+        let upsert_count = upserts.len();
+        let delete_count = deletes.len();
+        let event = Event::CommitBatch {
+            tx,
+            worldline: target.into(),
+            upserts,
+            deletes,
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        let target_mut = state.worldlines.get_mut(target).expect("existence checked");
+        target_mut.files = files;
+        target_mut.generation += 1;
+        state.last_tx = tx;
+
+        Ok(MergeReport {
+            tx: Some(tx),
+            conflicts,
+            upserts: upsert_count,
+            deletes: delete_count,
+        })
+    }
+
+    pub fn get(&self, worldline: &str, path: &str) -> Result<Vec<u8>> {
+        let meta = self.meta(worldline, path)?;
+        self.read_file_meta(&meta)
+    }
+
+    pub fn read_range(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let meta = self.meta(worldline, path)?;
+        let end = offset.saturating_add(len);
+        if offset > meta.size || end > meta.size {
+            return Err(Error::RangeOutOfBounds {
+                offset,
+                end,
+                len: meta.size,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(len as usize);
+        let mut chunk_start = 0u64;
+        for desc in &meta.chunks {
+            let chunk_end = chunk_start + desc.len as u64;
+            if chunk_end > offset && chunk_start < end {
+                let overlap_start = offset.max(chunk_start);
+                let overlap_end = end.min(chunk_end);
+                let within_start = overlap_start - chunk_start;
+                let read_len = overlap_end - overlap_start;
+                out.extend_from_slice(&self.read_chunk_part(desc, within_start, read_len)?);
+            }
+            chunk_start = chunk_end;
+            if chunk_start >= end {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn stat(&self, worldline: &str, path: &str) -> Result<FileInfo> {
+        let meta = self.meta(worldline, path)?;
+        Ok(file_info(normalize_path(path)?, &meta))
+    }
+
+    pub fn list(&self, worldline: &str, prefix: &str) -> Result<Vec<FileInfo>> {
+        validate_worldline_name(worldline)?;
+        let prefix = if prefix.is_empty() || prefix == "/" {
+            String::new()
+        } else {
+            normalize_path(prefix)?
+        };
+        let state = self.state.read().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        Ok(world
+            .files
+            .iter()
+            .filter(|(path, _)| {
+                prefix.is_empty()
+                    || path.as_str() == prefix
+                    || path.starts_with(&format!("{prefix}/"))
+            })
+            .map(|(path, meta)| file_info(path.clone(), meta))
+            .collect())
+    }
+
+    pub fn worldlines(&self) -> Vec<String> {
+        self.state
+            .read()
+            .expect("state lock poisoned")
+            .worldlines
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn diff(&self, left: &str, right: &str) -> Result<Vec<DiffEntry>> {
+        validate_worldline_name(left)?;
+        validate_worldline_name(right)?;
+        let state = self.state.read().expect("state lock poisoned");
+        let left_world = state
+            .worldlines
+            .get(left)
+            .ok_or_else(|| Error::WorldlineNotFound(left.into()))?;
+        let right_world = state
+            .worldlines
+            .get(right)
+            .ok_or_else(|| Error::WorldlineNotFound(right.into()))?;
+
+        let mut keys = BTreeSet::new();
+        keys.extend(left_world.files.iter().map(|(key, _)| key.clone()));
+        keys.extend(right_world.files.iter().map(|(key, _)| key.clone()));
+
+        let mut out = Vec::new();
+        for path in keys {
+            let l = left_world.files.get(&path);
+            let r = right_world.files.get(&path);
+            let entry = match (l, r) {
+                (None, Some(right_meta)) => DiffEntry {
+                    path: path.clone(),
+                    kind: DiffKind::Added,
+                    left_size: None,
+                    right_size: Some(right_meta.size),
+                },
+                (Some(left_meta), None) => DiffEntry {
+                    path: path.clone(),
+                    kind: DiffKind::Removed,
+                    left_size: Some(left_meta.size),
+                    right_size: None,
+                },
+                (Some(left_meta), Some(right_meta)) if !same_payload(left_meta, right_meta) => {
+                    DiffEntry {
+                        path: path.clone(),
+                        kind: DiffKind::Modified,
+                        left_size: Some(left_meta.size),
+                        right_size: Some(right_meta.size),
+                    }
+                }
+                _ => continue,
+            };
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    pub fn query(&self, worldline: &str, filter: QueryFilter) -> Result<Vec<QueryHit>> {
+        validate_worldline_name(worldline)?;
+        let mut candidates: Vec<(String, FileMeta)> = {
+            let state = self.state.read().expect("state lock poisoned");
+            let world = state
+                .worldlines
+                .get(worldline)
+                .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+            world
+                .files
+                .iter()
+                .filter(|(path, meta)| {
+                    if let Some(needle) = &filter.path_contains {
+                        if !path.contains(needle) {
+                            return false;
+                        }
+                    }
+                    if let Some(key) = &filter.tag_key {
+                        match meta.attrs.get(key) {
+                            None => return false,
+                            Some(value) => {
+                                if let Some(expected) = &filter.tag_value {
+                                    if value != expected {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                })
+                .map(|(path, meta)| (path.clone(), meta.clone()))
+                .collect()
+        };
+
+        if let Some(identifier) = &filter.identifier {
+            self.ensure_trigram_indexed(&candidates)?;
+            let allowed = self
+                .trigram_index
+                .read()
+                .expect("index lock poisoned")
+                .identifier_candidates(identifier);
+            let index = self.trigram_index.read().expect("index lock poisoned");
+            candidates.retain(|(_, meta)| {
+                let key = content_key(meta.size, &meta.chunks);
+                !index.is_indexed(&key) || allowed.contains(&key)
+            });
+            drop(index);
+        }
+
+        if let Some(needle) = &filter.contains {
+            if needle.len() >= 3 {
+                self.ensure_trigram_indexed(&candidates)?;
+                let allowed = self
+                    .trigram_index
+                    .read()
+                    .expect("index lock poisoned")
+                    .candidates(needle)
+                    .unwrap_or_default();
+                let index = self.trigram_index.read().expect("index lock poisoned");
+                candidates.retain(|(_, meta)| {
+                    let key = content_key(meta.size, &meta.chunks);
+                    !index.is_indexed(&key) || allowed.contains(&key)
+                });
+                drop(index);
+            }
+        }
+
+        let mut hits: Vec<QueryHit> = candidates
+            .into_par_iter()
+            .filter_map(|(path, meta)| {
+                if let Some(needle) = &filter.contains {
+                    if needle.is_empty() {
+                        return Some(QueryHit {
+                            path,
+                            size: meta.size,
+                            score: 1,
+                            snippet: None,
+                        });
+                    }
+                    let bytes = self.read_file_meta(&meta).ok()?;
+                    let matches: Vec<usize> = memchr::memmem::find_iter(&bytes, needle).collect();
+                    if matches.is_empty() {
+                        return None;
+                    }
+                    let first = matches[0];
+                    let start = first.saturating_sub(48);
+                    let end = (first + needle.len() + 48).min(bytes.len());
+                    Some(QueryHit {
+                        path,
+                        size: meta.size,
+                        score: matches.len(),
+                        snippet: Some(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
+                    })
+                } else if let Some(identifier) = &filter.identifier {
+                    let bytes = self.read_file_meta(&meta).ok()?;
+                    contains_identifier(&bytes, identifier).then_some(QueryHit {
+                        path,
+                        size: meta.size,
+                        score: 1,
+                        snippet: None,
+                    })
+                } else {
+                    Some(QueryHit {
+                        path,
+                        size: meta.size,
+                        score: 1,
+                        snippet: None,
+                    })
+                }
+            })
+            .collect();
+        hits.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Some(limit) = filter.limit {
+            hits.truncate(limit);
+        }
+        Ok(hits)
+    }
+
+    pub fn stats(&self, worldline: &str) -> Result<VolumeStats> {
+        let state = self.state.read().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let slabs = self.slabs.read().expect("slab lock poisoned");
+        let slab_bytes = slabs
+            .values()
+            .map(|file| file.metadata().map(|meta| meta.len()).unwrap_or(0))
+            .sum();
+        Ok(VolumeStats {
+            worldlines: state.worldlines.len(),
+            files_in_worldline: world.files.len(),
+            logical_bytes_in_worldline: world.files.iter().map(|(_, meta)| meta.size).sum(),
+            unique_chunks: self.chunks.read().expect("chunk lock poisoned").len(),
+            slabs: slabs.len(),
+            slab_bytes,
+            journal_segments: journal_segments(&self.root.join("journal"))?.len(),
+            manifests: manifest_segments(&self.root.join("manifests"))?.len(),
+            last_tx: state.last_tx,
+            next_object: state.next_object,
+        })
+    }
+
+    /// Copy live chunks out of slabs containing dead chunks, then reclaim those slabs.
+    ///
+    /// Chunk placement is derived state: slab scans rebuild it after a crash. New slabs
+    /// are written and synchronized before old slab files are unlinked, so a crash can
+    /// leave duplicate chunks but never a namespace reference without content.
+    pub fn collect_garbage(&self) -> Result<GcReport> {
+        self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+
+        let mut live_hashes = HashSet::new();
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            for world in state.worldlines.values() {
+                for (_, meta) in world.files.iter() {
+                    for chunk in &meta.chunks {
+                        live_hashes.insert(chunk.hash);
+                    }
+                }
+            }
+        }
+
+        let mut live_list = Vec::new();
+        let mut victim_slabs = HashSet::new();
+        let mut dead_chunks = 0usize;
+        let mut dead_bytes = 0u64;
+        let slabs_before;
+        let first_new_slab;
+        {
+            let index = self.chunks.read().expect("chunk lock poisoned");
+            for (hash, chunk_ref) in index.iter() {
+                if live_hashes.contains(hash) {
+                    live_list.push((*hash, chunk_ref.len, chunk_ref.slab_id));
+                } else {
+                    victim_slabs.insert(chunk_ref.slab_id);
+                    dead_chunks += 1;
+                    dead_bytes += ENTRY_HEADER_LEN + chunk_ref.len as u64;
+                }
+            }
+            let slabs = self.slabs.read().expect("slab lock poisoned");
+            slabs_before = slabs.len();
+            first_new_slab = slabs.keys().next_back().copied().unwrap_or(0) + 1;
+        }
+        let total_live_chunks = live_list.len();
+        // Only slabs that actually contain dead chunks are rewritten. Live chunks in
+        // clean slabs keep their immutable placement, making routine GC incremental
+        // instead of rewriting the entire volume whenever any garbage exists.
+        live_list.retain(|(_, _, slab_id)| victim_slabs.contains(slab_id));
+        live_list.sort_unstable();
+
+        if dead_chunks == 0 {
+            return Ok(GcReport {
+                live_chunks: total_live_chunks,
+                copied_chunks: 0,
+                copied_bytes: 0,
+                dead_chunks,
+                dead_bytes,
+                slabs_before,
+                slabs_after: slabs_before,
+            });
+        }
+
+        let slab_dir = self.root.join("slabs");
+        let victim_active = {
+            let active = self.active_slab.lock().expect("slab lock poisoned");
+            victim_slabs.contains(&active.id)
+        };
+        let needs_destination = !live_list.is_empty() || victim_active;
+        let mut new_files = BTreeMap::new();
+        let mut placements = HashMap::new();
+        let mut copied_chunks = 0usize;
+        let mut copied_bytes = 0u64;
+        let mut current_id = first_new_slab;
+        let mut current_file = None;
+        let mut current_len = SLAB_HEADER_LEN;
+        if needs_destination {
+            let file = create_slab(&slab_dir, current_id)?;
+            new_files.insert(current_id, file.clone());
+            current_file = Some(file);
+        }
+
+        for (hash, len, _) in &live_list {
+            let entry_len = ENTRY_HEADER_LEN + *len as u64;
+            if current_len + entry_len > MAX_SLAB_BYTES && current_len > SLAB_HEADER_LEN {
+                if let Some(file) = &current_file {
+                    file.sync_data()?;
+                }
+                current_id += 1;
+                let file = create_slab(&slab_dir, current_id)?;
+                current_len = SLAB_HEADER_LEN;
+                new_files.insert(current_id, file.clone());
+                current_file = Some(file);
+            }
+            let data = self.read_chunk(&ChunkDesc {
+                hash: *hash,
+                len: *len,
+            })?;
+            let header = encode_entry_header(hash, *len);
+            append_vectored_at(
+                current_file
+                    .as_ref()
+                    .expect("non-empty live victim list has a destination slab"),
+                &[&header, &data],
+                current_len,
+            )?;
+            placements.insert(
+                *hash,
+                ChunkRef {
+                    slab_id: current_id,
+                    offset: current_len,
+                    len: *len,
+                },
+            );
+            current_len += entry_len;
+            copied_chunks += 1;
+            copied_bytes += *len as u64;
+        }
+        if let Some(file) = &current_file {
+            file.sync_data()?;
+        }
+        // New slab names must be durable before old names are removed. A crash after
+        // this point may leave both old and new slabs (duplicates), but must not leave
+        // a state where old data is gone and replacement names never reached storage.
+        File::open(&slab_dir)?.sync_all()?;
+
+        {
+            let mut index = self.chunks.write().expect("chunk lock poisoned");
+            index.retain(|hash, _| live_hashes.contains(hash));
+            for (hash, chunk_ref) in placements {
+                index.insert(hash, chunk_ref);
+            }
+        }
+
+        let old_ids: Vec<u64> = victim_slabs.iter().copied().collect();
+        {
+            let mut slabs = self.slabs.write().expect("slab lock poisoned");
+            for (id, file) in new_files {
+                slabs.insert(id, file);
+            }
+            for id in &old_ids {
+                slabs.remove(id);
+            }
+        }
+        if victim_active && current_file.is_some() {
+            let mut active = self.active_slab.lock().expect("slab lock poisoned");
+            active.id = current_id;
+            active.len = current_len;
+        }
+
+        for id in old_ids {
+            match std::fs::remove_file(slab_path(&slab_dir, id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        File::open(&slab_dir)?.sync_all()?;
+        let slabs_after = self.slabs.read().expect("slab lock poisoned").len();
+
+        Ok(GcReport {
+            live_chunks: total_live_chunks,
+            copied_chunks,
+            copied_bytes,
+            dead_chunks,
+            dead_bytes,
+            slabs_before,
+            slabs_after,
+        })
+    }
+
+    pub fn verify(&self) -> Result<VerifyReport> {
+        let entries: Vec<(Hash, ChunkRef)> = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .iter()
+            .map(|(hash, chunk)| (*hash, *chunk))
+            .collect();
+        let results: Vec<Result<(u64, bool)>> = entries
+            .par_iter()
+            .map(|(expected, chunk_ref)| {
+                let file = {
+                    self.slabs
+                        .read()
+                        .expect("slab lock poisoned")
+                        .get(&chunk_ref.slab_id)
+                        .cloned()
+                        .ok_or_else(|| Error::MissingChunk(hex32(expected)))?
+                };
+                let mut bytes = vec![0u8; chunk_ref.len as usize];
+                read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+                let actual = blake3::hash(&bytes);
+                Ok((chunk_ref.len as u64, actual.as_bytes() != expected))
+            })
+            .collect();
+
+        let mut bytes_checked = 0u64;
+        let mut bad_chunks = 0usize;
+        for result in results {
+            let (bytes, bad) = result?;
+            bytes_checked += bytes;
+            bad_chunks += usize::from(bad);
+        }
+        let files_checked = self
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .worldlines
+            .values()
+            .map(|world| world.files.len())
+            .sum();
+        Ok(VerifyReport {
+            chunks_checked: entries.len(),
+            bytes_checked,
+            files_checked,
+            bad_chunks,
+        })
+    }
+
+    /// Create or incrementally update a crash-safe raw backup volume.
+    ///
+    /// The writer mutex and process lock quiesce cooperating writers while immutable
+    /// slabs and append-only journals are copied. Changed files are written to a
+    /// temporary file, synced, and atomically renamed, so an interrupted backup leaves
+    /// the previous backup generation intact. Obsolete slabs intentionally remain in
+    /// the backup; extra unreferenced chunks are harmless and avoid destructive
+    /// deletion during disaster recovery.
+    pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<BackupReport> {
+        self.ensure_writable()?;
+        let destination = destination.as_ref();
+        let source_display = self.root.display().to_string();
+        let dest_display = destination.display().to_string();
+        if self.root == destination {
+            return Err(Error::InvalidInput(
+                "backup destination cannot be the source volume".into(),
+            ));
+        }
+        if destination.starts_with(&self.root) || self.root.starts_with(destination) {
+            return Err(Error::InvalidInput(
+                "backup destination cannot contain or be contained by the source volume".into(),
+            ));
+        }
+
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        std::fs::create_dir_all(destination)?;
+        for directory in ["journal", "manifests", "slabs"] {
+            std::fs::create_dir_all(destination.join(directory))?;
+        }
+
+        let mut copied = 0usize;
+        let mut unchanged = 0usize;
+        let mut bytes = 0u64;
+        for file in ["VOLUME", "capability.key"] {
+            let source = self.root.join(file);
+            if source.exists() {
+                copy_file_atomically(
+                    &source,
+                    &destination.join(file),
+                    &mut copied,
+                    &mut unchanged,
+                    &mut bytes,
+                )?;
+            }
+        }
+        // Journal first, then metadata, then chunk data. With the writer quiesced this
+        // is exact; the order also preserves the production crash invariant if a
+        // future online implementation relaxes quiescing.
+        for directory in ["journal", "manifests", "slabs"] {
+            copy_flat_directory(
+                &self.root.join(directory),
+                &destination.join(directory),
+                &mut copied,
+                &mut unchanged,
+                &mut bytes,
+            )?;
+        }
+        sync_directory(destination)?;
+
+        let expected = {
+            let state = self.state.read().expect("state lock poisoned");
+            (
+                state.last_tx,
+                state
+                    .worldlines
+                    .values()
+                    .map(|world| world.files.len())
+                    .sum::<usize>(),
+            )
+        };
+        let backup = Volume::open_read_only(destination)?;
+        let actual = {
+            let state = backup.state.read().expect("state lock poisoned");
+            (
+                state.last_tx,
+                state
+                    .worldlines
+                    .values()
+                    .map(|world| world.files.len())
+                    .sum::<usize>(),
+            )
+        };
+        if actual != expected {
+            return Err(Error::InvalidInput(format!(
+                "backup verification failed for `{dest_display}` from `{source_display}`: source tx/files {expected:?}, backup {actual:?}"
+            )));
+        }
+        Ok(BackupReport {
+            last_tx: actual.0,
+            files_copied: copied,
+            files_unchanged: unchanged,
+            bytes_copied: bytes,
+            verified_files: actual.1,
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<u64> {
+        self.ensure_writable()?;
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let (last_tx, manifest) = {
+            let state = self.state.read().expect("state lock poisoned");
+            (state.last_tx, manifest_from_state(&state))
+        };
+        write_manifest(&self.root, last_tx, &manifest)?;
+
+        let mut journal = self.journal.lock().expect("journal lock poisoned");
+        let next_id = journal.id + 1;
+        let journal_dir = self.root.join("journal");
+        let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+        File::open(&journal_dir)?.sync_all()?;
+        *journal = next;
+        Ok(last_tx)
+    }
+
+    fn ensure_trigram_indexed(&self, candidates: &[(String, FileMeta)]) -> Result<()> {
+        let mut missing = Vec::new();
+        {
+            let index = self.trigram_index.read().expect("index lock poisoned");
+            for (_, meta) in candidates {
+                let key = content_key(meta.size, &meta.chunks);
+                if !index.is_processed(&key) {
+                    missing.push((key, meta.clone()));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let indexed: Vec<Result<(Hash, Vec<u8>)>> = missing
+            .par_iter()
+            .map(|(key, meta)| self.read_file_meta(meta).map(|bytes| (*key, bytes)))
+            .collect();
+        let mut index = self.trigram_index.write().expect("index lock poisoned");
+        for item in indexed {
+            let (key, bytes) = item?;
+            index.insert(key, &bytes);
+        }
+        if !self.read_only {
+            index.save(&self.root)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn meta(&self, worldline: &str, path: &str) -> Result<FileMeta> {
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        let state = self.state.read().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        world
+            .files
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
+    }
+
+    fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
+        let parts: Vec<Result<Vec<u8>>> = meta
+            .chunks
+            .par_iter()
+            .map(|chunk| self.read_chunk(chunk))
+            .collect();
+        let mut out = Vec::with_capacity(meta.size as usize);
+        for part in parts {
+            out.extend_from_slice(&part?);
+        }
+        Ok(out)
+    }
+
+    fn read_chunk(&self, desc: &ChunkDesc) -> Result<Vec<u8>> {
+        self.read_chunk_part(desc, 0, desc.len as u64)
+    }
+
+    pub(crate) fn read_chunk_part(
+        &self,
+        desc: &ChunkDesc,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        if start + len > desc.len as u64 {
+            return Err(Error::RangeOutOfBounds {
+                offset: start,
+                end: start + len,
+                len: desc.len as u64,
+            });
+        }
+        let chunk_ref = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .get(&desc.hash)
+            .copied()
+            .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
+        if chunk_ref.len != desc.len {
+            return Err(Error::MissingChunk(format!(
+                "{} (length mismatch: index {}, metadata {})",
+                hex32(&desc.hash),
+                chunk_ref.len,
+                desc.len
+            )));
+        }
+        let file = {
+            let slabs = self.slabs.read().expect("slab lock poisoned");
+            slabs.get(&chunk_ref.slab_id).cloned()
+        };
+        let file = match file {
+            Some(file) => file,
+            None => {
+                // A reader can race copy-forward GC after resolving the old chunk
+                // placement. Re-resolve by content hash and use the compacted placement.
+                let current = self
+                    .chunks
+                    .read()
+                    .expect("chunk lock poisoned")
+                    .get(&desc.hash)
+                    .copied()
+                    .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
+                self.slabs
+                    .read()
+                    .expect("slab lock poisoned")
+                    .get(&current.slab_id)
+                    .cloned()
+                    .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?
+            }
+        };
+        let mut bytes = vec![0u8; len as usize];
+        read_exact_at(
+            &file,
+            &mut bytes,
+            chunk_ref.offset + ENTRY_HEADER_LEN + start,
+        )?;
+        Ok(bytes)
+    }
+
+    fn ingest_reader(
+        &self,
+        reader: &mut dyn Read,
+        durability: Durability,
+        touched_slabs: &mut BTreeMap<u64, Arc<File>>,
+    ) -> Result<(u64, Vec<ChunkDesc>)> {
+        let mut chunker = StreamingChunker::new();
+        let mut chunk_descs = Vec::new();
+        let mut size = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            for chunk in chunker.push(&buffer[..read]) {
+                size += chunk.len() as u64;
+                chunk_descs.push(self.ingest_stream_chunk(&chunk, durability, touched_slabs)?);
+            }
+        }
+        if let Some(chunk) = chunker.finish() {
+            size += chunk.len() as u64;
+            chunk_descs.push(self.ingest_stream_chunk(&chunk, durability, touched_slabs)?);
+        }
+        Ok((size, chunk_descs))
+    }
+
+    fn ingest_stream_chunk(
+        &self,
+        data: &[u8],
+        durability: Durability,
+        touched_slabs: &mut BTreeMap<u64, Arc<File>>,
+    ) -> Result<ChunkDesc> {
+        let hash = *blake3::hash(data).as_bytes();
+        let len = data.len() as u32;
+        if self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .contains_key(&hash)
+        {
+            return Ok(ChunkDesc { hash, len });
+        }
+
+        let entry_len = ENTRY_HEADER_LEN + data.len() as u64;
+        let mut active = self.active_slab.lock().expect("slab lock poisoned");
+        if active.len + entry_len > active.max_bytes {
+            self.rotate_active_slab(&mut active)?;
+        }
+        let slab_id = active.id;
+        let offset = active.len;
+        let file = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .get(&slab_id)
+            .cloned()
+            .ok_or_else(|| Error::CorruptSlab {
+                slab_id,
+                offset: 0,
+                reason: "active slab missing".into(),
+            })?;
+        let header = encode_entry_header(&hash, len);
+        append_vectored_at(&file, &[&header, data], active.len)?;
+        active.len += entry_len;
+        touched_slabs.insert(slab_id, file);
+        self.chunks.write().expect("chunk lock poisoned").insert(
+            hash,
+            ChunkRef {
+                slab_id,
+                offset,
+                len,
+            },
+        );
+        let _ = durability;
+        Ok(ChunkDesc { hash, len })
+    }
+
+    fn append_missing_chunks(
+        &self,
+        prepared: &[crate::chunker::PreparedFile],
+        durability: Durability,
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut missing: Vec<(&crate::chunker::PreparedFile, &PreparedChunk)> = Vec::new();
+        {
+            let index = self.chunks.read().expect("chunk lock poisoned");
+            for file in prepared {
+                for chunk in &file.chunks {
+                    if seen.insert(chunk.hash) && !index.contains_key(&chunk.hash) {
+                        missing.push((file, chunk));
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let sync_data = durability == Durability::DataAndJournal;
+        let mut active = self.active_slab.lock().expect("slab lock poisoned");
+        let mut placements = Vec::with_capacity(missing.len());
+        let mut start = 0usize;
+
+        while start < missing.len() {
+            let mut end = start;
+            let mut group_bytes = 0u64;
+            while end < missing.len() {
+                let entry_len = ENTRY_HEADER_LEN + missing[end].1.len as u64;
+                if active.len + group_bytes + entry_len > active.max_bytes {
+                    break;
+                }
+                group_bytes += entry_len;
+                end += 1;
+            }
+
+            if end == start {
+                self.rotate_active_slab(&mut active)?;
+                continue;
+            }
+
+            let group = &missing[start..end];
+            self.append_chunk_group(active.id, group, active.len, sync_data, &mut placements)?;
+            active.len += group_bytes;
+            start = end;
+        }
+
+        let mut index = self.chunks.write().expect("chunk lock poisoned");
+        for (hash, chunk_ref) in placements {
+            index.insert(hash, chunk_ref);
+        }
+        Ok(())
+    }
+
+    fn rotate_active_slab(&self, active: &mut ActiveSlab) -> Result<()> {
+        let next_id = active.id + 1;
+        let file = create_slab(&self.root.join("slabs"), next_id)?;
+        self.slabs
+            .write()
+            .expect("slab lock poisoned")
+            .insert(next_id, file);
+        active.id = next_id;
+        active.len = SLAB_HEADER_LEN;
+        Ok(())
+    }
+
+    fn append_chunk_group(
+        &self,
+        slab_id: u64,
+        group: &[(&crate::chunker::PreparedFile, &PreparedChunk)],
+        start_offset: u64,
+        sync: bool,
+        placements: &mut Vec<(Hash, ChunkRef)>,
+    ) -> Result<()> {
+        let file = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .get(&slab_id)
+            .cloned()
+            .ok_or_else(|| Error::CorruptSlab {
+                slab_id,
+                offset: 0,
+                reason: "active slab missing".into(),
+            })?;
+
+        let mut headers = Vec::with_capacity(group.len());
+        for (_, chunk) in group {
+            headers.push(encode_entry_header(&chunk.hash, chunk.len));
+        }
+        let mut pieces: Vec<&[u8]> = Vec::with_capacity(group.len() * 2);
+        for (index, (prepared, chunk)) in group.iter().enumerate() {
+            pieces.push(&headers[index][..]);
+            pieces.push(chunk.bytes(prepared));
+        }
+        append_vectored_at(&file, &pieces, start_offset)?;
+        if sync {
+            file.sync_data()?;
+        }
+
+        let mut offset = start_offset;
+        for (_, chunk) in group {
+            placements.push((
+                chunk.hash,
+                ChunkRef {
+                    slab_id,
+                    offset,
+                    len: chunk.len,
+                },
+            ));
+            offset += ENTRY_HEADER_LEN + chunk.len as u64;
+        }
+        Ok(())
+    }
+
+    fn append_journal(&self, event: &Event, durability: Durability) -> Result<()> {
+        let mut journal = self.journal.lock().expect("journal lock poisoned");
+        journal.append(event)?;
+        if durability != Durability::Relaxed {
+            journal.sync()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn normalize_path(path: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in path.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        if component == "." || component == ".." || component.contains('\0') {
+            return Err(Error::InvalidPath(path.into()));
+        }
+        parts.push(component);
+    }
+    if parts.is_empty() {
+        return Err(Error::InvalidPath(path.into()));
+    }
+    Ok(parts.join("/"))
+}
+
+pub(crate) fn validate_worldline_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.chars().any(|ch| ch.is_control()) {
+        return Err(Error::InvalidName(name.into()));
+    }
+    Ok(())
+}
+
+fn fresh_state() -> State {
+    let mut worldlines = BTreeMap::new();
+    worldlines.insert(
+        "main".to_string(),
+        Worldline {
+            files: OrdMap::new(),
+            base: OrdMap::new(),
+            forked_from: None,
+            generation: 0,
+        },
+    );
+    State {
+        last_tx: 0,
+        next_object: 1,
+        worldlines,
+        revoked_tokens: BTreeSet::new(),
+    }
+}
+
+fn copy_flat_directory(
+    source: &Path,
+    destination: &Path,
+    copied: &mut usize,
+    unchanged: &mut usize,
+    bytes: &mut u64,
+) -> Result<()> {
+    std::fs::create_dir_all(destination)?;
+    if !source.exists() {
+        return Ok(());
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            entries.push(entry.path());
+        }
+    }
+    entries.sort();
+    for source_file in entries {
+        let Some(name) = source_file.file_name() else {
+            continue;
+        };
+        copy_file_atomically(
+            &source_file,
+            &destination.join(name),
+            copied,
+            unchanged,
+            bytes,
+        )?;
+    }
+    sync_directory(destination)?;
+    Ok(())
+}
+
+fn copy_file_atomically(
+    source: &Path,
+    destination: &Path,
+    copied: &mut usize,
+    unchanged: &mut usize,
+    bytes: &mut u64,
+) -> Result<()> {
+    let source_meta = std::fs::metadata(source)?;
+    if std::fs::metadata(destination)
+        .map(|meta| meta.len() == source_meta.len())
+        .unwrap_or(false)
+    {
+        *unchanged += 1;
+        return Ok(());
+    }
+    let Some(name) = destination.file_name() else {
+        return Err(Error::InvalidInput(format!(
+            "backup destination `{}` has no file name",
+            destination.display()
+        )));
+    };
+    let parent = destination.parent().ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "backup destination `{}` has no parent",
+            destination.display()
+        ))
+    })?;
+    let tmp = parent.join(format!(".{}.backup-tmp", name.to_string_lossy()));
+    {
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_data()?;
+        std::fs::set_permissions(&tmp, source_meta.permissions())?;
+    }
+    std::fs::rename(&tmp, destination)?;
+    sync_directory(parent)?;
+    *copied += 1;
+    *bytes += source_meta.len();
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn apply_commit_parts(
+    state: &mut State,
+    worldline: &str,
+    upserts: &[(String, FileMeta)],
+    deletes: &[String],
+) -> Result<()> {
+    let world = state
+        .worldlines
+        .get_mut(worldline)
+        .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+    let mut files = world.files.clone();
+    for (path, meta) in upserts {
+        state.next_object = state.next_object.max(meta.object + 1);
+        files.insert(path.clone(), meta.clone());
+    }
+    for path in deletes {
+        files.remove(path);
+    }
+    world.files = files;
+    world.generation += 1;
+    Ok(())
+}
+
+fn apply_event(state: &mut State, event: &Event) -> Result<()> {
+    match event {
+        Event::CommitBatch {
+            worldline,
+            upserts,
+            deletes,
+            ..
+        } => apply_commit_parts(state, worldline, upserts, deletes)?,
+        Event::CommitGroup { batches, .. } => {
+            for batch in batches {
+                apply_commit_parts(state, &batch.worldline, &batch.upserts, &batch.deletes)?;
+            }
+        }
+        Event::DagExecution { .. } => {}
+        Event::RevokeCapability { token_id, .. } => {
+            state.revoked_tokens.insert(*token_id);
+        }
+        Event::Fork { tx, source, target } => {
+            if state.worldlines.contains_key(target) {
+                return Err(Error::WorldlineExists(target.clone()));
+            }
+            let source_world = state
+                .worldlines
+                .get(source)
+                .ok_or_else(|| Error::WorldlineNotFound(source.clone()))?
+                .clone();
+            let files = source_world.files.clone();
+            state.worldlines.insert(
+                target.clone(),
+                Worldline {
+                    files: files.clone(),
+                    base: files,
+                    forked_from: Some(ForkPoint {
+                        source: source.clone(),
+                        tx: *tx,
+                    }),
+                    generation: 0,
+                },
+            );
+        }
+    }
+    state.last_tx = state.last_tx.max(event.tx());
+    Ok(())
+}
+
+fn file_info(path: String, meta: &FileMeta) -> FileInfo {
+    FileInfo {
+        path,
+        size: meta.size,
+        chunk_count: meta.chunks.len(),
+        attrs: meta.attrs.clone(),
+        provenance: meta.provenance.clone(),
+        created_tx: meta.created_tx,
+        modified_tx: meta.modified_tx,
+    }
+}
+
+fn same_payload(a: &FileMeta, b: &FileMeta) -> bool {
+    a.size == b.size && a.chunks == b.chunks && a.attrs == b.attrs
+}
+
+fn same_entry(a: Option<&FileMeta>, b: Option<&FileMeta>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same_payload(a, b),
+        _ => false,
+    }
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorldlineSerde {
+    name: String,
+    generation: u64,
+    forked_from: Option<ForkPoint>,
+    files: Vec<(String, FileMeta)>,
+    base: Vec<(String, FileMeta)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    magic: u64,
+    version: u64,
+    last_tx: u64,
+    next_object: u64,
+    worldlines: Vec<WorldlineSerde>,
+    revoked_tokens: BTreeSet<u64>,
+}
+
+fn manifest_from_state(state: &State) -> Manifest {
+    Manifest {
+        magic: MANIFEST_MAGIC,
+        version: MANIFEST_VERSION,
+        last_tx: state.last_tx,
+        next_object: state.next_object,
+        revoked_tokens: state.revoked_tokens.clone(),
+        worldlines: state
+            .worldlines
+            .iter()
+            .map(|(name, world)| WorldlineSerde {
+                name: name.clone(),
+                generation: world.generation,
+                forked_from: world.forked_from.clone(),
+                files: world
+                    .files
+                    .iter()
+                    .map(|(path, meta)| (path.clone(), meta.clone()))
+                    .collect(),
+                base: world
+                    .base
+                    .iter()
+                    .map(|(path, meta)| (path.clone(), meta.clone()))
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn state_from_manifest(manifest: Manifest) -> Result<State> {
+    if manifest.magic != MANIFEST_MAGIC || manifest.version != MANIFEST_VERSION {
+        return Err(Error::CorruptManifest(format!(
+            "bad magic/version {:x}/{}",
+            manifest.magic, manifest.version
+        )));
+    }
+    let mut worldlines = BTreeMap::new();
+    for world in manifest.worldlines {
+        let mut files = OrdMap::new();
+        for (path, meta) in world.files {
+            files.insert(path, meta);
+        }
+        let mut base = OrdMap::new();
+        for (path, meta) in world.base {
+            base.insert(path, meta);
+        }
+        worldlines.insert(
+            world.name,
+            Worldline {
+                files,
+                base,
+                forked_from: world.forked_from,
+                generation: world.generation,
+            },
+        );
+    }
+    Ok(State {
+        last_tx: manifest.last_tx,
+        next_object: manifest.next_object,
+        worldlines,
+        revoked_tokens: manifest.revoked_tokens,
+    })
+}
+
+fn manifest_path(dir: &Path, tx: u64) -> PathBuf {
+    dir.join(format!("{tx:016x}.manifest"))
+}
+
+fn manifest_tx_from_path(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".manifest")?;
+    u64::from_str_radix(stem, 16).ok()
+}
+
+fn manifest_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut segments = Vec::new();
+    if dir.exists() {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if let Some(tx) = manifest_tx_from_path(&path) {
+                segments.push((tx, path));
+            }
+        }
+    }
+    segments.sort_by_key(|(tx, _)| *tx);
+    Ok(segments)
+}
+
+fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
+    let dir = root.join("manifests");
+    std::fs::create_dir_all(&dir)?;
+    let final_path = manifest_path(&dir, tx);
+    let tmp_path = dir.join(format!("{tx:016x}.manifest.tmp"));
+    let payload = bincode::serialize(manifest)?;
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.sync_data()?;
+    }
+    std::fs::rename(tmp_path, final_path)?;
+    File::open(&dir)?.sync_all()?;
+    Ok(())
+}
+
+fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
+    let segments = manifest_segments(&root.join("manifests"))?;
+    let Some((_, path)) = segments.last() else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path)?;
+    let manifest: Manifest =
+        bincode::deserialize(&bytes).map_err(|err| Error::CorruptManifest(err.to_string()))?;
+    Ok(Some(state_from_manifest(manifest)?))
+}

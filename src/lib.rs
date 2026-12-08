@@ -1,0 +1,27 @@
+mod capability;
+mod chunker;
+mod compute_cache;
+mod dag;
+mod error;
+mod fuse;
+mod index;
+mod journal;
+mod reader;
+mod slab;
+mod types;
+mod uring;
+mod volume;
+mod wasm_compute;
+
+pub use capability::{Capability, ScopedVolume};
+pub use dag::{execute_dag, DagOp, DagOperationReport, DagReport};
+pub use error::{Error, Result};
+pub use fuse::{mount_readonly, mount_writable, AgentFuse};
+pub use reader::VolumeReader;
+pub use types::{
+    BackupReport, ChunkDesc, DagExecutionRecord, DiffEntry, DiffKind, Durability, FileInfo,
+    FileMeta, GcReport, MergePreference, MergeReport, Provenance, QueryFilter, QueryHit,
+    StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
+};
+pub use volume::Volume;

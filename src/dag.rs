@@ -1,0 +1,1186 @@
+use crate::volume::{normalize_path, validate_worldline_name};
+use crate::{
+    Error, MergePreference, Provenance, QueryFilter, QueryHit, Result, Volume, WorldlineBatch,
+    WriteFile, WriteOptions,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DagOp {
+    /// Create literal bytes from UTF-8 text or hex.
+    Const {
+        id: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        hex: Option<String>,
+    },
+    /// Read bytes. Sees staged writes from earlier topological levels.
+    Read {
+        id: String,
+        path: String,
+        #[serde(default)]
+        worldline: Option<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Slice another operation's byte output.
+    Slice {
+        id: String,
+        input: String,
+        offset: u64,
+        len: u64,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Concatenate byte outputs in the given order.
+    Concat {
+        id: String,
+        inputs: Vec<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Replace every occurrence of needle bytes. Needle and replacement are UTF-8 text in v0.
+    Replace {
+        id: String,
+        input: String,
+        needle: String,
+        replacement: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// BLAKE3-hash another operation's bytes. Output is the raw 32-byte digest.
+    Hash {
+        id: String,
+        input: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Lowercase-hex encode bytes as ASCII text.
+    HexEncode {
+        id: String,
+        input: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Decode lowercase or uppercase hex text into bytes.
+    HexDecode {
+        id: String,
+        input: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Reverse byte order.
+    Reverse {
+        id: String,
+        input: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Execute an importless, fuel-metered WebAssembly transform stored in the volume.
+    ///
+    /// The guest ABI is documented in README.md: exported memory, `alloc`, and
+    /// `transform`; the packed i64 result is `(output_ptr << 32) | output_len`.
+    Wasm {
+        id: String,
+        input: String,
+        module: String,
+        #[serde(default)]
+        worldline: Option<String>,
+        #[serde(default)]
+        fuel: Option<u64>,
+        #[serde(default)]
+        max_memory: Option<u64>,
+        #[serde(default)]
+        max_output: Option<u64>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Query logical volume state. Query results are newline-separated paths when used as bytes.
+    Query {
+        id: String,
+        #[serde(default)]
+        worldline: Option<String>,
+        #[serde(default)]
+        path_contains: Option<String>,
+        #[serde(default)]
+        tag_key: Option<String>,
+        #[serde(default)]
+        tag_value: Option<String>,
+        #[serde(default)]
+        contains: Option<String>,
+        #[serde(default)]
+        identifier: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Stage a write. It becomes visible to later graph levels and commits in a batch flush.
+    Write {
+        id: String,
+        path: String,
+        #[serde(default)]
+        worldline: Option<String>,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        hex: Option<String>,
+        #[serde(default)]
+        attrs: BTreeMap<String, String>,
+        #[serde(default)]
+        provenance: Vec<Provenance>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Stage a delete. It becomes visible to later graph levels and commits in a batch flush.
+    Delete {
+        id: String,
+        path: String,
+        #[serde(default)]
+        worldline: Option<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Flush staged writes, then fork a worldline.
+    Fork {
+        id: String,
+        source: String,
+        target: String,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    /// Flush staged writes, then merge a worldline.
+    Merge {
+        id: String,
+        source: String,
+        target: String,
+        #[serde(default = "default_merge_preference")]
+        preference: MergePreference,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+}
+
+fn default_merge_preference() -> MergePreference {
+    MergePreference::Strict
+}
+
+impl DagOp {
+    fn id(&self) -> &str {
+        match self {
+            DagOp::Const { id, .. }
+            | DagOp::Read { id, .. }
+            | DagOp::Slice { id, .. }
+            | DagOp::Concat { id, .. }
+            | DagOp::Replace { id, .. }
+            | DagOp::Hash { id, .. }
+            | DagOp::HexEncode { id, .. }
+            | DagOp::HexDecode { id, .. }
+            | DagOp::Reverse { id, .. }
+            | DagOp::Wasm { id, .. }
+            | DagOp::Query { id, .. }
+            | DagOp::Write { id, .. }
+            | DagOp::Delete { id, .. }
+            | DagOp::Fork { id, .. }
+            | DagOp::Merge { id, .. } => id,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            DagOp::Const { .. } => "const",
+            DagOp::Read { .. } => "read",
+            DagOp::Slice { .. } => "slice",
+            DagOp::Concat { .. } => "concat",
+            DagOp::Replace { .. } => "replace",
+            DagOp::Hash { .. } => "hash",
+            DagOp::HexEncode { .. } => "hex_encode",
+            DagOp::HexDecode { .. } => "hex_decode",
+            DagOp::Reverse { .. } => "reverse",
+            DagOp::Wasm { .. } => "wasm",
+            DagOp::Query { .. } => "query",
+            DagOp::Write { .. } => "write",
+            DagOp::Delete { .. } => "delete",
+            DagOp::Fork { .. } => "fork",
+            DagOp::Merge { .. } => "merge",
+        }
+    }
+
+    fn is_pure(&self) -> bool {
+        matches!(
+            self,
+            DagOp::Const { .. }
+                | DagOp::Read { .. }
+                | DagOp::Slice { .. }
+                | DagOp::Concat { .. }
+                | DagOp::Replace { .. }
+                | DagOp::Hash { .. }
+                | DagOp::HexEncode { .. }
+                | DagOp::HexDecode { .. }
+                | DagOp::Reverse { .. }
+                | DagOp::Wasm { .. }
+                | DagOp::Query { .. }
+        )
+    }
+
+    fn dependencies(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self {
+            DagOp::Read { depends_on, .. } | DagOp::Query { depends_on, .. } => {
+                out.extend(depends_on.iter().cloned())
+            }
+            DagOp::Slice {
+                input, depends_on, ..
+            } => {
+                out.push(input.clone());
+                out.extend(depends_on.iter().cloned());
+            }
+            DagOp::Concat {
+                inputs, depends_on, ..
+            } => {
+                out.extend(inputs.iter().cloned());
+                out.extend(depends_on.iter().cloned());
+            }
+            DagOp::Replace {
+                input, depends_on, ..
+            }
+            | DagOp::Hash {
+                input, depends_on, ..
+            }
+            | DagOp::HexEncode {
+                input, depends_on, ..
+            }
+            | DagOp::HexDecode {
+                input, depends_on, ..
+            }
+            | DagOp::Reverse {
+                input, depends_on, ..
+            }
+            | DagOp::Wasm {
+                input, depends_on, ..
+            } => {
+                out.push(input.clone());
+                out.extend(depends_on.iter().cloned());
+            }
+            DagOp::Write {
+                input, depends_on, ..
+            } => {
+                if let Some(input) = input {
+                    out.push(input.clone());
+                }
+                out.extend(depends_on.iter().cloned());
+            }
+            DagOp::Delete { depends_on, .. }
+            | DagOp::Fork { depends_on, .. }
+            | DagOp::Merge { depends_on, .. } => out.extend(depends_on.iter().cloned()),
+            DagOp::Const { .. } => {}
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OpValue {
+    Empty,
+    Bytes(Vec<u8>),
+    Paths(Vec<String>),
+}
+
+impl OpValue {
+    fn as_bytes(&self) -> Vec<u8> {
+        match self {
+            OpValue::Empty => Vec::new(),
+            OpValue::Bytes(bytes) => bytes.clone(),
+            OpValue::Paths(paths) => paths.join("\n").into_bytes(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            OpValue::Empty => 0,
+            OpValue::Bytes(bytes) => bytes.len(),
+            OpValue::Paths(paths) => paths.len(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OverlayEntry {
+    Upsert(WriteFile),
+    Delete,
+}
+
+type Overlay = BTreeMap<String, BTreeMap<String, OverlayEntry>>;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DagOperationReport {
+    pub id: String,
+    pub op: String,
+    pub output_units: usize,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DagReport {
+    pub operations: Vec<DagOperationReport>,
+    pub transactions: Vec<(String, u64)>,
+}
+
+/// Execute a dependency-aware operation graph against a volume.
+///
+/// Pure operations in each topological level run in parallel. Writes and deletes are
+/// staged in a logical overlay; fork/merge flush that overlay as a barrier. Final
+/// flushes use one atomic mixed upsert/delete commit per worldline.
+pub fn execute_dag(
+    volume: &Volume,
+    operations: &[DagOp],
+    options: WriteOptions,
+) -> Result<DagReport> {
+    if operations.is_empty() {
+        return Err(Error::InvalidDag("operation list is empty".into()));
+    }
+    let levels = topological_levels(operations)?;
+    let mut values: HashMap<String, OpValue> = HashMap::new();
+    let mut overlay = Overlay::new();
+    let mut transactions = Vec::new();
+    let mut reports = Vec::new();
+
+    for level in levels {
+        let (pure, mutations): (Vec<usize>, Vec<usize>) = level
+            .into_iter()
+            .partition(|index| operations[*index].is_pure());
+
+        let pure_results: Vec<(usize, Result<(OpValue, DagOperationReport)>)> = pure
+            .par_iter()
+            .map(|index| {
+                (
+                    *index,
+                    execute_pure(&operations[*index], volume, &values, &overlay),
+                )
+            })
+            .collect();
+        for (index, result) in pure_results {
+            let (value, report) = result?;
+            values.insert(operations[index].id().to_string(), value);
+            reports.push((index, report));
+        }
+
+        for index in mutations {
+            let (value, report) = execute_mutation(
+                &operations[index],
+                volume,
+                &values,
+                &mut overlay,
+                &mut transactions,
+                options,
+            )?;
+            values.insert(operations[index].id().to_string(), value);
+            reports.push((index, report));
+        }
+    }
+
+    flush_overlay(volume, &mut overlay, options, &mut transactions)?;
+    reports.sort_by_key(|(index, _)| *index);
+
+    if !volume.is_read_only() {
+        let graph_json = serde_json::to_string(operations).map_err(|error| {
+            Error::InvalidDag(format!("cannot serialize DAG for journal: {error}"))
+        })?;
+        let graph_hash = blake3::hash(graph_json.as_bytes()).to_hex().to_string();
+        volume.record_dag_execution(
+            graph_hash,
+            graph_json,
+            transactions.clone(),
+            options.durability,
+        )?;
+    }
+
+    Ok(DagReport {
+        operations: reports.into_iter().map(|(_, report)| report).collect(),
+        transactions,
+    })
+}
+
+fn topological_levels(operations: &[DagOp]) -> Result<Vec<Vec<usize>>> {
+    let mut ids = HashMap::new();
+    for (index, op) in operations.iter().enumerate() {
+        let id = op.id();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err(Error::InvalidDag(format!("invalid operation id `{id}`")));
+        }
+        if ids.insert(id.to_string(), index).is_some() {
+            return Err(Error::InvalidDag(format!("duplicate operation id `{id}`")));
+        }
+    }
+
+    let mut dependencies: Vec<BTreeSet<usize>> = Vec::with_capacity(operations.len());
+    let mut dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); operations.len()];
+    for (index, op) in operations.iter().enumerate() {
+        let mut deps = BTreeSet::new();
+        for dependency in op.dependencies() {
+            let Some(dep_index) = ids.get(&dependency).copied() else {
+                return Err(Error::InvalidDag(format!(
+                    "operation `{}` depends on missing operation `{dependency}`",
+                    op.id()
+                )));
+            };
+            if dep_index == index {
+                return Err(Error::InvalidDag(format!(
+                    "operation `{}` depends on itself",
+                    op.id()
+                )));
+            }
+            deps.insert(dep_index);
+            dependents[dep_index].insert(index);
+        }
+        dependencies.push(deps);
+    }
+
+    validate_mutation_conflicts(operations, &dependencies)?;
+
+    let mut remaining_indegree: Vec<usize> = dependencies.iter().map(BTreeSet::len).collect();
+    let mut current: Vec<usize> = remaining_indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, degree)| (*degree == 0).then_some(index))
+        .collect();
+    let mut levels = Vec::new();
+    let mut processed = 0usize;
+
+    while processed < operations.len() {
+        if current.is_empty() {
+            return Err(Error::InvalidDag(
+                "dependency graph contains a cycle".into(),
+            ));
+        }
+        processed += current.len();
+        levels.push(current.clone());
+        let mut next = Vec::new();
+        for index in current {
+            for dependent in &dependents[index] {
+                remaining_indegree[*dependent] -= 1;
+                if remaining_indegree[*dependent] == 0 {
+                    next.push(*dependent);
+                }
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        current = next;
+    }
+
+    Ok(levels)
+}
+
+fn validate_mutation_conflicts(
+    operations: &[DagOp],
+    dependencies: &[BTreeSet<usize>],
+) -> Result<()> {
+    let mut mutations = Vec::new();
+    let mut reads = Vec::new();
+    let mut queries = Vec::new();
+    let mut forks = Vec::new();
+    let mut merges = Vec::new();
+
+    for (index, op) in operations.iter().enumerate() {
+        match op {
+            DagOp::Write {
+                path, worldline, ..
+            }
+            | DagOp::Delete {
+                path, worldline, ..
+            } => {
+                let worldline = worldline_or_main(worldline.as_deref());
+                validate_worldline_name(worldline)?;
+                mutations.push((index, (worldline.to_string(), normalize_path(path)?)));
+            }
+            DagOp::Read {
+                path, worldline, ..
+            } => {
+                let worldline = worldline_or_main(worldline.as_deref());
+                validate_worldline_name(worldline)?;
+                reads.push((index, (worldline.to_string(), normalize_path(path)?)));
+            }
+            DagOp::Wasm {
+                module, worldline, ..
+            } => {
+                let worldline = worldline_or_main(worldline.as_deref());
+                validate_worldline_name(worldline)?;
+                reads.push((index, (worldline.to_string(), normalize_path(module)?)));
+            }
+            DagOp::Query { worldline, .. } => {
+                let worldline = worldline_or_main(worldline.as_deref());
+                validate_worldline_name(worldline)?;
+                queries.push((index, worldline.to_string()));
+            }
+            DagOp::Fork { source, target, .. } => {
+                validate_worldline_name(source)?;
+                validate_worldline_name(target)?;
+                forks.push((index, source.clone(), target.clone()));
+            }
+            DagOp::Merge { source, target, .. } => {
+                validate_worldline_name(source)?;
+                validate_worldline_name(target)?;
+                merges.push((index, source.clone(), target.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    let unordered = |left: usize, right: usize| {
+        !depends_transitively(dependencies, left, right)
+            && !depends_transitively(dependencies, right, left)
+    };
+
+    for left in 0..mutations.len() {
+        for right in left + 1..mutations.len() {
+            let (left_index, left_key) = &mutations[left];
+            let (right_index, right_key) = &mutations[right];
+            if left_key == right_key && unordered(*left_index, *right_index) {
+                return Err(Error::InvalidDag(format!(
+                    "operations `{}` and `{}` mutate {}:{} without a dependency ordering",
+                    operations[*left_index].id(),
+                    operations[*right_index].id(),
+                    left_key.0,
+                    left_key.1
+                )));
+            }
+        }
+    }
+
+    for (read_index, read_key) in &reads {
+        for (mutation_index, mutation_key) in &mutations {
+            if read_key == mutation_key && unordered(*read_index, *mutation_index) {
+                return Err(Error::InvalidDag(format!(
+                    "read `{}` and mutation `{}` both touch {}:{} without a dependency ordering",
+                    operations[*read_index].id(),
+                    operations[*mutation_index].id(),
+                    read_key.0,
+                    read_key.1
+                )));
+            }
+        }
+    }
+
+    for (query_index, query_worldline) in &queries {
+        for (mutation_index, (mutation_worldline, _)) in &mutations {
+            if query_worldline == mutation_worldline && unordered(*query_index, *mutation_index) {
+                return Err(Error::InvalidDag(format!(
+                    "query `{}` and mutation `{}` both affect worldline `{query_worldline}` without a dependency ordering",
+                    operations[*query_index].id(),
+                    operations[*mutation_index].id()
+                )));
+            }
+        }
+    }
+
+    // Forks copy an entire namespace and merges read/write entire namespaces, so
+    // ordering cannot be inferred from individual paths inside those worldlines.
+    for (fork_index, source, target) in &forks {
+        for (mutation_index, (worldline, _)) in &mutations {
+            if (worldline == source || worldline == target)
+                && unordered(*fork_index, *mutation_index)
+            {
+                return Err(Error::InvalidDag(format!(
+                    "mutation `{}` and fork `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*mutation_index].id(),
+                    operations[*fork_index].id()
+                )));
+            }
+        }
+        for (read_index, (worldline, _)) in &reads {
+            if worldline == target && unordered(*fork_index, *read_index) {
+                return Err(Error::InvalidDag(format!(
+                    "read `{}` and fork `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*read_index].id(),
+                    operations[*fork_index].id()
+                )));
+            }
+        }
+        for (query_index, worldline) in &queries {
+            if worldline == target && unordered(*fork_index, *query_index) {
+                return Err(Error::InvalidDag(format!(
+                    "query `{}` and fork `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*query_index].id(),
+                    operations[*fork_index].id()
+                )));
+            }
+        }
+    }
+
+    for (merge_index, source, target) in &merges {
+        for (mutation_index, (worldline, _)) in &mutations {
+            if (worldline == source || worldline == target)
+                && unordered(*merge_index, *mutation_index)
+            {
+                return Err(Error::InvalidDag(format!(
+                    "mutation `{}` and merge `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*mutation_index].id(),
+                    operations[*merge_index].id()
+                )));
+            }
+        }
+        for (read_index, (worldline, _)) in &reads {
+            if worldline == target && unordered(*merge_index, *read_index) {
+                return Err(Error::InvalidDag(format!(
+                    "read `{}` and merge `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*read_index].id(),
+                    operations[*merge_index].id()
+                )));
+            }
+        }
+        for (query_index, worldline) in &queries {
+            if worldline == target && unordered(*merge_index, *query_index) {
+                return Err(Error::InvalidDag(format!(
+                    "query `{}` and merge `{}` both affect worldline `{worldline}` without a dependency ordering",
+                    operations[*query_index].id(),
+                    operations[*merge_index].id()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn depends_transitively(dependencies: &[BTreeSet<usize>], index: usize, ancestor: usize) -> bool {
+    fn visit(
+        dependencies: &[BTreeSet<usize>],
+        index: usize,
+        ancestor: usize,
+        seen: &mut BTreeSet<usize>,
+    ) -> bool {
+        if !seen.insert(index) {
+            return false;
+        }
+        dependencies[index].iter().any(|dependency| {
+            *dependency == ancestor || visit(dependencies, *dependency, ancestor, seen)
+        })
+    }
+    visit(dependencies, index, ancestor, &mut BTreeSet::new())
+}
+
+fn execute_pure(
+    op: &DagOp,
+    volume: &Volume,
+    values: &HashMap<String, OpValue>,
+    overlay: &Overlay,
+) -> Result<(OpValue, DagOperationReport)> {
+    let (value, detail) = match op {
+        DagOp::Const { text, hex, .. } => {
+            let bytes = literal_bytes(text.as_deref(), hex.as_deref(), None, values)?;
+            (
+                OpValue::Bytes(bytes.clone()),
+                format!("{} bytes", bytes.len()),
+            )
+        }
+        DagOp::Read {
+            path, worldline, ..
+        } => {
+            let bytes = read_logical(volume, overlay, worldline.as_deref(), path)?;
+            (
+                OpValue::Bytes(bytes.clone()),
+                format!("{} bytes", bytes.len()),
+            )
+        }
+        DagOp::Slice {
+            input, offset, len, ..
+        } => {
+            let bytes = input_bytes(input, values)?;
+            let end = offset.saturating_add(*len);
+            if *offset > bytes.len() as u64 || end > bytes.len() as u64 {
+                return Err(Error::InvalidDag(format!(
+                    "slice `{input}` range [{offset}, {end}) exceeds {} bytes",
+                    bytes.len()
+                )));
+            }
+            let sliced = bytes[*offset as usize..end as usize].to_vec();
+            (
+                OpValue::Bytes(sliced.clone()),
+                format!("{} bytes", sliced.len()),
+            )
+        }
+        DagOp::Concat { inputs, .. } => {
+            let mut bytes = Vec::new();
+            for input in inputs {
+                bytes.extend_from_slice(&input_bytes(input, values)?);
+            }
+            (
+                OpValue::Bytes(bytes.clone()),
+                format!("{} bytes", bytes.len()),
+            )
+        }
+        DagOp::Replace {
+            input,
+            needle,
+            replacement,
+            ..
+        } => {
+            if needle.is_empty() {
+                return Err(Error::InvalidDag("replace needle cannot be empty".into()));
+            }
+            let bytes = input_bytes(input, values)?;
+            let mut replaced = Vec::with_capacity(bytes.len());
+            let mut position = 0usize;
+            for hit in memchr::memmem::find_iter(&bytes, needle.as_bytes()) {
+                replaced.extend_from_slice(&bytes[position..hit]);
+                replaced.extend_from_slice(replacement.as_bytes());
+                position = hit + needle.len();
+            }
+            replaced.extend_from_slice(&bytes[position..]);
+            (
+                OpValue::Bytes(replaced.clone()),
+                format!("{} bytes", replaced.len()),
+            )
+        }
+        DagOp::Hash { input, .. } => {
+            let bytes = input_bytes(input, values)?;
+            let digest = blake3::hash(&bytes).as_bytes().to_vec();
+            (OpValue::Bytes(digest), "32 bytes".to_string())
+        }
+        DagOp::HexEncode { input, .. } => {
+            let bytes = input_bytes(input, values)?;
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut encoded = Vec::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                encoded.push(HEX[(byte >> 4) as usize]);
+                encoded.push(HEX[(byte & 0x0f) as usize]);
+            }
+            (
+                OpValue::Bytes(encoded.clone()),
+                format!("{} bytes", encoded.len()),
+            )
+        }
+        DagOp::HexDecode { input, .. } => {
+            let bytes = input_bytes(input, values)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| Error::InvalidDag("hex_decode input is not UTF-8".into()))?;
+            let decoded = decode_hex(text)?;
+            (
+                OpValue::Bytes(decoded.clone()),
+                format!("{} bytes", decoded.len()),
+            )
+        }
+        DagOp::Reverse { input, .. } => {
+            let mut bytes = input_bytes(input, values)?;
+            bytes.reverse();
+            (
+                OpValue::Bytes(bytes.clone()),
+                format!("{} bytes", bytes.len()),
+            )
+        }
+        DagOp::Wasm {
+            input,
+            module,
+            worldline,
+            fuel,
+            max_memory,
+            max_output,
+            ..
+        } => {
+            let input = input_bytes(input, values)?;
+            let module_bytes = read_logical(volume, overlay, worldline.as_deref(), module)?;
+            let fuel = fuel.unwrap_or(crate::wasm_compute::DEFAULT_FUEL);
+            let max_memory = max_memory.unwrap_or(crate::wasm_compute::DEFAULT_MAX_MEMORY as u64);
+            let max_output = max_output.unwrap_or(crate::wasm_compute::DEFAULT_MAX_OUTPUT as u64);
+            let (output, cache_detail) = if let Some(output) =
+                volume.wasm_cache_get(&module_bytes, &input, fuel, max_memory, max_output)
+            {
+                (output, "memo hit")
+            } else {
+                let output = crate::wasm_compute::execute_wasm_transform(
+                    &module_bytes,
+                    &input,
+                    Some(fuel),
+                    Some(max_memory),
+                    Some(max_output),
+                )?;
+                volume.wasm_cache_insert(
+                    &module_bytes,
+                    &input,
+                    fuel,
+                    max_memory,
+                    max_output,
+                    &output,
+                )?;
+                (output, "memo miss")
+            };
+            (
+                OpValue::Bytes(output.clone()),
+                format!("{} bytes via wasm, {cache_detail}", output.len()),
+            )
+        }
+        DagOp::Query {
+            worldline,
+            path_contains,
+            tag_key,
+            tag_value,
+            contains,
+            identifier,
+            limit,
+            ..
+        } => {
+            let hits = query_logical(
+                volume,
+                overlay,
+                worldline_or_main(worldline.as_deref()),
+                QueryFilter {
+                    path_contains: path_contains.clone(),
+                    tag_key: tag_key.clone(),
+                    tag_value: tag_value.clone(),
+                    contains: contains.clone().map(String::into_bytes),
+                    identifier: identifier.clone(),
+                    limit: *limit,
+                },
+            )?;
+            let paths: Vec<String> = hits.into_iter().map(|hit| hit.path).collect();
+            (
+                OpValue::Paths(paths.clone()),
+                format!("{} hits", paths.len()),
+            )
+        }
+        other => {
+            return Err(Error::InvalidDag(format!(
+                "operation `{}` is not pure",
+                other.id()
+            )))
+        }
+    };
+    let output_units = value.len();
+    Ok((
+        value,
+        DagOperationReport {
+            id: op.id().to_string(),
+            op: op.kind().to_string(),
+            output_units,
+            detail,
+        },
+    ))
+}
+
+fn execute_mutation(
+    op: &DagOp,
+    volume: &Volume,
+    values: &HashMap<String, OpValue>,
+    overlay: &mut Overlay,
+    transactions: &mut Vec<(String, u64)>,
+    options: WriteOptions,
+) -> Result<(OpValue, DagOperationReport)> {
+    match op {
+        DagOp::Write {
+            path,
+            worldline,
+            input,
+            text,
+            hex,
+            attrs,
+            provenance,
+            ..
+        } => {
+            let worldline = worldline_or_main(worldline.as_deref());
+            validate_worldline_name(worldline)?;
+            let path = normalize_path(path)?;
+            let data = literal_bytes(text.as_deref(), hex.as_deref(), input.as_deref(), values)?;
+            let mut write = WriteFile::new(path.clone(), data.clone());
+            write.attrs = attrs.clone();
+            write.provenance = provenance.clone();
+            write.provenance.push(Provenance {
+                kind: "agentfs.operation".into(),
+                reference: op.id().to_string(),
+            });
+            if let Some(input) = input {
+                write.provenance.push(Provenance {
+                    kind: "agentfs.derived_from".into(),
+                    reference: input.clone(),
+                });
+            }
+            overlay
+                .entry(worldline.to_string())
+                .or_default()
+                .insert(path.clone(), OverlayEntry::Upsert(write));
+            Ok((OpValue::Bytes(data), report(op, format!("staged {path}"))))
+        }
+        DagOp::Delete {
+            path, worldline, ..
+        } => {
+            let worldline = worldline_or_main(worldline.as_deref());
+            validate_worldline_name(worldline)?;
+            let path = normalize_path(path)?;
+            let committed_exists = match volume.stat(worldline, &path) {
+                Ok(_) => true,
+                Err(Error::FileNotFound(_, _)) => false,
+                Err(error) => return Err(error),
+            };
+            let entries = overlay.entry(worldline.to_string()).or_default();
+            match entries.get(&path) {
+                Some(OverlayEntry::Upsert(_)) if !committed_exists => {
+                    entries.remove(&path);
+                }
+                Some(OverlayEntry::Upsert(_)) => {
+                    entries.insert(path.clone(), OverlayEntry::Delete);
+                }
+                Some(OverlayEntry::Delete) => {
+                    return Err(Error::FileNotFound(path.clone(), worldline.into()));
+                }
+                None => {
+                    if !committed_exists {
+                        return Err(Error::FileNotFound(path.clone(), worldline.into()));
+                    }
+                    entries.insert(path.clone(), OverlayEntry::Delete);
+                }
+            }
+            Ok((OpValue::Empty, report(op, format!("staged delete {path}"))))
+        }
+        DagOp::Fork { source, target, .. } => {
+            flush_overlay(volume, overlay, options, transactions)?;
+            let tx = volume.fork(source, target)?;
+            transactions.push((target.clone(), tx));
+            Ok((OpValue::Empty, report(op, format!("forked at tx {tx}"))))
+        }
+        DagOp::Merge {
+            source,
+            target,
+            preference,
+            ..
+        } => {
+            flush_overlay(volume, overlay, options, transactions)?;
+            let merge = volume.merge(source, target, *preference)?;
+            let detail = format!(
+                "merge tx {:?}, {} conflicts, {} upserts, {} deletes",
+                merge.tx,
+                merge.conflicts.len(),
+                merge.upserts,
+                merge.deletes
+            );
+            if let Some(tx) = merge.tx {
+                transactions.push((target.clone(), tx));
+            }
+            Ok((OpValue::Empty, report(op, detail)))
+        }
+        other => Err(Error::InvalidDag(format!(
+            "operation `{}` is not a mutation",
+            other.id()
+        ))),
+    }
+}
+
+fn flush_overlay(
+    volume: &Volume,
+    overlay: &mut Overlay,
+    options: WriteOptions,
+    transactions: &mut Vec<(String, u64)>,
+) -> Result<()> {
+    let pending = std::mem::take(overlay);
+    let mut batches = Vec::new();
+    let mut affected_worldlines = Vec::new();
+    for (worldline, entries) in pending {
+        let mut writes = Vec::new();
+        let mut deletes = Vec::new();
+        for (path, entry) in entries {
+            match entry {
+                OverlayEntry::Upsert(write) => writes.push(write),
+                OverlayEntry::Delete => deletes.push(path),
+            }
+        }
+        if writes.is_empty() && deletes.is_empty() {
+            continue;
+        }
+        affected_worldlines.push(worldline.clone());
+        batches.push(WorldlineBatch::new(worldline, writes, deletes));
+    }
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let tx = volume.commit_group_with_options(batches, options)?;
+    for worldline in affected_worldlines {
+        transactions.push((worldline, tx));
+    }
+    Ok(())
+}
+
+fn query_logical(
+    volume: &Volume,
+    overlay: &Overlay,
+    worldline: &str,
+    filter: QueryFilter,
+) -> Result<Vec<QueryHit>> {
+    validate_worldline_name(worldline)?;
+    let mut logical: BTreeMap<String, (u64, BTreeMap<String, String>)> = volume
+        .list(worldline, "")?
+        .into_iter()
+        .map(|file| (file.path, (file.size, file.attrs)))
+        .collect();
+
+    if let Some(entries) = overlay.get(worldline) {
+        for (path, entry) in entries {
+            match entry {
+                OverlayEntry::Upsert(write) => {
+                    let mut attrs = logical
+                        .get(path)
+                        .map(|(_, attrs)| attrs.clone())
+                        .unwrap_or_default();
+                    attrs.extend(write.attrs.clone());
+                    logical.insert(path.clone(), (write.data.len() as u64, attrs));
+                }
+                OverlayEntry::Delete => {
+                    logical.remove(path);
+                }
+            }
+        }
+    }
+
+    let candidates: Vec<(String, u64)> = logical
+        .into_iter()
+        .filter(|(path, (_, attrs))| {
+            if let Some(needle) = &filter.path_contains {
+                if !path.contains(needle) {
+                    return false;
+                }
+            }
+            if let Some(key) = &filter.tag_key {
+                match attrs.get(key) {
+                    None => return false,
+                    Some(value) => {
+                        if let Some(expected) = &filter.tag_value {
+                            if value != expected {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .map(|(path, (size, _))| (path, size))
+        .collect();
+
+    let results: Vec<Result<Option<QueryHit>>> = candidates
+        .par_iter()
+        .map(|(path, size)| {
+            if let Some(needle) = &filter.contains {
+                if needle.is_empty() {
+                    return Ok(Some(QueryHit {
+                        path: path.clone(),
+                        size: *size,
+                        score: 1,
+                        snippet: None,
+                    }));
+                }
+                let bytes = read_logical(volume, overlay, Some(worldline), path)?;
+                let matches: Vec<usize> = memchr::memmem::find_iter(&bytes, needle).collect();
+                if matches.is_empty() {
+                    return Ok(None);
+                }
+                let first = matches[0];
+                let start = first.saturating_sub(48);
+                let end = (first + needle.len() + 48).min(bytes.len());
+                Ok(Some(QueryHit {
+                    path: path.clone(),
+                    size: *size,
+                    score: matches.len(),
+                    snippet: Some(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
+                }))
+            } else {
+                Ok(Some(QueryHit {
+                    path: path.clone(),
+                    size: *size,
+                    score: 1,
+                    snippet: None,
+                }))
+            }
+        })
+        .collect();
+
+    let mut hits = Vec::new();
+    for result in results {
+        if let Some(hit) = result? {
+            hits.push(hit);
+        }
+    }
+    hits.sort_by(|left, right| left.path.cmp(&right.path));
+    if let Some(limit) = filter.limit {
+        hits.truncate(limit);
+    }
+    Ok(hits)
+}
+
+fn read_logical(
+    volume: &Volume,
+    overlay: &Overlay,
+    worldline: Option<&str>,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let worldline = worldline_or_main(worldline);
+    validate_worldline_name(worldline)?;
+    let path = normalize_path(path)?;
+    if let Some(entry) = overlay
+        .get(worldline)
+        .and_then(|entries| entries.get(&path))
+    {
+        return match entry {
+            OverlayEntry::Upsert(write) => Ok(write.data.clone()),
+            OverlayEntry::Delete => Err(Error::FileNotFound(path, worldline.into())),
+        };
+    }
+    volume.get(worldline, &path)
+}
+
+fn input_bytes(input: &str, values: &HashMap<String, OpValue>) -> Result<Vec<u8>> {
+    values
+        .get(input)
+        .map(OpValue::as_bytes)
+        .ok_or_else(|| Error::InvalidDag(format!("operation input `{input}` has no value")))
+}
+
+fn literal_bytes(
+    text: Option<&str>,
+    hex: Option<&str>,
+    input: Option<&str>,
+    values: &HashMap<String, OpValue>,
+) -> Result<Vec<u8>> {
+    let count = text.is_some() as usize + hex.is_some() as usize + input.is_some() as usize;
+    if count != 1 {
+        return Err(Error::InvalidDag(format!(
+            "exactly one of text, hex, or input is required; got {count}"
+        )));
+    }
+    if let Some(text) = text {
+        return Ok(text.as_bytes().to_vec());
+    }
+    if let Some(hex) = hex {
+        return decode_hex(hex);
+    }
+    input_bytes(input.expect("exactly one input kind"), values)
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return Err(Error::InvalidDag("hex data has odd length".into()));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for index in (0..hex.len()).step_by(2) {
+        let byte = u8::from_str_radix(&hex[index..index + 2], 16)
+            .map_err(|_| Error::InvalidDag("invalid hex byte".into()))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn worldline_or_main(worldline: Option<&str>) -> &str {
+    worldline.unwrap_or("main")
+}
+
+fn report(op: &DagOp, detail: String) -> DagOperationReport {
+    DagOperationReport {
+        id: op.id().to_string(),
+        op: op.kind().to_string(),
+        output_units: 0,
+        detail,
+    }
+}
