@@ -1900,6 +1900,116 @@ fn exchange_files_swaps_objects_atomically_and_replays() {
     assert_eq!(volume.get("main", "a-link").unwrap(), b"left");
 }
 
+fn soak_payload(generation: u64) -> Vec<u8> {
+    let filler = b'a' + (generation % 26) as u8;
+    let mut payload = format!("gen{generation:06}").into_bytes();
+    payload.resize(10 + 64 * 1024, filler);
+    payload
+}
+
+fn parse_soak_generation(payload: &[u8]) -> u64 {
+    assert_eq!(payload.len(), 10 + 64 * 1024, "torn payload length");
+    let header = std::str::from_utf8(&payload[..10]).expect("utf8 header");
+    assert!(header.starts_with("gen"), "bad header {header:?}");
+    let generation: u64 = header[3..9].parse().expect("numeric generation");
+    let filler = b'a' + (generation % 26) as u8;
+    assert!(
+        payload[10..].iter().all(|byte| *byte == filler),
+        "torn payload filler for generation {generation}"
+    );
+    generation
+}
+
+/// Crash-consistency soak: a child process commits atomic two-file batches
+/// in a tight loop and is SIGKILLed at varied delays. After every kill the
+/// volume must reopen, verify with zero bad chunks, and show both files at
+/// exactly one complete generation — never a torn or split batch.
+#[test]
+fn sigkill_during_atomic_batches_always_reopens_consistent() {
+    if let Some(child_root) = std::env::var_os("AGENTFS_SOAK_VOLUME") {
+        let volume = Volume::open(child_root).expect("child open");
+        for generation in 1..100_000u64 {
+            let payload = soak_payload(generation);
+            let result = volume.put_batch(
+                "main",
+                vec![
+                    WriteFile::new("gen-a", payload.clone()),
+                    WriteFile::new("gen-b", payload),
+                ],
+            );
+            if result.is_err() {
+                std::process::exit(3);
+            }
+        }
+        std::process::exit(0);
+    }
+
+    let exe = std::env::current_exe().expect("current exe");
+    let mut max_generation = 0u64;
+    for round in 0..8u64 {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        {
+            let volume = Volume::create(&root).expect("create volume");
+            let payload = soak_payload(0);
+            volume
+                .put_batch(
+                    "main",
+                    vec![
+                        WriteFile::new("gen-a", payload.clone()),
+                        WriteFile::new("gen-b", payload),
+                    ],
+                )
+                .expect("initial batch");
+        }
+
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "sigkill_during_atomic_batches_always_reopens_consistent",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("AGENTFS_SOAK_VOLUME", &root)
+            .env("AGENTFS_SOAK_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn soak child");
+        let delay_ms = 5 + (round * 37 + 11) % 55;
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        child.kill().expect("sigkill soak child");
+        let status = child.wait().expect("reap soak child");
+        assert!(
+            !status.success() || delay_ms == 0,
+            "soak child exited on its own with {status} in round {round}"
+        );
+
+        let volume = Volume::open(&root).expect("reopen after kill");
+        let report = volume.verify().expect("verify after kill");
+        assert_eq!(report.bad_chunks, 0, "bad chunks in round {round}");
+        let a = volume.get("main", "gen-a").expect("read gen-a");
+        let b = volume.get("main", "gen-b").expect("read gen-b");
+        assert_eq!(a, b, "split atomic batch in round {round}");
+        let generation_a = parse_soak_generation(&a);
+        let generation_b = parse_soak_generation(&b);
+        assert_eq!(generation_a, generation_b);
+        max_generation = max_generation.max(generation_a);
+        drop(volume);
+
+        // A second reopen replays the same recovered state.
+        let volume = Volume::open(&root).expect("second reopen after kill");
+        assert_eq!(
+            parse_soak_generation(&volume.get("main", "gen-a").expect("read gen-a again")),
+            generation_a
+        );
+    }
+    // Guard against a vacuous pass where every child died before writing.
+    assert!(
+        max_generation >= 1,
+        "soak child never committed a generation across all rounds"
+    );
+}
+
 #[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
