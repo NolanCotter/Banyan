@@ -203,6 +203,39 @@ impl Volume {
         read_prepared_frame(&path).map(Some)
     }
 
+    /// Abort a prepared transaction that is known not to exist in the
+    /// primary's journal. Chunk payloads already written for the prepare are
+    /// content-addressed and unreferenced; they become ordinary reclaimable
+    /// garbage. Abort refuses a transaction already present in the journal so
+    /// crash recovery cannot mistake the commit/abort decision.
+    pub fn abort_prepared_replication_frame(&self) -> Result<ReplicationFrame> {
+        self.ensure_writable()?;
+        let prepare_path = self.root.join(PREPARE_FILE);
+        if !prepare_path.exists() {
+            return Err(Error::InvalidInput(
+                "no prepared replication transaction exists".into(),
+            ));
+        }
+        let _guard = self.mutation_guard()?;
+        let frame = read_prepared_frame(&prepare_path)?;
+        let head = self.head_tx();
+        if frame.tx <= head {
+            return Err(Error::InvalidInput(format!(
+                "prepared replication transaction {} is already journaled; commit reconciliation is required",
+                frame.tx
+            )));
+        }
+        if frame.tx != head + 1 {
+            return Err(Error::InvalidInput(format!(
+                "prepared replication transaction {} is not contiguous with head {head}",
+                frame.tx
+            )));
+        }
+        std::fs::remove_file(&prepare_path)?;
+        sync_directory(&self.root)?;
+        Ok(frame)
+    }
+
     /// Complete the currently prepared replication transaction. The prepare
     /// record is removed only after the journal commit and state digest are
     /// durable/verified. If a crash happens between commit and removal, a
