@@ -21,9 +21,9 @@ pub use reader::VolumeReader;
 pub use types::{
     BackupReport, ChunkDesc, DagExecutionRecord, DiffEntry, DiffKind, DoctorReport, Durability,
     FileInfo, FileMeta, GcOptions, GcReport, MergePreference, MergeReport, PromotionReport,
-    Provenance, QueryFilter, QueryHit, ReplicationApplyReport, ReplicationChunk, ReplicationFrame,
-    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
-    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
-    REPLICATION_FRAME_VERSION,
+    Provenance, QueryFilter, QueryHit, ReplicationApplyReport, ReplicationChunk,
+    ReplicationCoordinator, ReplicationFrame, ReplicationReport, StreamingWorldlineBatch,
+    StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
 pub use volume::{volume_identity_at, Volume, VOLUME_ID_FILE};

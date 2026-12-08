@@ -296,6 +296,16 @@ pub struct ReplicationApplyReport {
 
 pub const REPLICATION_FRAME_VERSION: u32 = 1;
 
+/// Synchronous replication coordination hooks. `prepare` must durably stage
+/// the frame on the replica before the primary's journal commit is written;
+/// `commit` is called only after that local journal commit is durable. A
+/// commit error therefore denotes the classic remote-commit/local-crash
+/// ambiguity window and must be reconciled by recovery/fencing, never hidden.
+pub trait ReplicationCoordinator: Send + Sync {
+    fn prepare(&self, frame: &ReplicationFrame) -> crate::Result<()>;
+    fn commit(&self, tx: u64) -> crate::Result<()>;
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ReplicationReport {
     pub backup: BackupReport,

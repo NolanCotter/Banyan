@@ -1,7 +1,7 @@
 use agentfs::{
     execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
-    QueryFilter, ReplicationFrame, StreamingWrite, Volume, VolumeOpenOptions, WriteFile,
-    WriteOptions,
+    QueryFilter, ReplicationApplyReport, ReplicationCoordinator, ReplicationFrame, StreamingWrite,
+    Volume, VolumeOpenOptions, WriteFile, WriteOptions,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -68,6 +68,19 @@ enum Commands {
         worldline: String,
         #[arg(long)]
         read_only: bool,
+        /// Synchronously replicate every writable commit to a direct remote replica volume.
+        #[arg(long)]
+        sync_ssh: Option<String>,
+        /// Remote afs binary used by --sync-ssh.
+        #[arg(long, default_value = "afs")]
+        sync_remote_afs: String,
+        /// Remote external key used by --sync-ssh.
+        #[arg(long)]
+        sync_remote_key_file: Option<String>,
+        #[arg(long)]
+        sync_ssh_port: Option<u16>,
+        #[arg(long)]
+        sync_identity_file: Option<PathBuf>,
     },
     /// Read a byte range to a host path or stdout.
     ReadRange {
@@ -472,8 +485,16 @@ fn main() -> Result<()> {
             mountpoint,
             worldline,
             read_only,
+            sync_ssh,
+            sync_remote_afs,
+            sync_remote_key_file,
+            sync_ssh_port,
+            sync_identity_file,
         } => {
             if read_only || at.is_some() {
+                if sync_ssh.is_some() {
+                    return Err(anyhow!("--sync-ssh requires a writable mount without --at"));
+                }
                 let volume = if let Some(tx) = at {
                     Volume::open_at_with_options(&volume, tx, &options)?
                 } else {
@@ -483,6 +504,22 @@ fn main() -> Result<()> {
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
                 let volume = Volume::open_with_options(&volume, &options)?;
+                if let Some(destination) = sync_ssh {
+                    let sync_config = SshRestoreConfig {
+                        remote_afs: &sync_remote_afs,
+                        remote_key_file: sync_remote_key_file.as_deref(),
+                        ssh_port: sync_ssh_port,
+                        identity_file: sync_identity_file.as_deref(),
+                        local_external_key: matches!(
+                            options.key_source,
+                            agentfs::KeySource::External(_)
+                        ),
+                    };
+                    validate_direct_sync_replica(&volume, &destination, sync_config)?;
+                    volume.set_replication_coordinator(Some(std::sync::Arc::new(
+                        SshReplicationCoordinator::new(&destination, sync_config)?,
+                    )));
+                }
                 agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             }
@@ -1338,6 +1375,40 @@ fn run_output(command: &mut Command, context: &str) -> Result<std::process::Outp
     ))
 }
 
+fn run_stdin_output(
+    command: &mut Command,
+    payload: &[u8],
+    context: &str,
+) -> Result<std::process::Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("launching {context}"))?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(payload)
+        .with_context(|| format!("writing {context} input"))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {context}"))?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Err(anyhow!(
+        "{context} failed with status {}: {}{}{}",
+        output.status,
+        stderr.trim().chars().take(1600).collect::<String>(),
+        if stdout.is_empty() { "" } else { "; stdout: " },
+        stdout.trim().chars().take(800).collect::<String>()
+    ))
+}
+
 fn ssh_command(
     target: &str,
     port: Option<u16>,
@@ -1362,6 +1433,184 @@ fn ssh_command(
     }
     command.arg(target).arg(script);
     command
+}
+
+struct SshReplicationCoordinator {
+    target: String,
+    path: String,
+    remote_afs: String,
+    remote_key_file: Option<String>,
+    ssh_port: Option<u16>,
+    identity_file: Option<PathBuf>,
+}
+
+impl SshReplicationCoordinator {
+    fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
+        let remote = parse_ssh_destination(destination)?;
+        Ok(Self {
+            target: remote.target,
+            path: remote.path,
+            remote_afs: config.remote_afs.to_string(),
+            remote_key_file: config.remote_key_file.map(str::to_string),
+            ssh_port: config.ssh_port,
+            identity_file: config.identity_file.map(Path::to_path_buf),
+        })
+    }
+
+    fn endpoint(&self, verb: &str) -> String {
+        let mut command = shell_quote_remote(&self.remote_afs);
+        if let Some(key) = &self.remote_key_file {
+            command.push_str(" --key-file ");
+            command.push_str(&shell_quote_remote(key));
+        }
+        command.push(' ');
+        command.push_str(verb);
+        command.push(' ');
+        command.push_str(&shell_quote(&self.path));
+        command
+    }
+
+    fn prepare_inner(&self, frame: &ReplicationFrame) -> Result<()> {
+        let payload = bincode::serialize(frame)?;
+        let mut ssh = ssh_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-prepare"),
+        );
+        let output = run_stdin_output(&mut ssh, &payload, "remote replication prepare")?;
+        let report: ReplicationApplyReport = serde_json::from_slice(&output.stdout)
+            .context("remote replication prepare output was not valid JSON")?;
+        if report.tx != frame.tx {
+            return Err(anyhow!(
+                "remote replication prepare reported tx {} instead of {}",
+                report.tx,
+                frame.tx
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_inner(&self, tx: u64) -> Result<()> {
+        let mut ssh = ssh_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-commit"),
+        );
+        let output = run_output(&mut ssh, "remote replication commit")?;
+        let report: ReplicationApplyReport = serde_json::from_slice(&output.stdout)
+            .context("remote replication commit output was not valid JSON")?;
+        if report.tx != tx {
+            return Err(anyhow!(
+                "remote replication commit reported tx {} instead of {tx}",
+                report.tx
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ReplicationCoordinator for SshReplicationCoordinator {
+    fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
+        self.prepare_inner(frame).map_err(|error| {
+            agentfs::Error::InvalidInput(format!("SSH replication prepare failed: {error}"))
+        })
+    }
+
+    fn commit(&self, tx: u64) -> agentfs::Result<()> {
+        self.commit_inner(tx).map_err(|error| {
+            agentfs::Error::InvalidInput(format!("SSH replication commit failed: {error}"))
+        })
+    }
+}
+
+/// Validate a direct-volume synchronous replica before a writable mount begins
+/// committing through it. Unlike asynchronous managed generations, this path
+/// must be a dedicated writable replica directory; mixing synchronous writes
+/// with immutable rollback generations is deliberately rejected by validation.
+fn validate_direct_sync_replica(
+    volume: &Volume,
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+) -> Result<()> {
+    if config.local_external_key != config.remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key synchronous replication requires both local --key-file and --sync-remote-key-file; internal-key replication requires neither"
+        ));
+    }
+    let remote = parse_ssh_destination(destination)?;
+    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let q_path = shell_quote(&remote.path);
+    let preflight = format!(
+        "set -e; \
+         if ! {afs} --version >/dev/null 2>&1; then echo 'remote afs is not executable' >&2; exit 40; fi; \
+         if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
+         if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
+         test -f {path}/VOLUME",
+        afs = remote_afs_command,
+        path = q_path,
+    );
+    let mut ssh = ssh_command(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &preflight,
+    );
+    run_output(&mut ssh, "synchronous replica preflight")?;
+
+    let mut doctor = remote_afs_command.clone();
+    if let Some(key) = config.remote_key_file {
+        doctor.push_str(" --key-file ");
+        doctor.push_str(&shell_quote_remote(key));
+    }
+    doctor.push_str(" doctor ");
+    doctor.push_str(&q_path);
+    let mut ssh = ssh_command(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &doctor,
+    );
+    let output = run_output(&mut ssh, "synchronous replica verification")?;
+    let health = parse_remote_doctor_health(&output.stdout, &remote.path)?;
+    if !health.healthy {
+        return Err(anyhow!(
+            "synchronous replica is not healthy (bad chunks {})",
+            health.bad_chunks
+        ));
+    }
+    validate_remote_doctor_identity(&output.stdout, volume.volume_identity().as_deref())?;
+    let inspection = remote_volume_inspection(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &remote_afs_command,
+        config.remote_key_file,
+        &remote.path,
+    )?;
+    if inspection.writer_locked != Some(false) {
+        return Err(anyhow!(
+            "synchronous replica writer lock is held or unknown; refusing to coordinate writes"
+        ));
+    }
+    if inspection.prepared_replication_tx.is_some() {
+        return Err(anyhow!(
+            "synchronous replica has a pending prepared transaction; reconcile it before mounting"
+        ));
+    }
+    if inspection.last_tx != volume.head_tx()
+        || inspection.state_digest != volume.state_digest()
+        || health.destination_last_tx != volume.head_tx()
+        || health.state_digest != volume.state_digest()
+    {
+        return Err(anyhow!(
+            "synchronous replica is not an exact head/state match: source tx {} replica tx {}",
+            volume.head_tx(),
+            inspection.last_tx
+        ));
+    }
+    Ok(())
 }
 
 fn ssh_transport(port: Option<u16>, identity_file: Option<&Path>) -> String {

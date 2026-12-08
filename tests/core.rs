@@ -1,6 +1,6 @@
 use agentfs::{
-    volume_identity_at, Capability, Error, MergePreference, QueryFilter, Volume, WriteFile,
-    WriteOptions, VOLUME_ID_FILE,
+    volume_identity_at, Capability, Error, MergePreference, QueryFilter, ReplicationCoordinator,
+    Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -4914,6 +4914,107 @@ fn conflicting_prepared_replication_fails_before_commit() {
     let committed = replica.commit_prepared_replication_frame().unwrap();
     assert_eq!(committed.tx, 1);
     assert_eq!(replica.get("main", "file").unwrap(), b"one");
+}
+
+struct LocalReplicaCoordinator {
+    replica: std::sync::Arc<Volume>,
+}
+
+impl ReplicationCoordinator for LocalReplicaCoordinator {
+    fn prepare(&self, frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+        self.replica.prepare_replication_frame(frame).map(|_| ())
+    }
+
+    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+        self.replica.commit_prepared_replication_frame().map(|_| ())
+    }
+}
+
+#[test]
+fn synchronous_coordinator_replicates_commit_before_returning() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    let replica = std::sync::Arc::new(replica);
+    source.set_replication_coordinator(Some(std::sync::Arc::new(LocalReplicaCoordinator {
+        replica: replica.clone(),
+    })));
+
+    let tx = source.put("main", "file", b"sync".to_vec()).unwrap();
+    assert_eq!(tx, 1);
+    assert_eq!(replica.head_tx(), 1);
+    assert_eq!(replica.state_digest(), source.state_digest());
+    assert_eq!(replica.get("main", "file").unwrap(), b"sync");
+    assert!(replica.prepared_replication_frame().unwrap().is_none());
+
+    source.fork("main", "branch").unwrap();
+    source.put("branch", "file", b"branch".to_vec()).unwrap();
+    assert_eq!(replica.head_tx(), source.head_tx());
+    assert_eq!(replica.state_digest(), source.state_digest());
+    assert_eq!(replica.get("branch", "file").unwrap(), b"branch");
+}
+
+struct FailingPrepareCoordinator;
+
+impl ReplicationCoordinator for FailingPrepareCoordinator {
+    fn prepare(&self, _frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+        Err(Error::InvalidInput("injected prepare failure".into()))
+    }
+
+    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+        panic!("commit must not run when prepare fails")
+    }
+}
+
+#[test]
+fn synchronous_prepare_failure_precedes_local_journal_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let volume = Volume::create(temp.path().join("volume")).unwrap();
+    volume.set_replication_coordinator(Some(std::sync::Arc::new(FailingPrepareCoordinator)));
+
+    let error = volume.put("main", "file", b"data".to_vec()).unwrap_err();
+    assert!(
+        error.to_string().contains("injected prepare failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(volume.head_tx(), 0);
+    assert!(volume.get("main", "file").is_err());
+    drop(volume);
+
+    let reopened = Volume::open_read_only(temp.path().join("volume")).unwrap();
+    assert_eq!(reopened.head_tx(), 0);
+    assert!(reopened.get("main", "file").is_err());
+}
+
+struct FailingCommitCoordinator;
+
+impl ReplicationCoordinator for FailingCommitCoordinator {
+    fn prepare(&self, _frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+        Ok(())
+    }
+
+    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+        Err(Error::InvalidInput("injected commit failure".into()))
+    }
+}
+
+#[test]
+fn synchronous_commit_failure_keeps_local_handle_at_committed_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let volume = Volume::create(temp.path().join("volume")).unwrap();
+    volume.set_replication_coordinator(Some(std::sync::Arc::new(FailingCommitCoordinator)));
+
+    let error = volume.put("main", "file", b"data".to_vec()).unwrap_err();
+    assert!(
+        error.to_string().contains("injected commit failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(volume.head_tx(), 1);
+    assert_eq!(volume.get("main", "file").unwrap(), b"data");
+    drop(volume);
+
+    let reopened = Volume::open_read_only(temp.path().join("volume")).unwrap();
+    assert_eq!(reopened.head_tx(), 1);
+    assert_eq!(reopened.get("main", "file").unwrap(), b"data");
 }
 
 #[test]

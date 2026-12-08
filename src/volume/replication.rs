@@ -1,6 +1,35 @@
 use super::*;
 
 impl Volume {
+    /// Build a frame from an already-held state guard for an event whose
+    /// chunk bytes are durable but whose journal record is not yet committed.
+    /// The final digest is computed on a cloned state, leaving the visible
+    /// namespace untouched.
+    pub(super) fn frame_for_event_in_state(
+        &self,
+        state: &State,
+        event: &Event,
+    ) -> Result<ReplicationFrame> {
+        let base_state_digest = canonical_state_digest(state);
+        let mut replay_state = state.clone();
+        let mut hashes = BTreeSet::new();
+        collect_event_chunk_hashes(event, &mut hashes);
+        let mut chunks = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            chunks.push(self.read_stored_replication_chunk(&hash)?);
+        }
+        let event_bytes = bincode::serialize(event)?;
+        apply_event(&mut replay_state, event)?;
+        Ok(ReplicationFrame {
+            version: REPLICATION_FRAME_VERSION,
+            tx: event.tx(),
+            base_state_digest,
+            state_digest: canonical_state_digest(&replay_state),
+            event: event_bytes,
+            chunks,
+        })
+    }
+
     /// Export contiguous committed journal transactions as self-contained
     /// logical replication frames. This is the local, transport-independent
     /// foundation for synchronous replication: frame application preserves
