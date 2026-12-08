@@ -239,6 +239,7 @@ enum MergePref {
     Source,
     Target,
     Text,
+    Json,
 }
 
 fn main() -> Result<()> {
@@ -528,6 +529,7 @@ fn main() -> Result<()> {
                 MergePref::Source => MergePreference::Source,
                 MergePref::Target => MergePreference::Target,
                 MergePref::Text => MergePreference::Text,
+                MergePref::Json => MergePreference::Json,
             };
             let report = volume.merge(&source, &target, preference)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
