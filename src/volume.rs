@@ -438,9 +438,22 @@ impl Volume {
                     accepted.push(previous);
                 }
             }
-            if !accepted.contains(&fingerprint) {
+            // `previous` names the staged replacement before activation and the
+            // retired key after activation. A canonical file matching it is
+            // valid only in the genuine post-rename/stale-binding state, where
+            // the `.prev` sidecar still contains the binding's current key.
+            // This prevents pointing `--key-file` directly at `.next` and
+            // silently making staged material the primary encryption domain.
+            let stale_post_activation = binding.previous == Some(fingerprint)
+                && fingerprint != binding.current
+                && crate::capability::read_capability_key_file(&suffixed_path(&key_path, ".prev"))
+                    .map(|previous_key| {
+                        crate::capability::key_fingerprint(&previous_key) == binding.current
+                    })
+                    .unwrap_or(false);
+            if fingerprint != binding.current && !stale_post_activation {
                 return Err(Error::InvalidInput(format!(
-                    "external capability key `{}` does not match the key binding for volume `{}`",
+                    "external capability key `{}` does not match the current key binding for volume `{}`",
                     key_path.display(),
                     root.display()
                 )));
@@ -448,16 +461,21 @@ impl Volume {
 
             // The canonical file is always the token-signing/master key and
             // the primary encryption key. Sidecars are decryption-only key
-            // material for a rotation window. Unknown or corrupt sidecars are
-            // ignored rather than trusted; the canonical key remains strictly
-            // bound to the non-secret fingerprints above.
+            // material for a rotation window. Unknown sidecars are ignored;
+            // corrupt sidecars fail writable opens because they may be the only
+            // remaining decrypt key for scan-preferred old slabs.
             let mut master_keys = vec![key];
             for sidecar in [
                 suffixed_path(&key_path, ".next"),
                 suffixed_path(&key_path, ".prev"),
             ] {
-                let Ok(sidecar_key) = crate::capability::read_capability_key_file(&sidecar) else {
+                if !sidecar.exists() {
                     continue;
+                }
+                let sidecar_key = match crate::capability::read_capability_key_file(&sidecar) {
+                    Ok(key) => key,
+                    Err(error) if !read_only => return Err(error),
+                    Err(_) => continue,
                 };
                 let sidecar_fp = crate::capability::key_fingerprint(&sidecar_key);
                 if accepted.contains(&sidecar_fp) && !master_keys.contains(&sidecar_key) {
@@ -525,7 +543,7 @@ impl Volume {
                 Err(error) if key_binding.is_some() => return Err(error),
                 Err(_) => {}
             }
-            enc_keys = load_encryption_keys(&root);
+            enc_keys = load_encryption_keys(&root, !read_only)?;
         }
 
         // A read-only open of a slab-less volume keeps an empty slab map
@@ -708,6 +726,7 @@ impl Volume {
                 "VOLUME",
                 "capability.key",
                 "capability.key.prev",
+                "capability.key.next",
                 PRUNE_WATERMARK_FILE,
             ]
         }
@@ -3646,6 +3665,21 @@ impl Volume {
         let mut copied = 0usize;
         let mut unchanged = 0usize;
         let mut bytes = 0u64;
+        // Copy chunk data before the metadata that can reference it, and copy
+        // root key/binding files last. A backup interrupted before those root
+        // files are replaced therefore leaves the destination bound to its
+        // prior complete generation instead of mixing a new key or journal
+        // with old slabs. With the writer quiesced the final result is exact;
+        // this ordering is specifically for crash/interruption recovery.
+        for directory in ["slabs", "journal", "manifests"] {
+            copy_flat_directory(
+                &self.root.join(directory),
+                &destination.join(directory),
+                &mut copied,
+                &mut unchanged,
+                &mut bytes,
+            )?;
+        }
         for file in self.backup_root_files() {
             let source = self.root.join(file);
             if source.exists() {
@@ -3658,17 +3692,29 @@ impl Volume {
                 )?;
             }
         }
-        // Journal first, then metadata, then chunk data. With the writer quiesced this
-        // is exact; the order also preserves the production crash invariant if a
-        // future online implementation relaxes quiescing.
-        for directory in ["journal", "manifests", "slabs"] {
-            copy_flat_directory(
-                &self.root.join(directory),
-                &destination.join(directory),
-                &mut copied,
-                &mut unchanged,
-                &mut bytes,
-            )?;
+        sync_directory(destination)?;
+
+        // Root metadata must mirror the source generation before the backup
+        // is opened for verification. In particular, an internal-mode source
+        // must not leave a stale external key binding in the destination, an
+        // external-mode source must not retain embedded key material, and a
+        // completed rotation must not leave obsolete sidecars behind. This
+        // point is reached only after the copy phase has completed; an
+        // interrupted sync never reaches it.
+        let mut files_pruned = 0usize;
+        for name in [
+            "VOLUME",
+            "capability.key",
+            "capability.key.prev",
+            "capability.key.next",
+            crate::capability::KEY_META_FILE,
+            PRUNE_WATERMARK_FILE,
+        ] {
+            let stale = destination.join(name);
+            if stale.exists() && !self.root.join(name).exists() {
+                std::fs::remove_file(stale)?;
+                files_pruned += 1;
+            }
         }
         sync_directory(destination)?;
 
@@ -3812,7 +3858,6 @@ impl Volume {
         // (slabs/journal segments/manifests the source no longer has) can
         // be removed safely. An interrupted sync never reaches this point,
         // preserving the prior usable generation.
-        let mut files_pruned = 0usize;
         for directory in ["journal", "manifests", "slabs"] {
             let source_names: HashSet<std::ffi::OsString> =
                 std::fs::read_dir(self.root.join(directory))?
@@ -3834,23 +3879,6 @@ impl Volume {
                 }
             }
             sync_directory(&dest_dir)?;
-        }
-
-        if self.uses_external_key() {
-            // An external-mode destination must never retain embedded key
-            // material from an earlier internal-mode backup generation.
-            for name in [
-                "capability.key",
-                "capability.key.prev",
-                "capability.key.next",
-            ] {
-                let stale = destination.join(name);
-                if stale.exists() {
-                    std::fs::remove_file(stale)?;
-                    files_pruned += 1;
-                }
-            }
-            sync_directory(destination)?;
         }
 
         // Chunk-level verification with self-heal runs after pruning, so
@@ -4301,8 +4329,8 @@ impl Volume {
                 "cannot migrate while an interrupted internal key rotation leaves key stages behind".into(),
             ));
         }
-        let key = self.capability_key_material()?;
         let _write_guard = self.mutation_guard()?;
+        let key = self.capability_key_material()?;
         if path.exists() {
             let existing = crate::capability::read_capability_key_file(path)?;
             if existing != key {
@@ -4344,9 +4372,34 @@ impl Volume {
                 "volume is not bound to an external key".into(),
             ));
         }
-        let key = self.capability_key_material()?;
+        let key_path = match self
+            .key_source
+            .read()
+            .expect("key source lock poisoned")
+            .clone()
+        {
+            KeySource::External(path) => path,
+            KeySource::InVolume => {
+                return Err(Error::InvalidInput(
+                    "volume is not bound to an external key".into(),
+                ))
+            }
+        };
         let target = self.root.join("capability.key");
         let _write_guard = self.mutation_guard()?;
+        let binding = crate::capability::read_key_binding(&self.root)?.ok_or_else(|| {
+            Error::InvalidInput("external-key volume is missing key.meta binding".into())
+        })?;
+        if !binding.external
+            || binding.previous.is_some()
+            || suffixed_path(&key_path, ".next").exists()
+            || suffixed_path(&key_path, ".prev").exists()
+        {
+            return Err(Error::InvalidInput(
+                "cannot migrate while an external key rotation is interrupted; finish or resume rotation first".into(),
+            ));
+        }
+        let key = self.capability_key_material()?;
         if target.exists() {
             let existing = crate::capability::read_capability_key_file(&target)?;
             if existing != key {
@@ -4564,22 +4617,67 @@ impl Volume {
         let next_path = root.join("capability.key.next");
         let prev_path = root.join("capability.key.prev");
 
-        // Stage the next key (overwrites a stale staged key from an
-        // interrupted earlier rotation attempt).
-        let mut next_bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut next_bytes)?;
-        write_capability_key_overwrite(&next_path, &next_bytes)?;
-        sync_directory(root)?;
+        let canonical_bytes = self
+            .capability_master
+            .read()
+            .expect("capability key lock poisoned")
+            .ok_or_else(|| Error::InvalidInput("volume capability key is missing".into()))?;
+        let next_exists = next_path.exists();
+        let prev_exists = prev_path.exists();
+        let previous_matches_canonical = prev_exists
+            && crate::capability::read_capability_key_file(&prev_path)
+                .map(|previous| previous == canonical_bytes)
+                .unwrap_or(false);
+
+        // Sidecar presence means an earlier rotation did not finish. Ordinary
+        // pre-activation state (`.next`, with `.prev` absent or merely a copy
+        // of the still-canonical key) resumes the staged replacement key. A
+        // post-activation `.prev`, or a mixed double-interruption in which
+        // `.prev` names an older load-bearing key, first normalizes every slab
+        // back into the canonical encryption domain and retires the sidecars;
+        // only a clean volume starts a fresh rotation below. That avoids
+        // overwriting the only copy of a load-bearing `.prev` while
+        // scan-preferred old slabs still depend on it.
+        let mut normalize_only = false;
+        let next_bytes = if next_exists {
+            let staged = crate::capability::read_capability_key_file(&next_path)?;
+            if prev_exists && !previous_matches_canonical {
+                normalize_only = true;
+                canonical_bytes
+            } else {
+                staged
+            }
+        } else if prev_exists {
+            normalize_only = true;
+            canonical_bytes
+        } else {
+            let mut generated = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut generated)?;
+            write_capability_key_overwrite(&next_path, &generated)?;
+            sync_directory(root)?;
+            generated
+        };
         let new_key = derive_encryption_key(&next_bytes);
 
         let rewrite = match self.prepare_rotation_rewrite(new_key) {
             Ok(rewrite) => rewrite,
             Err(error) => {
-                let _ = std::fs::remove_file(&next_path);
+                if !next_exists && !prev_exists {
+                    let _ = std::fs::remove_file(&next_path);
+                }
                 return Err(error);
             }
         };
         self.publish_rotation_rewrite(new_key, &rewrite);
+
+        if normalize_only {
+            self.retire_rotation_slabs(&rewrite.old_slab_ids)?;
+            let _ = std::fs::remove_file(&next_path);
+            let _ = std::fs::remove_file(&prev_path);
+            sync_directory(root)?;
+            self.finish_rotation_key_material(canonical_bytes);
+            return Ok(());
+        }
 
         // Preserve the current key in `.prev` before atomically replacing
         // the canonical file. This avoids the older two-rename window in
@@ -4587,15 +4685,7 @@ impl Volume {
         // the fail-closed missing-key guard would correctly have refused a
         // writable recovery open in that state. Renaming `.next` over an
         // existing canonical key is atomic on Linux.
-        let current_master = *self
-            .capability_master
-            .read()
-            .expect("capability key lock poisoned");
-        if let Some(current_master) = current_master {
-            write_capability_key_overwrite(&prev_path, &current_master)?;
-        } else {
-            let _ = std::fs::remove_file(&prev_path);
-        }
+        write_capability_key_overwrite(&prev_path, &canonical_bytes)?;
         sync_directory(root)?;
 
         // Hold the cached-master write lock across activation so token
@@ -4652,8 +4742,21 @@ impl Volume {
             std::fs::remove_file(&next_path)?;
             sync_key_parent(&key_path)?;
         }
-        let next_exists = next_path.exists();
+        let mut next_exists = next_path.exists();
         let prev_exists = prev_path.exists();
+        if next_exists && prev_exists {
+            let staged = crate::capability::read_capability_key_file(&next_path)?;
+            if crate::capability::key_fingerprint(&staged) == main_fp {
+                // Some crash/restore interleavings can leave the activation
+                // rename visible while also preserving the source `.next` as a
+                // duplicate of the new canonical key. That duplicate is not
+                // load-bearing; discard it and use the post-activation resume
+                // path below instead of bricking rotation as inconsistent.
+                std::fs::remove_file(&next_path)?;
+                sync_key_parent(&key_path)?;
+                next_exists = false;
+            }
+        }
 
         // Reuse an interrupted pre-activation `.next` key instead of
         // generating another one: partial replacement slabs from the earlier
@@ -5878,14 +5981,22 @@ fn write_capability_key_overwrite(path: &Path, key: &[u8; 32]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(&crate::capability::serialize_capability_key(key))?;
-    file.sync_data()?;
+    // Sidecars can be load-bearing during interrupted rotations. Never expose
+    // a truncated destination: write a private temporary file, sync it, then
+    // atomically rename it over the prior sidecar and sync the parent entry.
+    let tmp_path = suffixed_path(path, ".tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(&crate::capability::serialize_capability_key(key))?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    sync_key_parent(path)?;
     Ok(())
 }
 
@@ -5934,19 +6045,36 @@ fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("agentfs volume chunk encryption v1", capability_key)
 }
 
-fn load_encryption_keys(root: &Path) -> Vec<[u8; 32]> {
+fn load_encryption_keys(root: &Path, strict_sidecars: bool) -> Result<Vec<[u8; 32]>> {
     let mut keys = Vec::new();
     if let Ok(bytes) = std::fs::read(root.join("capability.key")) {
         if let Some(key) = crate::capability::parse_capability_key(&bytes) {
             keys.push(derive_encryption_key(&key));
         }
     }
-    if let Ok(bytes) = std::fs::read(root.join("capability.key.prev")) {
-        if let Some(key) = crate::capability::parse_capability_key(&bytes) {
-            keys.push(derive_encryption_key(&key));
+    // Both sidecars are decryption-only recovery material. `.next` is never
+    // the primary domain, but loading a valid staged key lets normalization
+    // recover chunks when a pre-activation replacement copy is the only
+    // scan-visible copy after unrelated slab damage. A corrupt sidecar fails
+    // writable opens: silently ignoring it can leave scan-preferred data
+    // undecryptable while new writes continue.
+    for name in ["capability.key.next", "capability.key.prev"] {
+        let path = root.join(name);
+        if !path.exists() {
+            continue;
+        }
+        match crate::capability::read_capability_key_file(&path) {
+            Ok(key) => {
+                let derived = derive_encryption_key(&key);
+                if !keys.contains(&derived) {
+                    keys.push(derived);
+                }
+            }
+            Err(error) if strict_sidecars => return Err(error),
+            Err(_) => {}
         }
     }
-    keys
+    Ok(keys)
 }
 
 /// Manifests are replay accelerators, never truth: an unreadable or

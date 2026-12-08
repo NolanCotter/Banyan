@@ -2047,6 +2047,60 @@ fn backup_is_incremental_and_restores_exact_worldline_state() {
 }
 
 #[test]
+fn backup_preserves_internal_rotation_next_sidecar() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"backup interrupted rotation".to_vec())
+        .unwrap();
+    drop(volume);
+
+    let staged = [12u8; 32];
+    std::fs::write(root.join("capability.key.next"), staged).unwrap();
+    let volume = Volume::open(&root).unwrap();
+    let backup_root = temp.path().join("backup");
+    volume.backup_to(&backup_root).unwrap();
+    assert_eq!(
+        std::fs::read(backup_root.join("capability.key.next")).unwrap(),
+        staged
+    );
+    let backup = Volume::open_read_only(&backup_root).unwrap();
+    assert_eq!(
+        backup.get("main", "data.txt").unwrap(),
+        b"backup interrupted rotation"
+    );
+}
+
+#[test]
+fn backup_prunes_stale_root_key_metadata_before_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"root metadata mirror".to_vec())
+        .unwrap();
+    let backup_root = temp.path().join("backup");
+    volume.backup_to(&backup_root).unwrap();
+
+    // Simulate a destination left behind by an older external/rotating
+    // generation. The next internal-mode backup must remove those root files
+    // before opening the destination for verification.
+    write_test_key_meta(&backup_root, [1u8; 32], None);
+    std::fs::write(backup_root.join("capability.key.next"), [2u8; 32]).unwrap();
+    std::fs::write(backup_root.join("capability.key.prev"), [3u8; 32]).unwrap();
+    volume.backup_to(&backup_root).unwrap();
+    assert!(!backup_root.join("key.meta").exists());
+    assert!(!backup_root.join("capability.key.next").exists());
+    assert!(!backup_root.join("capability.key.prev").exists());
+    let backup = Volume::open_read_only(&backup_root).unwrap();
+    assert_eq!(
+        backup.get("main", "data.txt").unwrap(),
+        b"root metadata mirror"
+    );
+}
+
+#[test]
 fn update_file_attrs_commits_without_rewriting_content() {
     let (_temp, volume) = new_volume();
     volume.put("main", "file", b"content".to_vec()).unwrap();
@@ -4857,12 +4911,17 @@ fn external_rotation_reuses_interrupted_preactivation_next_key() {
 
     let old_key = raw_key_bytes(&key_path);
     let new_key = [7u8; 32];
-    std::fs::write(key_path.with_file_name("volume.key.next"), new_key).unwrap();
+    let next_path = key_path.with_file_name("volume.key.next");
+    std::fs::write(&next_path, new_key).unwrap();
     write_test_key_meta(
         &root,
         test_key_fingerprint(&old_key),
         Some(test_key_fingerprint(&new_key)),
     );
+    // The staged sidecar is decryption-only recovery material. Supplying it
+    // as the canonical operator key must not make it the primary encryption
+    // or token-signing domain before activation.
+    assert!(Volume::open_with_options(&root, &external_options(&next_path)).is_err());
 
     let volume = Volume::open_with_options(&root, &options).unwrap();
     assert_eq!(
@@ -4907,6 +4966,10 @@ fn external_rotation_resumes_postactivation_cleanup_with_stale_binding() {
         volume.get("main", "data.txt").unwrap(),
         b"interrupted postactivation"
     );
+    assert!(
+        volume.migrate_key_to_internal().is_err(),
+        "migration must not detach an in-progress rotation from its external sidecars"
+    );
     volume.rotate_encryption_key().unwrap();
     assert_eq!(raw_key_bytes(&key_path), new_key);
     assert_eq!(
@@ -4915,6 +4978,173 @@ fn external_rotation_resumes_postactivation_cleanup_with_stale_binding() {
     );
     assert_eq!(volume.verify().unwrap().bad_chunks, 0);
     assert!(!key_path.with_file_name("volume.key.prev").exists());
+}
+
+#[test]
+fn external_rotation_recovers_duplicate_next_after_activation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "data.txt", b"duplicate activation sidecar".to_vec())
+        .unwrap();
+    drop(volume);
+
+    let old_key = raw_key_bytes(&key_path);
+    let new_key = [11u8; 32];
+    std::fs::write(key_path.with_file_name("volume.key.prev"), old_key).unwrap();
+    std::fs::write(&key_path, new_key).unwrap();
+    std::fs::write(key_path.with_file_name("volume.key.next"), new_key).unwrap();
+    write_test_key_meta(
+        &root,
+        test_key_fingerprint(&old_key),
+        Some(test_key_fingerprint(&new_key)),
+    );
+
+    let volume = Volume::open_with_options(&root, &options).unwrap();
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(raw_key_bytes(&key_path), new_key);
+    assert!(!key_path.with_file_name("volume.key.next").exists());
+    assert!(!key_path.with_file_name("volume.key.prev").exists());
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"duplicate activation sidecar"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn corrupt_external_rotation_sidecar_fails_writable_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let key_path = temp.path().join("volume.key");
+    let options = external_options(&key_path);
+    let volume = Volume::create_with_options(&root, &options).unwrap();
+    volume
+        .put("main", "data.txt", b"external sidecar strictness".to_vec())
+        .unwrap();
+    drop(volume);
+
+    std::fs::write(key_path.with_file_name("volume.key.prev"), b"torn").unwrap();
+    assert!(Volume::open_with_options(&root, &options).is_err());
+    let read_only = Volume::open_read_only_with_options(&root, &options).unwrap();
+    assert_eq!(
+        read_only.get("main", "data.txt").unwrap(),
+        b"external sidecar strictness"
+    );
+}
+
+#[test]
+fn internal_rotation_reuses_interrupted_preactivation_next_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put(
+            "main",
+            "data.txt",
+            b"internal interrupted preactivation".to_vec(),
+        )
+        .unwrap();
+    drop(volume);
+
+    let staged = [9u8; 32];
+    std::fs::write(root.join("capability.key.next"), staged).unwrap();
+    let volume = Volume::open(&root).unwrap();
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(
+        std::fs::read(root.join("capability.key")).unwrap()[..32],
+        staged
+    );
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"internal interrupted preactivation"
+    );
+    assert!(!root.join("capability.key.next").exists());
+    assert!(!root.join("capability.key.prev").exists());
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn internal_rotation_resumes_postactivation_without_replacing_loadbearing_prev() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put(
+            "main",
+            "data.txt",
+            b"internal interrupted postactivation".to_vec(),
+        )
+        .unwrap();
+    let old_key_file = std::fs::read(root.join("capability.key")).unwrap();
+    let saved_slabs = temp.path().join("saved-slabs");
+    std::fs::create_dir(&saved_slabs).unwrap();
+    for entry in std::fs::read_dir(root.join("slabs")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), saved_slabs.join(entry.file_name())).unwrap();
+    }
+
+    volume.rotate_encryption_key().unwrap();
+    let new_key_file = std::fs::read(root.join("capability.key")).unwrap();
+    assert_ne!(old_key_file, new_key_file);
+    drop(volume);
+
+    // Recreate the post-activation/pre-retire crash state: scan-preferred
+    // low-id slabs still need `.prev`, while the canonical key is already new.
+    for entry in std::fs::read_dir(&saved_slabs).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), root.join("slabs").join(entry.file_name())).unwrap();
+    }
+    std::fs::write(root.join("capability.key.prev"), &old_key_file).unwrap();
+
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"internal interrupted postactivation"
+    );
+    volume.rotate_encryption_key().unwrap();
+    assert_eq!(
+        std::fs::read(root.join("capability.key")).unwrap(),
+        new_key_file,
+        "post-activation resume must finish cleanup, not rotate again"
+    );
+    assert!(!root.join("capability.key.next").exists());
+    assert!(!root.join("capability.key.prev").exists());
+    assert_eq!(
+        volume.get("main", "data.txt").unwrap(),
+        b"internal interrupted postactivation"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    drop(volume);
+
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(
+        reopened.get("main", "data.txt").unwrap(),
+        b"internal interrupted postactivation"
+    );
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn corrupt_internal_rotation_sidecar_fails_writable_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"sidecar strictness".to_vec())
+        .unwrap();
+    drop(volume);
+
+    std::fs::write(root.join("capability.key.prev"), b"torn").unwrap();
+    assert!(Volume::open(&root).is_err());
+    let read_only = Volume::open_read_only(&root).unwrap();
+    assert_eq!(
+        read_only.get("main", "data.txt").unwrap(),
+        b"sidecar strictness"
+    );
 }
 
 #[test]
