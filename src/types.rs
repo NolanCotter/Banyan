@@ -259,6 +259,14 @@ pub struct ReplicationReport {
     pub bad_chunks: usize,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PromotionReport {
+    /// Transaction head of the promoted replica after checkpointing.
+    pub tx: u64,
+    pub verified_chunks: usize,
+    pub bad_chunks: usize,
+}
+
 /// Fragmentation-aware garbage-collection policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GcOptions {

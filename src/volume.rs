@@ -15,8 +15,8 @@ use crate::slab::{
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
     Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash, MergePreference, MergeReport,
-    Provenance, QueryFilter, QueryHit, ReplicationReport, StreamingWorldlineBatch, StreamingWrite,
-    VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    PromotionReport, Provenance, QueryFilter, QueryHit, ReplicationReport, StreamingWorldlineBatch,
+    StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
 use im::OrdMap;
@@ -2760,7 +2760,10 @@ impl Volume {
     /// journal/slab/manifest files copied through synced temporaries), then
     /// opens the destination read-only and rehashes every chunk: the report
     /// is only produced when the destination's transaction head matches the
-    /// source and zero chunks fail verification. The destination is a fully
+    /// source and zero chunks fail verification. (Sync's unchanged-file
+    /// detection is size-based, so same-size replica corruption is reported
+    /// here rather than silently healed; delete the corrupt replica file
+    /// and re-sync to repair.) The destination is a fully
     /// openable AgentFS volume (including its `capability.key`, which must
     /// be protected like the source) that can serve reads immediately and
     /// be promoted by opening it writable after the source is quiesced.
@@ -2783,6 +2786,68 @@ impl Volume {
             destination_last_tx: last_tx,
             verified_chunks: verify.chunks_checked,
             bad_chunks: verify.bad_chunks,
+        })
+    }
+
+    /// Promote a verified replica to be the live volume.
+    ///
+    /// Fails unless the replica verifies cleanly (zero bad chunks) and the
+    /// source volume's writer lock is free (the source process is dead or
+    /// quiesced). The source lock is held across the promotion checkpoint
+    /// so no writer can resume on the source mid-promotion; doing the
+    /// final source→replica sync before promotion remains the operator's
+    /// responsibility via `replicate_to`.
+    pub fn promote_replica(
+        source: impl AsRef<Path>,
+        replica: impl AsRef<Path>,
+    ) -> Result<PromotionReport> {
+        let source = source.as_ref();
+        let replica = replica.as_ref();
+        if source == replica {
+            return Err(Error::InvalidInput(
+                "promotion source and replica must differ".into(),
+            ));
+        }
+        let read_only = Volume::open_read_only(replica)?;
+        let verify = read_only.verify()?;
+        if verify.bad_chunks != 0 {
+            return Err(Error::InvalidInput(format!(
+                "replica verification failed for `{}`: {} bad chunks",
+                replica.display(),
+                verify.bad_chunks
+            )));
+        }
+        let verified_chunks = verify.chunks_checked;
+        drop(read_only);
+
+        let lock_path = source.join("writer.lock");
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|_| {
+                Error::InvalidInput(format!(
+                    "cannot probe writer lock for source `{}`",
+                    source.display()
+                ))
+            })?;
+        rustix::fs::flock(
+            &lock_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .map_err(|_| {
+            Error::InvalidInput(format!(
+                "source `{}` is still writable by another process; quiesce it before promotion",
+                source.display()
+            ))
+        })?;
+
+        let promoted = Volume::open(replica)?;
+        let tx = promoted.checkpoint()?;
+        Ok(PromotionReport {
+            tx,
+            verified_chunks,
+            bad_chunks: 0,
         })
     }
 
