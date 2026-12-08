@@ -11,7 +11,9 @@ use crate::{
 ///
 /// Capabilities are intentionally in-process object capabilities: code that only receives
 /// a `ScopedVolume` cannot escalate back to the parent `Volume` or mutate the capability.
-/// They are not yet serialized tokens or a multi-process security boundary.
+/// The same authority also travels across processes as signed bearer tokens
+/// (`issue_token`/`open_token`, journaled revocation), whose security rests on
+/// token secrecy and protecting `capability.key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capability {
     worldline: String,
@@ -424,6 +426,17 @@ pub(crate) fn write_capability_key(path: &std::path::Path) -> Result<()> {
         .open(path)?;
     file.write_all(&key)?;
     file.sync_data()?;
+    // The key's directory entry must be durable too: losing it to a power
+    // failure would make a later open generate a fresh key and render
+    // every encrypted chunk undecodable.
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
