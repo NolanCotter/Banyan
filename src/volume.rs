@@ -2925,15 +2925,121 @@ impl Volume {
             .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
     }
 
-    fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
-        let parts: Vec<Result<Vec<u8>>> = meta
+    /// Resolve a chunk hash to its current slab file and placement,
+    /// re-resolving once if copy-forward GC raced the first lookup.
+    fn resolve_chunk(&self, hash: &Hash) -> Result<(Arc<File>, ChunkRef)> {
+        let chunk_ref = self
             .chunks
-            .par_iter()
-            .map(|chunk| self.read_chunk(chunk))
-            .collect();
+            .read()
+            .expect("chunk lock poisoned")
+            .get(hash)
+            .copied()
+            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
+        if let Some(file) = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .get(&chunk_ref.slab_id)
+            .cloned()
+        {
+            return Ok((file, chunk_ref));
+        }
+        let current = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .get(hash)
+            .copied()
+            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
+        let file = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .get(&current.slab_id)
+            .cloned()
+            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
+        Ok((file, current))
+    }
+
+    /// Read many chunks, using batched io_uring reads in 64 MiB waves when
+    /// available and dissolving to per-chunk positioned reads otherwise.
+    /// Returned buffers are logical (decoded) chunk bytes in input order.
+    fn read_chunks_batched(&self, descs: &[ChunkDesc]) -> Result<Vec<Vec<u8>>> {
+        let mut resolved: Vec<(Arc<File>, ChunkRef)> = Vec::with_capacity(descs.len());
+        for desc in descs {
+            resolved.push(self.resolve_chunk(&desc.hash)?);
+        }
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(descs.len());
+        let mut start = 0usize;
+        while start < descs.len() {
+            let mut end = start;
+            let mut wave_bytes = 0usize;
+            while end < descs.len() && (end == start || wave_bytes < 64 * 1024 * 1024) {
+                wave_bytes += resolved[end].1.len as usize;
+                end += 1;
+            }
+            let requests: Vec<(Arc<File>, u64, usize)> = resolved[start..end]
+                .iter()
+                .map(|(file, chunk_ref)| {
+                    (
+                        file.clone(),
+                        chunk_ref.offset + ENTRY_HEADER_LEN,
+                        chunk_ref.len as usize,
+                    )
+                })
+                .collect();
+            match crate::uring::read_batch(&requests)? {
+                Some(buffers) => {
+                    for ((desc, (_, chunk_ref)), stored) in descs[start..end]
+                        .iter()
+                        .zip(resolved[start..end].iter())
+                        .zip(buffers.iter())
+                    {
+                        let bytes = if chunk_ref.compressed {
+                            let decoded = decode_chunk_payload(
+                                stored,
+                                chunk_ref.slab_id,
+                                chunk_ref.offset,
+                                self.enc_key.as_ref(),
+                            )?;
+                            if decoded.len() != desc.len as usize {
+                                return Err(Error::MissingChunk(format!(
+                                    "{} (decoded length mismatch: decoded {}, metadata {})",
+                                    hex32(&desc.hash),
+                                    decoded.len(),
+                                    desc.len
+                                )));
+                            }
+                            decoded
+                        } else {
+                            if chunk_ref.len != desc.len {
+                                return Err(Error::MissingChunk(format!(
+                                    "{} (length mismatch: index {}, metadata {})",
+                                    hex32(&desc.hash),
+                                    chunk_ref.len,
+                                    desc.len
+                                )));
+                            }
+                            stored.clone()
+                        };
+                        out.push(bytes);
+                    }
+                }
+                None => break,
+            }
+            start = end;
+        }
+        for desc in &descs[start..] {
+            out.push(self.read_chunk(desc)?);
+        }
+        Ok(out)
+    }
+
+    fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
+        let parts = self.read_chunks_batched(&meta.chunks)?;
         let mut out = Vec::with_capacity(meta.size as usize);
-        for part in parts {
-            out.extend_from_slice(&part?);
+        for part in &parts {
+            out.extend_from_slice(part);
         }
         Ok(out)
     }
@@ -2955,38 +3061,7 @@ impl Volume {
                 len: desc.len as u64,
             });
         }
-        let mut chunk_ref = self
-            .chunks
-            .read()
-            .expect("chunk lock poisoned")
-            .get(&desc.hash)
-            .copied()
-            .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
-        let file = {
-            let slabs = self.slabs.read().expect("slab lock poisoned");
-            slabs.get(&chunk_ref.slab_id).cloned()
-        };
-        let file = match file {
-            Some(file) => file,
-            None => {
-                // A reader can race copy-forward GC after resolving the old chunk
-                // placement. Re-resolve by content hash and use the compacted placement.
-                let current = self
-                    .chunks
-                    .read()
-                    .expect("chunk lock poisoned")
-                    .get(&desc.hash)
-                    .copied()
-                    .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?;
-                chunk_ref = current;
-                self.slabs
-                    .read()
-                    .expect("slab lock poisoned")
-                    .get(&current.slab_id)
-                    .cloned()
-                    .ok_or_else(|| Error::MissingChunk(hex32(&desc.hash)))?
-            }
-        };
+        let (file, chunk_ref) = self.resolve_chunk(&desc.hash)?;
         if !chunk_ref.compressed {
             if chunk_ref.len != desc.len {
                 return Err(Error::MissingChunk(format!(
