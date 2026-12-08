@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -175,6 +175,17 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
     fs::write(root.join("dir/file"), b"hello").unwrap();
     fs::rename(root.join("dir/file"), root.join("dir/renamed")).unwrap();
     assert_eq!(fs::read(root.join("dir/renamed")).unwrap(), b"hello");
+    symlink("dir/renamed", root.join("link-to-renamed")).unwrap();
+    assert_eq!(
+        fs::read_link(root.join("link-to-renamed")).unwrap(),
+        PathBuf::from("dir/renamed")
+    );
+    assert_eq!(fs::read(root.join("link-to-renamed")).unwrap(), b"hello");
+
+    fs::hard_link(root.join("dir/renamed"), root.join("hard-renamed")).unwrap();
+    fs::write(root.join("hard-renamed"), b"shared").unwrap();
+    assert_eq!(fs::read(root.join("dir/renamed")).unwrap(), b"shared");
+    assert_eq!(fs::metadata(root.join("dir/renamed")).unwrap().nlink(), 2);
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -185,11 +196,14 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut contents = String::new();
     file.read_to_string(&mut contents).unwrap();
-    assert_eq!(contents, "hello");
+    assert_eq!(contents, "shared");
     file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(b"+open").unwrap();
     file.sync_data().unwrap();
     drop(file);
+    // The remaining hard link is the same inode: it observes the append
+    // made through the open handle after dir/renamed itself was unlinked.
+    assert_eq!(fs::read(root.join("hard-renamed")).unwrap(), b"shared+open");
 
     // Renames retarget open handles to the moved object.
     let mut moved = OpenOptions::new()
@@ -239,6 +253,9 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
 
     fs::remove_file(root.join("move-dst")).unwrap();
     fs::remove_file(root.join("replace-b")).unwrap();
+    fs::remove_file(root.join("link-to-renamed")).unwrap();
+    fs::remove_file(root.join("hard-renamed")).unwrap();
+    // dir/renamed was already unlinked above while its handle was open.
     fs::remove_dir(root.join("dir")).unwrap();
     assert!(fs::read_dir(root).unwrap().next().is_none());
     mount.unmount();

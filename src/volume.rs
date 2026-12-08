@@ -577,6 +577,53 @@ impl Volume {
         Ok(tx)
     }
 
+    /// Create a hard link by sharing one object identity across two paths.
+    ///
+    /// AgentFS file bytes remain immutable and copy-on-write. Subsequent writes,
+    /// truncations, and metadata updates through any link are propagated to every
+    /// link in the same worldline in the same atomic commit, preserving POSIX
+    /// shared-inode behavior without mutable chunks.
+    pub fn hard_link(&self, worldline: &str, source: &str, target: &str) -> Result<u64> {
+        self.ensure_writable()?;
+        validate_worldline_name(worldline)?;
+        let source = normalize_path(source)?;
+        let target = normalize_path(target)?;
+        if source == target {
+            return Err(Error::InvalidInput(
+                "hard link target must differ from source".into(),
+            ));
+        }
+        let _write_guard = self.write_lock.lock().expect("write lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        if world.files.contains_key(&target) {
+            return Err(Error::InvalidInput(
+                "hard link target already exists".into(),
+            ));
+        }
+        let mut meta = world
+            .files
+            .get(&source)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(source.clone(), worldline.into()))?;
+        let tx = state.last_tx + 1;
+        meta.modified_tx = tx;
+        let upserts = vec![(target, meta)];
+        let event = Event::CommitBatch {
+            tx,
+            worldline: worldline.into(),
+            upserts: upserts.clone(),
+            deletes: Vec::new(),
+        };
+        self.append_journal(&event, Durability::DataAndJournal)?;
+        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
+        state.last_tx = tx;
+        Ok(tx)
+    }
+
     /// Atomically rename one object key and every descendant key beneath it.
     ///
     /// AgentFS namespaces are flat, so POSIX directory rename is represented as one
@@ -2561,6 +2608,34 @@ fn apply_commit_parts(
     for path in deletes {
         files.remove(path);
     }
+
+    // Paths sharing an object number are hard links to one logical inode. Chunks
+    // themselves never mutate; instead, any copy-on-write update through one link
+    // is propagated to every other link in the same worldline as part of the same
+    // atomic namespace transaction. Count objects first so ordinary large batches
+    // do not pay an O(files × upserts) hardlink scan.
+    let mut object_counts: HashMap<u64, usize> = HashMap::new();
+    for meta in files.values() {
+        *object_counts.entry(meta.object).or_insert(0) += 1;
+    }
+    let mut propagated = Vec::new();
+    for (updated_path, meta) in upserts {
+        if object_counts.get(&meta.object).copied().unwrap_or(0) <= 1 {
+            continue;
+        }
+        for (linked_path, linked_meta) in files.iter() {
+            if linked_path != updated_path
+                && linked_meta.object == meta.object
+                && linked_meta != meta
+            {
+                propagated.push((linked_path.clone(), meta.clone()));
+            }
+        }
+    }
+    for (path, meta) in propagated {
+        files.insert(path, meta);
+    }
+
     world.files = files;
     world.generation += 1;
     Ok(())
@@ -2614,6 +2689,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
 fn file_info(path: String, meta: &FileMeta) -> FileInfo {
     FileInfo {
         path,
+        object: meta.object,
         size: meta.size,
         chunk_count: meta.chunks.len(),
         attrs: meta.attrs.clone(),
