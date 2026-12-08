@@ -699,3 +699,46 @@ fn mount_truncate_through_one_link_discards_sibling_dirty_writes() {
     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"");
     assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"");
 }
+
+#[test]
+fn mount_mknod_creates_regular_files_only() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume) = init_volume();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path();
+
+    let target = root.join("made-by-mknod");
+    let c_path = path_cstring(&target);
+    let result = unsafe { libc::mknod(c_path.as_ptr(), 0o644, 0) };
+    assert_eq!(
+        result,
+        0,
+        "mknod failed: {}",
+        std::io::Error::last_os_error()
+    );
+    fs::write(&target, b"node-data").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"node-data");
+
+    let again = unsafe { libc::mknod(c_path.as_ptr(), 0o644, 0) };
+    assert_eq!(again, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EEXIST)
+    );
+
+    let fifo = root.join("a-fifo");
+    let c_fifo = path_cstring(&fifo);
+    let result = unsafe { libc::mknod(c_fifo.as_ptr(), libc::S_IFIFO | 0o644, 0) };
+    assert_eq!(result, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+}

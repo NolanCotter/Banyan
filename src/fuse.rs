@@ -1754,7 +1754,7 @@ impl Filesystem for AgentFuse {
                 return;
             }
         } else if flags & libc::O_TRUNC != 0 {
-            if self.flush_dirty(&key).is_err() {
+            if self.flush_object_dirty(&key).is_err() {
                 reply.error(libc::EIO);
                 return;
             }
@@ -1779,6 +1779,54 @@ impl Filesystem for AgentFuse {
         let key = node.key.clone();
         let fh = self.allocate_handle(key.clone(), flags);
         reply.created(&TTL, &attr, 0, fh, 0);
+    }
+
+    fn mknod(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        // Only regular files are created; device/fifo/socket nodes are
+        // refused rather than faked (their stream/device semantics cannot
+        // be honored by stored objects).
+        if mode & libc::S_IFMT != libc::S_IFREG {
+            reply.error(libc::EPERM);
+            return;
+        }
+        if self.child(parent, name).is_some() {
+            reply.error(libc::EEXIST);
+            return;
+        }
+        let Some(key) = self.child_key(parent, name) else {
+            reply.error(libc::ENOTDIR);
+            return;
+        };
+        let mut write = WriteFile::new(key, Vec::new());
+        write.attrs.insert(
+            POSIX_MODE_ATTR.to_string(),
+            format!("{:o}", (mode & !umask) & 0o7777),
+        );
+        if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
+            reply.error(match error {
+                crate::Error::ReadOnly => libc::EROFS,
+                _ => libc::EIO,
+            });
+            return;
+        }
+        if self.refresh().is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some((ino, node)) = self.child(parent, name) else {
+            reply.error(libc::EIO);
+            return;
+        };
+        reply.entry(&TTL, &self.attr(ino, node), 0);
     }
 
     fn read(
