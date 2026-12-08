@@ -11,9 +11,9 @@ use crate::slab::{
 };
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind, Durability,
-    Event, FileInfo, FileMeta, ForkPoint, GcReport, Hash, MergePreference, MergeReport, Provenance,
-    QueryFilter, QueryHit, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
-    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash, MergePreference, MergeReport,
+    Provenance, QueryFilter, QueryHit, StreamingWorldlineBatch, StreamingWrite, VerifyReport,
+    VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
 };
 use crate::{Error, Result};
 use im::OrdMap;
@@ -2204,7 +2204,25 @@ impl Volume {
     /// are written and synchronized before old slab files are unlinked, so a crash can
     /// leave duplicate chunks but never a namespace reference without content.
     pub fn collect_garbage(&self) -> Result<GcReport> {
+        self.collect_garbage_with_options(GcOptions::default())
+    }
+
+    /// Fragmentation-aware garbage collection.
+    ///
+    /// Each slab is graded by its live-byte ratio. Only slabs at or below
+    /// `options.max_live_ratio` live bytes (or every slab with dead chunks
+    /// when `options.force` is set) are rewritten; mostly-live slabs keep
+    /// their immutable placement and their dead chunks stay indexed for a
+    /// later collection. This avoids copying nearly-live slabs to reclaim a
+    /// few dead bytes while still guaranteeing reclamation progress: a slab
+    /// is always copied once its live ratio crosses the threshold.
+    pub fn collect_garbage_with_options(&self, options: GcOptions) -> Result<GcReport> {
         self.ensure_writable()?;
+        if !(0.0..=1.0).contains(&options.max_live_ratio) {
+            return Err(Error::InvalidInput(
+                "gc max_live_ratio must be between 0 and 1".into(),
+            ));
+        }
         let _write_guard = self.write_lock.lock().expect("write lock poisoned");
 
         let mut live_hashes = HashSet::new();
@@ -2220,20 +2238,19 @@ impl Volume {
         }
 
         let mut live_list = Vec::new();
-        let mut victim_slabs = HashSet::new();
-        let mut dead_chunks = 0usize;
-        let mut dead_bytes = 0u64;
+        // slab_id -> (total_bytes, live_bytes)
+        let mut slab_totals: HashMap<u64, (u64, u64)> = HashMap::new();
         let slabs_before;
         let first_new_slab;
         {
             let index = self.chunks.read().expect("chunk lock poisoned");
             for (hash, chunk_ref) in index.iter() {
+                let entry_bytes = ENTRY_HEADER_LEN + chunk_ref.len as u64;
+                let totals = slab_totals.entry(chunk_ref.slab_id).or_default();
+                totals.0 += entry_bytes;
                 if live_hashes.contains(hash) {
+                    totals.1 += entry_bytes;
                     live_list.push((*hash, chunk_ref.len, chunk_ref.slab_id));
-                } else {
-                    victim_slabs.insert(chunk_ref.slab_id);
-                    dead_chunks += 1;
-                    dead_bytes += ENTRY_HEADER_LEN + chunk_ref.len as u64;
                 }
             }
             let slabs = self.slabs.read().expect("slab lock poisoned");
@@ -2241,8 +2258,45 @@ impl Volume {
             first_new_slab = slabs.keys().next_back().copied().unwrap_or(0) + 1;
         }
         let total_live_chunks = live_list.len();
-        // Only slabs that actually contain dead chunks are rewritten. Live chunks in
-        // clean slabs keep their immutable placement, making routine GC incremental
+
+        // Grade slabs: victims are rewritten; deferred slabs keep dead chunks.
+        let mut victim_slabs = HashSet::new();
+        let mut dead_chunks = 0usize;
+        let mut dead_bytes = 0u64;
+        let mut deferred_chunks = 0usize;
+        let mut deferred_bytes = 0u64;
+        let mut slabs_deferred = 0usize;
+        {
+            let index = self.chunks.read().expect("chunk lock poisoned");
+            for (slab_id, (total_bytes, live_bytes)) in &slab_totals {
+                let slab_dead_bytes = total_bytes - live_bytes;
+                if slab_dead_bytes == 0 {
+                    continue;
+                }
+                let live_ratio = *live_bytes as f64 / *total_bytes as f64;
+                if options.force || live_ratio <= options.max_live_ratio {
+                    victim_slabs.insert(*slab_id);
+                } else {
+                    slabs_deferred += 1;
+                }
+            }
+            for (hash, chunk_ref) in index.iter() {
+                if live_hashes.contains(hash) {
+                    continue;
+                }
+                let entry_bytes = ENTRY_HEADER_LEN + chunk_ref.len as u64;
+                if victim_slabs.contains(&chunk_ref.slab_id) {
+                    dead_chunks += 1;
+                    dead_bytes += entry_bytes;
+                } else {
+                    deferred_chunks += 1;
+                    deferred_bytes += entry_bytes;
+                }
+            }
+        }
+
+        // Only victim slabs are rewritten. Live chunks in clean or deferred
+        // slabs keep their immutable placement, making routine GC incremental
         // instead of rewriting the entire volume whenever any garbage exists.
         live_list.retain(|(_, _, slab_id)| victim_slabs.contains(slab_id));
         live_list.sort_unstable();
@@ -2254,6 +2308,9 @@ impl Volume {
                 copied_bytes: 0,
                 dead_chunks,
                 dead_bytes,
+                deferred_chunks,
+                deferred_bytes,
+                slabs_deferred,
                 slabs_before,
                 slabs_after: slabs_before,
             });
@@ -2324,7 +2381,11 @@ impl Volume {
 
         {
             let mut index = self.chunks.write().expect("chunk lock poisoned");
-            index.retain(|hash, _| live_hashes.contains(hash));
+            // Drop dead entries only from victim slabs; deferred slabs keep
+            // their dead entries indexed so a later collection can grade them.
+            index.retain(|hash, chunk_ref| {
+                live_hashes.contains(hash) || !victim_slabs.contains(&chunk_ref.slab_id)
+            });
             for (hash, chunk_ref) in placements {
                 index.insert(hash, chunk_ref);
             }
@@ -2362,6 +2423,9 @@ impl Volume {
             copied_bytes,
             dead_chunks,
             dead_bytes,
+            deferred_chunks,
+            deferred_bytes,
+            slabs_deferred,
             slabs_before,
             slabs_after,
         })

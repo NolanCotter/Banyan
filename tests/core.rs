@@ -2251,6 +2251,44 @@ fn dag_streaming_replace_hex_and_reverse_on_large_values() {
 }
 
 #[test]
+fn gc_defers_mostly_live_slabs_until_forced() {
+    let (_temp, volume) = new_volume();
+    let mut writes: Vec<WriteFile> = (0..9)
+        .map(|i| WriteFile::new(format!("keep-{i}"), vec![b'a' + i as u8; 4096]))
+        .collect();
+    writes.push(WriteFile::new("dead", vec![b'z'; 4096]));
+    volume.put_batch("main", writes).unwrap();
+    volume.delete_batch("main", &["dead".to_string()]).unwrap();
+    let chunks_before = volume.stats("main").unwrap().unique_chunks;
+    assert!(chunks_before >= 10);
+
+    // The single slab is ~90% live: default grading defers it.
+    let report = volume.collect_garbage().unwrap();
+    assert_eq!(report.dead_chunks, 0);
+    assert_eq!(report.deferred_chunks, 1);
+    assert_eq!(report.slabs_deferred, 1);
+    assert_eq!(report.copied_chunks, 0);
+    assert_eq!(report.slabs_after, report.slabs_before);
+    // Deferred dead chunks remain indexed for a later collection.
+    assert_eq!(volume.stats("main").unwrap().unique_chunks, chunks_before);
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+
+    // Forced collection reclaims regardless of grading.
+    let report = volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.dead_chunks, 1);
+    assert_eq!(report.deferred_chunks, 0);
+    assert_eq!(report.copied_chunks, 9);
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+    assert_eq!(volume.get("main", "keep-3").unwrap(), vec![b'a' + 3; 4096]);
+    assert!(volume.get("main", "dead").is_err());
+}
+
+#[test]
 fn streaming_query_matches_across_read_block_boundaries() {
     let (_temp, volume) = new_volume();
     // 200 KiB of filler with a needle straddling the 64 KiB streaming block

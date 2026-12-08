@@ -206,7 +206,12 @@ enum Commands {
     /// Verify every chunk against its content hash.
     Verify { volume: PathBuf },
     /// Copy live chunks forward and reclaim dead slab space.
-    Gc { volume: PathBuf },
+    Gc {
+        volume: PathBuf,
+        /// Rewrite every slab with dead chunks, ignoring live-ratio grading.
+        #[arg(long)]
+        force: bool,
+    },
     /// Create or incrementally update a crash-safe backup volume.
     Backup {
         volume: PathBuf,
@@ -538,11 +543,16 @@ fn main() -> Result<()> {
             let volume = open_volume(&volume, at)?;
             println!("{}", serde_json::to_string_pretty(&volume.verify()?)?);
         }
-        Commands::Gc { volume } => {
+        Commands::Gc { volume, force } => {
             let volume = open_volume(&volume, at)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&volume.collect_garbage()?)?
+                serde_json::to_string_pretty(&volume.collect_garbage_with_options(
+                    agentfs::GcOptions {
+                        force,
+                        ..Default::default()
+                    }
+                )?)?
             );
         }
         Commands::Backup {
