@@ -310,6 +310,23 @@ enum Commands {
         #[arg(long)]
         identity_file: Option<PathBuf>,
     },
+    /// Inspect SSH replication health and transaction lag without mutating either side.
+    StatusSsh {
+        volume: PathBuf,
+        /// SSH replica symlink in the form [user@]host:/absolute/replica/path.
+        destination: String,
+        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        remote_afs: String,
+        /// External operator key path on the remote host. Required whenever
+        /// --key-file is used locally; `$HOME/...` is expanded remotely.
+        #[arg(long)]
+        remote_key_file: Option<String>,
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
+    },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -879,6 +896,30 @@ fn main() -> Result<()> {
                 )?)?
             );
         }
+        Commands::StatusSsh {
+            volume,
+            destination,
+            remote_afs,
+            remote_key_file,
+            ssh_port,
+            identity_file,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status_ssh_command(
+                    &volume,
+                    &destination,
+                    SshRestoreConfig {
+                        remote_afs: &remote_afs,
+                        remote_key_file: remote_key_file.as_deref(),
+                        ssh_port,
+                        identity_file: identity_file.as_deref(),
+                        local_external_key: key_file.is_some(),
+                    },
+                    &options,
+                )?)?
+            );
+        }
         Commands::Promote { replica, source } => {
             println!(
                 "{}",
@@ -1061,6 +1102,22 @@ struct SshRestoreReport {
     bad_chunks: usize,
     transfer_seconds: f64,
     verification_seconds: f64,
+}
+
+#[derive(Serialize)]
+struct SshStatusReport {
+    target: String,
+    destination: String,
+    generation_path: String,
+    source_last_tx: u64,
+    replica_last_tx: u64,
+    lag_transactions: u64,
+    replica_ahead_transactions: u64,
+    volume_identity: Option<String>,
+    identity_matches_source: bool,
+    healthy: bool,
+    verified_chunks: usize,
+    bad_chunks: usize,
 }
 
 fn parse_ssh_destination(input: &str) -> Result<SshDestination> {
@@ -1663,6 +1720,85 @@ fn ssh_remote_identity_script(generation: &str) -> String {
          fi",
         generation = generation,
     )
+}
+
+fn status_ssh_command(
+    volume: &Path,
+    destination: &str,
+    ssh: SshRestoreConfig<'_>,
+    options: &VolumeOpenOptions,
+) -> Result<SshStatusReport> {
+    let SshRestoreConfig {
+        remote_afs,
+        remote_key_file,
+        ssh_port,
+        identity_file,
+        local_external_key,
+    } = ssh;
+    if local_external_key != remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key status requires both local --key-file and --remote-key-file; internal-key status requires neither"
+        ));
+    }
+    let volume = volume
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {}", volume.display()))?;
+    if !volume.join("VOLUME").is_file() {
+        return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
+    }
+    let source_identity = volume_identity_at(&volume)?;
+    let source_head = Volume::open_read_only_with_options(&volume, options)?.head_tx();
+
+    let remote = parse_ssh_destination(destination)?;
+    let generation_base = format!("{}.agentfs-generations", remote.path);
+    let q_remote_path = shell_quote(&remote.path);
+    let remote_afs_command = shell_quote_remote(remote_afs);
+    let preflight = format!(
+        "if ! {afs} --version >/dev/null 2>&1; then \
+           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+         fi; \
+         if [ ! -L {dest} ]; then \
+           echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
+         fi; \
+         readlink -- {dest}",
+        afs = remote_afs_command,
+        dest = q_remote_path,
+    );
+    let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
+    let output = run_output(&mut ssh, "remote replica status preflight")?;
+    let generation = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if generation_link(&generation_base, &generation).is_none() {
+        return Err(anyhow!(
+            "remote replica symlink points outside the managed generation directory: {generation}"
+        ));
+    }
+
+    let mut doctor = remote_afs_command.clone();
+    if let Some(path) = remote_key_file {
+        doctor.push_str(" --key-file ");
+        doctor.push_str(&shell_quote_remote(path));
+    }
+    doctor.push_str(" doctor ");
+    doctor.push_str(&shell_quote(&generation));
+    let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &doctor);
+    let output = run_output(&mut ssh, "remote replica status verification")?;
+    let health = parse_remote_doctor_health(&output.stdout, &generation)?;
+    validate_remote_doctor_identity(&output.stdout, source_identity.as_deref())?;
+
+    Ok(SshStatusReport {
+        target: remote.target,
+        destination: remote.path,
+        generation_path: generation,
+        source_last_tx: source_head,
+        replica_last_tx: health.destination_last_tx,
+        lag_transactions: source_head.saturating_sub(health.destination_last_tx),
+        replica_ahead_transactions: health.destination_last_tx.saturating_sub(source_head),
+        volume_identity: source_identity,
+        identity_matches_source: true,
+        healthy: health.healthy,
+        verified_chunks: health.verified_chunks,
+        bad_chunks: health.bad_chunks,
+    })
 }
 
 fn sync_local_directory(path: &Path) -> Result<()> {
@@ -2911,6 +3047,31 @@ mod tests {
         assert_eq!(source, "host:/srv/replica");
         assert_eq!(destination, std::path::PathBuf::from("/restore/output"));
         assert_eq!(remote_key_file.as_deref(), Some("$HOME/operator/key"));
+        assert_eq!(ssh_port, Some(2222));
+    }
+
+    #[test]
+    fn status_ssh_cli_parses_remote_options() {
+        let parsed = Cli::try_parse_from([
+            "afs",
+            "status-ssh",
+            "/volume",
+            "host:/srv/replica",
+            "--ssh-port",
+            "2222",
+        ])
+        .unwrap();
+        let Commands::StatusSsh {
+            volume,
+            destination,
+            ssh_port,
+            ..
+        } = parsed.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(volume, std::path::PathBuf::from("/volume"));
+        assert_eq!(destination, "host:/srv/replica");
         assert_eq!(ssh_port, Some(2222));
     }
 
