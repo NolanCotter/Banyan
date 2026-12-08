@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -253,6 +254,27 @@ enum Commands {
         /// Seconds between sync rounds in watch mode (0 = one-shot).
         #[arg(long, default_value_t = 0)]
         watch: u64,
+    },
+    /// Replicate over SSH into immutable remote generations, verify the new
+    /// generation remotely, then atomically switch the destination symlink.
+    /// The source writer is paused only while the remote generation is staged.
+    ReplicateSsh {
+        volume: PathBuf,
+        /// SSH destination in the form [user@]host:/absolute/replica/path.
+        destination: String,
+        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        remote_afs: String,
+        /// External operator key path on the remote host. Required whenever
+        /// --key-file is used locally; `$HOME/...` is expanded remotely.
+        #[arg(long)]
+        remote_key_file: Option<String>,
+        /// SSH port.
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// SSH identity file on the local host.
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
     },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
@@ -741,6 +763,36 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(watch));
             }
         }
+        Commands::ReplicateSsh {
+            volume,
+            destination,
+            remote_afs,
+            remote_key_file,
+            ssh_port,
+            identity_file,
+        } => {
+            if at.is_some() {
+                return Err(agentfs::Error::InvalidInput(
+                    "replicate-ssh does not accept --at (replicas track the source head)".into(),
+                )
+                .into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&replicate_ssh_command(
+                    &volume,
+                    &destination,
+                    SshReplicationConfig {
+                        remote_afs: &remote_afs,
+                        remote_key_file: remote_key_file.as_deref(),
+                        ssh_port,
+                        identity_file: identity_file.as_deref(),
+                        local_external_key: key_file.is_some(),
+                    },
+                    &options,
+                )?)?
+            );
+        }
         Commands::Promote { replica, source } => {
             println!(
                 "{}",
@@ -834,6 +886,619 @@ fn probe_writer_lock(path: &Path) -> Option<bool> {
         Ok(()) => Some(false),
         Err(_) => Some(true),
     }
+}
+
+const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 9] = [
+    "--include=/VOLUME",
+    "--include=/key.meta",
+    "--include=/prune.watermark",
+    "--include=/journal/",
+    "--include=/journal/????????????????.journal",
+    "--include=/manifests/",
+    "--include=/manifests/????????????????.manifest",
+    "--include=/slabs/",
+    "--include=/slabs/????????????????.slab",
+];
+const SSH_REPLICATION_INTERNAL_KEY_RULES: [&str; 3] = [
+    "--include=/capability.key",
+    "--include=/capability.key.prev",
+    "--include=/capability.key.next",
+];
+const SSH_REPLICATION_RSYNC_EXCLUDE_RULE: &str = "--exclude=*";
+
+fn ssh_replication_rsync_rules(include_internal_keys: bool) -> Vec<&'static str> {
+    let mut rules = SSH_REPLICATION_RSYNC_INCLUDE_RULES.to_vec();
+    if include_internal_keys {
+        rules.extend(SSH_REPLICATION_INTERNAL_KEY_RULES);
+    }
+    rules.push(SSH_REPLICATION_RSYNC_EXCLUDE_RULE);
+    rules
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SshDestination {
+    target: String,
+    path: String,
+}
+
+#[derive(Clone, Copy)]
+struct SshReplicationConfig<'a> {
+    remote_afs: &'a str,
+    remote_key_file: Option<&'a str>,
+    ssh_port: Option<u16>,
+    identity_file: Option<&'a Path>,
+    local_external_key: bool,
+}
+
+#[derive(Serialize)]
+struct SshReplicationReport {
+    target: String,
+    destination: String,
+    generation_path: String,
+    source_last_tx: u64,
+    destination_last_tx: u64,
+    healthy: bool,
+    verified_chunks: usize,
+    bad_chunks: usize,
+    transfer_seconds: f64,
+    verification_seconds: f64,
+}
+
+fn parse_ssh_destination(input: &str) -> Result<SshDestination> {
+    let (target, path) = input
+        .split_once(':')
+        .ok_or_else(|| anyhow!("SSH destination must be [user@]host:/absolute/path"))?;
+    if target.is_empty() || target.contains('/') || target.starts_with('-') {
+        return Err(anyhow!("SSH destination target must be [user@]host"));
+    }
+    if target.chars().any(char::is_whitespace) {
+        return Err(anyhow!("SSH destination target cannot contain whitespace"));
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() || path == "/" {
+        return Err(anyhow!(
+            "SSH destination path must be an absolute non-root replica path"
+        ));
+    }
+    if !path.starts_with('/') {
+        return Err(anyhow!(
+            "SSH destination path must be absolute so generation symlinks are unambiguous"
+        ));
+    }
+    if path.chars().any(char::is_control) || target.chars().any(char::is_control) {
+        return Err(anyhow!("SSH destination cannot contain control characters"));
+    }
+    Ok(SshDestination {
+        target: target.to_string(),
+        path: path.to_string(),
+    })
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn shell_quote_remote(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix("$HOME/") {
+        // Concatenated shell words: the home expansion happens remotely while
+        // the remainder remains fully quoted.
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(value)
+    }
+}
+
+fn fixed_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+}
+
+fn generation_link(base: &str, link: &str) -> Option<u64> {
+    let rest = link.strip_prefix(base)?.strip_prefix('/')?;
+    let (tx, sequence) = rest.split_once('-')?;
+    if fixed_hex(tx, 16) && fixed_hex(sequence, 16) {
+        u64::from_str_radix(tx, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn remote_parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(index) => &path[..index],
+    }
+}
+
+fn newest_hex_managed_file(directory: &Path, extension: &str) -> Result<Option<String>> {
+    if !directory.is_dir() {
+        return Ok(None);
+    }
+    let mut newest: Option<(u64, String)> = None;
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("reading managed directory {}", directory.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(hex) = name.strip_suffix(extension) else {
+            continue;
+        };
+        if !fixed_hex(hex, 16) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(id) = u64::from_str_radix(hex, 16) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(current, _)| id > *current) {
+            newest = Some((id, name.to_string()));
+        }
+    }
+    Ok(newest.map(|(_, name)| name))
+}
+
+fn newest_appendable_replication_files(volume: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    if let Some(name) = newest_hex_managed_file(&volume.join("journal"), ".journal")? {
+        files.push(format!("journal/{name}"));
+    }
+    if let Some(name) = newest_hex_managed_file(&volume.join("slabs"), ".slab")? {
+        files.push(format!("slabs/{name}"));
+    }
+    Ok(files)
+}
+
+fn run_output(command: &mut Command, context: &str) -> Result<std::process::Output> {
+    let output = command
+        .output()
+        .with_context(|| format!("launching {context}"))?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = stderr.trim().chars().take(1600).collect::<String>();
+    let stdout = stdout.trim().chars().take(800).collect::<String>();
+    Err(anyhow!(
+        "{context} failed with status {}: {}{}{}",
+        output.status,
+        stderr,
+        if stdout.is_empty() { "" } else { "; stdout: " },
+        stdout
+    ))
+}
+
+fn ssh_command(
+    target: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+    script: &str,
+) -> Command {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3");
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = identity_file {
+        command.arg("-i").arg(identity);
+    }
+    command.arg(target).arg(script);
+    command
+}
+
+fn ssh_transport(port: Option<u16>, identity_file: Option<&Path>) -> String {
+    let mut transport = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3".to_string();
+    if let Some(port) = port {
+        transport.push_str(" -p ");
+        transport.push_str(&port.to_string());
+    }
+    if let Some(identity) = identity_file {
+        transport.push_str(" -i ");
+        transport.push_str(&shell_quote(&identity.to_string_lossy()));
+    }
+    transport
+}
+
+fn json_u64(value: &serde_json::Value, field: &str) -> Result<u64> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| anyhow!("remote doctor output missing numeric `{field}`"))
+}
+
+fn json_usize(value: &serde_json::Value, field: &str) -> Result<usize> {
+    usize::try_from(json_u64(value, field)?)
+        .map_err(|_| anyhow!("remote doctor `{field}` does not fit in usize"))
+}
+
+struct RemoteDoctorVerification {
+    healthy: bool,
+    bad_chunks: usize,
+    verified_chunks: usize,
+    destination_last_tx: u64,
+}
+
+fn parse_remote_doctor_verification(
+    stdout: &[u8],
+    source_head: u64,
+    generation: &str,
+) -> Result<RemoteDoctorVerification> {
+    let remote: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(stdout).context("remote doctor output was not UTF-8")?,
+    )
+    .context("remote doctor output was not JSON")?;
+    let healthy = remote
+        .get("healthy")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| anyhow!("remote doctor output missing boolean `healthy`"))?;
+    let bad_chunks = json_usize(&remote, "bad_chunks")?;
+    let missing_chunk_refs = json_usize(&remote, "missing_chunk_refs")?;
+    let size_mismatch_files = json_usize(&remote, "size_mismatch_files")?;
+    let missing_slab_files = json_usize(&remote, "missing_slab_files")?;
+    let journal_gaps = json_usize(&remote, "journal_gaps")?;
+    let corrupt_manifests = json_usize(&remote, "corrupt_manifests")?;
+    let capability_key_ok = remote
+        .get("capability_key_ok")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| anyhow!("remote doctor output missing boolean `capability_key_ok`"))?;
+    let verified_chunks = json_usize(&remote, "chunks_checked")?;
+    let destination_last_tx = json_u64(&remote, "last_tx")?;
+    let structural_failure = missing_chunk_refs != 0
+        || size_mismatch_files != 0
+        || missing_slab_files != 0
+        || journal_gaps != 0
+        || corrupt_manifests != 0;
+    if !healthy || bad_chunks != 0 || structural_failure || !capability_key_ok {
+        return Err(anyhow!(
+            "remote generation {generation} failed verification (healthy={healthy}, bad_chunks={bad_chunks}, missing_chunk_refs={missing_chunk_refs}, size_mismatch_files={size_mismatch_files}, missing_slab_files={missing_slab_files}, journal_gaps={journal_gaps}, corrupt_manifests={corrupt_manifests}, capability_key_ok={capability_key_ok}); destination symlink was not switched"
+        ));
+    }
+    if destination_last_tx != source_head {
+        return Err(anyhow!(
+            "remote generation head tx {destination_last_tx} does not match quiesced source head tx {source_head}; destination symlink was not switched"
+        ));
+    }
+    Ok(RemoteDoctorVerification {
+        healthy,
+        bad_chunks,
+        verified_chunks,
+        destination_last_tx,
+    })
+}
+
+fn ssh_capability_probe_script(base: &str) -> String {
+    let base = shell_quote(base);
+    format!(
+        "set -e; \
+         probe={base}/.agentfs-capability.$$; \
+         trap 'rm -f -- \"$probe\" \"$probe.copy\" \"$probe.moved\" \"$probe.link\" \"$probe.link2\" \"$probe.lock\"' EXIT; \
+         printf probe > \"$probe\"; \
+         cp --reflink=auto -p -- \"$probe\" \"$probe.copy\"; \
+         mv -T -- \"$probe.copy\" \"$probe.moved\"; \
+         cat -- \"$probe.moved\" >/dev/null; \
+         ln -s -- \"$probe.moved\" \"$probe.link\"; \
+         mv -T -- \"$probe.link\" \"$probe.link2\"; \
+         observed=$(readlink -- \"$probe.link2\"); \
+         test \"$observed\" = \"$probe.moved\"; \
+         test b \\> a; \
+         exec 8>>\"$probe.lock\"; \
+         flock -x -w 1 8; \
+         sync -- \"$probe.moved\"; \
+         sync -f -- \"$probe.moved\" {base}",
+        base = base
+    )
+}
+
+fn ssh_allocate_sequence_script(base: &str) -> String {
+    let base = shell_quote(base);
+    format!(
+        "set -e; \
+         exec 9>>{base}/replicate.lock; \
+         flock -x -w 30 9; \
+         seq=0; \
+         if [ -f {base}/replicate.seq ]; then seq=$(cat -- {base}/replicate.seq); fi; \
+         case \"$seq\" in ''|*[!0-9]*) echo 'invalid remote replication sequence' >&2; exit 44;; esac; \
+         seq=$((seq + 1)); \
+         tmp={base}/replicate.seq.$$; \
+         printf '%s\\n' \"$seq\" > \"$tmp\"; \
+         sync -- \"$tmp\"; \
+         mv -T -- \"$tmp\" {base}/replicate.seq; \
+         sync -- {base}; \
+         printf '%016x\\n' \"$seq\"",
+        base = base
+    )
+}
+
+fn ssh_break_appendable_hardlinks_script(
+    generation: &str,
+    previous_generation: &str,
+    relative_files: &[String],
+) -> String {
+    let mut script = "set -e".to_string();
+    for relative in relative_files {
+        let current = shell_quote(&format!("{generation}/{relative}"));
+        let previous = shell_quote(&format!("{previous_generation}/{relative}"));
+        // Keep the operator-controlled path quoted while letting the shell
+        // expand the PID suffix; a literal `$$` would be a predictable temp name.
+        let temporary = format!(
+            "{}$$",
+            shell_quote(&format!("{generation}/{relative}.break-links."))
+        );
+        script.push_str(&format!(
+            "; if [ -f {current} ] && [ {current} -ef {previous} ]; then \
+               cp --reflink=auto -p -- {current} {temporary}; \
+               mv -T -- {temporary} {current}; \
+             fi"
+        ));
+    }
+    script
+}
+
+fn ssh_publish_script(base: &str, destination: &str, generation: &str, temp_link: &str) -> String {
+    let parent = remote_parent(destination);
+    format!(
+        "set -e; \
+         LC_ALL=C; export LC_ALL; \
+         exec 9>>{base}/replicate.lock; \
+         flock -x -w 30 9; \
+         if [ ! -d {generation} ] || [ -L {generation} ]; then \
+           echo 'verified generation disappeared or is not a real directory' >&2; exit 45; \
+         fi; \
+         if [ -L {dest} ]; then \
+           if ! current=$(readlink -- {dest}); then echo 'destination symlink could not be read' >&2; exit 41; fi; \
+         elif [ -e {dest} ]; then \
+           echo 'destination changed to a non-symlink before publication' >&2; exit 41; \
+         else \
+           current=''; \
+         fi; \
+         if [ -n \"$current\" ]; then \
+           current_base=${{current%/*}}; \
+           current_leaf=${{current##*/}}; \
+           if [ \"$current_base\" != {base} ]; then echo 'remote replica generation is outside the managed base' >&2; exit 43; fi; \
+           if [ -L \"$current\" ]; then echo 'remote replica generation is itself a symlink' >&2; exit 43; fi; \
+           if [ -e \"$current\" ] && [ ! -d \"$current\" ]; then echo 'remote replica generation is not a directory' >&2; exit 43; fi; \
+           case $current_leaf in ????????????????-????????????????) ;; *) echo 'remote replica generation has an unrecognized name' >&2; exit 43;; esac; \
+           current_tx=${{current_leaf%%-*}}; \
+           current_seq=${{current_leaf#*-}}; \
+           case \"$current_tx$current_seq\" in *[!0-9a-f]*) echo 'remote replica generation is not lowercase hex' >&2; exit 43;; esac; \
+           if [ \"$current\" \\> {generation} ]; then \
+             echo 'remote replica already points at a newer generation' >&2; exit 42; \
+           fi; \
+         fi; \
+         rm -f -- {tmp}; \
+         ln -s -- {generation} {tmp}; \
+         mv -T -- {tmp} {dest}; \
+         test \"$(readlink -- {dest})\" = {generation} && sync -- {parent}",
+        base = shell_quote(base),
+        dest = shell_quote(destination),
+        generation = shell_quote(generation),
+        tmp = shell_quote(temp_link),
+        parent = shell_quote(parent),
+    )
+}
+
+fn replicate_ssh_command(
+    volume: &Path,
+    destination: &str,
+    ssh: SshReplicationConfig<'_>,
+    options: &VolumeOpenOptions,
+) -> Result<SshReplicationReport> {
+    let SshReplicationConfig {
+        remote_afs,
+        remote_key_file,
+        ssh_port,
+        identity_file,
+        local_external_key,
+    } = ssh;
+    if local_external_key != remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key replication requires both local --key-file and --remote-key-file; internal-key replication requires neither"
+        ));
+    }
+    let destination = parse_ssh_destination(destination)?;
+    let volume = volume
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {}", volume.display()))?;
+    if !volume.join("VOLUME").is_file() {
+        return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
+    }
+
+    let generation_base = format!("{}.agentfs-generations", destination.path);
+    let q_destination = shell_quote(&destination.path);
+    let q_generation_base = shell_quote(&generation_base);
+    let remote_afs_command = shell_quote_remote(remote_afs);
+
+    // Remote preflight happens before quiescing the source. The generation
+    // sequence is allocated only after the source snapshot is stable, so its
+    // order matches the order of quiesced source generations on this remote.
+    let preflight = format!(
+        "for cmd in rsync flock readlink mv ln mkdir sync cp cat rm; do \
+           if ! command -v \"$cmd\" >/dev/null 2>&1; then \
+             echo \"missing remote command: $cmd\" >&2; exit 40; \
+           fi; \
+         done; \
+         if ! {afs} --version >/dev/null 2>&1; then \
+           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+         fi; \
+         if [ -e {dest} ] && [ ! -L {dest} ]; then \
+           echo 'destination exists and is not a managed symlink' >&2; exit 41; \
+         fi; \
+         if [ -L {dest} ]; then readlink -- {dest}; fi",
+        dest = q_destination,
+        afs = remote_afs_command
+    );
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &preflight);
+    let output = run_output(&mut ssh, "remote destination preflight")?;
+    let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let previous_generation = if current.is_empty() {
+        None
+    } else {
+        if generation_link(&generation_base, &current).is_none() {
+            return Err(anyhow!(
+                "destination symlink points outside the managed generation directory: {current}"
+            ));
+        }
+        Some(current)
+    };
+
+    let mkdir_base = format!("mkdir -p -- {base}", base = q_generation_base);
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &mkdir_base);
+    run_output(&mut ssh, "remote generation base initialization")?;
+
+    // Exercise the non-portable shell/file-system semantics before quiescing
+    // the source. A missing GNU or filesystem capability should fail here, not
+    // after writers have been paused for a full byte transfer.
+    let capability_probe = ssh_capability_probe_script(&generation_base);
+    let mut ssh = ssh_command(
+        &destination.target,
+        ssh_port,
+        identity_file,
+        &capability_probe,
+    );
+    run_output(&mut ssh, "remote capability probe")?;
+
+    // Hold the same interprocess snapshot lock as live backups across the
+    // network byte transfer. Writers can resume as soon as the stable
+    // generation exists remotely; verification and symlink publication do not
+    // need to block the source.
+    let snapshot = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(volume.join("snapshot.lock"))?;
+    rustix::fs::flock(&snapshot, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    let source_head = {
+        let source = Volume::open_read_only_with_options(&volume, options)?;
+        source.head_tx()
+    };
+    let appendable_files = newest_appendable_replication_files(&volume)?;
+
+    let allocate = ssh_allocate_sequence_script(&generation_base);
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &allocate);
+    let output = run_output(&mut ssh, "remote generation sequence allocation")?;
+    let sequence = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !fixed_hex(&sequence, 16) {
+        return Err(anyhow!(
+            "remote generation sequence allocation returned malformed hex `{sequence}`"
+        ));
+    }
+    let generation = format!("{generation_base}/{source_head:016x}-{sequence}");
+    let q_generation = shell_quote(&generation);
+
+    // A tx-plus-sequence generation must be fresh. If a counter collision or
+    // restored remote state makes it already exist, fail closed rather than
+    // rsyncing into a directory that may have been published before.
+    let mkdir = format!("mkdir -- {generation}", generation = q_generation);
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &mkdir);
+    run_output(&mut ssh, "remote generation initialization")?;
+
+    let mut rsync = Command::new("rsync");
+    rsync
+        .arg("-as")
+        .arg("--no-links")
+        .arg("--checksum")
+        .arg("--fsync")
+        .arg("--timeout=60")
+        .arg("--delete")
+        .arg("--delete-excluded")
+        .arg("-e")
+        .arg(ssh_transport(ssh_port, identity_file));
+    if let Some(previous) = previous_generation.as_deref() {
+        rsync.arg(format!("--link-dest={previous}"));
+    }
+    for rule in ssh_replication_rsync_rules(!local_external_key) {
+        rsync.arg(rule);
+    }
+    rsync
+        .arg(format!("{}/", volume.display()))
+        .arg(format!("{}:{}/", destination.target, generation));
+
+    let transfer_start = Instant::now();
+    let mut transfer_result = run_output(&mut rsync, "SSH replication transfer");
+    if transfer_result.is_ok() && !appendable_files.is_empty() {
+        if let Some(previous) = previous_generation.as_deref() {
+            // rsync's link-dest sharing is safe for sealed segments, but the
+            // newest journal and slab are appendable. Copy just those files
+            // (reflinking where the remote filesystem supports it) so a future
+            // writable failover cannot mutate an earlier rollback generation
+            // through a shared inode.
+            let break_links =
+                ssh_break_appendable_hardlinks_script(&generation, previous, &appendable_files);
+            let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &break_links);
+            transfer_result = run_output(&mut ssh, "remote appendable-file hardlink separation");
+        }
+    }
+    drop(snapshot);
+    transfer_result?;
+    let transfer_seconds = transfer_start.elapsed().as_secs_f64();
+
+    // rsync's per-file fsync is not enough evidence for the directory entries
+    // that make the generation visible. syncfs the generation filesystem before
+    // trusting verification as a crash-durable remote generation.
+    let sync_generation = format!(
+        "sync -f -- {base} {generation}",
+        base = q_generation_base,
+        generation = q_generation
+    );
+    let mut ssh = ssh_command(
+        &destination.target,
+        ssh_port,
+        identity_file,
+        &sync_generation,
+    );
+    run_output(&mut ssh, "remote generation durability sync")?;
+
+    let verification_start = Instant::now();
+    let mut doctor = remote_afs_command.clone();
+    if let Some(path) = remote_key_file {
+        doctor.push_str(" --key-file ");
+        doctor.push_str(&shell_quote_remote(path));
+    }
+    doctor.push_str(" doctor ");
+    doctor.push_str(&q_generation);
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &doctor);
+    let output = run_output(&mut ssh, "remote replica verification")?;
+    let verification_seconds = verification_start.elapsed().as_secs_f64();
+    let RemoteDoctorVerification {
+        healthy,
+        bad_chunks,
+        verified_chunks,
+        destination_last_tx,
+    } = parse_remote_doctor_verification(&output.stdout, source_head, &generation)?;
+
+    // Serialize concurrent publishers on the remote host. Generation names
+    // are fixed-width `<tx>-<sequence>` lowercase hex, so C-locale lexical
+    // comparison is also quiesced-generation order. An older verified
+    // generation can publish first, but never overwrite a newer one.
+    let temp_link = format!("{}.agentfs-link.{}", destination.path, std::process::id());
+    let publish = ssh_publish_script(&generation_base, &destination.path, &generation, &temp_link);
+    let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &publish);
+    run_output(&mut ssh, "remote replica publication")?;
+
+    Ok(SshReplicationReport {
+        target: destination.target,
+        destination: destination.path,
+        generation_path: generation,
+        source_last_tx: source_head,
+        destination_last_tx,
+        healthy,
+        verified_chunks,
+        bad_chunks,
+        transfer_seconds,
+        verification_seconds,
+    })
 }
 
 fn open_volume(
@@ -1390,7 +2055,13 @@ fn print_bench_report(report: &BenchReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::read_bounded;
+    use super::{
+        generation_link, newest_appendable_replication_files, newest_hex_managed_file,
+        parse_remote_doctor_verification, parse_ssh_destination, read_bounded, remote_parent,
+        shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
+        ssh_break_appendable_hardlinks_script, ssh_capability_probe_script, ssh_publish_script,
+        ssh_replication_rsync_rules,
+    };
 
     #[test]
     fn bounded_read_accepts_within_limit() {
@@ -1402,5 +2073,511 @@ mod tests {
     fn bounded_read_rejects_over_limit() {
         let result = read_bounded(std::io::Cursor::new(b"hello!"), 5);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn ssh_destination_requires_absolute_non_root_path() {
+        let parsed = parse_ssh_destination("user@example:/srv/replica").unwrap();
+        assert_eq!(parsed.target, "user@example");
+        assert_eq!(parsed.path, "/srv/replica");
+        assert!(parse_ssh_destination("host:relative/replica").is_err());
+        assert!(parse_ssh_destination("host:/").is_err());
+        assert!(parse_ssh_destination("/local/path:/replica").is_err());
+        assert!(parse_ssh_destination("-host:/replica").is_err());
+        assert!(parse_ssh_destination("bad host:/replica").is_err());
+        assert!(parse_ssh_destination("host:/replica\n").is_err());
+    }
+
+    #[test]
+    fn shell_quote_preserves_single_quotes() {
+        assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
+    }
+
+    #[test]
+    fn remote_home_path_expands_only_home_prefix() {
+        assert_eq!(
+            shell_quote_remote("$HOME/.local/bin/afs"),
+            "\"$HOME\"/'.local/bin/afs'"
+        );
+        assert_eq!(shell_quote_remote("afs"), "'afs'");
+    }
+
+    #[test]
+    fn generation_link_accepts_only_fixed_width_tx_sequence_children() {
+        let base = "/srv/replica.agentfs-generations";
+        assert_eq!(
+            generation_link(
+                base,
+                "/srv/replica.agentfs-generations/000000000000002a-0000000000000007"
+            ),
+            Some(42)
+        );
+        for link in [
+            "/srv/replica.agentfs-generations/000000000000002a",
+            "/srv/replica.agentfs-generations/000000000000002a-0000000000000007/extra",
+            "/srv/replica.agentfs-generations/../000000000000002a-0000000000000007",
+            "/elsewhere/000000000000002a-0000000000000007",
+            "/srv/replica.agentfs-generations/000000000000002A-0000000000000007",
+            "/srv/replica.agentfs-generations/000000000000002a-000000000000000G",
+        ] {
+            assert_eq!(generation_link(base, link), None, "accepted {link}");
+        }
+    }
+
+    #[test]
+    fn remote_parent_handles_root_and_nested_paths() {
+        assert_eq!(remote_parent("/replica"), "/");
+        assert_eq!(remote_parent("/srv/replica"), "/srv");
+        assert_eq!(remote_parent("/srv/deep/replica"), "/srv/deep");
+    }
+
+    fn shell_commands_available() -> bool {
+        ["flock", "readlink", "mv", "ln", "sync", "cp"]
+            .iter()
+            .all(|cmd| {
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("command -v {cmd} >/dev/null 2>&1"))
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            })
+    }
+
+    fn run_shell_script(script: &str) -> std::process::Output {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn remote_doctor_verification_requires_clean_current_head() {
+        let valid_value = serde_json::json!({
+            "healthy": true,
+            "bad_chunks": 0,
+            "missing_chunk_refs": 0,
+            "size_mismatch_files": 0,
+            "missing_slab_files": 0,
+            "journal_gaps": 0,
+            "corrupt_manifests": 0,
+            "capability_key_ok": true,
+            "chunks_checked": 7,
+            "last_tx": 42,
+        });
+        let valid = serde_json::to_vec(&valid_value).unwrap();
+        let parsed = parse_remote_doctor_verification(&valid, 42, "/generation").unwrap();
+        assert!(parsed.healthy);
+        assert_eq!(parsed.bad_chunks, 0);
+        assert_eq!(parsed.verified_chunks, 7);
+        assert_eq!(parsed.destination_last_tx, 42);
+
+        let mut unhealthy = valid_value.clone();
+        unhealthy["healthy"] = serde_json::json!(false);
+        let mut bad_chunks = valid_value.clone();
+        bad_chunks["bad_chunks"] = serde_json::json!(1);
+        let mut wrong_tx = valid_value.clone();
+        wrong_tx["last_tx"] = serde_json::json!(41);
+        let mut missing_field = valid_value.clone();
+        missing_field
+            .as_object_mut()
+            .unwrap()
+            .remove("journal_gaps");
+        let mut journal_gap = valid_value.clone();
+        journal_gap["journal_gaps"] = serde_json::json!(1);
+        let mut bad_key = valid_value.clone();
+        bad_key["capability_key_ok"] = serde_json::json!(false);
+        for (value, tx) in [
+            (unhealthy, 42),
+            (bad_chunks, 42),
+            (wrong_tx, 42),
+            (missing_field, 42),
+            (journal_gap, 42),
+            (bad_key, 42),
+        ] {
+            let json = serde_json::to_vec(&value).unwrap();
+            assert!(
+                parse_remote_doctor_verification(&json, tx, "/generation").is_err(),
+                "accepted unsafe doctor output: {}",
+                String::from_utf8_lossy(&json)
+            );
+        }
+        assert!(parse_remote_doctor_verification(br#"not json"#, 42, "/generation").is_err());
+    }
+
+    #[test]
+    fn newest_appendable_files_select_highest_hex_journal_and_slab() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        std::fs::create_dir_all(volume.join("journal")).unwrap();
+        std::fs::create_dir_all(volume.join("slabs")).unwrap();
+        for name in [
+            "journal/0000000000000001.journal",
+            "journal/000000000000000a.journal",
+            "journal/0000000000000002.journal",
+            "journal/not-a-journal.journal",
+            "slabs/0000000000000003.slab",
+            "slabs/000000000000000b.slab",
+            "slabs/0000000000000004.slab",
+        ] {
+            std::fs::write(volume.join(name), b"x").unwrap();
+        }
+        assert_eq!(
+            newest_hex_managed_file(&volume.join("journal"), ".journal").unwrap(),
+            Some("000000000000000a.journal".to_string())
+        );
+        assert_eq!(
+            newest_appendable_replication_files(&volume).unwrap(),
+            vec![
+                "journal/000000000000000a.journal".to_string(),
+                "slabs/000000000000000b.slab".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn break_appendable_hardlinks_separates_only_shared_inodes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        assert!(
+            shell_commands_available(),
+            "hardlink separation test requires Linux flock/readlink/mv/ln/sync/cp tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("previous");
+        let generation = temp.path().join("generation");
+        std::fs::create_dir_all(previous.join("journal")).unwrap();
+        std::fs::create_dir_all(generation.join("journal")).unwrap();
+        let previous_file = previous.join("journal/0000000000000001.journal");
+        let linked = generation.join("journal/0000000000000001.journal");
+        std::fs::write(&previous_file, b"journal bytes").unwrap();
+        std::fs::hard_link(&previous_file, &linked).unwrap();
+        let independent = generation.join("journal/0000000000000002.journal");
+        std::fs::write(&independent, b"independent").unwrap();
+        let independent_inode = std::fs::metadata(&independent).unwrap().ino();
+
+        let script = ssh_break_appendable_hardlinks_script(
+            &generation.to_string_lossy(),
+            &previous.to_string_lossy(),
+            &["journal/0000000000000001.journal".to_string()],
+        );
+        let output = run_shell_script(&script);
+        assert!(
+            output.status.success(),
+            "hardlink separation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(
+            std::fs::metadata(&linked).unwrap().ino(),
+            std::fs::metadata(&previous_file).unwrap().ino()
+        );
+        assert_eq!(std::fs::read(&linked).unwrap(), b"journal bytes");
+        assert_eq!(
+            std::fs::metadata(&independent).unwrap().ino(),
+            independent_inode
+        );
+    }
+
+    #[test]
+    fn remote_capability_probe_exercises_required_gnu_shell_semantics() {
+        assert!(
+            shell_commands_available(),
+            "capability probe test requires Linux flock/readlink/mv/ln/sync tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base with space");
+        std::fs::create_dir_all(&base).unwrap();
+        let output = run_shell_script(&ssh_capability_probe_script(&base.to_string_lossy()));
+        assert!(
+            output.status.success(),
+            "capability probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(&base).unwrap().count(),
+            0,
+            "capability probe left scratch files behind"
+        );
+    }
+
+    #[test]
+    fn remote_sequence_script_allocates_monotonic_hex_sequences() {
+        assert!(
+            shell_commands_available(),
+            "publication/sequence tests require Linux flock/readlink/mv/ln/sync tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        std::fs::create_dir_all(&base).unwrap();
+        let script = ssh_allocate_sequence_script(&base.to_string_lossy());
+        let first = run_shell_script(&script);
+        assert!(
+            first.status.success(),
+            "first allocation failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let second = run_shell_script(&script);
+        assert!(
+            second.status.success(),
+            "second allocation failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&first.stdout).trim(),
+            "0000000000000001"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&second.stdout).trim(),
+            "0000000000000002"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("replicate.seq")).unwrap(),
+            "2\n"
+        );
+    }
+
+    #[test]
+    fn publish_script_switches_atomically_and_never_regresses_generation_order() {
+        assert!(
+            shell_commands_available(),
+            "publication/sequence tests require Linux flock/readlink/mv/ln/sync tools"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("replica.agentfs-generations");
+        let destination = temp.path().join("replica");
+        let gen1 = base.join("0000000000000001-0000000000000001");
+        let gen2 = base.join("0000000000000001-0000000000000002");
+        let gen3 = base.join("0000000000000002-0000000000000001");
+        for generation in [&gen1, &gen2, &gen3] {
+            std::fs::create_dir_all(generation).unwrap();
+        }
+        let base = base.to_string_lossy().into_owned();
+        let destination = destination.to_string_lossy().into_owned();
+        let gen1 = gen1.to_string_lossy().into_owned();
+        let gen2 = gen2.to_string_lossy().into_owned();
+        let gen3 = gen3.to_string_lossy().into_owned();
+        let temp_link = format!("{destination}.agentfs-link.test");
+
+        let missing_generation = format!("{base}/0000000000000009-0000000000000001");
+        let missing = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &missing_generation,
+            &temp_link,
+        ));
+        assert_eq!(missing.status.code(), Some(45));
+        assert!(!std::path::Path::new(&destination).exists());
+
+        let first = run_shell_script(&ssh_publish_script(&base, &destination, &gen1, &temp_link));
+        assert!(
+            first.status.success(),
+            "first publish failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap(),
+            std::path::Path::new(&gen1)
+        );
+
+        let second = run_shell_script(&ssh_publish_script(&base, &destination, &gen2, &temp_link));
+        assert!(
+            second.status.success(),
+            "same-tx newer sequence failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap(),
+            std::path::Path::new(&gen2)
+        );
+
+        let same_tx_regression =
+            run_shell_script(&ssh_publish_script(&base, &destination, &gen1, &temp_link));
+        assert_eq!(same_tx_regression.status.code(), Some(42));
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap(),
+            std::path::Path::new(&gen2)
+        );
+
+        let newer_tx =
+            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        assert!(
+            newer_tx.status.success(),
+            "newer tx failed: {}",
+            String::from_utf8_lossy(&newer_tx.stderr)
+        );
+        let older_tx =
+            run_shell_script(&ssh_publish_script(&base, &destination, &gen2, &temp_link));
+        assert_eq!(older_tx.status.code(), Some(42));
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap(),
+            std::path::Path::new(&gen3)
+        );
+
+        std::fs::remove_file(&destination).unwrap();
+        let outside = temp
+            .path()
+            .join("outside/0000000000000001-0000000000000001");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+        let outside_result =
+            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        assert_eq!(outside_result.status.code(), Some(43));
+        assert_eq!(std::fs::read_link(&destination).unwrap(), outside);
+
+        std::fs::remove_file(&destination).unwrap();
+        std::fs::write(&destination, b"operator data").unwrap();
+        let regular_result =
+            run_shell_script(&ssh_publish_script(&base, &destination, &gen3, &temp_link));
+        assert_eq!(regular_result.status.code(), Some(41));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"operator data");
+    }
+
+    #[test]
+    fn ssh_replication_filter_copies_exact_managed_layout() {
+        let rsync_version = std::process::Command::new("rsync")
+            .arg("--version")
+            .output()
+            .expect("rsync must be installed for SSH replication filter tests");
+        assert!(
+            rsync_version.status.success(),
+            "rsync --version failed for SSH replication filter tests"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        for directory in [
+            source.join("journal"),
+            source.join("manifests"),
+            source.join("slabs"),
+            source.join("indexes"),
+            destination.join("journal"),
+            destination.join("slabs"),
+        ] {
+            std::fs::create_dir_all(&directory).unwrap();
+        }
+        for (path, bytes) in [
+            (source.join("VOLUME"), b"volume".as_slice()),
+            (source.join("key.meta"), b"binding".as_slice()),
+            (source.join("prune.watermark"), b"7".as_slice()),
+            (source.join("capability.key"), b"key".as_slice()),
+            (source.join("capability.key.prev"), b"prev".as_slice()),
+            (source.join("capability.key.next"), b"next".as_slice()),
+            (
+                source.join("journal/0000000000000001.journal"),
+                b"journal".as_slice(),
+            ),
+            (
+                source.join("manifests/0000000000000001.manifest"),
+                b"manifest".as_slice(),
+            ),
+            (
+                source.join("slabs/0000000000000001.slab"),
+                b"slab".as_slice(),
+            ),
+            (source.join("writer.lock"), b"exclude".as_slice()),
+            (source.join("snapshot.lock"), b"exclude".as_slice()),
+            (source.join("indexes/trigram.bin"), b"exclude".as_slice()),
+            (source.join("journal/fragment.tmp"), b"exclude".as_slice()),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(source.join("slabs/2.slab"), b"noncanonical").unwrap();
+        std::os::unix::fs::symlink(
+            source.join("slabs/0000000000000001.slab"),
+            source.join("slabs/0000000000000009.slab"),
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("journal/0000000000000002.journal"),
+            b"stale",
+        )
+        .unwrap();
+        std::fs::write(destination.join("writer.lock"), b"stale").unwrap();
+
+        let mut command = std::process::Command::new("rsync");
+        command
+            .arg("-a")
+            .arg("--no-links")
+            .arg("--delete")
+            .arg("--delete-excluded");
+        for rule in ssh_replication_rsync_rules(true) {
+            command.arg(rule);
+        }
+        command
+            .arg(format!("{}/", source.display()))
+            .arg(format!("{}/", destination.display()));
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "rsync failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        for relative in [
+            "VOLUME",
+            "key.meta",
+            "prune.watermark",
+            "capability.key",
+            "capability.key.prev",
+            "capability.key.next",
+            "journal/0000000000000001.journal",
+            "manifests/0000000000000001.manifest",
+            "slabs/0000000000000001.slab",
+        ] {
+            assert!(
+                destination.join(relative).is_file(),
+                "missing managed file {relative}"
+            );
+        }
+        for relative in [
+            "writer.lock",
+            "snapshot.lock",
+            "indexes/trigram.bin",
+            "journal/fragment.tmp",
+            "journal/0000000000000002.journal",
+            "slabs/2.slab",
+            "slabs/0000000000000009.slab",
+        ] {
+            assert!(
+                destination.join(relative).symlink_metadata().is_err(),
+                "unmanaged/stale file survived: {relative}"
+            );
+        }
+
+        let external_destination = temp.path().join("external-destination");
+        std::fs::create_dir_all(&external_destination).unwrap();
+        let mut command = std::process::Command::new("rsync");
+        command
+            .arg("-a")
+            .arg("--no-links")
+            .arg("--delete")
+            .arg("--delete-excluded");
+        for rule in ssh_replication_rsync_rules(false) {
+            command.arg(rule);
+        }
+        command
+            .arg(format!("{}/", source.display()))
+            .arg(format!("{}/", external_destination.display()));
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "external rsync failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(external_destination.join("key.meta").is_file());
+        assert!(external_destination
+            .join("slabs/0000000000000001.slab")
+            .is_file());
+        for relative in [
+            "capability.key",
+            "capability.key.prev",
+            "capability.key.next",
+        ] {
+            assert!(
+                !external_destination.join(relative).exists(),
+                "external-custody replication copied key material: {relative}"
+            );
+        }
     }
 }

@@ -362,11 +362,6 @@ impl Volume {
         let process_lock = if read_only {
             None
         } else {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(root.join(SNAPSHOT_LOCK_FILE))?;
             let lock_file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -393,6 +388,24 @@ impl Volume {
                 }
             }
             Some(lock_file)
+        };
+        // Writable-open recovery can truncate torn slab/journal tails and
+        // recreate missing scaffold files. Those writes are part of the same
+        // mutation domain as ordinary commits, so hold the snapshot lock
+        // shared for the whole open rather than letting a live backup copy a
+        // generation while recovery is rewriting it.
+        let _snapshot_open_guard = if read_only {
+            None
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join(SNAPSHOT_LOCK_FILE))?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared)
+                .map_err(std::io::Error::from)?;
+            Some(SnapshotSharedGuard { file })
         };
         let slab_dir = root.join("slabs");
         let journal_dir = root.join("journal");
@@ -3075,7 +3088,12 @@ impl Volume {
                 slabs.remove(id);
             }
         }
-        if victim_active && current_file.is_some() {
+        // Every replacement slab is allocated above the highest pre-GC slab.
+        // Publishing one therefore seals the old active slab even when the old
+        // active file itself was not a victim. This preserves the invariant
+        // that the appendable slab is also the highest-numbered slab on disk;
+        // otherwise a later rotation could reuse a GC replacement slab id.
+        if current_file.is_some() {
             let mut active = self.active_slab.lock().expect("slab lock poisoned");
             active.id = current_id;
             active.len = current_len;
@@ -5290,8 +5308,31 @@ impl Volume {
     }
 
     fn rotate_active_slab(&self, active: &mut ActiveSlab) -> Result<()> {
-        let next_id = active.id + 1;
-        let file = create_slab(&self.root.join("slabs"), next_id)?;
+        let slab_dir = self.root.join("slabs");
+        let next_id = self
+            .slabs
+            .read()
+            .expect("slab lock poisoned")
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        if next_id <= active.id {
+            return Err(Error::CorruptSlab {
+                slab_id: active.id,
+                offset: 0,
+                reason: format!("slab rotation id {next_id} would not advance the active slab"),
+            });
+        }
+        if slab_path(&slab_dir, next_id).symlink_metadata().is_ok() {
+            return Err(Error::CorruptSlab {
+                slab_id: next_id,
+                offset: 0,
+                reason: "slab rotation destination already exists".into(),
+            });
+        }
+        let file = create_slab(&slab_dir, next_id)?;
         self.slabs
             .write()
             .expect("slab lock poisoned")
@@ -6156,4 +6197,134 @@ fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gc_replacement_raises_active_slab_even_when_active_was_not_victim() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+
+        volume
+            .put("main", "keep.bin", incompressible_bytes(1, 512))
+            .expect("write keep");
+        volume
+            .put("main", "dead.bin", incompressible_bytes(2, 512))
+            .expect("write dead");
+        assert_eq!(volume.active_slab.lock().unwrap().id, 1);
+
+        // Force the next write into slab 2 without needing a 1 GiB fixture.
+        // Slab 1 then contains both live (`keep`) and dead victim content while
+        // the active slab is not itself a GC victim.
+        let slab1_len = volume.active_slab.lock().unwrap().len;
+        volume.active_slab.lock().unwrap().max_bytes = slab1_len;
+        volume
+            .put("main", "spill.bin", incompressible_bytes(3, 512))
+            .expect("write spill");
+        assert_eq!(volume.active_slab.lock().unwrap().id, 2);
+
+        volume
+            .delete_batch("main", &["dead.bin".to_string()])
+            .expect("delete dead");
+        let report = volume
+            .collect_garbage_with_options(GcOptions {
+                force: true,
+                reclaim_history: true,
+                ..Default::default()
+            })
+            .expect("gc");
+        assert!(report.copied_chunks >= 1);
+
+        // The replacement slab is above every pre-GC slab and must become the
+        // active append target. Otherwise the next rotation can collide with
+        // the GC replacement and corrupt placements.
+        let active_id = volume.active_slab.lock().unwrap().id;
+        assert_eq!(active_id, 3, "GC did not seal the non-victim active slab");
+        let max_slab_id = volume
+            .slabs
+            .read()
+            .unwrap()
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap();
+        assert_eq!(active_id, max_slab_id);
+
+        // Exercise the rotation path that previously reused the GC slab id.
+        let len = volume.active_slab.lock().unwrap().len;
+        volume.active_slab.lock().unwrap().max_bytes = len;
+        volume
+            .put("main", "post-gc.bin", incompressible_bytes(4, 512))
+            .expect("post-gc write");
+        assert_eq!(volume.active_slab.lock().unwrap().id, 4);
+        assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+        assert_eq!(
+            volume.get("main", "keep.bin").unwrap(),
+            incompressible_bytes(1, 512)
+        );
+        assert_eq!(
+            volume.get("main", "spill.bin").unwrap(),
+            incompressible_bytes(3, 512)
+        );
+        assert_eq!(
+            volume.get("main", "post-gc.bin").unwrap(),
+            incompressible_bytes(4, 512)
+        );
+
+        drop(volume);
+        let reopened = Volume::open(&root).expect("reopen");
+        assert_eq!(reopened.verify().expect("reopened verify").bad_chunks, 0);
+        assert_eq!(
+            reopened.get("main", "post-gc.bin").unwrap(),
+            incompressible_bytes(4, 512)
+        );
+    }
+
+    #[test]
+    fn writable_open_participates_in_snapshot_lock_protocol() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        drop(Volume::create(&root).expect("create volume"));
+
+        let snapshot = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(SNAPSHOT_LOCK_FILE))
+            .expect("open snapshot lock");
+        rustix::fs::flock(&snapshot, rustix::fs::FlockOperation::LockExclusive)
+            .expect("exclusive snapshot lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_root = root.clone();
+        let opener = std::thread::spawn(move || {
+            let result = Volume::open(&thread_root);
+            let _ = tx.send(result.map(|_| ()).map_err(|error| error.to_string()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "writable open proceeded while a snapshot held the lock exclusively"
+        );
+        rustix::fs::flock(&snapshot, rustix::fs::FlockOperation::Unlock).expect("unlock snapshot");
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writable open did not finish after snapshot release")
+            .expect("writable open");
+        opener.join().expect("join opener");
+    }
 }

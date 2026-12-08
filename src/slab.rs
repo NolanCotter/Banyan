@@ -65,7 +65,10 @@ fn open_slab(path: &Path, read_only: bool) -> std::io::Result<File> {
         // O_RDONLY so read-only opens work on read-only media.
         OpenOptions::new().read(true).open(path)
     } else {
-        OpenOptions::new().read(true).append(true).open(path)
+        // Slab writes are always positioned at journal-planned offsets.
+        // Opening with plain write mode is required for pwrite-style writes
+        // to honor that offset; O_APPEND forces them to EOF on Linux.
+        OpenOptions::new().read(true).write(true).open(path)
     }
 }
 
@@ -74,8 +77,9 @@ pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
     let existed = path.exists();
     let file = OpenOptions::new()
         .read(true)
-        .append(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .open(&path)?;
     let mut wrote_header = false;
     if file.metadata()?.len() == 0 {
@@ -351,63 +355,31 @@ pub(crate) fn append_vectored_at(
     if uring::writev_at(file, pieces, offset)? {
         return Ok(());
     }
-    append_vectored(file, pieces)
+    write_vectored_at_portable(file, pieces, offset)
 }
 
-pub(crate) fn append_vectored(file: &File, pieces: &[&[u8]]) -> std::io::Result<()> {
-    const MAX_IOV_PER_WRITE: usize = 1024;
-
-    let mut writer = file;
-    let mut first_piece = 0usize;
-    let mut first_offset = 0usize;
-    while first_piece < pieces.len() {
-        while first_piece < pieces.len() && pieces[first_piece].len() == first_offset {
-            first_piece += 1;
-            first_offset = 0;
-        }
-        if first_piece >= pieces.len() {
-            break;
-        }
-        let mut slices = Vec::with_capacity(MAX_IOV_PER_WRITE);
-        for (index, piece) in pieces
-            .iter()
-            .enumerate()
-            .skip(first_piece)
-            .take(MAX_IOV_PER_WRITE)
-        {
-            let piece = if index == first_piece && first_offset != 0 {
-                &piece[first_offset..]
-            } else {
-                *piece
-            };
-            if !piece.is_empty() {
-                slices.push(std::io::IoSlice::new(piece));
+fn write_vectored_at_portable(
+    file: &File,
+    pieces: &[&[u8]],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    // Stable Rust does not yet expose positioned vectored writes. The
+    // portable path is therefore a sequence of positioned writes; io_uring
+    // supplies the vectored fast path where available. Honoring the caller's
+    // offset is correctness-critical: uncommitted trailing bytes may exist
+    // beyond the journal-planned write position.
+    for piece in pieces {
+        let mut written = 0usize;
+        while written < piece.len() {
+            let n = file.write_at(&piece[written..], offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short positioned slab write",
+                ));
             }
-        }
-        if slices.is_empty() {
-            break;
-        }
-
-        let mut written = writer.write_vectored(&slices)?;
-        if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "short vectored slab write",
-            ));
-        }
-        while written > 0 {
-            let available = pieces[first_piece].len() - first_offset;
-            if written < available {
-                first_offset += written;
-                written = 0;
-            } else {
-                written -= available;
-                first_piece += 1;
-                first_offset = 0;
-                if first_piece >= pieces.len() {
-                    break;
-                }
-            }
+            written += n;
+            offset += n as u64;
         }
     }
     Ok(())
@@ -432,6 +404,27 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], mut offset: u64) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_vectored_write_honors_position_instead_of_appending() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("positioned.slab");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.set_len(128).unwrap();
+        write_vectored_at_portable(&file, &[b"head".as_slice(), b"payload".as_slice()], 16)
+            .unwrap();
+        write_vectored_at_portable(&file, &[b"tail".as_slice()], 96).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[16..27], b"headpayload");
+        assert_eq!(&bytes[96..100], b"tail");
+        assert_eq!(&bytes[27..96], &[0u8; 69]);
+    }
 
     #[test]
     fn scan_accepts_v1_raw_and_v2_tagged_entries() {
