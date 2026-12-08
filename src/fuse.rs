@@ -5,6 +5,7 @@ use fuser::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
 enum NodeKind {
     Directory,
     File,
+    Symlink,
 }
 
 #[derive(Debug)]
@@ -29,6 +31,7 @@ struct FuseNode {
     ino: u64,
     parent: u64,
     kind: NodeKind,
+    object: u64,
     size: u64,
     modified_tx: u64,
     key: String,
@@ -42,6 +45,7 @@ impl FuseNode {
             ino,
             parent,
             kind: NodeKind::Directory,
+            object: 0,
             size: 0,
             modified_tx: 0,
             key,
@@ -53,6 +57,7 @@ impl FuseNode {
     fn file(
         ino: u64,
         parent: u64,
+        object: u64,
         size: u64,
         modified_tx: u64,
         path: String,
@@ -62,6 +67,7 @@ impl FuseNode {
             ino,
             parent,
             kind: NodeKind::File,
+            object,
             size,
             modified_tx,
             key: path,
@@ -123,6 +129,7 @@ pub struct AgentFuse {
 struct InodeAllocator {
     next: u64,
     current: HashMap<String, u64>,
+    object_inodes: HashMap<u64, u64>,
 }
 
 impl InodeAllocator {
@@ -130,22 +137,43 @@ impl InodeAllocator {
         Self {
             next: ROOT_INO + 1,
             current: HashMap::new(),
+            object_inodes: HashMap::new(),
         }
     }
 
-    fn inode_for(&mut self, key: &str) -> u64 {
+    fn inode_for(&mut self, key: &str, object: u64) -> u64 {
         if let Some(ino) = self.current.get(key) {
-            return *ino;
+            let ino = *ino;
+            if object != 0 {
+                self.object_inodes.insert(object, ino);
+            }
+            return ino;
+        }
+        if object != 0 {
+            if let Some(ino) = self.object_inodes.get(&object) {
+                self.current.insert(key.to_string(), *ino);
+                return *ino;
+            }
         }
         let ino = self.next;
         self.next += 1;
         self.current.insert(key.to_string(), ino);
+        if object != 0 {
+            self.object_inodes.insert(object, ino);
+        }
         ino
     }
 
     fn retain_nodes(&mut self, nodes: &[FuseNode]) {
         let keys: HashSet<&str> = nodes.iter().map(|node| node.key.as_str()).collect();
         self.current.retain(|key, _| keys.contains(key.as_str()));
+        let objects: HashSet<u64> = nodes
+            .iter()
+            .map(|node| node.object)
+            .filter(|object| *object != 0)
+            .collect();
+        self.object_inodes
+            .retain(|object, _| objects.contains(object));
     }
 }
 
@@ -182,7 +210,7 @@ fn build_nodes(
                     let key = join_key(&parent_key, part);
                     let index = nodes.len();
                     let parent_ino = nodes[directory].ino;
-                    let ino = inodes.inode_for(&key);
+                    let ino = inodes.inode_for(&key, 0);
                     nodes.push(FuseNode::directory(ino, parent_ino, key));
                     nodes[directory].children.insert((*part).to_string(), index);
                     index
@@ -200,25 +228,28 @@ fn build_nodes(
             continue;
         }
         let index = nodes.len();
-        let is_posix_dir = file
-            .attrs
-            .get(POSIX_DIR_ATTR)
-            .is_some_and(|value| value == "dir");
+        let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
         let parent_ino = nodes[directory].ino;
-        let ino = inodes.inode_for(&file.path);
-        if is_posix_dir {
+        let ino = inodes.inode_for(&file.path, file.object);
+        if posix_type == Some("dir") {
             let mut node = FuseNode::directory(ino, parent_ino, file.path.clone());
+            node.object = file.object;
             node.attrs = file.attrs.clone();
             nodes.push(node);
         } else {
-            nodes.push(FuseNode::file(
+            let mut node = FuseNode::file(
                 ino,
                 parent_ino,
+                file.object,
                 file.size,
                 file.modified_tx,
                 file.path.clone(),
                 file.attrs.clone(),
-            ));
+            );
+            if posix_type == Some("symlink") {
+                node.kind = NodeKind::Symlink;
+            }
+            nodes.push(node);
         }
         nodes[directory].children.insert(name.to_string(), index);
     }
@@ -368,8 +399,11 @@ impl AgentFuse {
         let parent_node = self.node(parent)?;
         let name = name.to_str()?;
         let index = *parent_node.children.get(name)?;
-        let ino = self.nodes.get(index)?.ino;
-        Some((ino, self.node(ino)?))
+        // Return the exact child node, not node(ino): hard links share one
+        // inode, so the ino index may resolve to a different link whose key
+        // would make unlink/rename operate on the wrong path.
+        let node = self.nodes.get(index)?;
+        Some((node.ino, node))
     }
 
     fn child_key(&self, parent: u64, name: &OsStr) -> Option<String> {
@@ -565,6 +599,9 @@ impl AgentFuse {
             if let Some(ino) = overrides.get(&node.key) {
                 node.ino = *ino;
                 self.inodes.current.insert(node.key.clone(), *ino);
+                if node.object != 0 {
+                    self.inodes.object_inodes.insert(node.object, *ino);
+                }
             }
         }
         self.ino_index = self
@@ -613,8 +650,15 @@ impl AgentFuse {
                 })
                 .unwrap_or(0);
             let index = self.nodes.len();
-            self.nodes
-                .push(FuseNode::file(ino, ROOT_INO, size, 1, key, BTreeMap::new()));
+            self.nodes.push(FuseNode::file(
+                ino,
+                ROOT_INO,
+                0,
+                size,
+                1,
+                key,
+                BTreeMap::new(),
+            ));
             self.ino_index.insert(ino, index);
         }
     }
@@ -679,6 +723,7 @@ impl AgentFuse {
             kind: match node.kind {
                 NodeKind::Directory => FileType::Directory,
                 NodeKind::File => FileType::RegularFile,
+                NodeKind::Symlink => FileType::Symlink,
             },
             perm: {
                 let default = match (node.kind, self.writable) {
@@ -686,12 +731,23 @@ impl AgentFuse {
                     (NodeKind::Directory, false) => 0o555,
                     (NodeKind::File, true) => 0o644,
                     (NodeKind::File, false) => 0o444,
+                    (NodeKind::Symlink, _) => 0o777,
                 };
                 Self::numeric_attr(node, POSIX_MODE_ATTR, default, 8) as u16
             },
             nlink: match node.kind {
                 NodeKind::Directory => 2 + directory_links,
-                NodeKind::File => 1,
+                NodeKind::File => self
+                    .nodes
+                    .iter()
+                    .filter(|other| {
+                        other.kind == NodeKind::File
+                            && other.object == node.object
+                            && node.object != 0
+                    })
+                    .count()
+                    .max(1) as u32,
+                NodeKind::Symlink => 1,
             },
             uid,
             gid,
@@ -716,14 +772,11 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        let Some(ino) = self.nodes.get(child_index).map(|node| node.ino) else {
+        let Some(child) = self.nodes.get(child_index) else {
             reply.error(libc::EIO);
             return;
         };
-        let Some(child) = self.node(ino) else {
-            reply.error(libc::EIO);
-            return;
-        };
+        let ino = child.ino;
         reply.entry(&TTL, &self.attr(ino, child), 0);
     }
 
@@ -735,8 +788,15 @@ impl Filesystem for AgentFuse {
         if let Some(handle) = fh.and_then(|fh| self.handles.get(&fh)) {
             if self.volume.list(&self.worldline, &handle.key).is_ok() {
                 let size = self.committed_file_size(&handle.key);
-                let node =
-                    FuseNode::file(ino, ROOT_INO, size, 1, handle.key.clone(), BTreeMap::new());
+                let node = FuseNode::file(
+                    ino,
+                    ROOT_INO,
+                    0,
+                    size,
+                    1,
+                    handle.key.clone(),
+                    BTreeMap::new(),
+                );
                 reply.attr(&TTL, &self.attr(ino, &node));
                 return;
             }
@@ -774,8 +834,65 @@ impl Filesystem for AgentFuse {
                 reply.opened(fh, 0);
             }
             Some((NodeKind::Directory, _)) => reply.error(libc::EISDIR),
+            Some((NodeKind::Symlink, _)) => reply.error(libc::ELOOP),
             None => reply.error(libc::ENOENT),
         }
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::Symlink {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        match self
+            .volume
+            .read_range(&self.worldline, &node.key, 0, node.size)
+        {
+            Ok(target) => reply.data(&target),
+            Err(_) => reply.error(libc::EIO),
+        }
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        if self.child(parent, link_name).is_some() {
+            reply.error(libc::EEXIST);
+            return;
+        }
+        let Some(key) = self.child_key(parent, link_name) else {
+            reply.error(libc::ENOTDIR);
+            return;
+        };
+        let mut write = WriteFile::new(key, target.as_os_str().as_bytes().to_vec());
+        write
+            .attrs
+            .insert(POSIX_DIR_ATTR.to_string(), "symlink".to_string());
+        write
+            .attrs
+            .insert(POSIX_MODE_ATTR.to_string(), "777".to_string());
+        if self.volume.put_batch(&self.worldline, vec![write]).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        if self.refresh().is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some((ino, node)) = self.child(parent, link_name) else {
+            reply.error(libc::EIO);
+            return;
+        };
+        reply.entry(&TTL, &self.attr(ino, node), 0);
     }
 
     fn setattr(
@@ -920,7 +1037,7 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        if node.kind != NodeKind::File {
+        if node.kind == NodeKind::Directory {
             reply.error(libc::EISDIR);
             return;
         }
@@ -993,6 +1110,53 @@ impl Filesystem for AgentFuse {
         }
     }
 
+    fn link(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let Some((_, source_node)) = self.node(ino).map(|node| (ino, node)) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if source_node.kind != NodeKind::File {
+            reply.error(if source_node.kind == NodeKind::Directory {
+                libc::EISDIR
+            } else {
+                libc::EPERM
+            });
+            return;
+        }
+        if self.child(newparent, newname).is_some() {
+            reply.error(libc::EEXIST);
+            return;
+        }
+        let Some(target_key) = self.child_key(newparent, newname) else {
+            reply.error(libc::ENOTDIR);
+            return;
+        };
+        if self
+            .volume
+            .hard_link(&self.worldline, &source_node.key, &target_key)
+            .is_err()
+        {
+            reply.error(libc::EIO);
+            return;
+        }
+        if self.refresh().is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some((target_ino, target_node)) = self.child(newparent, newname) else {
+            reply.error(libc::EIO);
+            return;
+        };
+        reply.entry(&TTL, &self.attr(target_ino, target_node), 0);
+    }
+
     fn rename(
         &mut self,
         _req: &Request<'_>,
@@ -1020,11 +1184,11 @@ impl Filesystem for AgentFuse {
         let mut replaced_target_ino = None;
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
             match (source_kind, target_node.kind) {
-                (NodeKind::File, NodeKind::Directory) => {
+                (NodeKind::File | NodeKind::Symlink, NodeKind::Directory) => {
                     reply.error(libc::EISDIR);
                     return;
                 }
-                (NodeKind::Directory, NodeKind::File) => {
+                (NodeKind::Directory, NodeKind::File | NodeKind::Symlink) => {
                     reply.error(libc::ENOTDIR);
                     return;
                 }
@@ -1512,6 +1676,7 @@ impl Filesystem for AgentFuse {
                 .map(|node| match node.kind {
                     NodeKind::Directory => FileType::Directory,
                     NodeKind::File => FileType::RegularFile,
+                    NodeKind::Symlink => FileType::Symlink,
                 })
                 .unwrap_or(FileType::RegularFile);
             (child_ino, kind, name.clone())
@@ -1579,6 +1744,7 @@ mod tests {
     fn info(path: &str) -> FileInfo {
         FileInfo {
             path: path.trim_matches('/').to_string(),
+            object: path.len() as u64,
             size: 1,
             chunk_count: 1,
             attrs: BTreeMap::new(),

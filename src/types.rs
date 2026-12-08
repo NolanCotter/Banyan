@@ -113,6 +113,7 @@ impl Default for WriteOptions {
 #[derive(Clone, Debug, Serialize)]
 pub struct FileInfo {
     pub path: String,
+    pub object: u64,
     pub size: u64,
     pub chunk_count: usize,
     pub attrs: BTreeMap<String, String>,

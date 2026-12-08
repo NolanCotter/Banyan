@@ -1833,3 +1833,44 @@ fn update_file_attrs_commits_without_rewriting_content() {
     assert_eq!(info.attrs.get("agentfs.posix.mode").unwrap(), "600");
     assert_eq!(volume.get("main", "file").unwrap(), b"content");
 }
+
+#[test]
+fn hard_links_share_copy_on_write_object_updates_atomically() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "original", b"before".to_vec()).unwrap();
+    volume.hard_link("main", "original", "linked").unwrap();
+
+    volume.write_range("main", "original", 0, b"AFTER").unwrap();
+    assert_eq!(volume.get("main", "original").unwrap(), b"AFTERe");
+    assert_eq!(volume.get("main", "linked").unwrap(), b"AFTERe");
+
+    volume
+        .truncate_file_with_options("main", "linked", 3, WriteOptions::default())
+        .unwrap();
+    assert_eq!(volume.get("main", "original").unwrap(), b"AFT");
+    assert_eq!(volume.get("main", "linked").unwrap(), b"AFT");
+
+    let mut changes = std::collections::BTreeMap::new();
+    changes.insert("agentfs.posix.mode".to_string(), Some("600".to_string()));
+    volume.update_file_attrs("main", "linked", changes).unwrap();
+    for path in ["original", "linked"] {
+        let info = volume
+            .list("main", path)
+            .unwrap()
+            .into_iter()
+            .find(|file| file.path == path)
+            .unwrap();
+        assert_eq!(info.attrs.get("agentfs.posix.mode").unwrap(), "600");
+    }
+
+    drop(volume);
+    let volume = Volume::open(_temp.path().join("volume")).unwrap();
+    assert_eq!(volume.get("main", "linked").unwrap(), b"AFT");
+    volume.write_range("main", "original", 0, b"xyz").unwrap();
+    assert_eq!(volume.get("main", "linked").unwrap(), b"xyz");
+
+    volume
+        .delete_batch("main", &["original".to_string()])
+        .unwrap();
+    assert_eq!(volume.get("main", "linked").unwrap(), b"xyz");
+}
