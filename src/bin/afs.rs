@@ -857,6 +857,7 @@ fn main() -> Result<()> {
             } else {
                 Some(false)
             };
+            let lease = read_replication_lease(&path)?;
             let report = VolumeInspection {
                 last_tx,
                 state_digest,
@@ -866,6 +867,8 @@ fn main() -> Result<()> {
                 prepared_replication_state_digest: prepared
                     .as_ref()
                     .map(|frame| frame.state_digest.clone()),
+                replication_lease_epoch: lease.map(|lease| lease.epoch),
+                replication_lease_expires_unix_ms: lease.map(|lease| lease.expires_unix_ms),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1291,6 +1294,12 @@ struct VolumeInspection {
     prepared_replication_tx: Option<u64>,
     #[serde(default)]
     prepared_replication_state_digest: Option<String>,
+    /// Epoch owning the current replica lease, if any.
+    #[serde(default)]
+    replication_lease_epoch: Option<u64>,
+    /// Lease expiry (Unix milliseconds on the replica host's clock).
+    #[serde(default)]
+    replication_lease_expires_unix_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
