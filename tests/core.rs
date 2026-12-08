@@ -4889,6 +4889,32 @@ fn prepared_replication_commits_exactly_once_after_recovery_retry() {
 }
 
 #[test]
+fn abort_prepared_replication_removes_uncommitted_transaction() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.put("main", "file", b"prepared".to_vec()).unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    replica.prepare_replication_frame(&frame).unwrap();
+    assert!(replica.root().join("replication.prepare").exists());
+    let aborted = replica.abort_prepared_replication_frame().unwrap();
+    assert_eq!(aborted.tx, frame.tx);
+    assert_eq!(replica.head_tx(), 0);
+    assert!(replica.get("main", "file").is_err());
+    assert!(!replica.root().join("replication.prepare").exists());
+    assert!(replica.abort_prepared_replication_frame().is_err());
+
+    replica.prepare_replication_frame(&frame).unwrap();
+    replica.commit_prepared_replication_frame().unwrap();
+    assert_eq!(replica.state_digest(), source.state_digest());
+}
+
+#[test]
 fn conflicting_prepared_replication_fails_before_commit() {
     let temp = tempfile::tempdir().unwrap();
     let (source, replica) = cloned_empty_volumes(&temp);

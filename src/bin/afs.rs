@@ -247,6 +247,9 @@ enum Commands {
     /// Commit the currently prepared replication transaction (remote protocol endpoint).
     #[command(hide = true)]
     ReplicationCommit { volume: PathBuf },
+    /// Abort the currently prepared replication transaction (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationAbort { volume: PathBuf },
     /// Print a health report (chunk verification, head transaction, slab
     /// and journal inventory, writer-lock state); exits nonzero if any
     /// chunk fails verification.
@@ -518,10 +521,34 @@ fn main() -> Result<()> {
                             agentfs::KeySource::External(_)
                         ),
                     };
-                    validate_direct_sync_replica(&volume, &destination, sync_config)?;
-                    volume.set_replication_coordinator(Some(std::sync::Arc::new(
-                        SshReplicationCoordinator::new(&destination, sync_config)?,
-                    )));
+                    let inspection =
+                        validate_direct_sync_replica(&volume, &destination, sync_config)?;
+                    let coordinator = SshReplicationCoordinator::new(&destination, sync_config)?;
+                    if let Some(prepared_tx) = inspection.prepared_replication_tx {
+                        let prepared_digest =
+                            inspection.prepared_replication_state_digest.as_deref();
+                        if volume.head_tx() == prepared_tx
+                            && prepared_digest == Some(volume.state_digest().as_str())
+                        {
+                            coordinator.commit_inner(prepared_tx)?;
+                        } else if volume.head_tx() + 1 == prepared_tx {
+                            coordinator.abort_inner()?;
+                        } else {
+                            return Err(anyhow!(
+                                "cannot reconcile prepared synchronous transaction {prepared_tx}: source head {} digest {}",
+                                volume.head_tx(),
+                                volume.state_digest()
+                            ));
+                        }
+                        let reconciled =
+                            validate_direct_sync_replica(&volume, &destination, sync_config)?;
+                        if reconciled.prepared_replication_tx.is_some() {
+                            return Err(anyhow!(
+                                "synchronous replica still has a prepared transaction after reconciliation"
+                            ));
+                        }
+                    }
+                    volume.set_replication_coordinator(Some(std::sync::Arc::new(coordinator)));
                 }
                 agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
@@ -828,6 +855,20 @@ fn main() -> Result<()> {
             let volume = open_volume(&volume, at, &options)?;
             let report = volume.commit_prepared_replication_frame()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::ReplicationAbort { volume } => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            let envelope: ReplicationAbortEnvelope = bincode::deserialize(&bytes)?;
+            let _epoch_lock =
+                lock_replication_epoch(&volume, rustix::fs::FlockOperation::LockShared)?;
+            validate_replication_epoch(&volume, envelope.epoch)?;
+            let volume = open_volume(&volume, at, &options)?;
+            let frame = volume.abort_prepared_replication_frame()?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "aborted_tx": frame.tx }))?
+            );
         }
         Commands::Doctor { volume } => {
             if at.is_some() {
@@ -1467,6 +1508,11 @@ struct ReplicationCommitEnvelope {
     tx: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReplicationAbortEnvelope {
+    epoch: u64,
+}
+
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
     let epoch_path = path.join("replication.epoch");
     match fs::symlink_metadata(&epoch_path) {
@@ -1629,6 +1675,31 @@ impl SshReplicationCoordinator {
     }
 }
 
+impl SshReplicationCoordinator {
+    fn abort_inner(&self) -> Result<()> {
+        let payload = bincode::serialize(&ReplicationAbortEnvelope { epoch: self.epoch })?;
+        let mut ssh = ssh_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-abort"),
+        );
+        let output = run_stdin_output(&mut ssh, &payload, "remote replication abort")?;
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("remote replication abort output was not valid JSON")?;
+        if report
+            .get("aborted_tx")
+            .and_then(serde_json::Value::as_u64)
+            .is_none()
+        {
+            return Err(anyhow!(
+                "remote replication abort output missing aborted_tx"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ReplicationCoordinator for SshReplicationCoordinator {
     fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
         self.prepare_inner(frame).map_err(|error| {
@@ -1651,7 +1722,7 @@ fn validate_direct_sync_replica(
     volume: &Volume,
     destination: &str,
     config: SshRestoreConfig<'_>,
-) -> Result<()> {
+) -> Result<VolumeInspection> {
     if config.local_external_key != config.remote_key_file.is_some() {
         return Err(anyhow!(
             "external-key synchronous replication requires both local --key-file and --sync-remote-key-file; internal-key replication requires neither"
@@ -1712,11 +1783,6 @@ fn validate_direct_sync_replica(
             "synchronous replica writer lock is held or unknown; refusing to coordinate writes"
         ));
     }
-    if inspection.prepared_replication_tx.is_some() {
-        return Err(anyhow!(
-            "synchronous replica has a pending prepared transaction; reconcile it before mounting"
-        ));
-    }
     if inspection.last_tx != volume.head_tx()
         || inspection.state_digest != volume.state_digest()
         || health.destination_last_tx != volume.head_tx()
@@ -1728,7 +1794,7 @@ fn validate_direct_sync_replica(
             inspection.last_tx
         ));
     }
-    Ok(())
+    Ok(inspection)
 }
 
 fn ssh_transport(port: Option<u16>, identity_file: Option<&Path>) -> String {
