@@ -4017,18 +4017,18 @@ impl Volume {
         sync_directory(root)?;
         let new_key = derive_encryption_key(&next_bytes);
 
-        // Live chunk inventory: hash -> logical length (deduped).
-        let mut live: std::collections::BTreeMap<Hash, u32> = std::collections::BTreeMap::new();
-        {
-            let state = self.state.read().expect("state lock poisoned");
-            for world in state.worldlines.values() {
-                for meta in world.files.values() {
-                    for chunk in &meta.chunks {
-                        live.insert(chunk.hash, chunk.len);
-                    }
-                }
-            }
-        }
+        // Rotate every chunk currently indexed, not just chunks reachable
+        // from the current heads. Retained journal/manifest history and merge
+        // bases are part of the volume's durability contract until explicitly
+        // pruned or reclaimed; deleting the old slabs after a head-only rewrite
+        // would orphan those bytes.
+        let indexed_chunks: Vec<(Hash, ChunkRef)> = self
+            .chunks
+            .read()
+            .expect("chunk lock poisoned")
+            .iter()
+            .map(|(hash, chunk_ref)| (*hash, *chunk_ref))
+            .collect();
         let old_slab_ids: Vec<u64> = self
             .slabs
             .read()
@@ -4048,11 +4048,8 @@ impl Volume {
             let mut current_file: Option<Arc<File>> = None;
             let mut current_id = 0u64;
             let mut current_len = SLAB_HEADER_LEN;
-            for (hash, logical_len) in &live {
-                let data = self.read_chunk(&ChunkDesc {
-                    hash: *hash,
-                    len: *logical_len,
-                })?;
+            for (hash, old_ref) in &indexed_chunks {
+                let data = self.read_chunk_ref_bytes(hash, old_ref)?;
                 let payload = encode_chunk_payload(&data, Some(&new_key))?;
                 let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
                 if current_file.is_none()
@@ -4096,17 +4093,32 @@ impl Volume {
             let _ = std::fs::remove_file(&next_path);
             return Err(error);
         }
+        // Empty volumes have no rewritten chunks but still need a fresh
+        // active slab before the old slabs are retired.
+        if new_files.is_empty() {
+            let file = create_slab(&slab_dir, new_slab_id)?;
+            new_files.insert(new_slab_id, file);
+        }
+        let mut new_end_offsets: BTreeMap<u64, u64> = BTreeMap::new();
+        for chunk_ref in placements.values() {
+            let end = chunk_ref.offset + ENTRY_HEADER_LEN + chunk_ref.len as u64;
+            new_end_offsets
+                .entry(chunk_ref.slab_id)
+                .and_modify(|existing| *existing = (*existing).max(end))
+                .or_insert(end);
+        }
         File::open(&slab_dir)?.sync_all()?;
 
         // Publish both keys in memory BEFORE swapping placements, so
         // concurrent readers always have a key that decrypts whichever
         // slab generation they resolve.
         {
+            let old_keys = self.enc_keys_snapshot();
             let mut keys = self.enc_keys.write().expect("enc key lock poisoned");
             let mut rotated = vec![new_key];
-            if let Ok(old) = std::fs::read(&key_path) {
-                if let Ok(old_key) = <[u8; 32]>::try_from(old.as_slice()) {
-                    rotated.push(derive_encryption_key(&old_key));
+            for old_key in old_keys {
+                if !rotated.contains(&old_key) {
+                    rotated.push(old_key);
                 }
             }
             *keys = rotated;
@@ -4124,6 +4136,19 @@ impl Volume {
             for (id, file) in &new_files {
                 slabs.insert(*id, file.clone());
             }
+            let active_id = *new_files
+                .keys()
+                .next_back()
+                .expect("rotation always leaves a destination slab");
+            let active_len = new_end_offsets
+                .get(&active_id)
+                .copied()
+                .unwrap_or(SLAB_HEADER_LEN);
+            *self.active_slab.lock().expect("slab lock poisoned") = ActiveSlab {
+                id: active_id,
+                len: active_len,
+                max_bytes: MAX_SLAB_BYTES,
+            };
         }
 
         // Swap key files: current -> prev, staged -> current.
@@ -4280,6 +4305,40 @@ impl Volume {
             out.extend_from_slice(part);
         }
         Ok(out)
+    }
+
+    /// Read and authenticate one complete chunk from a concrete slab
+    /// placement without requiring caller-supplied logical metadata. Key
+    /// rotation needs this because historical/dead index entries do not have
+    /// a current file metadata object from which to recover logical length.
+    fn read_chunk_ref_bytes(&self, hash: &Hash, chunk_ref: &ChunkRef) -> Result<Vec<u8>> {
+        let file = {
+            let slabs = self.slabs.read().expect("slab lock poisoned");
+            slabs
+                .get(&chunk_ref.slab_id)
+                .cloned()
+                .ok_or_else(|| Error::MissingChunk(hex32(hash)))?
+        };
+        let mut stored = vec![0u8; chunk_ref.len as usize];
+        read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+        let bytes = if chunk_ref.compressed {
+            decode_chunk_payload(
+                &stored,
+                chunk_ref.slab_id,
+                chunk_ref.offset,
+                &self.enc_keys_snapshot(),
+            )?
+        } else {
+            stored
+        };
+        if blake3::hash(&bytes).as_bytes() != hash {
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch after decode)", hex32(hash)),
+            });
+        }
+        Ok(bytes)
     }
 
     fn read_chunk(&self, desc: &ChunkDesc) -> Result<Vec<u8>> {

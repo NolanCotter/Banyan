@@ -4587,3 +4587,35 @@ fn writable_open_refuses_corrupt_capability_key() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn rotate_encryption_key_preserves_retained_time_travel_history() {
+    let (_temp, volume) = new_volume();
+    let first_tx = volume
+        .put("main", "history.txt", b"old version".to_vec())
+        .unwrap();
+    volume
+        .put("main", "history.txt", b"new version".to_vec())
+        .unwrap();
+    volume.rotate_encryption_key().unwrap();
+
+    assert_eq!(volume.get("main", "history.txt").unwrap(), b"new version");
+    let historical = Volume::open_at(volume.root(), first_tx).unwrap();
+    assert_eq!(
+        historical.get("main", "history.txt").unwrap(),
+        b"old version"
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+#[test]
+fn rotate_encryption_key_accepts_immediate_post_rotation_writes() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "before", b"before".to_vec()).unwrap();
+    volume.rotate_encryption_key().unwrap();
+    volume
+        .put("main", "after", b"after".to_vec())
+        .expect("write immediately after rotation");
+    assert_eq!(volume.get("main", "after").unwrap(), b"after");
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
