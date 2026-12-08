@@ -828,7 +828,12 @@ fn garbage_collection_reclaims_dead_chunks_and_preserves_live_data() {
         .expect("delete");
     assert_eq!(volume.stats("main").expect("stats").unique_chunks, 2);
 
-    let report = volume.collect_garbage().expect("gc");
+    let report = volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .expect("gc");
     assert_eq!(report.live_chunks, 1);
     assert_eq!(report.copied_chunks, 1);
     assert_eq!(report.dead_chunks, 1);
@@ -1779,7 +1784,12 @@ fn garbage_collection_replaces_dead_only_active_slab_and_remains_writable() {
     let root = temp.path().join("volume");
     volume.put("main", "dead.txt", b"dead".to_vec()).unwrap();
     volume.delete_batch("main", &["dead.txt".into()]).unwrap();
-    let report = volume.collect_garbage().expect("gc");
+    let report = volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .expect("gc");
     assert_eq!(report.live_chunks, 0);
     assert_eq!(report.copied_chunks, 0);
     assert_eq!(report.dead_chunks, 1);
@@ -2447,7 +2457,12 @@ fn gc_defers_mostly_live_slabs_until_forced() {
     assert!(chunks_before >= 10);
 
     // The single slab is ~90% live: default grading defers it.
-    let report = volume.collect_garbage().unwrap();
+    let report = volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(report.dead_chunks, 0);
     assert_eq!(report.deferred_chunks, 1);
     assert_eq!(report.slabs_deferred, 1);
@@ -2461,6 +2476,7 @@ fn gc_defers_mostly_live_slabs_until_forced() {
     let report = volume
         .collect_garbage_with_options(agentfs::GcOptions {
             force: true,
+            reclaim_history: true,
             ..Default::default()
         })
         .unwrap();
@@ -2550,6 +2566,7 @@ fn chunks_compress_at_rest_and_roundtrip() {
     volume
         .collect_garbage_with_options(agentfs::GcOptions {
             force: true,
+            reclaim_history: true,
             ..Default::default()
         })
         .unwrap();
@@ -3161,6 +3178,7 @@ fn backup_prunes_obsolete_destination_slabs_after_verified_sync() {
     volume
         .collect_garbage_with_options(agentfs::GcOptions {
             force: true,
+            reclaim_history: true,
             ..Default::default()
         })
         .unwrap();
@@ -3641,4 +3659,72 @@ fn doctor_checks_capability_key_mode_and_previous_key() {
         report.healthy,
         "previous key is a transient rotation window"
     );
+}
+
+#[test]
+fn gc_preserves_time_travel_history_by_default() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "doc.txt", b"version-one".to_vec())
+        .unwrap();
+    volume
+        .put("main", "doc.txt", b"version-two".to_vec())
+        .unwrap();
+
+    volume.collect_garbage().expect("gc");
+
+    assert_eq!(volume.get("main", "doc.txt").unwrap(), b"version-two");
+    let historical = Volume::open_at(&root, 1).expect("historical open");
+    assert_eq!(
+        historical.get("main", "doc.txt").expect("historical read"),
+        b"version-one",
+        "default GC must not reclaim chunks reachable from retained history"
+    );
+}
+
+#[test]
+fn gc_reclaim_history_releases_historical_versions() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "doc.txt", b"version-one".to_vec())
+        .unwrap();
+    volume
+        .put("main", "doc.txt", b"version-two".to_vec())
+        .unwrap();
+
+    volume
+        .collect_garbage_with_options(agentfs::GcOptions {
+            force: true,
+            reclaim_history: true,
+            ..Default::default()
+        })
+        .expect("gc");
+
+    assert_eq!(volume.get("main", "doc.txt").unwrap(), b"version-two");
+    let historical = Volume::open_at(&root, 1).expect("historical open still replays");
+    assert!(
+        historical.get("main", "doc.txt").is_err(),
+        "reclaim_history GC drops historical-only chunks"
+    );
+}
+
+#[test]
+fn gc_preserves_merge_base_chunks_for_structured_merge() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "doc.txt", b"a\nb\nc\n".to_vec())
+        .unwrap();
+    volume.fork("main", "exp").unwrap();
+    volume
+        .put("main", "doc.txt", b"A\nb\nc\n".to_vec())
+        .unwrap();
+    volume.put("exp", "doc.txt", b"a\nb\nC\n".to_vec()).unwrap();
+
+    volume.collect_garbage().expect("gc");
+
+    let report = volume.merge("exp", "main", MergePreference::Text).unwrap();
+    assert!(report.conflicts.is_empty(), "merge conflicts: {report:?}");
+    assert_eq!(volume.get("main", "doc.txt").unwrap(), b"A\nb\nC\n");
 }

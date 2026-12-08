@@ -215,6 +215,10 @@ enum Commands {
         /// Rewrite every slab with dead chunks, ignoring live-ratio grading.
         #[arg(long)]
         force: bool,
+        /// Also reclaim chunks reachable only from retained history
+        /// (time-travel versions and merge bases).
+        #[arg(long)]
+        reclaim_history: bool,
     },
     /// Create or incrementally update a crash-safe backup volume.
     Backup {
@@ -596,13 +600,18 @@ fn main() -> Result<()> {
                 ));
             }
         }
-        Commands::Gc { volume, force } => {
+        Commands::Gc {
+            volume,
+            force,
+            reclaim_history,
+        } => {
             let volume = open_volume(&volume, at)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volume.collect_garbage_with_options(
                     agentfs::GcOptions {
                         force,
+                        reclaim_history,
                         ..Default::default()
                     }
                 )?)?

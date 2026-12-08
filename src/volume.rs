@@ -111,6 +111,13 @@ pub struct Volume {
     _process_lock: Option<File>,
 }
 
+/// Record every chunk of one file metadata as GC-live (hash -> logical len).
+fn add_live_meta(live: &mut HashMap<Hash, u32>, meta: &FileMeta) {
+    for chunk in &meta.chunks {
+        live.insert(chunk.hash, chunk.len);
+    }
+}
+
 /// Structural three-way JSON merge of (base, target, source) byte contents.
 /// Returns pretty-printed merged bytes with a trailing newline, or `None`
 /// when any side is not JSON or any value conflicts. Object keys merge
@@ -2359,13 +2366,62 @@ impl Volume {
 
         // Live chunk hash -> logical (uncompressed) length from file metadata.
         // Index entries carry stored lengths, which differ for compressed chunks.
+        //
+        // By default the live set also pins every chunk reachable from
+        // retained history (fork/merge-base snapshots, the newest
+        // checkpoint manifest, and upserts in retained journal segments),
+        // so time-travel reads and structured merges survive GC. History
+        // becomes reclaimable only after `prune_journal_before` drops its
+        // segments, or immediately with `reclaim_history`.
         let mut live_hashes: HashMap<Hash, u32> = HashMap::new();
         {
             let state = self.state.read().expect("state lock poisoned");
             for world in state.worldlines.values() {
-                for (_, meta) in world.files.iter() {
-                    for chunk in &meta.chunks {
-                        live_hashes.insert(chunk.hash, chunk.len);
+                for meta in world.files.values() {
+                    add_live_meta(&mut live_hashes, meta);
+                }
+                for meta in world.base.values() {
+                    add_live_meta(&mut live_hashes, meta);
+                }
+                for snapshot in world.merge_bases.values() {
+                    for meta in snapshot.values() {
+                        add_live_meta(&mut live_hashes, meta);
+                    }
+                }
+            }
+        }
+        if !options.reclaim_history {
+            for (_, path) in journal_segments(&self.root.join("journal"))? {
+                let scan = scan_journal(&path)?;
+                for event in &scan.events {
+                    match event {
+                        Event::CommitBatch { upserts, .. } => {
+                            for (_, meta) in upserts {
+                                add_live_meta(&mut live_hashes, meta);
+                            }
+                        }
+                        Event::CommitGroup { batches, .. } => {
+                            for batch in batches {
+                                for (_, meta) in &batch.upserts {
+                                    add_live_meta(&mut live_hashes, meta);
+                                }
+                            }
+                        }
+                        Event::MergeCommit { upserts, .. } => {
+                            for (_, meta) in upserts {
+                                add_live_meta(&mut live_hashes, meta);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((_, path)) = manifest_segments(&self.root.join("manifests"))?.last() {
+                if let Some(manifest_state) = try_load_manifest(path) {
+                    for world in manifest_state.worldlines.values() {
+                        for meta in world.files.values() {
+                            add_live_meta(&mut live_hashes, meta);
+                        }
                     }
                 }
             }
