@@ -4303,6 +4303,18 @@ fn misnamed_manifest_is_ignored_for_replay_and_reported() {
 }
 
 #[test]
+fn historical_open_beyond_head_is_rejected() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    let error = Volume::open_at(&root, 99)
+        .err()
+        .expect("future transaction must be rejected");
+    assert!(error.to_string().contains("beyond"), "{error}");
+    assert_eq!(Volume::open_at(&root, 1).unwrap().head_tx(), 1);
+}
+
+#[test]
 fn dag_slice_out_of_range_errors_without_panicking() {
     let (_temp, volume) = new_volume();
     for (offset, len) in [(2u64, u64::MAX), (3, 1), (u64::MAX, 1)] {

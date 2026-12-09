@@ -811,6 +811,17 @@ impl Volume {
             }
         }
 
+        // A historical target beyond the head must not silently open the
+        // head state: the caller asked for a specific past view.
+        if let Some(limit) = at_tx {
+            if limit > state.last_tx {
+                return Err(Error::InvalidInput(format!(
+                    "transaction {limit} is beyond the volume head {}",
+                    state.last_tx
+                )));
+            }
+        }
+
         let journal = if read_only {
             // Never create or request write access on a read-only open, so
             // snapshots on read-only media open cleanly. With no segments
