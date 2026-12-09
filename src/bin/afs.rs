@@ -540,6 +540,10 @@ enum Commands {
         /// any live lease or intent exists on any site.
         #[arg(long)]
         apply: bool,
+        /// Freeze window for proving expired coordination objects dead
+        /// before deleting: match the spread writers' `--lease-ttl-ms`.
+        #[arg(long)]
+        freeze_ms: Option<u64>,
         /// SSH port for remote sites.
         #[arg(long)]
         ssh_port: Option<u16>,
@@ -1641,6 +1645,7 @@ fn main() -> Result<()> {
             output,
             site,
             apply,
+            freeze_ms,
             ssh_port,
             ssh_identity,
         } => {
@@ -1658,7 +1663,11 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&erasure_prune_sites(&sites, apply)?)?
+                serde_json::to_string_pretty(&erasure_prune_sites(
+                    &sites,
+                    apply,
+                    freeze_ms.unwrap_or(120_000),
+                )?)?
             );
         }
         Commands::Promote { replica, source } => {
@@ -6021,6 +6030,16 @@ enum ErasureSiteErrorKind {
     /// This writer's fencing epoch was superseded by a higher-epoch live
     /// lease — its further commits cannot win and it must stop.
     Fenced,
+    /// A site's scan path failed the read-after-write self-check: it did
+    /// not show evidence this writer durably wrote, or it regressed
+    /// below persistent epoch evidence it had already shown. Proceeding
+    /// on a scan known to be lying is never safe.
+    Visibility,
+    /// A peer's deadline-bearing object is expired to this host's clock
+    /// yet still ratcheting — the peer is alive with a clock behind
+    /// ours. The refusal names the observed offset so the failure is
+    /// diagnosable instead of silent.
+    ClockSkew,
 }
 
 #[derive(Debug)]
@@ -6534,7 +6553,7 @@ impl ErasureSite {
                         }
                     }
                 }
-                Ok(names)
+                Ok(erasure_scan_fault_filter(&self.describe(), names))
             }
             ErasureSite::Remote { path, .. } => {
                 let script = format!(
@@ -6561,10 +6580,13 @@ impl ErasureSite {
                     )
                     .into());
                 }
-                Ok(String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(|line| line.to_string())
-                    .collect())
+                Ok(erasure_scan_fault_filter(
+                    &self.describe(),
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(|line| line.to_string())
+                        .collect(),
+                ))
             }
         }
     }
@@ -6584,7 +6606,7 @@ impl ErasureSite {
                         }
                     }
                 }
-                Ok(names)
+                Ok(erasure_scan_fault_filter(&self.describe(), names))
             }
             ErasureSite::Remote { path, .. } => {
                 let script = format!(
@@ -6612,10 +6634,13 @@ impl ErasureSite {
                     )
                     .into());
                 }
-                Ok(String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(|line| line.to_string())
-                    .collect())
+                Ok(erasure_scan_fault_filter(
+                    &self.describe(),
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(|line| line.to_string())
+                        .collect(),
+                ))
             }
         }
     }
@@ -6683,7 +6708,7 @@ impl ErasureSite {
                 )
             })?;
         }
-        Ok(names)
+        Ok(erasure_scan_fault_filter(&self.describe(), names))
     }
 }
 
@@ -6704,8 +6729,169 @@ fn erasure_fault(point: &str) {
     }
     // `<point>-slow` pauses instead of dying: a deterministic in-flight
     // window so a concurrent gather can be observed mid-spread.
+    // `AGENTFS_ERASURE_FAULT_SLEEP_MS` overrides the pause for scenarios
+    // (zombie-resume) that need the suspension to outlast a takeover.
     if std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(&format!("{point}-slow")) {
-        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let ms = std::env::var("AGENTFS_ERASURE_FAULT_SLEEP_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1_500);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Scan-fault injection (env-gated, off by default): makes this
+/// process's site listings lie the way a broken or non-converged store
+/// could. `AGENTFS_ERASURE_SCAN_FAULT` syntax: `<mode>[@<site-substr>]`
+/// where mode is `hide:<substr>` (drop names containing it),
+/// `hide-ge:<epoch>` (drop coordination/manifest names at epochs >= it),
+/// or `hide-ge-after:<calls>:<epoch>` (same, starting after N list
+/// calls — models a snapshot that regresses mid-protocol). The optional
+/// `@` restricts the lie to sites whose description contains the
+/// substring, so evidence can be visible on a strict subset of sites.
+fn erasure_scan_fault_filter(site_describe: &str, names: Vec<String>) -> Vec<String> {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(raw) = std::env::var("AGENTFS_ERASURE_SCAN_FAULT") else {
+        return names;
+    };
+    if raw.is_empty() {
+        return names;
+    }
+    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (mode, site_filter) = match raw.split_once('@') {
+        Some((mode, filter)) => (mode, Some(filter)),
+        None => (raw.as_str(), None),
+    };
+    if let Some(filter) = site_filter {
+        if !filter
+            .split(',')
+            .any(|needle| site_describe.contains(needle))
+        {
+            return names;
+        }
+    }
+    let epoch_of = |name: &str| -> Option<u64> {
+        if let Some(epoch) = erasure_holder_epoch(name) {
+            return Some(epoch);
+        }
+        if let Some((epoch, _)) = erasure_intent_name(name) {
+            return Some(epoch);
+        }
+        if let Some((_, epoch, _)) = erasure_parse_manifest_name(name) {
+            return Some(epoch);
+        }
+        None
+    };
+    match mode.split_once(':') {
+        Some(("hide", needle)) => names
+            .into_iter()
+            .filter(|name| !name.contains(needle))
+            .collect(),
+        Some(("hide-ge", digits)) => {
+            let Ok(floor) = digits.parse::<u64>() else {
+                return names;
+            };
+            names
+                .into_iter()
+                .filter(|name| epoch_of(name).is_none_or(|epoch| epoch < floor))
+                .collect()
+        }
+        Some(("hide-ge-after", args)) => {
+            let mut parts = args.splitn(2, ':');
+            let (Some(calls_raw), Some(digits)) = (parts.next(), parts.next()) else {
+                return names;
+            };
+            let (Ok(calls), Ok(floor)) = (calls_raw.parse::<u64>(), digits.parse::<u64>()) else {
+                return names;
+            };
+            if CALLS.load(std::sync::atomic::Ordering::Relaxed) <= calls {
+                return names;
+            }
+            names
+                .into_iter()
+                .filter(|name| epoch_of(name).is_none_or(|epoch| epoch < floor))
+                .collect()
+        }
+        _ => names,
+    }
+}
+
+/// How the deadline-ratchet rule classifies one deadline-bearing
+/// coordination object observed on a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineState {
+    /// Deadline in the future and not yet proven frozen — a live or
+    /// just-claimed lease/intent.
+    Live,
+    /// Expired to our clock but not yet watched long enough to prove it
+    /// is not still ratcheting — could be a dead writer or a live one
+    /// whose clock is behind ours. Must keep observing.
+    Pending,
+    /// The (deadline, nonce) pair has not moved for a full lease TTL of
+    /// observation: no live writer can leave it unchanged that long —
+    /// renewal ratchets the deadline every TTL/3 of the *writer's own*
+    /// clock, so this holds under any clock offset and tolerates a peer
+    /// clock running up to ~3x slower than ours. Provably dead.
+    Dead,
+}
+
+/// Tracks (deadline, nonce) pairs across repeated scans so liveness is
+/// judged by observed ratcheting — measured against our own clock —
+/// instead of by comparing a deadline another host wrote to our wall
+/// clock. This is what removes cross-host clock *offset* from the
+/// safety argument entirely: a writer whose clock is behind ours still
+/// ratchets, and a dead writer whose clock was ahead still freezes.
+struct DeadlineTracker {
+    /// (deadline, nonce, first-observed-at, ever-ratcheted) per object key.
+    seen: std::collections::HashMap<(usize, String), (u64, u64, u64, bool)>,
+    freeze_ms: u64,
+}
+
+/// The result of observing one deadline-bearing object: its
+/// classification plus whether its (deadline, nonce) ever moved during
+/// our watch — a ratchet is positive proof of a live writer even when
+/// the written deadline still sits in our past (skewed clock).
+struct DeadlineObs {
+    state: DeadlineState,
+    ratcheted: bool,
+}
+
+impl DeadlineTracker {
+    fn new(freeze_ms: u64) -> Self {
+        DeadlineTracker {
+            seen: std::collections::HashMap::new(),
+            freeze_ms,
+        }
+    }
+
+    /// Observe one object on `site_index` under `key` at `now`.
+    fn observe(
+        &mut self,
+        site_index: usize,
+        key: &str,
+        deadline: u64,
+        nonce: u64,
+        now: u64,
+    ) -> DeadlineObs {
+        let entry = self
+            .seen
+            .entry((site_index, key.to_string()))
+            .or_insert((deadline, nonce, now, false));
+        if entry.0 != deadline || entry.1 != nonce {
+            // Deadline ratcheted (or the object was replaced): restart
+            // the freeze window on the new value, remembering that a
+            // live writer moved it.
+            *entry = (deadline, nonce, now, true);
+        }
+        let ratcheted = entry.3;
+        let state = if now.saturating_sub(entry.2) >= self.freeze_ms {
+            DeadlineState::Dead
+        } else if deadline > now {
+            DeadlineState::Live
+        } else {
+            DeadlineState::Pending
+        };
+        DeadlineObs { state, ratcheted }
     }
 }
 
@@ -6837,6 +7023,11 @@ struct ErasureLease {
     writer: String,
     epoch: u64,
     deadline_unix_ms: u64,
+    /// Claim-unique token: proves to the writer that a scan is showing
+    /// the object this claim actually wrote, not a stale view that
+    /// happens to carry the same name. Zero in pre-v0.1.109 objects.
+    #[serde(default)]
+    nonce: u64,
 }
 
 /// A writer's pre-commit announcement: published on every site after
@@ -6851,6 +7042,9 @@ struct ErasureIntent {
     writer: String,
     epoch: u64,
     deadline_unix_ms: u64,
+    /// Same purpose as the lease nonce: read-after-write self-checks.
+    #[serde(default)]
+    nonce: u64,
     /// Every file this spread will commit, mapped to its semantic
     /// manifest key — a divergent senior intent is by itself proof of a
     /// conflicting generation in flight.
@@ -6968,10 +7162,39 @@ fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64
 }
 
 fn erasure_now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // Fault-injection hook (env-gated, off by default): simulate a host
+    // clock offset so skew-hardening behaviour is testable without
+    // touching the real clock.
+    match std::env::var("AGENTFS_ERASURE_CLOCK_SKEW_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<i64>().ok())
+    {
+        Some(skew) if skew < 0 => now.saturating_sub((-skew) as u64),
+        Some(skew) => now.saturating_add(skew as u64),
+        None => now,
+    }
+}
+
+/// Claim-unique token for the read-after-write self-check: every
+/// coordination object a claim publishes carries it, so the writer can
+/// tell "the scan sees what I wrote" from "the scan is replaying an
+/// older view that happens to reuse the name".
+fn erasure_fresh_nonce() -> u64 {
+    let seed = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        erasure_writer_id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let digest = blake3::hash(seed.as_bytes());
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
 }
 
 /// Every `lease-*.json` object on a site: (writer, lease). Malformed
@@ -6991,23 +7214,28 @@ fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
     Ok(leases)
 }
 
-/// The current holder of a site's lease set: the live lease with the
-/// highest fencing epoch, writer identity breaking ties deterministically.
-fn live_lease_holder(leases: &[ErasureLease], now_ms: u64) -> Option<ErasureLease> {
-    leases
-        .iter()
-        .filter(|lease| lease.deadline_unix_ms > now_ms)
-        .max_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.writer.cmp(&b.writer)))
-        .cloned()
-}
-
 /// Acquire the writer lease on every site and return the common fencing
 /// epoch. Per-writer lease files mean a crashed writer's object is never
 /// overwritten — it expires on its deadline — and a takeover only happens
 /// after that deadline, so a paused holder keeps its lease for the TTL.
 /// The epoch floor is the maximum epoch ever seen on any site, live or
 /// expired, so epochs increase monotonically across writers.
-fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result<ErasureLease> {
+///
+/// Liveness is judged by the deadline-ratchet rule, not raw wall-clock
+/// comparison: a contender lease is ignored only once its (deadline,
+/// nonce) pair has been observed unchanged for a full TTL. A lease that
+/// looks expired to us but keeps ratcheting is a live writer whose clock
+/// is behind ours — blocking on it is the skew-safe direction; a dead
+/// writer whose clock was ahead freezes out within one TTL regardless of
+/// how far its deadline reached.
+fn claim_lease_set(
+    sites: &[ErasureSite],
+    opts: &ErasureSpreadOptions,
+    tracker: &mut DeadlineTracker,
+    floors: &mut Vec<u64>,
+) -> Result<ErasureLease> {
+    floors.clear();
+    floors.resize(sites.len(), 0);
     let deadline_at = erasure_now_unix_ms() + opts.lease_wait_ms;
     // Fault-injection hook (env-gated, off by default): a writer whose
     // scan pretends to see no coordination state at all. This forces the
@@ -7016,15 +7244,21 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
     // post-commit arbitration can be proven deterministically.
     let floor_blind = erasure_fault_armed("claim-floor-blind");
     let mut blind_attempts = 0u32;
+    // When the wait expires on a contender whose deadline was already
+    // past our clock yet kept ratcheting, report the observed offset
+    // instead of a generic contention error.
+    let mut observed_skew_ms = 0u64;
     loop {
         let now = erasure_now_unix_ms();
         let mut floor = 0u64;
         let mut contender: Option<(String, ErasureLease)> = None;
         if !floor_blind {
-            for site in sites {
+            for (site_index, site) in sites.iter().enumerate() {
+                let mut persistent = 0u64;
                 for name in site.list_lease_names()? {
                     if let Some(epoch) = erasure_holder_epoch(&name) {
                         floor = floor.max(epoch);
+                        persistent = persistent.max(epoch);
                     }
                 }
                 // Stranded intents ratchet the epoch floor too: their
@@ -7035,23 +7269,67 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                     }
                 }
                 let leases = list_site_leases(site)?;
-                for lease in &leases {
-                    floor = floor.max(lease.epoch);
+                for other in &leases {
+                    floor = floor.max(other.epoch);
                 }
-                if let Some(holder) = live_lease_holder(&leases, now) {
-                    if holder.writer != opts.writer {
-                        contender = Some((site.describe(), holder));
+                for other in leases {
+                    if other.writer == opts.writer {
+                        continue;
+                    }
+                    match tracker
+                        .observe(
+                            site_index,
+                            &erasure_lease_rel(&other.writer),
+                            other.deadline_unix_ms,
+                            other.nonce,
+                            now,
+                        )
+                        .state
+                    {
+                        DeadlineState::Dead => {}
+                        _ => {
+                            if other.deadline_unix_ms <= now {
+                                observed_skew_ms =
+                                    observed_skew_ms.max(now - other.deadline_unix_ms);
+                            }
+                            if contender.as_ref().is_none_or(|(_, held)| {
+                                (other.epoch, &other.writer) > (held.epoch, &held.writer)
+                            }) {
+                                contender = Some((site.describe(), other.clone()));
+                            }
+                        }
                     }
                 }
+                let _ = persistent;
+            }
+        }
+        // The persistent-epoch floor (holders + committed manifests —
+        // state a later scan must never regress below) is recorded only
+        // once the way is clear to claim; while a contender blocks,
+        // re-scanning manifests every poll would be pure waste.
+        if contender.is_none() && !floor_blind {
+            for (site_index, site) in sites.iter().enumerate() {
+                let mut persistent = 0u64;
+                for name in site.list_lease_names()? {
+                    if let Some(epoch) = erasure_holder_epoch(&name) {
+                        persistent = persistent.max(epoch);
+                    }
+                }
+                for entry in list_site_manifests(site).unwrap_or_default() {
+                    persistent = persistent.max(entry.epoch);
+                }
+                floors[site_index] = floors[site_index].max(persistent);
             }
         }
         match contender {
             None => {
                 let epoch = floor + 1;
-                let lease = ErasureLease {
+                let nonce = erasure_fresh_nonce();
+                let mut lease = ErasureLease {
                     writer: opts.writer.clone(),
                     epoch,
                     deadline_unix_ms: erasure_now_unix_ms() + opts.lease_ttl_ms,
+                    nonce,
                 };
                 let bytes = serde_json::to_vec(&lease)?;
                 for site in sites {
@@ -7070,6 +7348,7 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                 let holder_bytes = serde_json::to_vec(&serde_json::json!({
                     "writer": opts.writer,
                     "epoch": epoch,
+                    "nonce": nonce,
                 }))?;
                 let mut lost = false;
                 for site in sites {
@@ -7125,24 +7404,77 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let now = erasure_now_unix_ms();
                 let mut superseded = false;
-                for site in sites {
+                let mut invisible: Option<String> = None;
+                for (site_index, site) in sites.iter().enumerate() {
                     let leases = list_site_leases(site)?;
-                    if let Some(holder) = live_lease_holder(&leases, now) {
-                        if holder.writer != opts.writer && holder.epoch > epoch {
-                            superseded = true;
+                    for other in &leases {
+                        if other.writer == opts.writer || other.epoch <= epoch {
+                            continue;
                         }
+                        match tracker
+                            .observe(
+                                site_index,
+                                &erasure_lease_rel(&other.writer),
+                                other.deadline_unix_ms,
+                                other.nonce,
+                                now,
+                            )
+                            .state
+                        {
+                            DeadlineState::Dead => {}
+                            _ => superseded = true,
+                        }
+                    }
+                    // Read-after-write self-check on the claim's own
+                    // evidence — through the same list/read path peers
+                    // will scan with. A site that does not show the
+                    // lease and holder we just durably wrote is lying
+                    // to scans; we wait for it to converge below rather
+                    // than proceeding blind.
+                    let own_visible = leases.iter().any(|other| {
+                        other.writer == opts.writer && other.epoch == epoch && other.nonce == nonce
+                    }) && site
+                        .read_object(&holder_rel)
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|value| value.get("nonce").and_then(|nonce| nonce.as_u64()))
+                        == Some(nonce);
+                    if !own_visible {
+                        invisible = Some(site.describe());
                     }
                 }
                 if superseded {
                     withdraw_claim(sites, opts, epoch);
                     continue;
                 }
-                // Prune expired coordination files: they are already
-                // ignored for liveness but would otherwise accumulate
-                // forever. Removal is expiry-based only — a lease or
-                // intent that could still be live is never touched.
-                let now = erasure_now_unix_ms();
-                for site in sites {
+                if let Some(site_name) = invisible {
+                    if erasure_now_unix_ms() >= deadline_at {
+                        withdraw_claim(sites, opts, epoch);
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Visibility,
+                            &site_name,
+                            format!(
+                                "site scan does not show the lease/holder this claim wrote at epoch {epoch} (nonce {nonce:#x}); refusing to commit on a scan path that hides fresh writes"
+                            ),
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+                // CAS + settle + rescan already cost a round trip per
+                // site; the prune pass adds another. Renew in between so
+                // no single segment can outlast the TTL and self-fence.
+                extend_lease_deadline(sites, opts, &mut lease)?;
+                // Prune coordination files proven dead by the ratchet
+                // rule: an object is removed only when its (deadline,
+                // nonce) has been observed unchanged for a full TTL —
+                // a lease or intent that could still be live (including
+                // one whose writer's clock is behind ours) is never
+                // touched.
+                for (site_index, site) in sites.iter().enumerate() {
+                    let now = erasure_now_unix_ms();
                     if let Ok(names) = site.list_lease_names() {
                         for name in names {
                             if name == erasure_lease_rel(&opts.writer)
@@ -7152,7 +7484,17 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                             }
                             if let Ok(Some(bytes)) = site.read_object(&name) {
                                 if let Ok(old) = serde_json::from_slice::<ErasureLease>(&bytes) {
-                                    if old.deadline_unix_ms <= now {
+                                    if tracker
+                                        .observe(
+                                            site_index,
+                                            &name,
+                                            old.deadline_unix_ms,
+                                            old.nonce,
+                                            now,
+                                        )
+                                        .state
+                                        == DeadlineState::Dead
+                                    {
                                         let _ = site.remove_object(&name);
                                     }
                                 }
@@ -7163,7 +7505,17 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                         for name in names {
                             if let Ok(Some(bytes)) = site.read_object(&name) {
                                 if let Ok(old) = serde_json::from_slice::<ErasureIntent>(&bytes) {
-                                    if old.deadline_unix_ms <= now {
+                                    if tracker
+                                        .observe(
+                                            site_index,
+                                            &name,
+                                            old.deadline_unix_ms,
+                                            old.nonce,
+                                            now,
+                                        )
+                                        .state
+                                        == DeadlineState::Dead
+                                    {
                                         let _ = site.remove_object(&name);
                                     }
                                 }
@@ -7176,12 +7528,22 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                 // transports. Refresh the deadline so the lease handed
                 // to the spread starts with a full TTL, not whatever
                 // the claim phase left over.
-                let mut lease = lease;
                 extend_lease_deadline(sites, opts, &mut lease)?;
                 return Ok(lease);
             }
             Some((site_name, holder)) => {
                 if erasure_now_unix_ms() >= deadline_at {
+                    if observed_skew_ms > 0 && holder.deadline_unix_ms <= erasure_now_unix_ms() {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::ClockSkew,
+                            &site_name,
+                            format!(
+                                "peer lease at epoch {} (writer {}) is {}ms past its deadline yet still renewing — its clock trails this host's by roughly that much; refusing to judge liveness across that skew",
+                                holder.epoch, holder.writer, observed_skew_ms
+                            ),
+                        )
+                        .into());
+                    }
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::LeaseContended,
                         &site_name,
@@ -7238,22 +7600,40 @@ fn renew_lease_set(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
     lease: &mut ErasureLease,
+    tracker: &mut DeadlineTracker,
 ) -> Result<()> {
     erasure_fault("lease-renewal");
     extend_lease_deadline(sites, opts, lease)?;
     let now = erasure_now_unix_ms();
-    for site in sites {
-        if let Some(holder) = live_lease_holder(&list_site_leases(site)?, now) {
-            if holder.epoch > lease.epoch {
-                return Err(ErasureSiteError::new(
-                    ErasureSiteErrorKind::Fenced,
-                    &site.describe(),
-                    format!(
-                        "lease epoch {} superseded by {} at epoch {}; aborting so no late commits land",
-                        lease.epoch, holder.writer, holder.epoch
-                    ),
+    for (site_index, site) in sites.iter().enumerate() {
+        for other in list_site_leases(site)? {
+            if other.writer == opts.writer || other.epoch <= lease.epoch {
+                continue;
+            }
+            match tracker
+                .observe(
+                    site_index,
+                    &erasure_lease_rel(&other.writer),
+                    other.deadline_unix_ms,
+                    other.nonce,
+                    now,
                 )
-                .into());
+                .state
+            {
+                // A proven-dead higher-epoch lease cannot be fencing us —
+                // its writer is gone; its epoch already floored ours.
+                DeadlineState::Dead => {}
+                _ => {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        &site.describe(),
+                        format!(
+                            "lease epoch {} superseded by {} at epoch {}; aborting so no late commits land",
+                            lease.epoch, other.writer, other.epoch
+                        ),
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -7301,8 +7681,9 @@ fn renew_coordination(
     opts: &ErasureSpreadOptions,
     lease: &mut ErasureLease,
     intent: Option<&mut ErasureIntent>,
+    tracker: &mut DeadlineTracker,
 ) -> Result<()> {
-    renew_lease_set(sites, opts, lease)?;
+    renew_lease_set(sites, opts, lease, tracker)?;
     if let Some(intent) = intent {
         intent.deadline_unix_ms = lease.deadline_unix_ms;
         let bytes = serde_json::to_vec(intent)?;
@@ -7362,18 +7743,40 @@ fn erasure_senior(epoch: u64, writer: Option<&str>, lease: &ErasureLease, ours: 
     epoch > lease.epoch || (epoch == lease.epoch && writer > Some(ours))
 }
 
-/// One arbitration pass over the site set: scan manifests, live intents,
-/// and leases for senior evidence. Returns Ok(true) when no senior
-/// evidence exists, Ok(false) when a live senior lease/intent is present
-/// but not yet proven divergent (wait for it to resolve), and Err with a
-/// typed refusal when a senior divergent generation is visible — the
-/// same rule gather applies, evaluated at decision time.
+/// Why an arbitration pass could not certify cleanliness. The kind
+/// matters at the wait bound: a scan hiding our own fresh evidence is a
+/// lying-store refusal, a ratcheting-but-expired peer is clock skew, and
+/// an ordinary live senior claim is fencing.
+#[derive(Debug)]
+enum ArbBlock {
+    /// Live (or unproven) senior coordination evidence is in flight.
+    SeniorEvidence,
+    /// A site failed the read-after-write self-check — it does not show
+    /// evidence this writer durably committed there.
+    OwnEvidenceHidden(String),
+    /// Blocking evidence is expired to our clock but unproven — a peer
+    /// whose clock may be behind ours by roughly this much.
+    PeerClockBehind(u64),
+}
+
+/// One arbitration pass over the site set: scan manifests, intents, and
+/// leases for senior evidence, plus the read-after-write self-check on
+/// our own published coordination state. Returns Ok(Clean) when no
+/// senior evidence exists and every site shows what we wrote, Ok(Blocked)
+/// when a wait is warranted, and Err on a typed refusal — the same rules
+/// gather's deterministic winner ordering implies, evaluated at decision
+/// time.
+#[allow(clippy::too_many_arguments)]
 fn erasure_seniority_scan(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
     lease: &ErasureLease,
+    intent: Option<&ErasureIntent>,
     planned: &[(String, serde_json::Value)],
-) -> Result<bool> {
+    expect_own_manifests: bool,
+    tracker: &mut DeadlineTracker,
+    floors: &mut [u64],
+) -> Result<Result<(), ArbBlock>> {
     // A lapsed lease means there was a window with no live lease naming
     // us — a peer could have claimed seniority and a junior could have
     // completed during it. We can no longer prove our generation is the
@@ -7390,11 +7793,49 @@ fn erasure_seniority_scan(
         )
         .into());
     }
-    let mut clean = true;
-    for site in sites {
+    let mut blocked: Option<ArbBlock> = None;
+    let mut block = |candidate: ArbBlock| {
+        let replace = match (&blocked, &candidate) {
+            // A lying scan outranks everything — it makes all other
+            // evidence untrustworthy.
+            (None, _) => true,
+            (Some(ArbBlock::SeniorEvidence), _) => true,
+            (Some(ArbBlock::PeerClockBehind(_)), ArbBlock::OwnEvidenceHidden(_)) => true,
+            (Some(ArbBlock::PeerClockBehind(have)), ArbBlock::PeerClockBehind(new)) => new > have,
+            _ => false,
+        };
+        if replace {
+            blocked = Some(candidate);
+        }
+    };
+    for (site_index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
         let entries = list_site_manifests(site)
             .with_context(|| format!("arbitration scan on {site_name}"))?;
+        // Monotone-visibility floor: persistent evidence (holders and
+        // committed manifests) may only grow — a site showing less than
+        // it already showed is replaying a stale snapshot, and nothing
+        // it reports from here on can be trusted.
+        let lease_names = site.list_lease_names()?;
+        let intent_names = site.list_intent_names()?;
+        let mut persistent = entries.iter().map(|entry| entry.epoch).max().unwrap_or(0);
+        for name in &lease_names {
+            if let Some(epoch) = erasure_holder_epoch(name) {
+                persistent = persistent.max(epoch);
+            }
+        }
+        if persistent < floors[site_index] {
+            return Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::Visibility,
+                &site_name,
+                format!(
+                    "site scan regressed: persistent epoch evidence fell from {} to {persistent} — the scan path is replaying a stale snapshot",
+                    floors[site_index]
+                ),
+            )
+            .into());
+        }
+        floors[site_index] = floors[site_index].max(persistent);
         for (relative, our_key) in planned {
             for entry in entries.iter().filter(|entry| entry.relative == *relative) {
                 if !erasure_senior(entry.epoch, entry.writer.as_deref(), lease, &opts.writer) {
@@ -7423,13 +7864,106 @@ fn erasure_seniority_scan(
                     }
                 }
             }
+            // Post-commit passes: this generation must be represented
+            // in the site's manifest scan by *content key* — our own
+            // committed manifest, or an adopted one a previous writer
+            // left for identical content. A site that cannot show it
+            // is not reporting the truth gather would publish either.
+            if expect_own_manifests {
+                let represented = entries
+                    .iter()
+                    .filter(|entry| entry.relative == *relative)
+                    .any(|entry| {
+                        let key = match &entry.manifest {
+                            Some(parsed) => Some(erasure_manifest_key(parsed)),
+                            None => site
+                                .read_object(&format!("manifest/{}", entry.name))
+                                .ok()
+                                .flatten()
+                                .and_then(|bytes| {
+                                    serde_json::from_slice::<ErasureManifest>(&bytes).ok()
+                                })
+                                .map(|parsed| erasure_manifest_key(&parsed)),
+                        };
+                        key.as_ref() == Some(our_key)
+                    });
+                if !represented {
+                    block(ArbBlock::OwnEvidenceHidden(format!(
+                        "{site_name} (committed manifest for {relative})"
+                    )));
+                }
+            }
         }
-        // Live senior intents: a writer that announced a conflicting
-        // generation has already told us the outcome — refuse now rather
-        // than committing shadowed manifests first. An expired intent is
-        // ignored: its writer is presumed dead and its committed
+        // Own lease + holder + intent must be visible in the *listings*
+        // with this claim's nonce — the read-after-write proof that this
+        // site's scan path surfaces fresh writes at all.
+        let leases = list_site_leases(site)?;
+        let own_lease_visible = leases.iter().any(|other| {
+            other.writer == opts.writer && other.epoch == lease.epoch && other.nonce == lease.nonce
+        });
+        if !own_lease_visible {
+            block(ArbBlock::OwnEvidenceHidden(format!("{site_name} (lease)")));
+        }
+        let holder_rel = erasure_holder_rel(lease.epoch);
+        if !lease_names.contains(&holder_rel) {
+            block(ArbBlock::OwnEvidenceHidden(format!(
+                "{site_name} (epoch holder)"
+            )));
+        } else {
+            match site.read_object(&holder_rel) {
+                Ok(Some(bytes)) => {
+                    let holder_writer = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("writer")
+                                .and_then(|writer| writer.as_str())
+                                .map(str::to_string)
+                        });
+                    match holder_writer.as_deref() {
+                        Some(writer) if writer == opts.writer => {}
+                        // A holder at our epoch naming another writer means
+                        // the store broke create-if-absent — no protocol can
+                        // arbitrate over that; refuse outright.
+                        Some(other) => {
+                            return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Visibility,
+                            &site_name,
+                            format!(
+                                "epoch holder for epoch {} names {other:?} though this claim won the create-if-absent; the store's exclusivity guarantee is broken",
+                                lease.epoch
+                            ),
+                        )
+                        .into());
+                        }
+                        None => block(ArbBlock::OwnEvidenceHidden(format!(
+                            "{site_name} (unparseable epoch holder)"
+                        ))),
+                    }
+                }
+                _ => block(ArbBlock::OwnEvidenceHidden(format!(
+                    "{site_name} (unreadable epoch holder)"
+                ))),
+            }
+        }
+        if let Some(intent) = intent {
+            let intent_rel = erasure_intent_rel(lease.epoch, &opts.writer);
+            let intent_visible = intent_names.contains(&intent_rel)
+                && site
+                    .read_object(&intent_rel)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| serde_json::from_slice::<ErasureIntent>(&bytes).ok())
+                    .map(|seen| seen.nonce == intent.nonce)
+                    .unwrap_or(false);
+            if !intent_visible {
+                block(ArbBlock::OwnEvidenceHidden(format!("{site_name} (intent)")));
+            }
+        }
+        // Senior intents and leases through the ratchet rule: Live or
+        // Pending evidence blocks; Dead is ignored — its committed
         // manifests, if any, are the durable evidence.
-        for name in site.list_intent_names()? {
+        for name in intent_names {
             let Some((epoch, writer)) = erasure_intent_name(&name) else {
                 continue;
             };
@@ -7439,60 +7973,101 @@ fn erasure_seniority_scan(
             let Ok(Some(bytes)) = site.read_object(&name) else {
                 continue;
             };
-            let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) else {
+            let Ok(peer_intent) = serde_json::from_slice::<ErasureIntent>(&bytes) else {
                 continue;
             };
-            if intent.deadline_unix_ms <= now {
+            let obs = tracker.observe(
+                site_index,
+                &name,
+                peer_intent.deadline_unix_ms,
+                peer_intent.nonce,
+                now,
+            );
+            if obs.state == DeadlineState::Dead {
                 continue;
             }
-            for (relative, our_key) in planned {
-                if let Some(key) = intent.files.get(relative) {
-                    if key != our_key {
-                        return Err(ErasureSiteError::new(
-                            ErasureSiteErrorKind::Divergent,
-                            &site_name,
-                            format!(
-                                "a concurrent spread announced a different generation for {relative} at epoch {} (writer {:?}) before committing; refusing rather than writing shadowed manifests",
-                                epoch, writer
-                            ),
-                        )
-                        .into());
+            // Only *proven-live* divergent evidence may refuse outright —
+            // an unproven intent could be dead residue; it blocks until
+            // the freeze window decides which it is.
+            if obs.state == DeadlineState::Live || obs.ratcheted {
+                for (relative, our_key) in planned {
+                    if let Some(key) = peer_intent.files.get(relative) {
+                        if key != our_key {
+                            return Err(ErasureSiteError::new(
+                                ErasureSiteErrorKind::Divergent,
+                                &site_name,
+                                format!(
+                                    "a concurrent spread announced a different generation for {relative} at epoch {} (writer {:?}) before committing; refusing rather than writing shadowed manifests",
+                                    epoch, writer
+                                ),
+                            )
+                            .into());
+                        }
                     }
                 }
             }
             // A live senior intent with no divergent overlap is still an
             // in-flight senior writer — wait for it to resolve.
-            clean = false;
+            if peer_intent.deadline_unix_ms <= now {
+                block(ArbBlock::PeerClockBehind(
+                    now - peer_intent.deadline_unix_ms,
+                ));
+            } else {
+                block(ArbBlock::SeniorEvidence);
+            }
         }
-        // A live lease at a higher epoch: a writer that will outrank
-        // us is mid-flight — wait (bounded) for it to resolve rather
-        // than racing it to a success report.
-        for other in list_site_leases(site)? {
-            if other.deadline_unix_ms > now
-                && other.epoch > lease.epoch
-                && other.writer != opts.writer
+        for other in leases {
+            if other.writer == opts.writer || other.epoch <= lease.epoch {
+                continue;
+            }
+            match tracker
+                .observe(
+                    site_index,
+                    &erasure_lease_rel(&other.writer),
+                    other.deadline_unix_ms,
+                    other.nonce,
+                    now,
+                )
+                .state
             {
-                clean = false;
+                DeadlineState::Dead => {}
+                _ => {
+                    if other.deadline_unix_ms <= now {
+                        block(ArbBlock::PeerClockBehind(now - other.deadline_unix_ms));
+                    } else {
+                        block(ArbBlock::SeniorEvidence);
+                    }
+                }
             }
         }
     }
-    Ok(clean)
+    match blocked {
+        Some(block) => Ok(Err(block)),
+        None => Ok(Ok(())),
+    }
 }
 
 /// Bounded arbitration: settle + scan until `passes_needed` consecutive
 /// clean passes or a typed refusal. Used once before the first manifest
 /// commit (the intent gate) and twice after the last (the confirm).
+#[allow(clippy::too_many_arguments)]
 fn erasure_arbitrate(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
     lease: &mut ErasureLease,
     intent: Option<&mut ErasureIntent>,
     planned: &[(String, serde_json::Value)],
+    expect_own_manifests: bool,
     passes_needed: u32,
+    tracker: &mut DeadlineTracker,
+    floors: &mut [u64],
 ) -> Result<()> {
     let deadline = erasure_now_unix_ms() + opts.lease_wait_ms.min(120_000);
     let mut intent = intent;
     let mut clean_passes = 0u32;
+    // Definitely-assigned only on the blocked path below; the error
+    // mapping at the wait bound consumes it.
+    let mut last_block: Option<ArbBlock>;
     loop {
         // Settle before each scan so a racing peer's in-flight commits
         // and claims have a network round-trip to become visible.
@@ -7502,30 +8077,58 @@ fn erasure_arbitrate(
         // lapse forfeits (peers could have claimed seniority in the
         // gap). Extending before each pass is the safe direction.
         extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
-        if erasure_seniority_scan(sites, opts, lease, planned)? {
-            clean_passes += 1;
-            // Between consecutive clean passes: the last place a
-            // crash can interrupt arbitration with all manifests
-            // already committed. Only the post-commit confirm runs
-            // multiple passes, so the gate never reaches this point.
-            if passes_needed > 1 && clean_passes == 1 {
-                erasure_fault("confirm-mid");
+        match erasure_seniority_scan(
+            sites,
+            opts,
+            lease,
+            intent.as_deref(),
+            planned,
+            expect_own_manifests,
+            tracker,
+            floors,
+        )? {
+            Ok(()) => {
+                clean_passes += 1;
+                // Between consecutive clean passes: the last place a
+                // crash can interrupt arbitration with all manifests
+                // already committed. Only the post-commit confirm runs
+                // multiple passes, so the gate never reaches this point.
+                if passes_needed > 1 && clean_passes == 1 {
+                    erasure_fault("confirm-mid");
+                }
+                if clean_passes >= passes_needed {
+                    return Ok(());
+                }
+                continue;
             }
-            if clean_passes >= passes_needed {
-                return Ok(());
-            }
-            continue;
+            Err(block) => last_block = Some(block),
         }
         if erasure_now_unix_ms() >= deadline {
-            return Err(ErasureSiteError::new(
-                ErasureSiteErrorKind::Fenced,
-                "(site set)",
-                format!(
-                    "a higher-epoch writer lease superseded this spread at epoch {}; its commits may be shadowed — refusing to report a false success",
-                    lease.epoch
-                ),
-            )
-            .into());
+            return Err(match last_block {
+                Some(ArbBlock::OwnEvidenceHidden(site)) => ErasureSiteError::new(
+                    ErasureSiteErrorKind::Visibility,
+                    &site,
+                    "site scan never showed evidence this writer durably committed; refusing to proceed on a scan path that hides fresh writes",
+                )
+                .into(),
+                Some(ArbBlock::PeerClockBehind(skew_ms)) => ErasureSiteError::new(
+                    ErasureSiteErrorKind::ClockSkew,
+                    "(site set)",
+                    format!(
+                        "senior coordination evidence is ~{skew_ms}ms past its deadline yet still renewing — a peer's clock trails this host's by roughly that much; refusing rather than judging liveness across the skew"
+                    ),
+                )
+                .into(),
+                _ => ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    "(site set)",
+                    format!(
+                        "a higher-epoch writer lease superseded this spread at epoch {}; its commits may be shadowed — refusing to report a false success",
+                        lease.epoch
+                    ),
+                )
+                .into(),
+            });
         }
     }
 }
@@ -7538,15 +8141,20 @@ fn erasure_arbitrate(
 /// rather than a misleading success. Two consecutive clean passes are
 /// required so a peer's commit trailing exactly one scan pass is still
 /// observed.
+#[allow(clippy::too_many_arguments)]
 fn erasure_confirm_commit(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
     lease: &mut ErasureLease,
     intent: Option<&mut ErasureIntent>,
     planned: &[(String, serde_json::Value)],
+    tracker: &mut DeadlineTracker,
+    floors: &mut [u64],
 ) -> Result<()> {
     erasure_fault("confirm-pre");
-    erasure_arbitrate(sites, opts, lease, intent, planned, 2)
+    erasure_arbitrate(
+        sites, opts, lease, intent, planned, true, 2, tracker, floors,
+    )
 }
 
 fn erasure_spread_opts(
@@ -7579,8 +8187,23 @@ fn erasure_spread_opts(
     // its late manifest lands at a losing name (gather reads the highest
     // epoch only). The lease serializes the normal case; the naming
     // fences the residual race.
-    let mut lease = claim_lease_set(sites, opts)?;
-    let result = erasure_spread_inner(input, sites, data, parity, opts, &mut lease);
+    // The deadline tracker judges peer liveness by observed ratcheting
+    // (immune to clock offset); the per-site floor detects scans that
+    // regress below persistent evidence already shown. Both live for the
+    // whole spread — their observations accumulate across every phase.
+    let mut tracker = DeadlineTracker::new(opts.lease_ttl_ms);
+    let mut floors = vec![0u64; sites.len()];
+    let mut lease = claim_lease_set(sites, opts, &mut tracker, &mut floors)?;
+    let result = erasure_spread_inner(
+        input,
+        sites,
+        data,
+        parity,
+        opts,
+        &mut lease,
+        &mut tracker,
+        &mut floors,
+    );
     // Release on every exit — success, refusal, or error: a cleanly
     // exiting process must not leave a live lease or intent behind for
     // its TTL.
@@ -7596,6 +8219,8 @@ fn erasure_spread_inner(
     parity: usize,
     opts: &ErasureSpreadOptions,
     lease: &mut ErasureLease,
+    tracker: &mut DeadlineTracker,
+    floors: &mut [u64],
 ) -> Result<serde_json::Value> {
     let mut next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
     // Per-site manifest listing, fetched once while the lease makes it
@@ -7612,7 +8237,8 @@ fn erasure_spread_inner(
     // renew before phase work begins so a slow transport cannot eat the
     // TTL in silence.
     if erasure_now_unix_ms() >= next_renew_ms {
-        renew_lease_set(sites, opts, lease).with_context(|| "renewing erasure writer lease")?;
+        renew_lease_set(sites, opts, lease, tracker)
+            .with_context(|| "renewing erasure writer lease")?;
         next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
     }
     let mut files = Vec::new();
@@ -7661,6 +8287,10 @@ fn erasure_spread_inner(
         let mut adopted = vec![false; sites.len()];
         for (index, site) in sites.iter().enumerate() {
             let site_name = site.describe();
+            // Only the top-ordered manifest for this path carries a
+            // divergence verdict — entries below it are residue gather
+            // already shadows and ignores, whatever they contain.
+            let mut top: Option<(u64, Option<String>, serde_json::Value)> = None;
             for entry in site_manifests[index]
                 .iter()
                 .filter(|entry| entry.relative == *relative)
@@ -7675,25 +8305,73 @@ fn erasure_spread_inner(
                 let Some(existing) = existing else {
                     continue;
                 };
-                if erasure_manifest_key(&existing) == manifest_key {
-                    adopted[index] = true;
-                    continue;
+                let key = erasure_manifest_key(&existing);
+                let better = top.as_ref().is_none_or(|(epoch, writer, _)| {
+                    entry.epoch > *epoch
+                        || (entry.epoch == *epoch && entry.writer.as_deref() > writer.as_deref())
+                });
+                if better {
+                    top = Some((entry.epoch, entry.writer.clone(), key));
                 }
-                let holder = match (&existing.writer, existing.epoch) {
-                    (Some(writer), Some(epoch)) => {
-                        format!(" (placed by writer {writer} at epoch {epoch})")
+            }
+            if let Some((top_epoch, top_writer, top_key)) = top {
+                if top_key == manifest_key {
+                    adopted[index] = true;
+                } else {
+                    // Same-or-senior generation with different content
+                    // must not be disturbed. A *junior* top manifest is
+                    // shadowable only when its generation provably died
+                    // incomplete — residual coordination evidence for
+                    // (epoch, writer) still on the site (a clean release
+                    // removes both). A lone junior manifest is a sealed
+                    // generation: the writer confirmed and exited, and
+                    // erasure paths are write-once — refuse rather than
+                    // overwrite it.
+                    let divergent = top_epoch >= lease.epoch || {
+                        let sealed = match top_writer.as_deref() {
+                            None => true,
+                            Some(junior) => {
+                                let intent_rel = erasure_intent_rel(top_epoch, junior);
+                                let intent_left = site
+                                    .list_intent_names()
+                                    .map(|names| names.contains(&intent_rel))
+                                    .unwrap_or(false);
+                                let lease_rel = erasure_lease_rel(junior);
+                                let lease_left = site
+                                    .list_lease_names()
+                                    .map(|names| names.contains(&lease_rel))
+                                    .unwrap_or(false)
+                                    && site
+                                        .read_object(&lease_rel)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|bytes| {
+                                            serde_json::from_slice::<ErasureLease>(&bytes).ok()
+                                        })
+                                        .map(|seen| seen.epoch == top_epoch)
+                                        .unwrap_or(false);
+                                !(intent_left || lease_left)
+                            }
+                        };
+                        sealed
+                    };
+                    if divergent {
+                        let holder = match top_writer.as_deref() {
+                            Some(writer) => {
+                                format!(" (placed by writer {writer} at epoch {top_epoch})")
+                            }
+                            None => format!(" (epoch {top_epoch})"),
+                        };
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Divergent,
+                            &site_name,
+                            format!(
+                                "manifest for {relative} already exists with different contents{holder}; refusing to overwrite another spread"
+                            ),
+                        )
+                        .into());
                     }
-                    (None, Some(epoch)) => format!(" (epoch {epoch})"),
-                    _ => format!(" (epoch {})", entry.epoch),
-                };
-                return Err(ErasureSiteError::new(
-                    ErasureSiteErrorKind::Divergent,
-                    &site_name,
-                    format!(
-                        "manifest for {relative} already exists with different contents{holder}; refusing to overwrite another spread"
-                    ),
-                )
-                .into());
+                }
             }
         }
         planned.push(Planned {
@@ -7703,7 +8381,8 @@ fn erasure_spread_inner(
             adopted,
         });
         if erasure_now_unix_ms() >= next_renew_ms {
-            renew_lease_set(sites, opts, lease).with_context(|| "renewing erasure writer lease")?;
+            renew_lease_set(sites, opts, lease, tracker)
+                .with_context(|| "renewing erasure writer lease")?;
             next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
         }
     }
@@ -7723,6 +8402,7 @@ fn erasure_spread_inner(
         writer: opts.writer.clone(),
         epoch: lease.epoch,
         deadline_unix_ms: lease.deadline_unix_ms,
+        nonce: lease.nonce,
         files: planned_keys.iter().cloned().collect(),
     };
     for site in sites {
@@ -7741,11 +8421,21 @@ fn erasure_spread_inner(
     // listing, preflight, and intent publish are one unbroken phase —
     // on a slow transport it can approach the TTL, and the gate must
     // not inherit a nearly-expired deadline.
-    renew_coordination(sites, opts, lease, Some(&mut intent))
+    renew_coordination(sites, opts, lease, Some(&mut intent), tracker)
         .with_context(|| "renewing erasure writer lease")?;
     next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
-    erasure_arbitrate(sites, opts, lease, Some(&mut intent), &planned_keys, 1)
-        .with_context(|| "pre-commit arbitration")?;
+    erasure_arbitrate(
+        sites,
+        opts,
+        lease,
+        Some(&mut intent),
+        &planned_keys,
+        false,
+        1,
+        tracker,
+        floors,
+    )
+    .with_context(|| "pre-commit arbitration")?;
     erasure_fault("pre-commit");
     // Phase 2 — commit: each file's shard then its epoch+writer-named
     // manifest on every site. The encode is recomputed here so the
@@ -7768,7 +8458,7 @@ fn erasure_spread_inner(
             // file's commit can outlast the TTL between file-level
             // checkpoints.
             if erasure_now_unix_ms() >= next_renew_ms {
-                renew_coordination(sites, opts, lease, Some(&mut intent))
+                renew_coordination(sites, opts, lease, Some(&mut intent), tracker)
                     .with_context(|| "renewing erasure writer lease")?;
                 next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
             }
@@ -7816,12 +8506,20 @@ fn erasure_spread_inner(
         .with_context(|| format!("marking site index on {}", site.describe()))?;
     }
     // Refresh before the post-commit phase for the same reason.
-    renew_coordination(sites, opts, lease, Some(&mut intent))
+    renew_coordination(sites, opts, lease, Some(&mut intent), tracker)
         .with_context(|| "renewing erasure writer lease")?;
     // Post-commit arbitration: prove our generation is the one gather
     // would publish before claiming success — a losing writer gets a
     // typed refusal naming the winner instead of a false Ok.
-    erasure_confirm_commit(sites, opts, lease, Some(&mut intent), &planned_keys)?;
+    erasure_confirm_commit(
+        sites,
+        opts,
+        lease,
+        Some(&mut intent),
+        &planned_keys,
+        tracker,
+        floors,
+    )?;
     Ok(serde_json::json!({
         "files": files.len(),
         "bytes": bytes,
@@ -7892,12 +8590,27 @@ fn gather_manifest_names(
 /// on any site — or any site is unreachable, so a live writer cannot be
 /// ruled out — the prune refuses outright: an in-flight writer may
 /// still need shadowed-looking state its scans have not caught up to.
-fn erasure_prune_sites(sites: &[ErasureSite], apply: bool) -> Result<serde_json::Value> {
+/// One coordination + manifest scan for prune: live evidence (deadline
+/// ahead of our clock), unproven evidence (deadline past but not yet
+/// watched long enough to prove frozen — under the ratchet rule it could
+/// still be a live skewed writer), proven-dead objects, unreachable
+/// sites, and the per-file manifest groups.
+#[allow(clippy::type_complexity)]
+fn erasure_prune_scan(
+    sites: &[ErasureSite],
+    tracker: &mut DeadlineTracker,
+) -> Result<(
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<String>,
+    u64,
+    BTreeMap<String, Vec<(usize, SiteManifestEntry)>>,
+)> {
     let now = erasure_now_unix_ms();
     let mut live: Vec<serde_json::Value> = Vec::new();
+    let mut unproven: Vec<serde_json::Value> = Vec::new();
     let mut unreachable: Vec<String> = Vec::new();
     let mut expired_coord = 0u64;
-    // Per-file manifest groups across all sites.
     let mut by_rel: BTreeMap<String, Vec<(usize, SiteManifestEntry)>> = BTreeMap::new();
     for (index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
@@ -7909,27 +8622,47 @@ fn erasure_prune_sites(sites: &[ErasureSite], apply: bool) -> Result<serde_json:
             }
         };
         for lease in list_site_leases(site).unwrap_or_default() {
-            if lease.deadline_unix_ms > now {
-                live.push(serde_json::json!({
-                    "site": site_name, "kind": "lease",
-                    "writer": lease.writer, "epoch": lease.epoch,
-                    "deadline_unix_ms": lease.deadline_unix_ms,
-                }));
-            } else {
-                expired_coord += 1;
+            let record = serde_json::json!({
+                "site": site_name, "kind": "lease",
+                "writer": lease.writer, "epoch": lease.epoch,
+                "deadline_unix_ms": lease.deadline_unix_ms,
+            });
+            match tracker
+                .observe(
+                    index,
+                    &erasure_lease_rel(&lease.writer),
+                    lease.deadline_unix_ms,
+                    lease.nonce,
+                    now,
+                )
+                .state
+            {
+                DeadlineState::Live => live.push(record),
+                DeadlineState::Pending => {
+                    unproven.push(record);
+                    expired_coord += 1;
+                }
+                DeadlineState::Dead => expired_coord += 1,
             }
         }
         for name in site.list_intent_names().unwrap_or_default() {
             if let Ok(Some(bytes)) = site.read_object(&name) {
                 if let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) {
-                    if intent.deadline_unix_ms > now {
-                        live.push(serde_json::json!({
-                            "site": site_name, "kind": "intent",
-                            "writer": intent.writer, "epoch": intent.epoch,
-                            "deadline_unix_ms": intent.deadline_unix_ms,
-                        }));
-                    } else {
-                        expired_coord += 1;
+                    let record = serde_json::json!({
+                        "site": site_name, "kind": "intent",
+                        "writer": intent.writer, "epoch": intent.epoch,
+                        "deadline_unix_ms": intent.deadline_unix_ms,
+                    });
+                    match tracker
+                        .observe(index, &name, intent.deadline_unix_ms, intent.nonce, now)
+                        .state
+                    {
+                        DeadlineState::Live => live.push(record),
+                        DeadlineState::Pending => {
+                            unproven.push(record);
+                            expired_coord += 1;
+                        }
+                        DeadlineState::Dead => expired_coord += 1,
                     }
                 }
             }
@@ -7941,6 +8674,56 @@ fn erasure_prune_sites(sites: &[ErasureSite], apply: bool) -> Result<serde_json:
                 .push((index, entry));
         }
     }
+    Ok((live, unproven, unreachable, expired_coord, by_rel))
+}
+
+fn erasure_prune_sites(
+    sites: &[ErasureSite],
+    apply: bool,
+    freeze_ms: u64,
+) -> Result<serde_json::Value> {
+    // A coordination object only *looks* dead when its deadline is past:
+    // under clock skew a live writer's deadline can sit in our past while
+    // it keeps ratcheting. `--apply` therefore refuses on any live
+    // evidence outright, and any expired-but-unproven evidence triggers a
+    // freeze-window observation before the final decision below.
+    let mut tracker = DeadlineTracker::new(freeze_ms);
+    let (live, unproven, unreachable, expired_coord, by_rel) =
+        erasure_prune_scan(sites, &mut tracker)?;
+    if apply && (!live.is_empty() || !unreachable.is_empty()) {
+        return Err(ErasureSiteError::new(
+            ErasureSiteErrorKind::Fenced,
+            "(site set)",
+            format!(
+                "refusing to prune: {} live coordination object(s) and {} unreachable site(s) mean an in-flight writer may still need this state",
+                live.len(),
+                unreachable.len()
+            ),
+        )
+        .into());
+    }
+    let mut unproven = unproven;
+    if apply && !unproven.is_empty() {
+        // Prove the expired evidence is frozen: observe a full freeze
+        // window, rescan, and refuse if anything ratcheted (a live
+        // skewed writer) or new coordination appeared.
+        std::thread::sleep(std::time::Duration::from_millis(freeze_ms));
+        let (live2, unproven2, unreachable2, _, _) = erasure_prune_scan(sites, &mut tracker)?;
+        if !live2.is_empty() || !unproven2.is_empty() || !unreachable2.is_empty() {
+            return Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::ClockSkew,
+                "(site set)",
+                format!(
+                    "refusing to prune: {} coordination object(s) are expired yet still ratcheting or unverifiable — a live writer with a skewed clock may still need this state",
+                    live2.len() + unproven2.len() + unreachable2.len()
+                ),
+            )
+            .into());
+        }
+        unproven = Vec::new();
+    }
+    // Per-file manifest groups across all sites.
+    let mut by_rel = by_rel;
     // Legacy manifests load lazily — resolve them before deciding
     // anything: they are kept unless they parse as part of a proven
     // shadowed generation.
@@ -8059,21 +8842,9 @@ fn erasure_prune_sites(sites: &[ErasureSite], apply: bool) -> Result<serde_json:
             }));
         }
     }
-    let safe = live.is_empty() && unreachable.is_empty();
+    let safe = live.is_empty() && unreachable.is_empty() && unproven.is_empty();
     let mut removed = 0u64;
     if apply {
-        if !safe {
-            return Err(ErasureSiteError::new(
-                ErasureSiteErrorKind::Fenced,
-                "(site set)",
-                format!(
-                    "refusing to prune: {} live coordination object(s) and {} unreachable site(s) mean an in-flight writer may still need this state",
-                    live.len(),
-                    unreachable.len()
-                ),
-            )
-            .into());
-        }
         for record in &shadowed {
             let index = record["site"].as_u64().unwrap() as usize;
             let _ = sites[index]
@@ -8090,6 +8861,7 @@ fn erasure_prune_sites(sites: &[ErasureSite], apply: bool) -> Result<serde_json:
         "apply": apply,
         "safe_to_prune": safe,
         "live_coordination": live,
+        "expired_unproven_coordination": unproven,
         "unreachable_sites": unreachable,
         "expired_coordination_objects": expired_coord,
         "shadowed_manifests": shadowed,
@@ -10685,7 +11457,10 @@ mod tests {
         };
         let mut opts = erasure_coord_opts(&writer);
         if let Ok(ttl) = std::env::var("AGENTFS_CHILD_TTL_MS") {
-            opts.lease_ttl_ms = ttl.parse().unwrap();
+            opts.lease_ttl_ms = ttl.replace('_', "").parse().unwrap();
+        }
+        if let Ok(wait) = std::env::var("AGENTFS_CHILD_WAIT_MS") {
+            opts.lease_wait_ms = wait.replace('_', "").parse().unwrap();
         }
         match super::erasure_spread_opts(&input, &sites, 3, 2, &opts) {
             Ok(_) => std::process::exit(0),
@@ -10710,6 +11485,7 @@ mod tests {
             writer: "w-old".to_string(),
             epoch,
             deadline_unix_ms: 1,
+            nonce: 0,
         };
         for site in sites {
             site.write_object_atomic(
@@ -10760,9 +11536,13 @@ mod tests {
         let input = erasure_fault_fixture(&root);
         let (sites, opts) = if remote {
             // A remote spread's per-site round trips dwarf the short
-            // fault TTL — use the coordination TTL so the lease
-            // survives the spread's own latency.
-            let opts = erasure_coord_opts("w-child");
+            // fault TTL — the coordination TTL with extra headroom so
+            // the lease survives the spread's own latency under load.
+            let opts = super::ErasureSpreadOptions {
+                writer: "w-child".to_string(),
+                lease_ttl_ms: 60_000,
+                lease_wait_ms: 180_000,
+            };
             (
                 erasure_fault_remote_sites(&root).expect("ssh localhost required for fault child"),
                 opts,
@@ -10780,14 +11560,17 @@ mod tests {
     /// After crash + resume: gather is byte-identical and a further spread
     /// is a verified no-op (zero counted uploads).
     fn erasure_fault_assert_converged(root: &std::path::Path) {
-        let input = erasure_fault_fixture(root);
+        erasure_fault_assert_converged_to(root, &erasure_fault_fixture(root));
+    }
+
+    fn erasure_fault_assert_converged_to(root: &std::path::Path, input: &std::path::Path) {
         let sites = erasure_fault_local_sites(root);
         // First post-crash run is the resume; second must be a no-op.
         // A different writer id: the resume is a true takeover, not the
         // dead writer continuing.
         let resume = erasure_fault_opts("w-resume");
-        super::erasure_spread_opts(&input, &sites, 3, 2, &resume).unwrap();
-        let report = super::erasure_spread_opts(&input, &sites, 3, 2, &resume).unwrap();
+        super::erasure_spread_opts(input, &sites, 3, 2, &resume).unwrap();
+        let report = super::erasure_spread_opts(input, &sites, 3, 2, &resume).unwrap();
         assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 0);
         let output = root.join("restored");
         super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
@@ -11143,6 +11926,7 @@ mod tests {
             "upload-mid",
             "post-rename",
             "post-manifest",
+            "pre-intent",
             "intent-publish",
             "intent-settle",
             "pre-commit",
@@ -11496,6 +12280,7 @@ mod tests {
             writer: "w-zombie".to_string(),
             epoch: 8,
             deadline_unix_ms: 1,
+            nonce: 0,
         };
         for site in &sites {
             site.write_object_atomic(
@@ -11816,6 +12601,7 @@ mod tests {
             writer: writer.to_string(),
             epoch,
             deadline_unix_ms,
+            nonce: 0,
             files: files
                 .iter()
                 .map(|(rel, key)| (rel.to_string(), key.clone()))
@@ -11829,6 +12615,30 @@ mod tests {
         .unwrap();
     }
 
+    /// Publish a writer's own claim evidence (lease + epoch holder) on
+    /// every site, the way a real claim would — the visibility
+    /// self-check rightly refuses when it cannot see it.
+    fn erasure_publish_own_claim(sites: &[super::ErasureSite], lease: &super::ErasureLease) {
+        for site in sites {
+            site.write_object_atomic(
+                &lease.writer,
+                &super::erasure_lease_rel(&lease.writer),
+                &serde_json::to_vec(lease).unwrap(),
+            )
+            .unwrap();
+            site.create_object_new(
+                &super::erasure_holder_rel(lease.epoch),
+                &serde_json::to_vec(&serde_json::json!({
+                    "writer": lease.writer,
+                    "epoch": lease.epoch,
+                    "nonce": lease.nonce,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
     /// Directly drive `erasure_confirm_commit` against crafted site
     /// states — deterministic partial-visibility interleavings without
     /// relying on timing.
@@ -11840,6 +12650,7 @@ mod tests {
             writer: "w-mine".to_string(),
             epoch: 5,
             deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 0x5eed,
         };
         let our_manifest = super::ErasureManifest {
             version: 1,
@@ -11863,14 +12674,39 @@ mod tests {
         let planned = vec![("a.txt".to_string(), our_key.clone())];
         let opts = super::ErasureSpreadOptions {
             writer: "w-mine".to_string(),
-            lease_ttl_ms: 60_000,
-            lease_wait_ms: 300,
+            lease_ttl_ms: 2_000,
+            lease_wait_ms: 10_000,
         };
+        erasure_publish_own_claim(&sites, &lease);
+        // The confirm's own-evidence check requires this generation's
+        // manifest to be represented on every site — commit it as the
+        // real spread would have.
+        for site in &sites {
+            site.write_object_atomic(
+                "w-mine",
+                &super::erasure_site_manifest_rel("a.txt", 5, "w-mine"),
+                &serde_json::to_vec_pretty(&our_manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut tracker = super::DeadlineTracker::new(opts.lease_ttl_ms);
+        let mut floors = vec![0u64; sites.len()];
 
+        // Each crafted-state removal below models a *fresh* spread
+        // looking at the site — a live writer's floor must never drop,
+        // but a new observer legitimately starts from what it sees.
         // (i) senior divergent manifest on 1 of 5 sites -> Divergent.
         erasure_craft_manifest_object(&sites[0], "w-senior", "a.txt", 9, b"theirs");
-        let err =
-            super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned).unwrap_err();
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("(Divergent)"), "{err:#}");
         sites[0]
             .remove_object("manifest/a.txt.e9.w-senior.json")
@@ -11880,12 +12716,21 @@ mod tests {
         for site in &sites[..2] {
             erasure_craft_manifest_object(site, "w-senior", "a.txt", 9, b"theirs");
         }
-        let err =
-            super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned).unwrap_err();
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("(Divergent)"), "{err:#}");
         for site in &sites[..2] {
             site.remove_object("manifest/a.txt.e9.w-senior.json")
                 .unwrap();
+            floors = vec![0u64; sites.len()];
         }
 
         // (iii) live senior intent with a divergent key on 1 site ->
@@ -11898,36 +12743,73 @@ mod tests {
             now + 60_000,
             &[("a.txt", serde_json::json!({"different": true}))],
         );
-        let err =
-            super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned).unwrap_err();
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("(Divergent)"), "{err:#}");
         sites[0].remove_object("intent-e9.w-senior.json").unwrap();
+        floors = vec![0u64; sites.len()];
 
-        // (iv) expired senior divergent intent -> ignored, clean.
+        // (iv) expired senior divergent intent -> proven dead by the
+        // ratchet rule after a freeze window, then ignored -> clean.
+        // (Under clock skew a deadline in our past can still belong to
+        // a live writer; the freeze observation is what makes ignoring
+        // it safe.) A distinct writer name: reusing (name, epoch) after
+        // a removal would itself look like a ratchet.
         erasure_craft_intent_object(
             &sites[0],
-            "w-senior",
+            "w-old",
             9,
             1,
             &[("a.txt", serde_json::json!({"different": true}))],
         );
-        super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned)
-            .expect("expired intent must not block");
-        sites[0].remove_object("intent-e9.w-senior.json").unwrap();
+        super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .expect("expired intent must not block");
+        sites[0].remove_object("intent-e9.w-old.json").unwrap();
+        floors = vec![0u64; sites.len()];
 
         // (v) identical-key live senior intent that expires shortly:
         // the wait resolves to a clean pass.
-        erasure_craft_intent_object(&sites[1], "w-senior", 9, now + 900, &[("a.txt", our_key)]);
-        super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned)
-            .expect("identical-content senior intent resolves to a clean pass");
-        sites[1].remove_object("intent-e9.w-senior.json").unwrap();
+        erasure_craft_intent_object(&sites[1], "w-same", 9, now + 900, &[("a.txt", our_key)]);
+        super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .expect("identical-content senior intent resolves to a clean pass");
+        sites[1].remove_object("intent-e9.w-same.json").unwrap();
+        floors = vec![0u64; sites.len()];
 
-        // (vi) live higher-epoch lease that never resolves -> bounded
-        // wait -> Fenced (the 300 ms lease_wait above bounds it).
+        // (vi) a higher-epoch lease that keeps ratcheting — a genuinely
+        // live writer (a static far-future deadline is now provably dead
+        // once frozen) — blocks the wait until the bound -> Fenced.
+        // Write the initial lease before spawning the renewer: local
+        // staging temps are named by object+pid only, so two in-process
+        // writes of the same object race the rename if concurrent.
         let contending = super::ErasureLease {
             writer: "w-senior".to_string(),
             epoch: 9,
             deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 9,
         };
         sites[2]
             .write_object_atomic(
@@ -11936,8 +12818,35 @@ mod tests {
                 &serde_json::to_vec(&contending).unwrap(),
             )
             .unwrap();
-        let err =
-            super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned).unwrap_err();
+        let ratchet_root = temp.path().to_path_buf();
+        let keep_ratcheting = std::thread::spawn(move || {
+            for tick in 0..40u64 {
+                let renewed = super::ErasureLease {
+                    writer: "w-senior".to_string(),
+                    epoch: 9,
+                    deadline_unix_ms: super::erasure_now_unix_ms() + 60_000 + tick,
+                    nonce: 9,
+                };
+                let site = super::ErasureSite::Local(ratchet_root.join("s2"));
+                let _ = site.write_object_atomic(
+                    "w-senior",
+                    &super::erasure_lease_rel("w-senior"),
+                    &serde_json::to_vec(&renewed).unwrap(),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
+        keep_ratcheting.join().unwrap();
         assert!(format!("{err:#}").contains("(Fenced)"), "{err:#}");
     }
 
@@ -12193,6 +13102,502 @@ mod tests {
         assert_eq!(child.wait().unwrap().code(), Some(0));
     }
 
+    /// Read-after-write self-check: a site scan that hides this
+    /// writer's own just-written coordination evidence must abort the
+    /// spread with a typed Visibility refusal *before* a single manifest
+    /// is committed — a writer may never proceed on a scan path known to
+    /// be lying.
+    #[test]
+    fn erasure_visibility_hidden_own_evidence_refused() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        for mode in ["hide:w-xray", "hide:w-xray@s3,s4"] {
+            let temp = tempfile::tempdir().unwrap();
+            erasure_fault_fixture(temp.path());
+            let child = erasure_spawn_child(
+                "erasure_visibility_hidden_own_evidence_refused",
+                temp.path(),
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-xray"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_WAIT_MS", "4_000"),
+                    ("AGENTFS_ERASURE_SCAN_FAULT", mode),
+                ],
+            );
+            let output = child.wait_with_output().unwrap();
+            assert!(!output.status.success(), "{mode}: must refuse");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("(Visibility)"),
+                "{mode}: hidden own evidence must refuse as Visibility, got: {stderr}"
+            );
+            // No manifests committed on any site — the refusal came
+            // before a single shadowed object was written.
+            for site in erasure_fault_local_sites(temp.path()) {
+                assert!(
+                    site.list_objects("manifest").unwrap().is_empty(),
+                    "{mode}: refusing writer must leave no manifests"
+                );
+            }
+        }
+    }
+
+    /// A scan that regresses — shows epoch N persistent evidence, then
+    /// later shows less — must fail hard at the next arbitration pass;
+    /// nothing a replaying-snapshot site reports can be trusted.
+    #[test]
+    fn erasure_visibility_regressing_scan_refused() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        // Seed a dead lease at epoch 4 so the claim must go to e5 —
+        // then after 12 list calls the site stops showing anything at
+        // epoch >= 4: the claim saw the floor, the protocol regressed.
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+        let child = erasure_spawn_child(
+            "erasure_visibility_regressing_scan_refused",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-reg"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "8_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-ge-after:12:4"),
+            ],
+        );
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "regressing scan must refuse");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("(Visibility)"),
+            "regressed scan must refuse as Visibility, got: {stderr}"
+        );
+    }
+
+    /// Partial-site visibility: a peer's senior divergent intent
+    /// visible on 1 of 5, then 2 of 5 sites during arbitration — a
+    /// single site reporting it is enough for the typed refusal; the
+    /// winner is unaffected.
+    #[test]
+    fn erasure_partial_site_senior_intent_refuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        let mut lease = super::ErasureLease {
+            writer: "w-mine".to_string(),
+            epoch: 5,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 0x5eed,
+        };
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-mine".to_string(),
+            lease_ttl_ms: 2_000,
+            lease_wait_ms: 10_000,
+        };
+        erasure_publish_own_claim(&sites, &lease);
+        let mut tracker = super::DeadlineTracker::new(opts.lease_ttl_ms);
+        let mut floors = vec![0u64; sites.len()];
+        let our_manifest = super::ErasureManifest {
+            version: 1,
+            data: 3,
+            parity: 2,
+            original_len: 4,
+            blake3: blake3::hash(b"ours").to_hex().to_string(),
+            shard_len: 4,
+            shard_digests: (0..5)
+                .map(|i| {
+                    blake3::hash(&[b"ours".as_slice(), &[i]].concat())
+                        .to_hex()
+                        .to_string()
+                })
+                .collect(),
+            path: Some("a.txt".to_string()),
+            writer: Some("w-mine".to_string()),
+            epoch: Some(5),
+        };
+        // Commit our manifest on all sites so the own-manifest check
+        // also exercises the confirm path.
+        for site in &sites {
+            site.write_object_atomic(
+                "w-mine",
+                &super::erasure_site_manifest_rel("a.txt", 5, "w-mine"),
+                &serde_json::to_vec_pretty(&our_manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        let planned = vec![(
+            "a.txt".to_string(),
+            super::erasure_manifest_key(&our_manifest),
+        )];
+        let now = super::erasure_now_unix_ms();
+        // Senior divergent intent on 1 of 5 sites -> Divergent.
+        erasure_craft_intent_object(
+            &sites[2],
+            "w-senior",
+            9,
+            now + 60_000,
+            &[("a.txt", serde_json::json!({"different": true}))],
+        );
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("(Divergent)"),
+            "1-of-5 visible senior intent must refuse: {err:#}"
+        );
+        // Now on a second site too — same refusal.
+        erasure_craft_intent_object(
+            &sites[4],
+            "w-senior",
+            9,
+            now + 60_000,
+            &[("a.txt", serde_json::json!({"different": true}))],
+        );
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("(Divergent)"), "{err:#}");
+        // And a clean control run on the same state minus the intents.
+        for site in [&sites[2], &sites[4]] {
+            site.remove_object("intent-e9.w-senior.json").unwrap();
+        }
+        super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .expect("own evidence + committed manifest visible => clean confirm");
+    }
+
+    /// Clock-skew hardening: a writer whose clock is ~1.5 TTLs BEHIND
+    /// this host's produces deadlines that look expired to us — yet it
+    /// is alive and still ratcheting. The contender must not claim over
+    /// it: it either waits it out (and is refused on divergence) or
+    /// fails with a typed ClockSkew naming the observed offset. Never
+    /// two successes.
+    #[test]
+    fn erasure_skewed_peer_behind_blocks_or_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        erasure_fault_fixture(temp.path());
+        let other_dir = temp.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("a.txt"), b"second".repeat(200)).unwrap();
+        // Skewed writer: clock 45s behind, 30s TTL — every deadline it
+        // writes looks ~15s expired to an unskewed reader. Its renewals
+        // still ratchet on schedule, so peers must see it as live.
+        let skewed = erasure_spawn_child(
+            "erasure_skewed_peer_behind_blocks_or_converges",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-lag"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-45000"),
+            ],
+        );
+        // Let the skewed writer establish its claim before the honest
+        // divergent contender starts.
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let honest = erasure_spawn_child(
+            "erasure_skewed_peer_behind_blocks_or_converges",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-honest"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+            ],
+        );
+        let out_a = skewed.wait_with_output().unwrap();
+        let out_b = honest.wait_with_output().unwrap();
+        let oks = [out_a.status.success(), out_b.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert_eq!(oks, 1, "skewed race must still produce one winner");
+        let stderr = String::from_utf8_lossy(&out_b.stderr);
+        assert!(
+            out_b.status.success()
+                || stderr.contains("(Divergent)")
+                || stderr.contains("(Fenced)")
+                || stderr.contains("(LeaseContended)")
+                || stderr.contains("(ClockSkew)"),
+            "honest contender must be refused typed, got: {stderr}"
+        );
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    /// Skewed-AHEAD dead writer: a crashed writer whose clock was far
+    /// ahead leaves a lease with a far-future deadline. The ratchet rule
+    /// bounds the takeover to one freeze window — the frozen deadline
+    /// proves death instead of being honored for its full skewed span.
+    #[test]
+    fn erasure_skewed_ahead_dead_writer_takeover_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        // A dead writer's lease: deadline 1h in our future, frozen.
+        let corpse = super::ErasureLease {
+            writer: "w-corpse".to_string(),
+            epoch: 4,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 3_600_000,
+            nonce: 7,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-corpse",
+                &super::erasure_lease_rel("w-corpse"),
+                &serde_json::to_vec(&corpse).unwrap(),
+            )
+            .unwrap();
+        }
+        let input = erasure_fault_fixture(temp.path());
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-taker".to_string(),
+            lease_ttl_ms: 1_500,
+            lease_wait_ms: 30_000,
+        };
+        let started = std::time::Instant::now();
+        super::erasure_spread_opts(&input, &sites, 3, 2, &opts)
+            .expect("frozen far-future lease must not block takeover");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "takeover must be bounded by the freeze window, not the skewed deadline: {elapsed:?}"
+        );
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    /// Skewed-behind zombie: suspended past takeover, then resumed — its
+    /// own lease looks live to its behind-clock but a takeover already
+    /// claimed seniority: refused or inert, never Ok on the shadowed
+    /// generation.
+    #[test]
+    fn erasure_skewed_zombie_resume_after_takeover() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        erasure_fault_fixture(temp.path());
+        // The takeover spreads *divergent* content — same content would
+        // legitimately converge the zombie's generation.
+        let divergent = temp.path().join("other");
+        std::fs::create_dir_all(divergent.join("sub")).unwrap();
+        std::fs::write(divergent.join("a.txt"), b"different".repeat(200)).unwrap();
+        std::fs::write(divergent.join("sub/b.bin"), b"other".repeat(500)).unwrap();
+        let child = erasure_spawn_child(
+            "erasure_skewed_zombie_resume_after_takeover",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-zombie"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-5000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(4_000));
+        let takeover = super::erasure_spread_opts(
+            &divergent,
+            &erasure_fault_local_sites(temp.path()),
+            3,
+            2,
+            &erasure_fault_opts("w-takeover"),
+        );
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "skewed zombie must not report success after takeover"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("(Divergent)")
+                || stderr.contains("(Fenced)")
+                || stderr.contains("(Visibility)")
+                || stderr.contains("(ClockSkew)"),
+            "skewed zombie must carry a typed refusal, got: {stderr}"
+        );
+        takeover.expect("takeover spread must converge");
+        erasure_fault_assert_converged_to(temp.path(), &divergent);
+    }
+
+    /// Three divergent writers under combined scan lies and clock skew:
+    /// one normal, one 45s behind, one blinded to recent epochs mid-
+    /// protocol. At most one Ok; every loser carries a typed refusal;
+    /// gather is byte-identical to the single winner's input.
+    #[test]
+    fn erasure_three_writer_skew_and_hiding() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input_a = erasure_fault_fixture(temp.path());
+        for (name, bytes) in [
+            ("other", b"second".repeat(200)),
+            ("third", b"third".repeat(200)),
+        ] {
+            let dir = temp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.txt"), bytes).unwrap();
+        }
+        let input_b = temp.path().join("other");
+        let input_c = temp.path().join("third");
+        let sites = erasure_fault_local_sites(temp.path());
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+        let name = "erasure_three_writer_skew_and_hiding";
+        let a = erasure_spawn_child(
+            name,
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+            ],
+        );
+        let b = erasure_spawn_child(
+            name,
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-45000"),
+            ],
+        );
+        let c = erasure_spawn_child(
+            name,
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-gamma"),
+                ("AGENTFS_CHILD_INPUT", "c"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-ge-after:20:3@/s4"),
+            ],
+        );
+        let outcomes = [
+            a.wait_with_output().unwrap(),
+            b.wait_with_output().unwrap(),
+            c.wait_with_output().unwrap(),
+        ];
+        let oks = outcomes.iter().filter(|o| o.status.success()).count();
+        assert!(oks <= 1, "at most one divergent writer may report success");
+        for outcome in outcomes.iter().filter(|o| !o.status.success()) {
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            assert!(
+                stderr.contains("(Divergent)")
+                    || stderr.contains("(Fenced)")
+                    || stderr.contains("(LeaseContended)")
+                    || stderr.contains("(Visibility)")
+                    || stderr.contains("(ClockSkew)"),
+                "loser must carry a typed refusal, got: {stderr}"
+            );
+        }
+        if oks == 1 {
+            let inputs = [&input_a, &input_b, &input_c];
+            let winner_input = inputs[outcomes.iter().position(|o| o.status.success()).unwrap()];
+            let output = temp.path().join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+            let mut expected = Vec::new();
+            super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
+            let mut actual = Vec::new();
+            super::collect_tree_files(&output, &output, &mut actual).unwrap();
+            assert_eq!(
+                expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+                actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+                "gathered tree must contain exactly the winner's files"
+            );
+            for (rel, _) in &expected {
+                assert_eq!(
+                    std::fs::read(winner_input.join(rel)).unwrap(),
+                    std::fs::read(output.join(rel)).unwrap(),
+                    "{rel} must restore byte-identically"
+                );
+            }
+        }
+    }
+
+    /// prune --apply refuses on unverifiable evidence: an expired lease
+    /// that ratchets during the freeze window is a live skewed writer,
+    /// not dead residue.
+    #[test]
+    fn erasure_prune_ratcheting_evidence_refuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-winner")).unwrap();
+        // An expired-looking lease whose deadline keeps ratcheting —
+        // a live writer whose clock is behind ours.
+        let ghost = super::ErasureLease {
+            writer: "w-ghost".to_string(),
+            epoch: 9,
+            deadline_unix_ms: super::erasure_now_unix_ms() - 1_000,
+            nonce: 11,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-ghost",
+                &super::erasure_lease_rel("w-ghost"),
+                &serde_json::to_vec(&ghost).unwrap(),
+            )
+            .unwrap();
+        }
+        // Ratchet it mid-freeze: the prune's second observation sees a
+        // moved deadline and must refuse.
+        let root = temp.path().to_path_buf();
+        let ratcheter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            for i in 0..5 {
+                let site = super::ErasureSite::Local(root.join(format!("s{i}")));
+                let renewed = super::ErasureLease {
+                    writer: "w-ghost".to_string(),
+                    epoch: 9,
+                    deadline_unix_ms: super::erasure_now_unix_ms() + 500,
+                    nonce: 11,
+                };
+                let _ = site.write_object_atomic(
+                    "w-ghost",
+                    &super::erasure_lease_rel("w-ghost"),
+                    &serde_json::to_vec(&renewed).unwrap(),
+                );
+            }
+        });
+        let err = super::erasure_prune_sites(&sites, true, 1_500).unwrap_err();
+        ratcheter.join().unwrap();
+        assert!(
+            format!("{err:#}").contains("(ClockSkew)") || format!("{err:#}").contains("(Fenced)"),
+            "ratcheting evidence must refuse the apply, got: {err:#}"
+        );
+        // And the dry run reported the unproven state explicitly.
+        for site in &sites {
+            let _ = site.remove_object(&super::erasure_lease_rel("w-ghost"));
+        }
+        let dry = super::erasure_prune_sites(&sites, false, 1_500).unwrap();
+        assert!(dry["safe_to_prune"].as_bool().unwrap());
+    }
+
     /// Clock skew on coordination deadlines costs liveness, never
     /// safety: a far-future junior intent must not block; a far-future
     /// *senior* divergent intent produces an honest refusal (it is
@@ -12237,12 +13642,16 @@ mod tests {
             writer: "w-mine3".to_string(),
             epoch: 5,
             deadline_unix_ms: now + 60_000,
+            nonce: 0x5eed,
         };
         let opts = super::ErasureSpreadOptions {
             writer: "w-mine3".to_string(),
-            lease_ttl_ms: 60_000,
-            lease_wait_ms: 300,
+            lease_ttl_ms: 2_000,
+            lease_wait_ms: 10_000,
         };
+        erasure_publish_own_claim(&sites, &lease);
+        let mut tracker = super::DeadlineTracker::new(opts.lease_ttl_ms);
+        let mut floors = vec![0u64; sites.len()];
         let planned = vec![("a.txt".to_string(), serde_json::json!({"ours": true}))];
         erasure_craft_intent_object(
             &sites[0],
@@ -12251,8 +13660,16 @@ mod tests {
             far,
             &[("a.txt", serde_json::json!({"different": true}))],
         );
-        let err =
-            super::erasure_confirm_commit(&sites, &opts, &mut lease, None, &planned).unwrap_err();
+        let err = super::erasure_confirm_commit(
+            &sites,
+            &opts,
+            &mut lease,
+            None,
+            &planned,
+            &mut tracker,
+            &mut floors,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("(Divergent)"), "{err:#}");
     }
 
@@ -12299,6 +13716,7 @@ mod tests {
             writer: "w-live".to_string(),
             epoch: 9,
             deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 3,
         };
         sites[0]
             .write_object_atomic(
@@ -12307,19 +13725,19 @@ mod tests {
                 &serde_json::to_vec(&live).unwrap(),
             )
             .unwrap();
-        let dry = super::erasure_prune_sites(&sites, false).unwrap();
+        let dry = super::erasure_prune_sites(&sites, false, 1_500).unwrap();
         assert!(!dry["safe_to_prune"].as_bool().unwrap());
         assert!(
             !dry["shadowed_manifests"].as_array().unwrap().is_empty(),
             "dry run must list the shadowed generation"
         );
-        let err = super::erasure_prune_sites(&sites, true).unwrap_err();
+        let err = super::erasure_prune_sites(&sites, true, 1_500).unwrap_err();
         assert!(format!("{err:#}").contains("(Fenced)"), "{err:#}");
         sites[0]
             .remove_object(&super::erasure_lease_rel("w-live"))
             .unwrap();
 
-        let report = super::erasure_prune_sites(&sites, true).unwrap();
+        let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
         assert!(report["safe_to_prune"].as_bool().unwrap());
         assert!(report["objects_removed"].as_u64().unwrap() >= 2);
         assert!(std::fs::read_dir(temp.path().join("s0/manifest"))
@@ -12369,13 +13787,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sites = erasure_fault_local_sites(temp.path());
         let opts = erasure_coord_opts("w-old");
-        let mut lease = super::claim_lease_set(&sites, &opts).unwrap();
+        let mut tracker = super::DeadlineTracker::new(opts.lease_ttl_ms);
+        let mut floors = vec![0u64; sites.len()];
+        let mut lease = super::claim_lease_set(&sites, &opts, &mut tracker, &mut floors).unwrap();
         // A higher-epoch live lease appears (takeover while we were
         // paused past our deadline — simulated directly).
         let usurper = super::ErasureLease {
             writer: "w-new".to_string(),
             epoch: lease.epoch + 5,
             deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 2,
         };
         for site in &sites {
             site.write_object_atomic(
@@ -12385,7 +13806,7 @@ mod tests {
             )
             .unwrap();
         }
-        let error = super::renew_lease_set(&sites, &opts, &mut lease)
+        let error = super::renew_lease_set(&sites, &opts, &mut lease, &mut tracker)
             .err()
             .unwrap();
         let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
@@ -12402,6 +13823,7 @@ mod tests {
             writer: "w-skewed".to_string(),
             epoch: 7,
             deadline_unix_ms: super::erasure_now_unix_ms() + 3_600_000,
+            nonce: 4,
         };
         for site in &sites {
             site.write_object_atomic(
@@ -12416,16 +13838,22 @@ mod tests {
             lease_ttl_ms: 1_500,
             lease_wait_ms: 600,
         };
-        let error = super::claim_lease_set(&sites, &contender).err().unwrap();
+        let mut tracker = super::DeadlineTracker::new(contender.lease_ttl_ms);
+        let mut floors = vec![0u64; sites.len()];
+        let error = super::claim_lease_set(&sites, &contender, &mut tracker, &mut floors)
+            .err()
+            .unwrap();
         let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
         assert_eq!(site_error.kind, super::ErasureSiteErrorKind::LeaseContended);
 
-        // Clock skew backward: a lease already expired is fair game —
-        // takeover proceeds without waiting.
+        // Clock skew backward: a lease already expired is fair game once
+        // the freeze observation proves it dead — a wait window longer
+        // than the TTL is needed for that proof.
         let expired = super::ErasureLease {
             writer: "w-skewed".to_string(),
             epoch: 8,
             deadline_unix_ms: 1,
+            nonce: 5,
         };
         for site in &sites {
             site.write_object_atomic(
@@ -12435,7 +13863,14 @@ mod tests {
             )
             .unwrap();
         }
-        let lease = super::claim_lease_set(&sites, &contender).unwrap();
+        // Expired evidence is dead only after a freeze window of
+        // observation — the claim still succeeds, just after proving
+        // no ratchet is coming.
+        let patient = super::ErasureSpreadOptions {
+            lease_wait_ms: 10_000,
+            ..contender
+        };
+        let lease = super::claim_lease_set(&sites, &patient, &mut tracker, &mut floors).unwrap();
         assert!(lease.epoch > 8, "epoch must advance past the stale floor");
     }
 
