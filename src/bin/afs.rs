@@ -1553,10 +1553,8 @@ fn main() -> Result<()> {
             ssh_identity,
         } => {
             let sites = match output {
-                Some(base) => {
-                    ErasureSite::parse(&base, ssh_port, ssh_identity.as_deref())?
-                        .children(data + parity)
-                }
+                Some(base) => ErasureSite::parse(&base, ssh_port, ssh_identity.as_deref())?
+                    .children(data + parity),
                 None => site
                     .iter()
                     .map(|spec| ErasureSite::parse(spec, ssh_port, ssh_identity.as_deref()))
@@ -5761,6 +5759,22 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
         name.to_string_lossy(),
         std::process::id()
     ));
+    // Remove stale staging temps left by crashed writers of this same
+    // object. The `.<name>.tmp-` prefix never collides with a committed
+    // object name. Boundary: one writer per destination file at a time —
+    // concurrent spreads to the same site are unsupported.
+    let stale_prefix = format!(".{}.tmp-", name.to_string_lossy());
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&stale_prefix)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     fs::write(&temporary, bytes)?;
     fs::File::open(&temporary)?.sync_all()?;
     fs::rename(&temporary, path)?;
@@ -5837,7 +5851,11 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
                     || (verify_shards
                         && blake3::hash(&shard).to_hex().to_string()
                             != manifest.shard_digests[index]);
-                if corrupt { None } else { Some(shard) }
+                if corrupt {
+                    None
+                } else {
+                    Some(shard)
+                }
             }
             None => None,
         };
@@ -5920,7 +5938,11 @@ impl ErasureSiteError {
 
 impl std::fmt::Display for ErasureSiteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "erasure site {} ({:?}): {}", self.site, self.kind, self.detail)
+        write!(
+            f,
+            "erasure site {} ({:?}): {}",
+            self.site, self.kind, self.detail
+        )
     }
 }
 
@@ -5945,11 +5967,7 @@ enum ErasureSite {
 impl ErasureSite {
     /// Parse one `--site` value: containing ':' before any '/' means
     /// `[user@]host:/absolute/path`, otherwise a local directory.
-    fn parse(
-        spec: &str,
-        ssh_port: Option<u16>,
-        identity_file: Option<&Path>,
-    ) -> Result<Self> {
+    fn parse(spec: &str, ssh_port: Option<u16>, identity_file: Option<&Path>) -> Result<Self> {
         let looks_remote = spec
             .find(':')
             .is_some_and(|colon| spec.find('/').is_none_or(|slash| colon < slash));
@@ -6152,9 +6170,9 @@ impl ErasureSite {
                     p = shell_quote(&format!("{}/{relative}", path))
                 );
                 let mut command = self.remote_command(&script)?;
-                let output = command.output().with_context(|| {
-                    format!("launching stat on {}", self.describe())
-                })?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("launching stat on {}", self.describe()))?;
                 if output.status.code() == Some(44) {
                     return Ok(None);
                 }
@@ -6189,6 +6207,21 @@ impl ErasureSite {
     fn write_object_atomic(&self, relative: &str, bytes: &[u8]) -> Result<()> {
         match self {
             ErasureSite::Local(root) => {
+                if erasure_fault_armed("upload-mid") {
+                    // Simulated kill -9 mid-upload: a truncated staging
+                    // temp is left behind and never renamed into place.
+                    let path = root.join(relative);
+                    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                        let _ = fs::create_dir_all(parent);
+                        let temp = parent.join(format!(
+                            ".{}.tmp-{}",
+                            name.to_string_lossy(),
+                            std::process::id()
+                        ));
+                        let _ = fs::write(&temp, &bytes[..bytes.len() / 2]);
+                    }
+                    std::process::exit(137);
+                }
                 write_file_atomically(&root.join(relative), bytes).map_err(|error| {
                     ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
@@ -6204,28 +6237,50 @@ impl ErasureSite {
                 // Fixed temp name per remote process ($$ is the remote
                 // shell's PID): the file's own name never enters the
                 // script unquoted, so spaces or quotes in user filenames
-                // cannot word-split the upload path.
+                // cannot word-split the upload path. Stale `.upload-*`
+                // temps from crashed uploads are removed first — safe
+                // because only one spread writer per site is supported.
                 let script = format!(
                     concat!(
                         "set -e; umask 077; mkdir -p {dir}; ",
+                        "rm -f {dir}/.upload-*; ",
                         "t={dir}/.upload-$$; ",
                         "dd of=\"$t\" bs=1M conv=fsync status=none; ",
-                        "sync -f \"$t\" 2>/dev/null || true; ",
-                        "mv -f \"$t\" {full}"
+                        "mv -f \"$t\" {full}; ",
+                        // syncfs after the rename: makes the parent
+                        // directory entry durable, not just the file
+                        // bytes. Without it a power loss can lose the
+                        // rename itself. Required (under set -e) — a
+                        // remote without `sync -f` fails loudly rather
+                        // than silently skipping durability.
+                        "sync -f {full}"
                     ),
                     dir = shell_quote(dir),
                     full = shell_quote(&full),
                 );
                 let mut command = self.remote_command(&script)?;
-                run_stdin_output(&mut command, bytes, "erasure shard upload").map_err(
-                    |error| {
-                        ErasureSiteError::new(
-                            ErasureSiteErrorKind::Transport,
-                            &self.describe(),
-                            format!("writing {relative}: {error:#}"),
-                        )
-                    },
-                )?;
+                if erasure_fault_armed("upload-mid") {
+                    // Simulated kill -9 / severed SSH mid-upload: stream
+                    // half the object, then die. The remote dd sees its
+                    // stdin close and leaves a partial `.upload-*` temp.
+                    use std::io::Write;
+                    let mut child = command
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()?;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&bytes[..bytes.len() / 2]);
+                    }
+                    std::process::exit(137);
+                }
+                run_stdin_output(&mut command, bytes, "erasure shard upload").map_err(|error| {
+                    ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!("writing {relative}: {error:#}"),
+                    )
+                })?;
                 Ok(())
             }
         }
@@ -6259,9 +6314,9 @@ impl ErasureSite {
                     p = shell_quote(&format!("{}/{relative}", path))
                 );
                 let mut command = self.remote_command(&script)?;
-                let output = command.output().with_context(|| {
-                    format!("launching listing on {}", self.describe())
-                })?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("launching listing on {}", self.describe()))?;
                 if !output.status.success() {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
@@ -6281,21 +6336,18 @@ impl ErasureSite {
                 String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .filter(|line| !line.is_empty())
-                    .map(|line| {
-                        line.strip_prefix("./").unwrap_or(line).to_string()
-                    })
+                    .map(|line| line.strip_prefix("./").unwrap_or(line).to_string())
                     .collect()
             }
         };
         for name in &names {
-            validate_erasure_relative(name)
-                .map_err(|detail| {
-                    ErasureSiteError::new(
-                        ErasureSiteErrorKind::TraversalRejected,
-                        &self.describe(),
-                        detail,
-                    )
-                })?;
+            validate_erasure_relative(name).map_err(|detail| {
+                ErasureSiteError::new(
+                    ErasureSiteErrorKind::TraversalRejected,
+                    &self.describe(),
+                    detail,
+                )
+            })?;
         }
         Ok(names)
     }
@@ -6303,6 +6355,21 @@ impl ErasureSite {
 
 /// Reject any site-relative path that could escape the tree: empty,
 /// absolute, containing `..`, backslashes, or control characters. Applied
+/// Env-gated crash fault injection for erasure transport testing: when
+/// `AGENTFS_ERASURE_FAULT` equals `point`, the process dies as if kill -9
+/// arrived at that exact moment, leaving whatever partial on-disk state a
+/// real crash would leave. Off by default and unreachable in normal
+/// operation — the variable must be set explicitly, and only tests set it.
+fn erasure_fault_armed(point: &str) -> bool {
+    std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(point)
+}
+
+fn erasure_fault(point: &str) {
+    if erasure_fault_armed(point) {
+        std::process::exit(137);
+    }
+}
+
 /// to remote listings and manifest-derived names alike.
 fn validate_erasure_relative(name: &str) -> Result<(), String> {
     let bad = name.is_empty()
@@ -6327,7 +6394,10 @@ fn erasure_site_manifest_rel(relative: &str) -> String {
 }
 
 fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String {
-    format!("data/{relative}/{}", erasure_named_shard_file(index, digest))
+    format!(
+        "data/{relative}/{}",
+        erasure_named_shard_file(index, digest)
+    )
 }
 
 /// Split every file of `input` into `data + parity` shards and place shard
@@ -6431,16 +6501,24 @@ fn erasure_spread(
                     .with_context(|| format!("uploading to {site_name}"))?;
                 uploaded += 1;
             }
+            erasure_fault("post-rename");
             site.write_object_atomic(&manifest_rel, &manifest_bytes)
                 .with_context(|| format!("committing manifest on {site_name}"))?;
+            erasure_fault("post-manifest");
         }
     }
     // Site index markers let `erasure-gather --site` map each site back to
     // its shard index even when given a subset or a different order.
     for (index, site) in sites.iter().enumerate() {
-        site.write_object_atomic(".site-index", format!("{index}
-").as_bytes())
-            .with_context(|| format!("marking site index on {}", site.describe()))?;
+        site.write_object_atomic(
+            ".site-index",
+            format!(
+                "{index}
+"
+            )
+            .as_bytes(),
+        )
+        .with_context(|| format!("marking site index on {}", site.describe()))?;
     }
     Ok(serde_json::json!({
         "files": files.len(),
@@ -6521,9 +6599,8 @@ fn erasure_gather_sites(
                 _ => continue,
             }
         }
-        let manifest = manifest.ok_or_else(|| {
-            anyhow!("no readable manifest for {relative} on any reachable site")
-        })?;
+        let manifest = manifest
+            .ok_or_else(|| anyhow!("no readable manifest for {relative} on any reachable site"))?;
         if manifest.version != 1 {
             return Err(anyhow!(
                 "unsupported erasure manifest version {} for {relative}",
@@ -6554,8 +6631,7 @@ fn erasure_gather_sites(
                     // mismatch is a corrupt site shard — exactly like a
                     // lost site — never wrong bytes into the decode.
                     let corrupt = bytes.len() != manifest.shard_len
-                        || (verify_shards
-                            && blake3::hash(&bytes).to_hex().to_string() != digest);
+                        || (verify_shards && blake3::hash(&bytes).to_hex().to_string() != digest);
                     if corrupt {
                         eprintln!(
                             "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
@@ -6583,8 +6659,7 @@ fn erasure_gather_sites(
                 manifest.data
             ));
         }
-        let reconstructed =
-            agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
+        let reconstructed = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
         let digest = blake3::hash(&reconstructed).to_hex().to_string();
         if digest != manifest.blake3 {
             return Err(anyhow!(
@@ -6592,6 +6667,7 @@ fn erasure_gather_sites(
                 manifest.blake3
             ));
         }
+        erasure_fault("gather-pre-publish");
         write_file_atomically(&output.join(relative), &reconstructed)?;
         files += 1;
         bytes += manifest.original_len;
@@ -6603,7 +6679,11 @@ fn erasure_gather_sites(
 /// `.site-index` marker names its shard index; a site without a marker
 /// falls back to its position in the argument list (which is the spread
 /// order for the common re-invocation).
-fn gather_arg_sites(specs: &[String], ssh_port: Option<u16>, identity_file: Option<&Path>) -> Result<Vec<Option<(usize, ErasureSite)>>> {
+fn gather_arg_sites(
+    specs: &[String],
+    ssh_port: Option<u16>,
+    identity_file: Option<&Path>,
+) -> Result<Vec<Option<(usize, ErasureSite)>>> {
     let mut by_index: Vec<Option<(usize, ErasureSite)>> = Vec::new();
     for (position, spec) in specs.iter().enumerate() {
         let site = ErasureSite::parse(spec, ssh_port, identity_file)?;
@@ -8837,6 +8917,436 @@ mod tests {
                 !external_destination.join(relative).exists(),
                 "external-custody replication copied key material: {relative}"
             );
+        }
+    }
+    // ---- crash-consistency fault injection (AGENTFS_ERASURE_FAULT) ----
+    //
+    // Every fault point dies as kill -9 would, mid-operation, leaving the
+    // exact on-disk state a crash leaves. The recursive-child harness
+    // re-runs the same test name in a subprocess with the fault armed;
+    // the parent then verifies post-crash state and resume convergence.
+
+    fn erasure_fault_fixture(root: &std::path::Path) -> std::path::PathBuf {
+        let input = root.join("tree");
+        std::fs::create_dir_all(input.join("sub")).unwrap();
+        std::fs::write(input.join("a.txt"), b"fault-injection-a".repeat(300)).unwrap();
+        let pattern: Vec<u8> = (0..48_000u32).map(|i| (i % 197) as u8).collect();
+        std::fs::write(input.join("sub/b.bin"), &pattern).unwrap();
+        input
+    }
+
+    fn erasure_fault_local_sites(root: &std::path::Path) -> Vec<super::ErasureSite> {
+        (0..5)
+            .map(|index| super::ErasureSite::Local(root.join(format!("s{index}"))))
+            .collect()
+    }
+
+    fn erasure_fault_mapped_sites(
+        root: &std::path::Path,
+    ) -> Vec<Option<(usize, super::ErasureSite)>> {
+        (0..5)
+            .map(|index| {
+                Some((
+                    index,
+                    super::ErasureSite::Local(root.join(format!("s{index}"))),
+                ))
+            })
+            .collect()
+    }
+
+    fn erasure_fault_remote_sites(root: &std::path::Path) -> Option<Vec<super::ErasureSite>> {
+        let available = std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "localhost",
+                "true",
+            ])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        available.then(|| {
+            (0..5)
+                .map(|index| {
+                    super::ErasureSite::parse(
+                        &format!("localhost:{}", root.join(format!("r{index}")).display()),
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        })
+    }
+
+    /// Re-run the named test in a child process with a fault point armed.
+    /// The child dies at the fault (exit 137); the parent verifies the
+    /// crash state and drives the resume.
+    fn erasure_run_faulted_child(
+        test_name: &str,
+        root: &std::path::Path,
+        fault: &str,
+    ) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                format!("tests::{test_name}"),
+                "--exact".to_string(),
+                "--include-ignored".to_string(),
+                "--nocapture".to_string(),
+            ])
+            .env("AGENTFS_FAULT_CHILD", "1")
+            .env("AGENTFS_FAULT_ROOT", root)
+            .env("AGENTFS_ERASURE_FAULT", fault)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    }
+
+    fn erasure_fault_spread_child(remote: bool) -> ! {
+        let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+        let input = erasure_fault_fixture(&root);
+        let sites = if remote {
+            erasure_fault_remote_sites(&root).expect("ssh localhost required for fault child")
+        } else {
+            erasure_fault_local_sites(&root)
+        };
+        let _ = super::erasure_spread(&input, &sites, 3, 2);
+        std::process::exit(42); // reaching here means the fault never fired
+    }
+
+    /// After crash + resume: gather is byte-identical and a further spread
+    /// is a verified no-op (zero counted uploads).
+    fn erasure_fault_assert_converged(root: &std::path::Path) {
+        let input = erasure_fault_fixture(root);
+        let sites = erasure_fault_local_sites(root);
+        // First post-crash run is the resume; second must be a no-op.
+        super::erasure_spread(&input, &sites, 3, 2).unwrap();
+        let report = super::erasure_spread(&input, &sites, 3, 2).unwrap();
+        assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 0);
+        let output = root.join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(output.join(relative)).unwrap(),
+                "{relative} must restore byte-identically after crash + resume"
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_fault_upload_mid_resume_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = erasure_run_faulted_child(
+            "erasure_fault_upload_mid_resume_converges",
+            temp.path(),
+            "upload-mid",
+        );
+        assert_eq!(status.code(), Some(137), "child must die at upload-mid");
+
+        // The crash leaves a torn staging temp (truncated, never renamed);
+        // no partial object is visible under a committed name.
+        let dir = temp.path().join("s0/data/a.txt");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            names.iter().any(|n| n.contains(".tmp-")),
+            "torn staging temp expected under s0: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("shard-")).count(),
+            0,
+            "no committed shard may exist before rename: {names:?}"
+        );
+
+        // Resume converges; the stale temp is cleaned by the writer.
+        let input = erasure_fault_fixture(temp.path());
+        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains(".tmp-")),
+            "stale staging temps must be cleaned on resume: {names:?}"
+        );
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    #[test]
+    fn erasure_fault_post_rename_resume_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = erasure_run_faulted_child(
+            "erasure_fault_post_rename_resume_converges",
+            temp.path(),
+            "post-rename",
+        );
+        assert_eq!(status.code(), Some(137));
+
+        // Crash landed after the shard rename but before the manifest:
+        // the shard object exists, the manifest does not.
+        let dir = temp.path().join("s0/data/a.txt");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("shard-")).count(),
+            1,
+            "committed shard expected after post-rename crash: {names:?}"
+        );
+        assert!(!temp.path().join("s0/manifest/a.txt.json").exists());
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    #[test]
+    fn erasure_fault_post_manifest_missing_site_index() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = erasure_run_faulted_child(
+            "erasure_fault_post_manifest_missing_site_index",
+            temp.path(),
+            "post-manifest",
+        );
+        assert_eq!(status.code(), Some(137));
+
+        // Crash landed after a manifest commit but before .site-index
+        // markers: manifests exist, no site index marker does.
+        assert!(temp.path().join("s0/manifest/a.txt.json").exists());
+        assert!(!temp.path().join("s0/.site-index").exists());
+
+        // Resume converges and rewrites the markers.
+        let input = erasure_fault_fixture(temp.path());
+        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("s0/.site-index"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    #[test]
+    fn erasure_fault_gather_pre_publish_no_partial_output() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+            let output = root.join("out");
+            let _ = super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output);
+            std::process::exit(42);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+
+        let status = erasure_run_faulted_child(
+            "erasure_fault_gather_pre_publish_no_partial_output",
+            temp.path(),
+            "gather-pre-publish",
+        );
+        assert_eq!(status.code(), Some(137));
+
+        // No partial file ever appears at the destination path.
+        let output = temp.path().join("out");
+        if output.exists() {
+            let mut strays = Vec::new();
+            super::collect_tree_files(&output, &output, &mut strays).unwrap();
+            assert!(strays.is_empty(), "no output may be published: {strays:?}");
+        }
+
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        assert_eq!(
+            std::fs::read(input.join("a.txt")).unwrap(),
+            std::fs::read(output.join("a.txt")).unwrap()
+        );
+    }
+
+    #[test]
+    fn erasure_fault_severed_ssh_upload_resume_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(true);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let Some(sites) = erasure_fault_remote_sites(temp.path()) else {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        };
+        let input = erasure_fault_fixture(temp.path());
+        let status = erasure_run_faulted_child(
+            "erasure_fault_severed_ssh_upload_resume_converges",
+            temp.path(),
+            "upload-mid",
+        );
+        assert_eq!(status.code(), Some(137), "child must die mid-remote-upload");
+
+        // Resume over SSH converges; stale remote .upload-* temps are
+        // removed by the next upload into that directory.
+        super::erasure_spread(&input, &sites, 3, 2).unwrap();
+        let leftover = ["r0", "r1", "r2", "r3", "r4"]
+            .iter()
+            .flat_map(|site| {
+                let dir = temp.path().join(site).join("data/a.txt");
+                std::fs::read_dir(&dir)
+                    .map(|d| {
+                        d.flatten()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .filter(|name| name.starts_with(".upload-"))
+            .count();
+        assert_eq!(leftover, 0, "remote .upload-* temps must be cleaned");
+
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = (0..5)
+            .map(|index| {
+                Some((
+                    index,
+                    super::ErasureSite::parse(
+                        &format!(
+                            "localhost:{}",
+                            temp.path().join(format!("r{index}")).display()
+                        ),
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                ))
+            })
+            .collect();
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&mapped, &output).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(output.join(relative)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_stale_temps_ignored_and_cleaned() {
+        use super::{erasure_gather_sites, erasure_spread};
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+
+        // Pre-seed a first spread so stale temps sit beside live objects.
+        erasure_spread(&input, &sites, 3, 2).unwrap();
+
+        // Simulate an interrupted upload on s0: committed shard + manifest
+        // gone, a foreign-PID staging temp and a remote-style .upload-*
+        // stray left behind. The resuming writer must clean the .tmp-
+        // form; .upload-* belongs to the remote writer's namespace and is
+        // left untouched but ignored.
+        let dir = temp.path().join("s0/data/a.txt");
+        let committed = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("shard-"))
+            .unwrap();
+        std::fs::remove_file(dir.join(&committed)).unwrap();
+        std::fs::remove_file(temp.path().join("s0/manifest/a.txt.json")).unwrap();
+        std::fs::write(dir.join(format!(".{committed}.tmp-99999")), b"torn").unwrap();
+        std::fs::write(dir.join(".upload-99999"), b"torn-remote").unwrap();
+        erasure_spread(&input, &sites, 3, 2).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains(".tmp-")),
+            "stale staging temps must be cleaned: {names:?}"
+        );
+        // The .upload-* stray is ignored rather than deleted: only the
+        // remote writer that owns that namespace may clean it.
+        assert!(names.iter().any(|n| n == ".upload-99999"));
+        // Live shards untouched.
+        assert!(names.iter().any(|n| n.starts_with("shard-000-")));
+
+        let output = temp.path().join("restored");
+        erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        assert_eq!(
+            std::fs::read(input.join("a.txt")).unwrap(),
+            std::fs::read(output.join("a.txt")).unwrap()
+        );
+    }
+
+    #[test]
+    fn erasure_manifest_v1_layout_still_reads() {
+        use super::{erasure_gather_sites, ErasureSite};
+        let temp = tempfile::tempdir().unwrap();
+        // Craft the v1 site layout directly: shard-NNN.bin names and a
+        // manifest without shard_digests.
+        let payload = b"version-one-manifest".repeat(500);
+        let coded = agentfs::erasure_encode(&payload, 3, 2).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "data": 3,
+            "parity": 2,
+            "original_len": coded.original_len,
+            "blake3": blake3::hash(&payload).to_hex().to_string(),
+            "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        for (index, shard) in coded.shards.iter().enumerate() {
+            let site = temp.path().join(format!("v{index}"));
+            std::fs::create_dir_all(site.join("data/f.txt")).unwrap();
+            std::fs::create_dir_all(site.join("manifest")).unwrap();
+            std::fs::write(site.join(format!("data/f.txt/shard-{index:03}.bin")), shard).unwrap();
+            std::fs::write(site.join("manifest/f.txt.json"), &manifest_bytes).unwrap();
+        }
+        let mapped: Vec<Option<(usize, ErasureSite)>> = (0..5)
+            .map(|index| {
+                Some((
+                    index,
+                    ErasureSite::Local(temp.path().join(format!("v{index}"))),
+                ))
+            })
+            .collect();
+        let output = temp.path().join("restored");
+        erasure_gather_sites(&mapped, &output).unwrap();
+        assert_eq!(std::fs::read(output.join("f.txt")).unwrap(), payload);
+    }
+
+    /// Mixed-fault soak: cycles every fault point through real faulted
+    /// children, resuming after each and asserting convergence. Ignored
+    /// by default; run with `forge test -- --ignored erasure_fault_soak`.
+    #[test]
+    #[ignore = "long-running fault soak"]
+    fn erasure_fault_soak() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let faults = ["upload-mid", "post-rename", "post-manifest"];
+        for round in 0..12u64 {
+            let temp = tempfile::tempdir().unwrap();
+            let fault = faults[(round % faults.len() as u64) as usize];
+            let status = erasure_run_faulted_child("erasure_fault_soak", temp.path(), fault);
+            assert_eq!(status.code(), Some(137), "round {round} ({fault})");
+            erasure_fault_assert_converged(temp.path());
         }
     }
 }
