@@ -265,6 +265,9 @@ enum Commands {
     /// Release the current replication lease (remote protocol endpoint).
     #[command(hide = true)]
     ReplicationRelease { volume: PathBuf },
+    /// Run a persistent replication agent on stdin/stdout (remote protocol endpoint).
+    #[command(hide = true)]
+    ReplicationAgent { volume: PathBuf },
     /// Prepare one bincode replication frame without committing it (remote protocol endpoint).
     #[command(hide = true)]
     ReplicationPrepare {
@@ -607,6 +610,7 @@ fn main() -> Result<()> {
                     std::sync::Arc<SshReplicationCoordinator>,
                     std::sync::Arc<std::sync::atomic::AtomicBool>,
                 )> = None;
+                let mut renewal_handle: Option<std::thread::JoinHandle<()>> = None;
                 if !sync_ssh.is_empty() {
                     let sync_config = SshRestoreConfig {
                         remote_afs: &sync_remote_afs,
@@ -688,7 +692,7 @@ fn main() -> Result<()> {
                     // FUSE session ends, this writer stops renewing and releases
                     // its leases instead of making the next writer wait out the
                     // lease TTL.
-                    std::thread::spawn(move || loop {
+                    renewal_handle = Some(std::thread::spawn(move || loop {
                         for _ in 0..40 {
                             if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
@@ -703,7 +707,7 @@ fn main() -> Result<()> {
                                 "agentfs: synchronous replication lease renewal failed; further writes will be refused"
                             );
                         }
-                    });
+                    }));
                 }
                 let mount_result = agentfs::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()));
@@ -713,7 +717,17 @@ fn main() -> Result<()> {
                     // out the lease TTL. A crash or kill skips this path,
                     // which is exactly what lease expiry protects.
                     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(handle) = renewal_handle.take() {
+                        // The renewal thread holds the last coordinator Arc
+                        // clone; joining it (bounded by the shutdown flag)
+                        // lets the endpoint destructors run below instead of
+                        // being skipped at process exit, which would leak
+                        // the persistent replication agents and the writer
+                        // locks they hold on the replicas.
+                        let _ = handle.join();
+                    }
                     coordinator.release();
+                    drop(coordinator);
                 }
                 mount_result?;
             }
@@ -1040,6 +1054,9 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string(&serde_json::json!({ "released_epoch": envelope.epoch }))?
             );
+        }
+        Commands::ReplicationAgent { volume } => {
+            run_replication_agent(&volume, &options)?;
         }
         Commands::ReplicationPrepare { volume, file } => {
             let mut bytes = Vec::new();
@@ -1849,6 +1866,147 @@ struct ReplicationLeaseEnvelope {
     epoch: u64,
 }
 
+/// Persistent replication-agent protocol. One length-prefixed bincode frame
+/// per message: an 8-byte little-endian length followed by the payload. The
+/// agent keeps the replica volume open for the whole mount, so a replicated
+/// transaction costs one round trip instead of a process spawn plus a full
+/// volume open and journal scan.
+#[derive(Serialize, Deserialize)]
+enum ReplicationAgentRequest {
+    Prepare { epoch: u64, frame: ReplicationFrame },
+    Commit { epoch: u64, tx: u64 },
+    Abort { epoch: u64, tx: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
+enum ReplicationAgentResponse {
+    Ready { head_tx: u64 },
+    Prepare(Result<ReplicationApplyReport, String>),
+    Commit(Result<ReplicationApplyReport, String>),
+    Abort(Result<u64, String>),
+}
+
+fn write_agent_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<()> {
+    let payload = bincode::serialize(value)?;
+    writer.write_all(&(payload.len() as u64).to_le_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn read_agent_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<T> {
+    let mut len_bytes = [0u8; 8];
+    reader.read_exact(&mut len_bytes)?;
+    let len = u64::from_le_bytes(len_bytes);
+    if len > (1u64 << 32) {
+        return Err(anyhow!(
+            "replication agent frame length {len} is implausible"
+        ));
+    }
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload)?;
+    Ok(bincode::deserialize(&payload)?)
+}
+
+fn replication_agent_prepare(
+    path: &Path,
+    volume: &Volume,
+    epoch: u64,
+    frame: &ReplicationFrame,
+) -> Result<ReplicationApplyReport> {
+    let _epoch_lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockShared)?;
+    validate_replication_epoch(path, epoch)?;
+    Ok(volume.prepare_replication_frame(frame)?)
+}
+
+fn replication_agent_commit(
+    path: &Path,
+    volume: &Volume,
+    epoch: u64,
+    tx: u64,
+) -> Result<ReplicationApplyReport> {
+    let _epoch_lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockShared)?;
+    validate_replication_epoch(path, epoch)?;
+    if volume.prepared_replication_frame()?.map(|frame| frame.tx) != Some(tx) {
+        return Err(anyhow!(
+            "prepared replication transaction does not match commit tx {tx}"
+        ));
+    }
+    Ok(volume.commit_prepared_replication_frame()?)
+}
+
+fn replication_agent_abort(path: &Path, volume: &Volume, epoch: u64, tx: u64) -> Result<u64> {
+    let _epoch_lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockShared)?;
+    validate_replication_epoch(path, epoch)?;
+    if volume.prepared_replication_frame()?.map(|frame| frame.tx) != Some(tx) {
+        return Err(anyhow!(
+            "prepared replication transaction does not match abort tx {tx}"
+        ));
+    }
+    Ok(volume.abort_prepared_replication_frame()?.tx)
+}
+
+/// Persistent replication agent loop. The volume is opened once and the
+/// writer lock is held for the process lifetime: no local writer or stray
+/// one-shot endpoint can interleave with this writer's replication stream,
+/// and every transaction avoids a process spawn plus full volume open and
+/// journal scan. EOF or a broken pipe ends the loop quietly.
+fn run_replication_agent(path: &Path, options: &VolumeOpenOptions) -> Result<()> {
+    let volume = open_volume(path, None, options)?;
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    write_agent_frame(
+        &mut stdout,
+        &ReplicationAgentResponse::Ready {
+            head_tx: volume.head_tx(),
+        },
+    )?;
+    loop {
+        let request: ReplicationAgentRequest = match read_agent_frame(&mut stdin) {
+            Ok(request) => request,
+            Err(_) => return Ok(()),
+        };
+        let response = match request {
+            ReplicationAgentRequest::Prepare { epoch, frame } => ReplicationAgentResponse::Prepare(
+                replication_agent_prepare(path, &volume, epoch, &frame)
+                    .map_err(|error| format!("{error:#}")),
+            ),
+            ReplicationAgentRequest::Commit { epoch, tx } => ReplicationAgentResponse::Commit(
+                replication_agent_commit(path, &volume, epoch, tx)
+                    .map_err(|error| format!("{error:#}")),
+            ),
+            ReplicationAgentRequest::Abort { epoch, tx } => ReplicationAgentResponse::Abort(
+                replication_agent_abort(path, &volume, epoch, tx)
+                    .map_err(|error| format!("{error:#}")),
+            ),
+        };
+        if write_agent_frame(&mut stdout, &response).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// Local end of one persistent replication-agent connection.
+struct ReplicationAgentProcess {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl ReplicationAgentProcess {
+    fn request(&mut self, request: &ReplicationAgentRequest) -> Result<ReplicationAgentResponse> {
+        write_agent_frame(&mut self.stdin, request).context("sending replication agent request")?;
+        read_agent_frame(&mut self.stdout).context("reading replication agent response")
+    }
+}
+
+impl Drop for ReplicationAgentProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
     let epoch_path = path.join("replication.epoch");
     match fs::symlink_metadata(&epoch_path) {
@@ -2308,6 +2466,11 @@ struct SshReplicationEndpoint {
     remote_key_file: Option<String>,
     ssh_port: Option<u16>,
     identity_file: Option<PathBuf>,
+    /// Persistent agent connection for the write phase. `None` during
+    /// startup validation/reconciliation, which deliberately uses transient
+    /// one-shot commands so the replica writer lock is observably free
+    /// before this mount takes ownership of it.
+    agent: std::sync::Mutex<Option<ReplicationAgentProcess>>,
 }
 
 impl SshReplicationEndpoint {
@@ -2333,6 +2496,7 @@ impl SshReplicationEndpoint {
             remote_key_file: config.remote_key_file.map(str::to_string),
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
+            agent: std::sync::Mutex::new(None),
         };
         let mut claim = coordinator.endpoint("replication-claim");
         if break_lease {
@@ -2378,7 +2542,70 @@ impl SshReplicationEndpoint {
         command
     }
 
+    /// Spawn the persistent replication agent and verify its handshake.
+    /// Called once startup validation and reconciliation are complete: from
+    /// here on this mount owns the replica, and the agent holds the volume
+    /// open (including its writer lock) for the whole write phase.
+    fn spawn_agent(&self) -> Result<()> {
+        let mut ssh = ssh_control_command(
+            &self.target,
+            self.ssh_port,
+            self.identity_file.as_deref(),
+            &self.endpoint("replication-agent"),
+            &self.control_path,
+        );
+        ssh.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = ssh.spawn().context("spawning remote replication agent")?;
+        let stdin = child.stdin.take().expect("piped agent stdin");
+        let stdout = child.stdout.take().expect("piped agent stdout");
+        let mut process = ReplicationAgentProcess {
+            child,
+            stdin,
+            stdout: std::io::BufReader::new(stdout),
+        };
+        match read_agent_frame::<ReplicationAgentResponse>(&mut process.stdout) {
+            Ok(ReplicationAgentResponse::Ready { .. }) => {}
+            Ok(_) => {
+                let _ = process.child.kill();
+                return Err(anyhow!(
+                    "replication agent handshake returned an unexpected response"
+                ));
+            }
+            Err(error) => {
+                let _ = process.child.kill();
+                return Err(anyhow!("replication agent handshake failed: {error:#}"));
+            }
+        }
+        *self.agent.lock().expect("replication agent mutex poisoned") = Some(process);
+        Ok(())
+    }
+
     fn prepare_inner(&self, frame: &ReplicationFrame) -> Result<()> {
+        {
+            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
+            if let Some(agent) = guard.as_mut() {
+                let response = agent.request(&ReplicationAgentRequest::Prepare {
+                    epoch: self.epoch,
+                    frame: frame.clone(),
+                })?;
+                return match response {
+                    ReplicationAgentResponse::Prepare(Ok(report)) if report.tx == frame.tx => {
+                        Ok(())
+                    }
+                    ReplicationAgentResponse::Prepare(Ok(report)) => Err(anyhow!(
+                        "remote replication prepare reported tx {} instead of {}",
+                        report.tx,
+                        frame.tx
+                    )),
+                    ReplicationAgentResponse::Prepare(Err(error)) => {
+                        Err(anyhow!("remote replication prepare failed: {error}"))
+                    }
+                    _ => Err(anyhow!("replication agent returned a mismatched response")),
+                };
+            }
+        }
         let payload = bincode::serialize(&ReplicationPrepareEnvelope {
             epoch: self.epoch,
             frame: frame.clone(),
@@ -2404,6 +2631,26 @@ impl SshReplicationEndpoint {
     }
 
     fn commit_inner(&self, tx: u64) -> Result<()> {
+        {
+            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
+            if let Some(agent) = guard.as_mut() {
+                let response = agent.request(&ReplicationAgentRequest::Commit {
+                    epoch: self.epoch,
+                    tx,
+                })?;
+                return match response {
+                    ReplicationAgentResponse::Commit(Ok(report)) if report.tx == tx => Ok(()),
+                    ReplicationAgentResponse::Commit(Ok(report)) => Err(anyhow!(
+                        "remote replication commit reported tx {} instead of {tx}",
+                        report.tx
+                    )),
+                    ReplicationAgentResponse::Commit(Err(error)) => {
+                        Err(anyhow!("remote replication commit failed: {error}"))
+                    }
+                    _ => Err(anyhow!("replication agent returned a mismatched response")),
+                };
+            }
+        }
         let mut ssh = ssh_control_command(
             &self.target,
             self.ssh_port,
@@ -2458,6 +2705,22 @@ impl SshReplicationEndpoint {
 
 impl SshReplicationEndpoint {
     fn abort_inner(&self, tx: u64) -> Result<()> {
+        {
+            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
+            if let Some(agent) = guard.as_mut() {
+                let response = agent.request(&ReplicationAgentRequest::Abort {
+                    epoch: self.epoch,
+                    tx,
+                })?;
+                return match response {
+                    ReplicationAgentResponse::Abort(Ok(_)) => Ok(()),
+                    ReplicationAgentResponse::Abort(Err(error)) => {
+                        Err(anyhow!("remote replication abort failed: {error}"))
+                    }
+                    _ => Err(anyhow!("replication agent returned a mismatched response")),
+                };
+            }
+        }
         let payload = bincode::serialize(&ReplicationAbortEnvelope {
             epoch: self.epoch,
             tx,
@@ -2709,6 +2972,13 @@ fn open_reconciled_sync_replica(
             ));
         }
     }
+    // Validation and reconciliation used transient one-shot connections, so
+    // the writer lock was observably free throughout. From here on this
+    // mount owns the replica: the persistent agent holds the volume open
+    // (and its writer lock) for the whole write phase, making every
+    // replicated transaction one round trip instead of a process spawn
+    // plus full volume open and journal scan.
+    replica.spawn_agent()?;
     Ok(replica)
 }
 
