@@ -627,15 +627,52 @@ fn main() -> Result<()> {
                     let quorum = validate_sync_quorum(sync_ssh.len(), sync_ssh_quorum)?;
                     let allow_catch_up = quorum < sync_ssh.len();
                     let mut replicas = Vec::new();
+                    let mut degraded = Vec::new();
                     for destination in &sync_ssh {
-                        replicas.push(open_reconciled_sync_replica(
+                        // Classify before touching the replica: a replica that
+                        // cannot be probed at all is unknown state and may be
+                        // skipped as a degraded minority in quorum mode. A
+                        // replica that answers but is inconsistent (digest,
+                        // lineage, prepared ambiguity, lease conflict) is a
+                        // split-brain signal and always fails closed.
+                        if let Err(error) = probe_sync_replica_transport(destination, sync_config) {
+                            degraded.push(format!("{destination}: {error:#}"));
+                            continue;
+                        }
+                        let replica = match open_reconciled_sync_replica(
                             &volume,
                             destination,
                             sync_config,
                             allow_catch_up,
                             &sync_ssh,
                             adopt_sync_membership,
-                        )?);
+                        ) {
+                            Ok(replica) => replica,
+                            Err(error) => {
+                                release_aborted_startup_leases(&replicas);
+                                return Err(error).with_context(|| {
+                                    format!(
+                                        "reachable synchronous replica {destination} failed validation or reconciliation"
+                                    )
+                                });
+                            }
+                        };
+                        replicas.push(replica);
+                    }
+                    if replicas.len() < quorum {
+                        release_aborted_startup_leases(&replicas);
+                        return Err(anyhow!(
+                            "synchronous replication startup connected only {} of {} replicas, below quorum {}: refusing to write without a quorum intersection guarantee (degraded: {})",
+                            replicas.len(),
+                            sync_ssh.len(),
+                            quorum,
+                            degraded.join("; ")
+                        ));
+                    }
+                    for warning in &degraded {
+                        eprintln!(
+                            "agentfs: WARNING: synchronous replica unreachable at startup, degraded minority: {warning}"
+                        );
                     }
                     let coordinator = std::sync::Arc::new(SshReplicationCoordinator {
                         replicas,
@@ -2675,21 +2712,24 @@ fn open_reconciled_sync_replica(
     Ok(replica)
 }
 
-/// Validate a direct-volume synchronous replica before a writable mount begins
-/// committing through it. Unlike asynchronous managed generations, this path
-/// must be a dedicated writable replica directory; mixing synchronous writes
-/// with immutable rollback generations is deliberately rejected by validation.
-fn validate_direct_sync_replica(
-    volume: &Volume,
-    destination: &str,
-    config: SshRestoreConfig<'_>,
-    allow_lagging: bool,
-) -> Result<VolumeInspection> {
-    if config.local_external_key != config.remote_key_file.is_some() {
-        return Err(anyhow!(
-            "external-key synchronous replication requires both local --key-file and --sync-remote-key-file; internal-key replication requires neither"
-        ));
+/// Best-effort lease release after an aborted mount startup. Claims made
+/// during startup are speculative fencing only — the FUSE session never
+/// started, so no write could exist under them. Releasing them avoids a
+/// lease-TTL penalty on the immediate retry or failover that the operator
+/// is about to run, while the durable epoch increment (never lowered)
+/// continues to fence any older writer.
+fn release_aborted_startup_leases(replicas: &[SshReplicationEndpoint]) {
+    for replica in replicas {
+        replica.release_inner();
     }
+}
+
+/// Lightweight transport probe for a synchronous replica: proves the ssh
+/// route works, the remote `afs` binary is executable, and the destination
+/// is a real volume directory. Mount startup uses this to distinguish a
+/// transport-unreachable replica (degradable in quorum mode) from a
+/// reachable-but-inconsistent one (always fail-closed).
+fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>) -> Result<()> {
     let remote = parse_ssh_destination(destination)?;
     let remote_afs_command = shell_quote_remote(config.remote_afs);
     let q_path = shell_quote(&remote.path);
@@ -2709,6 +2749,28 @@ fn validate_direct_sync_replica(
         &preflight,
     );
     run_output(&mut ssh, "synchronous replica preflight")?;
+    Ok(())
+}
+
+/// Validate a direct-volume synchronous replica before a writable mount begins
+/// committing through it. Unlike asynchronous managed generations, this path
+/// must be a dedicated writable replica directory; mixing synchronous writes
+/// with immutable rollback generations is deliberately rejected by validation.
+fn validate_direct_sync_replica(
+    volume: &Volume,
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+    allow_lagging: bool,
+) -> Result<VolumeInspection> {
+    if config.local_external_key != config.remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key synchronous replication requires both local --key-file and --sync-remote-key-file; internal-key replication requires neither"
+        ));
+    }
+    probe_sync_replica_transport(destination, config)?;
+    let remote = parse_ssh_destination(destination)?;
+    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let q_path = shell_quote(&remote.path);
 
     let mut doctor = remote_afs_command.clone();
     if let Some(key) = config.remote_key_file {
