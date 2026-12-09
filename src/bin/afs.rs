@@ -6796,6 +6796,25 @@ fn erasure_scan_fault_filter(site_describe: &str, names: Vec<String>) -> Vec<Str
                 .filter(|name| epoch_of(name).is_none_or(|epoch| epoch < floor))
                 .collect()
         }
+        Some(("hide-after", args)) => {
+            // `hide-after:<calls>:<substr>` — names containing the
+            // substring disappear starting after N list calls: a scan
+            // whose lies begin mid-protocol, not at first contact.
+            let mut parts = args.splitn(2, ':');
+            let (Some(calls_raw), Some(needle)) = (parts.next(), parts.next()) else {
+                return names;
+            };
+            let Ok(calls) = calls_raw.parse::<u64>() else {
+                return names;
+            };
+            if CALLS.load(std::sync::atomic::Ordering::Relaxed) <= calls {
+                return names;
+            }
+            names
+                .into_iter()
+                .filter(|name| !name.contains(needle))
+                .collect()
+        }
         Some(("hide-ge-after", args)) => {
             let mut parts = args.splitn(2, ':');
             let (Some(calls_raw), Some(digits)) = (parts.next(), parts.next()) else {
@@ -7162,13 +7181,36 @@ fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64
 }
 
 fn erasure_now_unix_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    // Fault-injection hook (env-gated, off by default): simulate a host
-    // clock offset so skew-hardening behaviour is testable without
-    // touching the real clock.
+    // Fault-injection hook (env-gated, off by default):
+    // `AGENTFS_ERASURE_CLOCK_RATE=num/den` makes this process's clock
+    // advance at a rational rate relative to real time — the rate-skew
+    // half of the ratchet bound (a peer too slow to ratchet inside its
+    // freeze window looks dead; too fast is just eager). The simulated
+    // clock starts at real time when the process starts and drifts from
+    // there.
+    let now = match std::env::var("AGENTFS_ERASURE_CLOCK_RATE")
+        .ok()
+        .and_then(|raw| {
+            raw.split_once('/').and_then(|(num, den)| {
+                num.parse::<u64>()
+                    .ok()
+                    .zip(den.parse::<u64>().ok())
+                    .filter(|(_, den)| *den > 0)
+            })
+        }) {
+        Some((num, den)) => {
+            let epoch = *EPOCH.get_or_init(|| now);
+            epoch.saturating_add(now.saturating_sub(epoch).saturating_mul(num) / den)
+        }
+        None => now,
+    };
+    // Second fault hook: `AGENTFS_ERASURE_CLOCK_SKEW_MS` applies a fixed
+    // offset on top of the (possibly rate-shifted) clock.
     match std::env::var("AGENTFS_ERASURE_CLOCK_SKEW_MS")
         .ok()
         .and_then(|raw| raw.parse::<i64>().ok())
@@ -13348,6 +13390,140 @@ mod tests {
             "honest contender must be refused typed, got: {stderr}"
         );
         erasure_fault_assert_converged(temp.path());
+    }
+
+    /// Clock-rate boundary: inside the ~3x ratchet bound a live writer is
+    /// never fenced; beyond it the failure mode must stay liveness-only
+    /// (typed refusal), never two divergent successes.
+    #[test]
+    fn erasure_clock_rate_boundary_keeps_single_winner() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        for rate in ["1/2", "4/1", "1/4"] {
+            let temp = tempfile::tempdir().unwrap();
+            erasure_fault_fixture(temp.path());
+            let other_dir = temp.path().join("other");
+            std::fs::create_dir_all(&other_dir).unwrap();
+            std::fs::write(other_dir.join("a.txt"), b"second".repeat(200)).unwrap();
+            let shifted = erasure_spawn_child(
+                "erasure_clock_rate_boundary_keeps_single_winner",
+                temp.path(),
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-shifted"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                    ("AGENTFS_ERASURE_CLOCK_RATE", rate),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            let honest = erasure_spawn_child(
+                "erasure_clock_rate_boundary_keeps_single_winner",
+                temp.path(),
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-honest"),
+                    ("AGENTFS_CHILD_INPUT", "b"),
+                    ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ],
+            );
+            let out_shifted = shifted.wait_with_output().unwrap();
+            let out_honest = honest.wait_with_output().unwrap();
+            let oks = [out_shifted.status.success(), out_honest.status.success()]
+                .iter()
+                .filter(|ok| **ok)
+                .count();
+            assert_eq!(
+                oks, 1,
+                "rate {rate}: exactly one winner, got shifted={:?} honest={:?}",
+                out_shifted.status, out_honest.status
+            );
+            for out in [&out_shifted, &out_honest] {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains("(Divergent)")
+                            || stderr.contains("(Fenced)")
+                            || stderr.contains("(LeaseContended)")
+                            || stderr.contains("(ClockSkew)"),
+                        "rate {rate}: refusal must be typed, got: {stderr}"
+                    );
+                }
+            }
+            let winner_input = if out_shifted.status.success() {
+                erasure_fault_fixture(temp.path())
+            } else {
+                temp.path().join("other")
+            };
+            erasure_fault_assert_converged_to(temp.path(), &winner_input);
+        }
+    }
+
+    /// Mid-phase visibility hiding: a writer whose scans stop showing the
+    /// peer's lease evidence only *after* the protocol is underway. Its
+    /// commits must still produce at most one winner, a typed refusal for
+    /// the loser, and deterministic convergence.
+    #[test]
+    fn erasure_mid_phase_hiding_keeps_single_winner() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        erasure_fault_fixture(temp.path());
+        let other_dir = temp.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("a.txt"), b"second".repeat(200)).unwrap();
+        let victim = erasure_spawn_child(
+            "erasure_mid_phase_hiding_keeps_single_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-victim"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let sneak = erasure_spawn_child(
+            "erasure_mid_phase_hiding_keeps_single_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-sneak"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                // Hide lease-holder evidence on every site starting after
+                // 20 list calls: contact first, lies later.
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:20:lease-holder"),
+            ],
+        );
+        let out_victim = victim.wait_with_output().unwrap();
+        let out_sneak = sneak.wait_with_output().unwrap();
+        let oks = [out_victim.status.success(), out_sneak.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert_eq!(
+            oks, 1,
+            "mid-phase hiding must still yield one winner: victim={:?} sneak={:?}",
+            out_victim.status, out_sneak.status
+        );
+        for out in [&out_victim, &out_sneak] {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("(Divergent)")
+                        || stderr.contains("(Fenced)")
+                        || stderr.contains("(LeaseContended)")
+                        || stderr.contains("(Visibility)")
+                        || stderr.contains("(ClockSkew)"),
+                    "loser must be refused typed, got: {stderr}"
+                );
+            }
+        }
+        let winner_input = if out_victim.status.success() {
+            erasure_fault_fixture(temp.path())
+        } else {
+            temp.path().join("other")
+        };
+        erasure_fault_assert_converged_to(temp.path(), &winner_input);
     }
 
     /// Skewed-AHEAD dead writer: a crashed writer whose clock was far
