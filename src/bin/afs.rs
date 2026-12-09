@@ -904,6 +904,7 @@ fn main() -> Result<()> {
                     .map(|frame| frame.state_digest.clone()),
                 replication_lease_epoch: lease.map(|lease| lease.epoch),
                 replication_lease_expires_unix_ms: lease.map(|lease| lease.expires_unix_ms),
+                replication_membership: read_replication_membership(&path)?.unwrap_or_default(),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1366,6 +1367,9 @@ struct VolumeInspection {
     /// Lease expiry (Unix milliseconds on the replica host's clock).
     #[serde(default)]
     replication_lease_expires_unix_ms: Option<u64>,
+    /// Static replica set this replica is bound to, if recorded.
+    #[serde(default)]
+    replication_membership: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -3348,6 +3352,8 @@ struct SyncReplicaStatus {
     writer_locked: Option<bool>,
     replication_lease_epoch: Option<u64>,
     replication_lease_expires_unix_ms: Option<u64>,
+    replication_membership: Vec<String>,
+    membership_matches_requested: Option<bool>,
     matches_source: Option<bool>,
     lag_transactions: Option<u64>,
     ahead_transactions: Option<u64>,
@@ -3372,6 +3378,7 @@ fn sync_replica_status(
     source_tx: u64,
     source_digest: &str,
     source_identity: Option<&str>,
+    membership: &[String],
 ) -> SyncReplicaStatus {
     let observed = (|| -> Result<(VolumeInspection, RemoteDoctorVerification)> {
         let remote = parse_ssh_destination(destination)?;
@@ -3411,6 +3418,12 @@ fn sync_replica_status(
             writer_locked: inspection.writer_locked,
             replication_lease_epoch: inspection.replication_lease_epoch,
             replication_lease_expires_unix_ms: inspection.replication_lease_expires_unix_ms,
+            replication_membership: inspection.replication_membership.clone(),
+            membership_matches_requested: if inspection.replication_membership.is_empty() {
+                None
+            } else {
+                Some(inspection.replication_membership == canonical_membership(membership))
+            },
             matches_source: Some(
                 inspection.last_tx == source_tx && inspection.state_digest == source_digest,
             ),
@@ -3432,6 +3445,8 @@ fn sync_replica_status(
             writer_locked: None,
             replication_lease_epoch: None,
             replication_lease_expires_unix_ms: None,
+            replication_membership: Vec::new(),
+            membership_matches_requested: None,
             matches_source: None,
             lag_transactions: None,
             ahead_transactions: None,
@@ -3480,6 +3495,7 @@ fn status_sync_ssh_command(
                 source_tx,
                 &source_digest,
                 source_identity.as_deref(),
+                replicas,
             )
         })
         .collect();
