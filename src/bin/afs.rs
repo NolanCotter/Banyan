@@ -411,6 +411,26 @@ enum Commands {
         #[arg(long)]
         identity_file: Option<PathBuf>,
     },
+    /// Inspect synchronous direct replica volumes (heads, digests, leases,
+    /// prepared transactions, writer locks) without mutating them.
+    StatusSyncSsh {
+        volume: PathBuf,
+        /// Direct synchronous replica volumes in the form
+        /// [user@]host:/absolute/replica. Repeatable.
+        #[arg(long)]
+        replica: Vec<String>,
+        /// Path or command name for afs on the remote hosts. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        remote_afs: String,
+        /// External operator key path on the remote hosts. Required whenever
+        /// --key-file is used locally; `$HOME/...` is expanded remotely.
+        #[arg(long)]
+        remote_key_file: Option<String>,
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
+    },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -1213,6 +1233,33 @@ fn main() -> Result<()> {
                     report.published_generation_mutated,
                     report.same_height_state_divergent,
                     report.writer_locked
+                ));
+            }
+        }
+        Commands::StatusSyncSsh {
+            volume,
+            replica,
+            remote_afs,
+            remote_key_file,
+            ssh_port,
+            identity_file,
+        } => {
+            let (report, safe) = status_sync_ssh_command(
+                &volume,
+                &replica,
+                SshRestoreConfig {
+                    remote_afs: &remote_afs,
+                    remote_key_file: remote_key_file.as_deref(),
+                    ssh_port,
+                    identity_file: identity_file.as_deref(),
+                    local_external_key: key_file.is_some(),
+                },
+                &options,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !safe {
+                return Err(anyhow!(
+                    "synchronous replica set is not in a safe state (see report)"
                 ));
             }
         }
@@ -3169,6 +3216,181 @@ fn select_failover_candidate(
         .map(|((tx, digest), _)| (tx, digest))
 }
 
+#[derive(Serialize)]
+struct SyncReplicaStatus {
+    destination: String,
+    last_tx: Option<u64>,
+    state_digest: Option<String>,
+    prepared_replication_tx: Option<u64>,
+    writer_locked: Option<bool>,
+    replication_lease_epoch: Option<u64>,
+    replication_lease_expires_unix_ms: Option<u64>,
+    matches_source: Option<bool>,
+    lag_transactions: Option<u64>,
+    ahead_transactions: Option<u64>,
+    same_height_divergent: Option<bool>,
+    verified_chunks: Option<usize>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SyncStatusReport {
+    source_last_tx: u64,
+    source_state_digest: String,
+    majority_last_tx: Option<u64>,
+    majority_state_digest: Option<String>,
+    majority_agrees_with_source: bool,
+    replicas: Vec<SyncReplicaStatus>,
+}
+
+fn sync_replica_status(
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+    source_tx: u64,
+    source_digest: &str,
+    source_identity: Option<&str>,
+) -> SyncReplicaStatus {
+    let observed = (|| -> Result<(VolumeInspection, RemoteDoctorVerification)> {
+        let remote = parse_ssh_destination(destination)?;
+        let remote_afs_command = shell_quote_remote(config.remote_afs);
+        let mut doctor = remote_afs_command.clone();
+        if let Some(key) = config.remote_key_file {
+            doctor.push_str(" --key-file ");
+            doctor.push_str(&shell_quote_remote(key));
+        }
+        doctor.push_str(" doctor ");
+        doctor.push_str(&shell_quote(&remote.path));
+        let mut ssh = ssh_command(
+            &remote.target,
+            config.ssh_port,
+            config.identity_file,
+            &doctor,
+        );
+        let output = run_output(&mut ssh, "sync replica verification")?;
+        let health = parse_remote_doctor_health(&output.stdout, &remote.path)?;
+        validate_remote_doctor_identity(&output.stdout, source_identity)?;
+        let inspection = remote_volume_inspection(
+            &remote.target,
+            config.ssh_port,
+            config.identity_file,
+            &remote_afs_command,
+            config.remote_key_file,
+            &remote.path,
+        )?;
+        Ok((inspection, health))
+    })();
+    match observed {
+        Ok((inspection, health)) => SyncReplicaStatus {
+            destination: destination.to_string(),
+            last_tx: Some(inspection.last_tx),
+            state_digest: Some(inspection.state_digest.clone()),
+            prepared_replication_tx: inspection.prepared_replication_tx,
+            writer_locked: inspection.writer_locked,
+            replication_lease_epoch: inspection.replication_lease_epoch,
+            replication_lease_expires_unix_ms: inspection.replication_lease_expires_unix_ms,
+            matches_source: Some(
+                inspection.last_tx == source_tx && inspection.state_digest == source_digest,
+            ),
+            lag_transactions: (inspection.last_tx < source_tx)
+                .then(|| source_tx - inspection.last_tx),
+            ahead_transactions: (inspection.last_tx > source_tx)
+                .then(|| inspection.last_tx - source_tx),
+            same_height_divergent: Some(
+                inspection.last_tx == source_tx && inspection.state_digest != source_digest,
+            ),
+            verified_chunks: Some(health.verified_chunks),
+            error: None,
+        },
+        Err(error) => SyncReplicaStatus {
+            destination: destination.to_string(),
+            last_tx: None,
+            state_digest: None,
+            prepared_replication_tx: None,
+            writer_locked: None,
+            replication_lease_epoch: None,
+            replication_lease_expires_unix_ms: None,
+            matches_source: None,
+            lag_transactions: None,
+            ahead_transactions: None,
+            same_height_divergent: None,
+            verified_chunks: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+/// Read-only status of a synchronous replica set. `safe` is true only when a
+/// majority of replicas agree on exactly the source head/digest and no
+/// replica is ahead, same-height divergent, or holding a prepared
+/// transaction. Never claims an epoch or writes to a replica.
+fn status_sync_ssh_command(
+    volume: &Path,
+    replicas: &[String],
+    config: SshRestoreConfig<'_>,
+    options: &VolumeOpenOptions,
+) -> Result<(SyncStatusReport, bool)> {
+    use std::collections::BTreeSet;
+    if replicas.is_empty() {
+        return Err(anyhow!("status-sync-ssh requires at least one --replica"));
+    }
+    let unique: BTreeSet<&String> = replicas.iter().collect();
+    if unique.len() != replicas.len() {
+        return Err(anyhow!("duplicate --replica destinations"));
+    }
+    if config.local_external_key != config.remote_key_file.is_some() {
+        return Err(anyhow!(
+            "external-key status requires both local --key-file and --remote-key-file; internal-key status requires neither"
+        ));
+    }
+    let majority = replicas.len() / 2 + 1;
+    let (source_tx, source_digest) = {
+        let source = open_read_volume(volume, None, options)?;
+        (source.head_tx(), source.state_digest())
+    };
+    let source_identity = volume_identity_at(volume)?;
+    let statuses: Vec<SyncReplicaStatus> = replicas
+        .iter()
+        .map(|destination| {
+            sync_replica_status(
+                destination,
+                config,
+                source_tx,
+                &source_digest,
+                source_identity.as_deref(),
+            )
+        })
+        .collect();
+    let agreeing: Vec<(u64, String)> = statuses
+        .iter()
+        .filter(|status| {
+            status.error.is_none()
+                && status.prepared_replication_tx.is_none()
+                && status.writer_locked == Some(false)
+        })
+        .filter_map(|status| Some((status.last_tx?, status.state_digest.clone()?)))
+        .collect();
+    let candidate = select_failover_candidate(&agreeing, majority);
+    let majority_agrees_with_source = candidate == Some((source_tx, source_digest.clone()));
+    let unsafe_replica = statuses.iter().any(|status| {
+        status.same_height_divergent == Some(true)
+            || status.ahead_transactions.is_some()
+            || status.prepared_replication_tx.is_some()
+            || status.writer_locked != Some(false) && status.error.is_none()
+    });
+    let safe = majority_agrees_with_source && !unsafe_replica;
+    Ok((
+        SyncStatusReport {
+            source_last_tx: source_tx,
+            source_state_digest: source_digest,
+            majority_last_tx: candidate.as_ref().map(|(tx, _)| *tx),
+            majority_state_digest: candidate.map(|(_, digest)| digest),
+            majority_agrees_with_source,
+            replicas: statuses,
+        },
+        safe,
+    ))
+}
+
 fn failover_ssh_command(
     volume: &Path,
     replicas: &[String],
@@ -4604,6 +4826,28 @@ mod tests {
         // Empty or minority-only sets are refused.
         assert_eq!(select_failover_candidate(&[], 2), None);
         assert_eq!(select_failover_candidate(&[(3u64, digest(3))], 2), None);
+    }
+
+    #[test]
+    fn status_sync_ssh_cli_parses() {
+        let parsed = Cli::try_parse_from([
+            "afs",
+            "status-sync-ssh",
+            "/volume",
+            "--replica",
+            "a@example:/r1",
+            "--replica",
+            "b@example:/r2",
+        ])
+        .unwrap();
+        let Commands::StatusSyncSsh {
+            volume, replica, ..
+        } = parsed.command
+        else {
+            panic!("parsed wrong subcommand");
+        };
+        assert_eq!(volume, std::path::PathBuf::from("/volume"));
+        assert_eq!(replica.len(), 2);
     }
 
     #[test]
