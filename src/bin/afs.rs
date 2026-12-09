@@ -14302,12 +14302,20 @@ mod tests {
             let writer_b = if same_name { "w-alpha" } else { "w-beta" };
             // Per-writer scan fault: none / peer-blind (vacuous-eligible)
             // / mid-phase peer-blind / holder lie (non-vacuous).
-            let mut scan = |peer: &str| match next(&mut state) % 5 {
+            let mut scan = |peer: &str| match next(&mut state) % 7 {
                 0 => Some(format!("hide:{peer}")),
                 1 => Some(format!("hide-after:{}:{peer}", 5 + next(&mut state) % 30)),
                 2 => Some(format!(
                     "hide-after:{}:lease-holder",
                     5 + next(&mut state) % 30
+                )),
+                // Stale view: the scan sees the world only up to an old
+                // epoch — a reader stuck in the past, not just blind.
+                3 => Some(format!("hide-ge:{}", 3 + next(&mut state) % 4)),
+                4 => Some(format!(
+                    "hide-ge-after:{}:{}",
+                    5 + next(&mut state) % 25,
+                    3 + next(&mut state) % 4
                 )),
                 _ => None,
             };
@@ -14344,6 +14352,12 @@ mod tests {
                 0 => Some("manifest@s3".to_string()),
                 1 => Some("data@s4".to_string()),
                 2 => Some("lease-w@s".to_string()),
+                // Coordination objects: torn/lost intent or holder
+                // objects landing mid-arbitration.
+                3 if next(&mut state) % 2 == 0 => {
+                    Some("intent-e@s1".to_string())
+                }
+                3 => Some("lease-holder-e@s2".to_string()),
                 _ => None,
             };
             let tear_a = powercut();
@@ -14492,10 +14506,16 @@ mod tests {
             let out_b = erasure_wait_bounded(beta, std::time::Duration::from_secs(300));
             let out_c = gamma.map(|g| erasure_wait_bounded(g, std::time::Duration::from_secs(300)));
 
-            // Vacuous-eligible = the writer's scans hid the peer's
-            // writer-named evidence; its Ok proves nothing about peers.
-            let vacuous_a = scan_a.as_deref().is_some_and(|f| f.contains("w-beta"));
-            let vacuous_b = scan_b.as_deref().is_some_and(|f| f.contains("w-alpha"));
+            // Vacuous-eligible = the writer's scans hid evidence it
+            // needed to judge seniority — a hidden peer name, or a
+            // hide-ge stale view that conceals recent epochs (peer and
+            // own evidence alike). Its Ok proves nothing about peers.
+            let vacuous_a = scan_a
+                .as_deref()
+                .is_some_and(|f| f.contains("w-beta") || f.starts_with("hide-ge"));
+            let vacuous_b = scan_b
+                .as_deref()
+                .is_some_and(|f| f.contains("w-alpha") || f.starts_with("hide-ge"));
             let nonvac_oks = [
                 (out_a.status.success(), vacuous_a),
                 (out_b.status.success(), vacuous_b),
@@ -16485,6 +16505,212 @@ mod tests {
                 "mixed: gather must equal exactly one committed input"
             );
         }
+    }
+
+    /// Concurrent-reader battery: gather and prune are observers — a
+    /// reader racing a live commit must see at most one sealed
+    /// generation per file (complete, incomplete, or absent), never a
+    /// merge, never a torn file reported as good.
+    #[test]
+    fn erasure_concurrent_reader_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let assert_gather_lawful = |root: &std::path::Path, tag: &str| {
+            let output = root.join(format!("g-{tag}"));
+            match super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output) {
+                Ok(report) => {
+                    let map = erasure_tree_map(&output);
+                    for (rel, bytes) in &map {
+                        let allowed = ["tree", "other", "third"]
+                            .iter()
+                            .filter_map(|d| std::fs::read(root.join(d).join(rel)).ok())
+                            .any(|candidate| candidate == *bytes);
+                        assert!(
+                            allowed,
+                            "{tag}: gathered {rel} matches no committed input — mixed read"
+                        );
+                    }
+                    report["files_incomplete"].as_u64().unwrap_or(0)
+                }
+                Err(_) => u64::MAX,
+            }
+        };
+
+        // ---- (a)/(b) gather inside the publish window: writer
+        // suspended at post-manifest then at confirm-mid — the reader
+        // sees the generation complete, incomplete, or absent.
+        for (tag, point) in [
+            ("post-manifest", "post-manifest-slow"),
+            ("confirm", "confirm-mid-slow"),
+        ] {
+            let root = temp.path().join(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            erasure_fault_fixture(&root);
+            let writer = erasure_spawn_child(
+                "erasure_concurrent_reader_battery",
+                &root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "60_000"),
+                    ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                    ("AGENTFS_ERASURE_FAULT", point),
+                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "6_000"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2_500));
+            let _ = assert_gather_lawful(&root, tag);
+            let out = erasure_wait_bounded(writer, std::time::Duration::from_secs(240));
+            assert!(
+                out.status.success()
+                    || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+                "{tag}: writer outcome must be Ok or typed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // ---- (c) gather racing TWO live commits: whichever files it
+        // assembles, each is byte-identical to one committed input.
+        let root = temp.path().join("c-race");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let a = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "60_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let b = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "60_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_FAULT", "pre-commit-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "6_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2_000));
+        let _ = assert_gather_lawful(&root, "c-race");
+        let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(300));
+        let out_b = erasure_wait_bounded(b, std::time::Duration::from_secs(300));
+        let oks = [out_a.status.success(), out_b.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(c) never two winners");
+        // Post-race gather still deterministic and lawful.
+        let g1 = assert_gather_lawful(&root, "c-post1");
+        let g2 = assert_gather_lawful(&root, "c-post2");
+        if g1 != u64::MAX && g2 != u64::MAX {
+            assert_eq!(
+                erasure_tree_map(&root.join("g-c-post1")),
+                erasure_tree_map(&root.join("g-c-post2")),
+                "(c) post-race gather must be deterministic"
+            );
+        }
+
+        // ---- (d) prune racing gather over dead-writer residue.
+        let root = temp.path().join("d-prune");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let killed = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let sites = erasure_fault_local_sites(&root);
+        let root_c = root.clone();
+        let gather_thread = std::thread::spawn(move || {
+            let output = root_c.join("g-d");
+            let _ = super::erasure_gather_sites(&erasure_fault_mapped_sites(&root_c), &output);
+        });
+        // Prune concurrently — may apply or refuse typed, never corrupt.
+        let prune_res = super::erasure_prune_sites(&sites, true, 1_500);
+        gather_thread.join().unwrap();
+        match &prune_res {
+            Ok(_) => {}
+            Err(err) => assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(d) concurrent prune must apply or refuse typed: {err:#}"
+            ),
+        }
+        let _ = assert_gather_lawful(&root, "d-final");
+
+        // ---- (e) two pruners racing the same residue.
+        let root = temp.path().join("e-pruners");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let killed = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let p1 = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_MODE", "prune"),
+                ("AGENTFS_CHILD_TTL_MS", "1_200"),
+            ],
+        );
+        let p2 = erasure_spawn_child(
+            "erasure_concurrent_reader_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_MODE", "prune"),
+                ("AGENTFS_CHILD_TTL_MS", "1_800"),
+            ],
+        );
+        for (name, p) in [("p1", p1), ("p2", p2)] {
+            let out = erasure_wait_bounded(p, std::time::Duration::from_secs(120));
+            assert!(
+                out.status.success()
+                    || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+                    || out.status.code() == Some(137),
+                "(e) {name} must apply or refuse typed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = assert_gather_lawful(&root, "e-final");
     }
 
     /// N2 re-measure with the monotonic wait bound: slow clocks at
