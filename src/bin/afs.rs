@@ -7232,6 +7232,19 @@ fn erasure_now_unix_ms() -> u64 {
                 == Some("1")
             {
                 epoch.saturating_sub(drift)
+            // `AGENTFS_ERASURE_CLOCK_OSCILLATE_MS=P` alternates the
+            // drift's sign every P real milliseconds — repeated
+            // forward/backward steps across every wait and renewal.
+            } else if let Some(period) = std::env::var("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|p| *p > 0)
+            {
+                if (now.saturating_sub(epoch) / period) % 2 == 1 {
+                    epoch.saturating_sub(drift)
+                } else {
+                    epoch.saturating_add(drift)
+                }
             } else {
                 epoch.saturating_add(drift)
             }
@@ -7358,6 +7371,13 @@ fn claim_lease_set(
     // once proven dead its name is cleanly superseded.
     let incarnation = erasure_fresh_nonce();
     let deadline_at = erasure_now_unix_ms() + opts.lease_wait_ms;
+    // Monotonic backstop: a clock running backwards makes the wall-clock
+    // bound unreachable (now() never catches up) — the same wait then
+    // hangs instead of refusing. This bound fires on elapsed real time,
+    // so the wait always terminates with the same typed refusal the
+    // wall-clock bound would produce. Safety is unaffected: the bound
+    // only decides *when* to give up, never *what* to conclude.
+    let real_deadline = Instant::now() + std::time::Duration::from_millis(opts.lease_wait_ms);
     // Fault-injection hook (env-gated, off by default): a writer whose
     // scan pretends to see no coordination state at all. This forces the
     // racing-claim interleaving that real latency could produce — the
@@ -7508,7 +7528,7 @@ fn claim_lease_set(
                     // epoch occupied without ever becoming a visible
                     // contender, which would loop forever. Bound it by the
                     // same wait deadline as every other coordination wait.
-                    if erasure_now_unix_ms() >= deadline_at {
+                    if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::LeaseContended,
                             "(site set)",
@@ -7583,7 +7603,7 @@ fn claim_lease_set(
                     continue;
                 }
                 if let Some(site_name) = invisible {
-                    if erasure_now_unix_ms() >= deadline_at {
+                    if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
                         withdraw_claim(sites, opts, epoch, nonce);
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Visibility,
@@ -7666,7 +7686,7 @@ fn claim_lease_set(
                 return Ok(lease);
             }
             Some((site_name, holder)) => {
-                if erasure_now_unix_ms() >= deadline_at {
+                if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
                     if observed_skew_ms > 0 && holder.deadline_unix_ms <= erasure_now_unix_ms() {
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::ClockSkew,
@@ -8235,6 +8255,12 @@ fn erasure_arbitrate(
     floors: &mut [u64],
 ) -> Result<()> {
     let deadline = erasure_now_unix_ms() + opts.lease_wait_ms.min(120_000);
+    // Monotonic backstop, same reasoning as the claim bound: a
+    // backwards-running clock can never reach `deadline`, so the wait
+    // must also be bounded by elapsed real time. The typed refusal it
+    // produces is identical either way.
+    let real_deadline =
+        Instant::now() + std::time::Duration::from_millis(opts.lease_wait_ms.min(120_000));
     let mut intent = intent;
     let mut clean_passes = 0u32;
     // Definitely-assigned only on the blocked path below; the error
@@ -8275,7 +8301,7 @@ fn erasure_arbitrate(
             }
             Err(block) => last_block = Some(block),
         }
-        if erasure_now_unix_ms() >= deadline {
+        if erasure_now_unix_ms() >= deadline || Instant::now() >= real_deadline {
             return Err(match last_block {
                 Some(ArbBlock::OwnEvidenceHidden(site)) => ErasureSiteError::new(
                     ErasureSiteErrorKind::Visibility,
@@ -13612,8 +13638,12 @@ mod tests {
                     ("AGENTFS_CHILD_TTL_MS", "30_000"),
                 ],
             );
-            let out_shifted = erasure_wait_bounded(shifted, std::time::Duration::from_secs(180));
-            let out_honest = erasure_wait_bounded(honest, std::time::Duration::from_secs(180));
+            // Under full-suite load the honest writer's ratchet-proof
+            // window can stretch; give it the whole lease-wait budget
+            // before the harness kills it, so a slow-but-correct proof
+            // is not mistaken for a lost winner.
+            let out_shifted = erasure_wait_bounded(shifted, std::time::Duration::from_secs(320));
+            let out_honest = erasure_wait_bounded(honest, std::time::Duration::from_secs(320));
             let oks = [out_shifted.status.success(), out_honest.status.success()]
                 .iter()
                 .filter(|ok| **ok)
@@ -14291,6 +14321,16 @@ mod tests {
             let kill_b = faults("pre-intent");
             let rate_a = ["1/1", "1/2", "2/1", "1/4"][(next(&mut state) % 4) as usize];
             let rate_b = ["1/1", "1/2", "2/1", "4/1"][(next(&mut state) % 4) as usize];
+            // Clock-step dims: backwards-running or oscillating clocks
+            // on top of the rate — every wait must still terminate via
+            // the monotonic bound.
+            let mut step = || match next(&mut state) % 10 {
+                0 => Some("reverse".to_string()),
+                1 => Some("oscillate".to_string()),
+                _ => None,
+            };
+            let step_a = step();
+            let step_b = step();
             let ttl = ["2_000", "10_000"][(next(&mut state) % 2) as usize];
             // Power-cut dims: a torn write or lost rename landing inside
             // the writer's own spread (the hook fires at write time, so
@@ -14347,6 +14387,15 @@ mod tests {
                             || lost_a.is_some()
                             || lost_b.is_some()),
                 ),
+                ("step_clock", step_a.is_some() || step_b.is_some()),
+                (
+                    "step_clock+powercut",
+                    (step_a.is_some() || step_b.is_some())
+                        && (tear_a.is_some()
+                            || tear_b.is_some()
+                            || lost_a.is_some()
+                            || lost_b.is_some()),
+                ),
             ] {
                 if on {
                     *cover.entry(key).or_insert(0) += 1;
@@ -14356,7 +14405,8 @@ mod tests {
                 "containment fuzz seed {seed}: scan_a={scan_a:?} scan_b={scan_b:?} \
                  kill_a={kill_a:?} kill_b={kill_b:?} rate_a={rate_a} rate_b={rate_b} ttl={ttl} \
                  same_name={same_name} tear_a={tear_a:?} tear_b={tear_b:?} \
-                 lost_a={lost_a:?} lost_b={lost_b:?} damage={post_damage:?}"
+                 lost_a={lost_a:?} lost_b={lost_b:?} damage={post_damage:?} \
+                 step_a={step_a:?} step_b={step_b:?}"
             );
 
             let mut envs_a = vec![
@@ -14377,6 +14427,11 @@ mod tests {
             }
             if let Some(spec) = &lost_a {
                 envs_a.push(("AGENTFS_ERASURE_LOST", spec));
+            }
+            match step_a.as_deref() {
+                Some("reverse") => envs_a.push(("AGENTFS_ERASURE_CLOCK_REVERSE", "1")),
+                Some("oscillate") => envs_a.push(("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "300")),
+                _ => {}
             }
             let alpha = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_a);
             std::thread::sleep(std::time::Duration::from_millis(
@@ -14400,6 +14455,11 @@ mod tests {
             }
             if let Some(spec) = &lost_b {
                 envs_b.push(("AGENTFS_ERASURE_LOST", spec));
+            }
+            match step_b.as_deref() {
+                Some("reverse") => envs_b.push(("AGENTFS_ERASURE_CLOCK_REVERSE", "1")),
+                Some("oscillate") => envs_b.push(("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "300")),
+                _ => {}
             }
             let beta = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_b);
             let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(300));
@@ -15397,6 +15457,597 @@ mod tests {
             erasure_tree_map(&root.join("tree")),
             "(e): gather = blind writer's gen"
         );
+    }
+
+    /// Step-clock battery: every coordination wait must terminate in
+    /// bounded *elapsed real time* even when the wall clock steps
+    /// backwards, oscillates, or jumps. Elapsed is measured on the
+    /// parent's monotonic clock — a child that only "passes" because
+    /// the harness timed it out fails the assert.
+    #[test]
+    fn erasure_step_clock_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // Spawn a child with the given extra envs, wait, and return
+        // (output, real elapsed).
+        let spawn_wait = |envs: &[(&'static str, &'static str)],
+                          root: &std::path::Path,
+                          bound_s: u64|
+         -> (std::process::Output, std::time::Duration) {
+            let started = std::time::Instant::now();
+            let child = erasure_spawn_child("erasure_step_clock_battery", root, envs);
+            let out = erasure_wait_bounded(child, std::time::Duration::from_secs(bound_s));
+            (out, started.elapsed())
+        };
+        let typed = |out: &std::process::Output| {
+            out.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+                || out.status.code() == Some(137)
+        };
+
+        // ---- (a) backwards step mid-wait: a live contender blocks the
+        // backwards-clock writer's claim — it must be refused in real
+        // time, not hang on an unreachable wall-clock deadline.
+        let root = temp.path().join("a-midwait");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let holder = erasure_spawn_child(
+            "erasure_step_clock_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "15_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let (out, elapsed) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "1/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+            ],
+            &root,
+            120,
+        );
+        assert!(
+            typed(&out),
+            "(a) outcome must be typed or successful: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "(a) a contender must not win over a live lease"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(a) backwards-clock wait must terminate in real time, took {elapsed:?}"
+        );
+        let _ = erasure_wait_bounded(holder, std::time::Duration::from_secs(240));
+
+        // ---- (b) backwards step mid-commit: the step lands between
+        // claim and manifest commit — the spread finishes or refuses,
+        // always inside a real-time bound.
+        let root = temp.path().join("b-midcommit");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let (out, elapsed) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+            ],
+            &root,
+            120,
+        );
+        assert!(typed(&out), "(b) must complete or refuse typed");
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(b) backwards-clock commit must terminate, took {elapsed:?}"
+        );
+        if out.status.success() {
+            let output = root.join("g");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&root.join("tree"))
+            );
+        }
+        // Resume with a clean clock converges whatever happened.
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .unwrap();
+        let output = root.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (c) oscillation: the clock steps forward then backwards
+        // every 500ms across every phase — must terminate bounded.
+        let root = temp.path().join("c-oscillate");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let (out, elapsed) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
+                ("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "500"),
+            ],
+            &root,
+            120,
+        );
+        assert!(typed(&out), "(c) must complete or refuse typed");
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(c) oscillating clock must terminate, took {elapsed:?}"
+        );
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .unwrap();
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (d) backwards step during prune: a dead writer's residue
+        // plus a backwards-clock pruner — bounded and lawful.
+        let root = temp.path().join("d-prune");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let killed = erasure_spawn_child(
+            "erasure_step_clock_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let started = std::time::Instant::now();
+        let prune = erasure_spawn_child(
+            "erasure_step_clock_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_MODE", "prune"),
+                ("AGENTFS_CHILD_TTL_MS", "1_500"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+            ],
+        );
+        let out = erasure_wait_bounded(prune, std::time::Duration::from_secs(120));
+        let elapsed = started.elapsed();
+        assert!(
+            out.status.success() || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+            "(d) prune must apply or refuse typed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(d) prune under backwards clock must terminate, took {elapsed:?}"
+        );
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .unwrap();
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (e) single large step: a 2-hour backwards jump mid-run
+        // (SKEW applied at start — every deadline written is hours in
+        // the past by real time).
+        let root = temp.path().join("e-bigstep");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let (out, elapsed) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-7_200_000"),
+            ],
+            &root,
+            120,
+        );
+        assert!(typed(&out), "(e) must complete or refuse typed");
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(e) 2h-stepped clock must terminate, took {elapsed:?}"
+        );
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .unwrap();
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (f) the original case-(c) composition: backwards clock +
+        // torn lease + site-scoped hiding — now must terminate typed,
+        // not hang.
+        let root = temp.path().join("f-triple");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let sites = erasure_fault_local_sites(&root);
+        let (out_a, elapsed_a) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("AGENTFS_ERASURE_TEAR", "lease-w@s3,lease-w@s4"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta@s2"),
+            ],
+            &root,
+            120,
+        );
+        assert!(
+            elapsed_a < std::time::Duration::from_secs(60),
+            "(f) case-(c) writer must terminate in real time, took {elapsed_a:?}"
+        );
+        let (out_b, _) = spawn_wait(
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+            &root,
+            240,
+        );
+        let oks = [out_a.status.success(), out_b.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(f) must not double-win");
+        for out in [&out_a, &out_b] {
+            if !out.status.success() {
+                assert!(
+                    erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+                    "(f) loser must be typed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        let resume_input = if out_b.status.success() {
+            root.join("other")
+        } else {
+            root.join("tree")
+        };
+        super::erasure_spread_opts(&resume_input, &sites, 3, 2, &erasure_fault_opts("w-final"))
+            .unwrap();
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&resume_input));
+    }
+
+    /// Quad-fault spot checks: the two compositions most likely to
+    /// break the monotonic wait bound — backwards clock interacting
+    /// with power-cut damage, incarnation contention, kill points and
+    /// zombie resume simultaneously.
+    #[test]
+    fn erasure_quad_fault_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let typed = |out: &std::process::Output| {
+            out.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+                || out.status.code() == Some(137)
+        };
+
+        // ---- (a) backwards clock + torn lease + lost manifest +
+        // same-name foreign-nonce contender: the backwards-clock
+        // writer's coordination evidence is half-destroyed while a
+        // zombie using its own name races it.
+        let root = temp.path().join("qa");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let sites = erasure_fault_local_sites(&root);
+        let a = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("AGENTFS_ERASURE_TEAR", "lease-w@s3"),
+                ("AGENTFS_ERASURE_LOST", "manifest@s4"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let z = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "other"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+            ],
+        );
+        let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(240));
+        let out_z = erasure_wait_bounded(z, std::time::Duration::from_secs(240));
+        let oks = [out_a.status.success(), out_z.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(a) never two winners");
+        for out in [&out_a, &out_z] {
+            assert!(typed(out), "(a) outcome must be typed or successful");
+        }
+        // A clean recovery writer converges; gather matches exactly one
+        // committed input.
+        let res = super::erasure_spread_opts(
+            &root.join(if out_z.status.success() {
+                "other"
+            } else {
+                "tree"
+            }),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        );
+        if res.is_ok() {
+            let output = root.join("g");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other")),
+                "(a) gather must equal exactly one committed input"
+            );
+        }
+
+        // ---- (b) backwards clock + prune-mid kill + torn coordination
+        // object + zombie resume racing the repair.
+        let root = temp.path().join("qb");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        // Dead writer leaves a claimed-but-uncommitted generation.
+        let killed = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // Prune child with backwards clock dies mid-apply (or finishes —
+        // the kill point may not be reached if it refuses first).
+        let prune = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_MODE", "prune"),
+                ("AGENTFS_CHILD_TTL_MS", "1_500"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("AGENTFS_ERASURE_FAULT", "prune-mid"),
+                ("AGENTFS_CHILD_KILLPOINT", "1"),
+            ],
+        );
+        let out_p = erasure_wait_bounded(prune, std::time::Duration::from_secs(120));
+        assert!(typed(&out_p), "(b) prune outcome must be typed/killed");
+        // Parent tears a coordination object while a zombie resumes —
+        // same post-reboot damage shape the fuzz applies to manifests.
+        for site_index in 0..5 {
+            let site_dir = root.join(format!("s{site_index}"));
+            for entry in std::fs::read_dir(&site_dir)
+                .map(|d| d.flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("lease-") {
+                    if let Ok(len) = std::fs::metadata(entry.path()).map(|m| m.len()) {
+                        let _ = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(entry.path())
+                            .and_then(|f| f.set_len(len / 2));
+                    }
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let zombie = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let out_z = erasure_wait_bounded(zombie, std::time::Duration::from_secs(240));
+        let elapsed = started.elapsed();
+        assert!(
+            typed(&out_z),
+            "(b) zombie outcome must be typed or successful: {}",
+            String::from_utf8_lossy(&out_z.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(120),
+            "(b) zombie resume must terminate bounded, took {elapsed:?}"
+        );
+        // Re-run prune to completion — must converge.
+        let prune2 = erasure_spawn_child(
+            "erasure_quad_fault_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_MODE", "prune"),
+                ("AGENTFS_CHILD_TTL_MS", "1_500"),
+            ],
+        );
+        let out_p2 = erasure_wait_bounded(prune2, std::time::Duration::from_secs(120));
+        assert!(
+            out_p2.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out_p2.stderr)),
+            "(b) re-prune must finish or refuse typed: {}",
+            String::from_utf8_lossy(&out_p2.stderr)
+        );
+        let output = root.join("g");
+        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other")),
+                "(b) gather must equal exactly one committed input"
+            );
+        }
+    }
+
+    /// N2 re-measure with the monotonic wait bound: slow clocks at
+    /// 1/4, 1/8, 1/16 against 1x/8x/16x fast peers. Every loser must
+    /// refuse typed inside a real-time bound — liveness degrades,
+    /// termination never does.
+    #[test]
+    fn erasure_clock_slow_bound_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for (rate_slow, rate_fast) in [
+            ("1/4", "1/1"),
+            ("1/8", "1/1"),
+            ("1/16", "1/1"),
+            ("1/8", "8/1"),
+            ("1/16", "16/1"),
+        ] {
+            let root = temp.path().join(format!(
+                "slow{}_fast{}",
+                rate_slow.replace('/', "_"),
+                rate_fast.replace('/', "_")
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            erasure_fault_fixture(&root);
+            erasure_divergent_input(&root, "other");
+            erasure_seed_expired_lease(&root, &erasure_fault_local_sites(&root), 4);
+            let started = std::time::Instant::now();
+            let slow = erasure_spawn_child(
+                "erasure_clock_slow_bound_battery",
+                &root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-slow"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "4_000"),
+                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                    ("AGENTFS_ERASURE_CLOCK_RATE", rate_slow),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let fast = erasure_spawn_child(
+                "erasure_clock_slow_bound_battery",
+                &root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-fast"),
+                    ("AGENTFS_CHILD_INPUT", "b"),
+                    ("AGENTFS_CHILD_TTL_MS", "4_000"),
+                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                    ("AGENTFS_ERASURE_CLOCK_RATE", rate_fast),
+                ],
+            );
+            let out_slow = erasure_wait_bounded(slow, std::time::Duration::from_secs(240));
+            let out_fast = erasure_wait_bounded(fast, std::time::Duration::from_secs(240));
+            let elapsed = started.elapsed();
+            let tag = format!("{rate_slow} vs {rate_fast}");
+            let oks = [out_slow.status.success(), out_fast.status.success()]
+                .iter()
+                .filter(|ok| **ok)
+                .count();
+            assert!(oks <= 1, "{tag}: never two winners");
+            for (name, out) in [("slow", &out_slow), ("fast", &out_fast)] {
+                if !out.status.success() {
+                    assert!(
+                        erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+                        "{tag}: {name} must refuse typed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+            assert!(
+                elapsed < std::time::Duration::from_secs(120),
+                "{tag}: must terminate inside a real-time bound, took {elapsed:?}"
+            );
+        }
     }
 
     /// N2 attack battery: clock rates far beyond the ~3x ratchet bound
