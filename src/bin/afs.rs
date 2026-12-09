@@ -1916,10 +1916,29 @@ fn claim_replication_epoch(
     let canonical = canonical_membership(membership);
     if !canonical.is_empty() {
         if let Some(recorded) = read_replication_membership(path)? {
-            if recorded != canonical && !adopt_membership {
-                return Err(anyhow!(
-                    "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
-                ));
+            if recorded != canonical {
+                if !adopt_membership {
+                    return Err(anyhow!(
+                        "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
+                    ));
+                }
+                // Even an explicit adoption must be able to fence the old
+                // writer: the new set has to contain a majority of the old
+                // set, so a claim under the new configuration reaches at
+                // least one replica the old writer's majority depends on.
+                // This is a one-step joint-consensus guard, not a full
+                // C_old,new transition.
+                let old_majority_in_new = recorded
+                    .iter()
+                    .filter(|member| canonical.contains(member))
+                    .count()
+                    * 2
+                    > recorded.len();
+                if !old_majority_in_new {
+                    return Err(anyhow!(
+                        "refusing replica-set reconfiguration {recorded:?} -> {canonical:?}: the new set does not contain a majority of the old set, so it cannot fence the old writer; perform a two-phase joint transition instead"
+                    ));
+                }
             }
         }
     }
@@ -5150,16 +5169,42 @@ mod tests {
         );
         release_replication_lease(root, 2).unwrap();
 
-        // A different set is refused without explicit adoption.
+        // A different set is refused without explicit adoption...
         assert!(claim_replication_epoch(root, false, &set_b, false).is_err());
+        // ...and even with adoption it is refused when the new set cannot
+        // fence the old writer (it lacks a majority of {a, b}).
+        assert!(
+            claim_replication_epoch(root, false, &set_b, true).is_err(),
+            "a new set without a majority of the old set must be refused"
+        );
+        // The same refusal applies to a fully disjoint set.
+        let disjoint = vec!["z@example:/rz".to_string()];
+        assert!(claim_replication_epoch(root, false, &disjoint, true).is_err());
+
+        // A superset keeps the old majority, so explicit adoption works.
+        let superset = vec![
+            "a@example:/r1".to_string(),
+            "b@example:/r2".to_string(),
+            "c@example:/r3".to_string(),
+        ];
         assert_eq!(
-            claim_replication_epoch(root, false, &set_b, true).unwrap(),
+            claim_replication_epoch(root, false, &superset, true).unwrap(),
             3
         );
         assert_eq!(
             read_replication_membership(root).unwrap(),
-            Some(set_b.clone())
+            Some(superset.clone())
         );
+
+        // Removing one member from a three-member set still keeps a
+        // majority of the old set and is accepted.
+        release_replication_lease(root, 3).unwrap();
+        let reduced = vec!["a@example:/r1".to_string(), "c@example:/r3".to_string()];
+        assert_eq!(
+            claim_replication_epoch(root, false, &reduced, true).unwrap(),
+            4
+        );
+        assert_eq!(read_replication_membership(root).unwrap(), Some(reduced));
     }
 
     #[test]
