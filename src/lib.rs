@@ -2,6 +2,7 @@ mod capability;
 mod chunker;
 mod compute_cache;
 mod dag;
+mod erasure;
 mod error;
 mod fuse;
 mod index;
@@ -15,6 +16,7 @@ mod wasm_compute;
 
 pub use capability::{Capability, KeySource, ScopedVolume, VolumeOpenOptions};
 pub use dag::{execute_dag, DagOp, DagOperationReport, DagReport};
+pub use erasure::{erasure_decode, erasure_encode, ErasureCoded, ErasureError};
 pub use error::{Error, Result};
 pub use fuse::{mount_readonly, mount_writable, AgentFuse};
 pub use reader::VolumeReader;
