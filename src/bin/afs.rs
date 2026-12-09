@@ -492,6 +492,18 @@ enum Commands {
         /// SSH identity file for remote sites.
         #[arg(long)]
         ssh_identity: Option<PathBuf>,
+        /// Writer identity recorded in the lease and manifests (unique
+        /// per process by default).
+        #[arg(long)]
+        writer: Option<String>,
+        /// Writer lease duration in milliseconds (default 120000). A
+        /// crashed holder's lease is fair game for takeover once expired.
+        #[arg(long)]
+        lease_ttl_ms: Option<u64>,
+        /// Milliseconds to wait for a contended lease before refusing
+        /// (default 300000).
+        #[arg(long)]
+        lease_wait_ms: Option<u64>,
     },
     /// Reconstruct a spread tree from any k available shard sites,
     /// verifying every file's manifest digest.
@@ -1551,6 +1563,9 @@ fn main() -> Result<()> {
             parity,
             ssh_port,
             ssh_identity,
+            writer,
+            lease_ttl_ms,
+            lease_wait_ms,
         } => {
             let sites = match output {
                 Some(base) => ErasureSite::parse(&base, ssh_port, ssh_identity.as_deref())?
@@ -1560,9 +1575,17 @@ fn main() -> Result<()> {
                     .map(|spec| ErasureSite::parse(spec, ssh_port, ssh_identity.as_deref()))
                     .collect::<Result<Vec<_>>>()?,
             };
+            let options = ErasureSpreadOptions {
+                writer: writer.unwrap_or_else(erasure_writer_id),
+                lease_ttl_ms: lease_ttl_ms.unwrap_or(120_000),
+                lease_wait_ms: lease_wait_ms.unwrap_or(300_000),
+            };
+            validate_erasure_writer(&options.writer)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&erasure_spread(&input, &sites, data, parity)?)?
+                serde_json::to_string_pretty(&erasure_spread_opts(
+                    &input, &sites, data, parity, &options
+                )?)?
             );
         }
         Commands::ErasureGather {
@@ -5715,7 +5738,7 @@ const MAX_ERASURE_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Integrity metadata stored beside the shards. Reed-Solomon cannot detect a
 /// corrupted shard by itself, so the manifest carries the original length and
 /// BLAKE3 digest; decode verifies the digest before publishing anything.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct ErasureManifest {
     version: u32,
     data: usize,
@@ -5729,6 +5752,17 @@ struct ErasureManifest {
     /// fall back to other sites instead of failing the whole file.
     #[serde(default)]
     shard_digests: Vec<String>,
+    /// Self-describing path this manifest covers. Authoritative when
+    /// present: the filename-derived relative path can be ambiguous for
+    /// inputs literally ending in `.e<digits>`.
+    #[serde(default)]
+    path: Option<String>,
+    /// Writer identity and fencing epoch of the spread that committed
+    /// this manifest (v3; absent in earlier manifests).
+    #[serde(default)]
+    writer: Option<String>,
+    #[serde(default)]
+    epoch: Option<u64>,
 }
 
 fn erasure_shard_path(directory: &Path, index: usize) -> PathBuf {
@@ -5740,7 +5774,11 @@ fn erasure_shard_path(directory: &Path, index: usize) -> PathBuf {
 /// resuming spread can trust a present same-named shard without
 /// re-uploading or re-hashing it.
 fn erasure_named_shard_file(index: usize, shard_digest: &str) -> String {
-    format!("shard-{index:03}-{}.bin", &shard_digest[..16])
+    // Malformed manifests can carry a short digest; take what exists so
+    // the lookup simply misses (shard treated as lost) instead of
+    // panicking the whole gather.
+    let tag: String = shard_digest.chars().take(16).collect();
+    format!("shard-{index:03}-{tag}.bin")
 }
 
 /// Atomically write `bytes` to `path` (synced temporary file + rename +
@@ -5761,16 +5799,26 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     ));
     // Remove stale staging temps left by crashed writers of this same
     // object. The `.<name>.tmp-` prefix never collides with a committed
-    // object name. Boundary: one writer per destination file at a time —
-    // concurrent spreads to the same site are unsupported.
+    // object name, and a temp whose trailing pid belongs to a live
+    // process is left alone — concurrent writers never clean each
+    // other's in-flight staging files.
     let stale_prefix = format!(".{}.tmp-", name.to_string_lossy());
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&stale_prefix)
-            {
+            let entry_name = entry.file_name();
+            let entry_name = entry_name.to_string_lossy();
+            if !entry_name.starts_with(&stale_prefix) {
+                continue;
+            }
+            let live = entry_name
+                .rsplit('-')
+                .next()
+                .and_then(|pid| pid.parse::<u64>().ok())
+                .is_some_and(|pid| {
+                    pid != std::process::id() as u64
+                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                });
+            if !live {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -5807,6 +5855,9 @@ fn erasure_encode_file(
             .iter()
             .map(|shard| blake3::hash(shard).to_hex().to_string())
             .collect(),
+        path: None,
+        writer: None,
+        epoch: None,
     };
     write_file_atomically(
         &output.join("manifest.json"),
@@ -5917,6 +5968,12 @@ enum ErasureSiteErrorKind {
     /// Fewer sites are reachable than the spread requires to place every
     /// shard.
     InsufficientSites,
+    /// Another live writer holds the site-set lease: this spread was
+    /// serialized behind it rather than racing its commits.
+    LeaseContended,
+    /// This writer's fencing epoch was superseded by a higher-epoch live
+    /// lease — its further commits cannot win and it must stop.
+    Fenced,
 }
 
 #[derive(Debug)]
@@ -6203,19 +6260,22 @@ impl ErasureSite {
 
     /// Atomically place `bytes` at `relative` inside the site: staged to a
     /// temporary name, flushed, then renamed so readers never observe a
-    /// partial object.
-    fn write_object_atomic(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+    /// partial object. Staging temps carry the writer identity so
+    /// concurrent writers never clean or collide with each other's
+    /// in-flight uploads (see `.upload-{writer}-$$` below).
+    fn write_object_atomic(&self, writer: &str, relative: &str, bytes: &[u8]) -> Result<()> {
         match self {
             ErasureSite::Local(root) => {
-                if erasure_fault_armed("upload-mid") {
+                if relative.starts_with("data/") && erasure_fault_armed("upload-mid") {
                     // Simulated kill -9 mid-upload: a truncated staging
                     // temp is left behind and never renamed into place.
                     let path = root.join(relative);
                     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
                         let _ = fs::create_dir_all(parent);
                         let temp = parent.join(format!(
-                            ".{}.tmp-{}",
+                            ".{}.tmp-{}-{}",
                             name.to_string_lossy(),
+                            writer,
                             std::process::id()
                         ));
                         let _ = fs::write(&temp, &bytes[..bytes.len() / 2]);
@@ -6234,17 +6294,18 @@ impl ErasureSite {
             ErasureSite::Remote { path, .. } => {
                 let full = format!("{path}/{relative}");
                 let dir = remote_parent(&full);
-                // Fixed temp name per remote process ($$ is the remote
-                // shell's PID): the file's own name never enters the
+                // Temp name carries the writer identity: concurrent
+                // writers upload into disjoint namespaces, and a crashed
+                // writer's stale `.upload-{writer}-*` temps are cleaned by
+                // that same writer's next pass — never another writer's
+                // in-flight temp. The file's own name never enters the
                 // script unquoted, so spaces or quotes in user filenames
-                // cannot word-split the upload path. Stale `.upload-*`
-                // temps from crashed uploads are removed first — safe
-                // because only one spread writer per site is supported.
+                // cannot word-split the upload path.
                 let script = format!(
                     concat!(
                         "set -e; umask 077; mkdir -p {dir}; ",
-                        "rm -f {dir}/.upload-*; ",
-                        "t={dir}/.upload-$$; ",
+                        "rm -f {dir}/.upload-{writer}-*; ",
+                        "t={dir}/.upload-{writer}-$$; ",
                         "dd of=\"$t\" bs=1M conv=fsync status=none; ",
                         "mv -f \"$t\" {full}; ",
                         // syncfs after the rename: makes the parent
@@ -6256,10 +6317,11 @@ impl ErasureSite {
                         "sync -f {full}"
                     ),
                     dir = shell_quote(dir),
+                    writer = writer,
                     full = shell_quote(&full),
                 );
                 let mut command = self.remote_command(&script)?;
-                if erasure_fault_armed("upload-mid") {
+                if relative.starts_with("data/") && erasure_fault_armed("upload-mid") {
                     // Simulated kill -9 / severed SSH mid-upload: stream
                     // half the object, then die. The remote dd sees its
                     // stdin close and leaves a partial `.upload-*` temp.
@@ -6282,6 +6344,180 @@ impl ErasureSite {
                     )
                 })?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Atomically create `relative` with `bytes` only if it does not
+    /// already exist. Returns `true` when this call created the object,
+    /// `false` when it already existed — the site-set's only real
+    /// mutual-exclusion primitive (epoch holder arbitration).
+    fn create_object_new(&self, relative: &str, bytes: &[u8]) -> Result<bool> {
+        match self {
+            ErasureSite::Local(root) => {
+                let path = root.join(relative);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                use std::io::Write;
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(bytes)?;
+                        file.sync_all()?;
+                        if let Some(parent) = path.parent() {
+                            fs::File::open(parent)?.sync_all()?;
+                        }
+                        Ok(true)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!("creating {relative}: {error:#}"),
+                    )
+                    .into()),
+                }
+            }
+            ErasureSite::Remote { path, .. } => {
+                let full = format!("{path}/{relative}");
+                let dir = remote_parent(&full);
+                // `set -C` (noclobber) is the remote's atomic
+                // create-if-absent. The small JSON payload is embedded
+                // in the script: an early `exit 45` would close stdin
+                // before it is read and the status would be lost to
+                // SIGPIPE. Writer ids are validated shell-safe, and the
+                // JSON contains no single quotes.
+                let payload = String::from_utf8(bytes.to_vec())
+                    .map_err(|_| anyhow!("create-if-absent payload must be UTF-8"))?;
+                let script = format!(
+                    concat!(
+                        "set -e; umask 077; mkdir -p {dir}; ",
+                        "if ( set -C; printf '%s' '{payload}' > {full} ) 2>/dev/null; then ",
+                        "sync -f {full}; ",
+                        "elif [ -e {full} ]; then exit 45; ",
+                        "else exit 46; fi"
+                    ),
+                    dir = shell_quote(dir),
+                    payload = payload,
+                    full = shell_quote(&full),
+                );
+                let mut command = self.remote_command(&script)?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("creating {relative} on {}", self.describe()))?;
+                match output.status.code() {
+                    Some(0) => Ok(true),
+                    Some(45) => Ok(false),
+                    _ => Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "creating {relative}: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into()),
+                }
+            }
+        }
+    }
+
+    /// Remove `relative` if present (absent is not an error).
+    fn remove_object(&self, relative: &str) -> Result<()> {
+        match self {
+            ErasureSite::Local(root) => match fs::remove_file(root.join(relative)) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Transport,
+                    &self.describe(),
+                    format!("removing {relative}: {error}"),
+                )
+                .into()),
+            },
+            ErasureSite::Remote { path, .. } => {
+                let script = format!("rm -f {p}", p = shell_quote(&format!("{path}/{relative}")));
+                let mut command = self.remote_command(&script)?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("removing {relative} on {}", self.describe()))?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "removing {relative}: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into())
+                }
+            }
+        }
+    }
+
+    /// Top-level `lease-*.json` object names at the site root (not
+    /// recursive — the `data/` and `manifest/` trees are not scanned).
+    fn list_lease_names(&self) -> Result<Vec<String>> {
+        match self {
+            ErasureSite::Local(root) => {
+                let mut names = Vec::new();
+                if let Ok(entries) = fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        if name.starts_with("lease-") && name.ends_with(".json") {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                Ok(names)
+            }
+            ErasureSite::Remote { path, .. } => {
+                let script = format!(
+                    "if [ -d {p} ]; then cd {p} && find . -maxdepth 1 -type f -name 'lease-*.json' -printf '%f\n'; fi",
+                    p = shell_quote(path)
+                );
+                let mut command = self.remote_command(&script)?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("listing leases on {}", self.describe()))?;
+                if !output.status.success() {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "listing leases: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into());
+                }
+                Ok(String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(|line| line.to_string())
+                    .collect())
             }
         }
     }
@@ -6368,6 +6604,11 @@ fn erasure_fault(point: &str) {
     if erasure_fault_armed(point) {
         std::process::exit(137);
     }
+    // `<point>-slow` pauses instead of dying: a deterministic in-flight
+    // window so a concurrent gather can be observed mid-spread.
+    if std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(&format!("{point}-slow")) {
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+    }
 }
 
 /// to remote listings and manifest-derived names alike.
@@ -6389,8 +6630,101 @@ fn validate_erasure_relative(name: &str) -> Result<(), String> {
 /// uploaded only after every shard for that file is durable on the site,
 /// so on each site a manifest implies its shard is complete: the commit
 /// point of a resumable spread.
-fn erasure_site_manifest_rel(relative: &str) -> String {
-    format!("manifest/{relative}.json")
+/// Manifest object names carry the fencing epoch AND the writer
+/// identity: `<rel>.e<epoch>.<writer>.json`. Two writers that race into
+/// the same fencing epoch (both scanned before either lease landed) can
+/// therefore never share a manifest name — their commits coexist and
+/// gather resolves them deterministically instead of last-rename-wins.
+fn erasure_site_manifest_rel(relative: &str, epoch: u64, writer: &str) -> String {
+    format!("manifest/{relative}.e{epoch}.{writer}.json")
+}
+
+/// Parse a `manifest/` listing name into (guessed relative path, fencing
+/// epoch, writer). Epoch-namespaced manifests end `.<rel>.e<digits>.json`
+/// (transitional) or `.<rel>.e<digits>.<writer>.json` (v3); legacy
+/// `<rel>.json` names parse as epoch 0. The guessed rel is only a hint
+/// for epoch-named files — a legacy file literally named `x.e<digits>`
+/// is ambiguous without reading the manifest, so v3 manifests carry a
+/// self-describing `path` field and `list_site_manifests` prefers it.
+fn erasure_parse_manifest_name(name: &str) -> Option<(String, u64, Option<String>)> {
+    let stem = name.strip_suffix(".json")?;
+    if let Some((rel, suffix)) = stem.rsplit_once(".e") {
+        let (digits, writer) = match suffix.split_once('.') {
+            Some((digits, writer)) => (digits, Some(writer.to_string())),
+            None => (suffix, None),
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(epoch) = digits.parse::<u64>() {
+                return Some((rel.to_string(), epoch, writer));
+            }
+        }
+    }
+    Some((stem.to_string(), 0, None))
+}
+
+/// One manifest object discovered on a site. `relative` is the effective
+/// relative path — the embedded `path` field for epoch-named manifests,
+/// the literal name stem for legacy ones. `manifest` is pre-parsed for
+/// epoch-named entries (which had to be read anyway to disambiguate the
+/// rel) and lazily read for legacy entries.
+struct SiteManifestEntry {
+    relative: String,
+    epoch: u64,
+    writer: Option<String>,
+    name: String,
+    manifest: Option<ErasureManifest>,
+}
+
+/// List every manifest on a site with its effective relative path and
+/// fencing epoch resolved. Epoch-named entries are read once here so the
+/// `path` field can disambiguate names; unparseable epoch-named objects
+/// are corrupt and skipped with a warning.
+fn list_site_manifests(site: &ErasureSite) -> Result<Vec<SiteManifestEntry>> {
+    let mut entries = Vec::new();
+    for name in site.list_objects("manifest")? {
+        let Some((rel_guess, epoch, writer)) = erasure_parse_manifest_name(&name) else {
+            continue;
+        };
+        if epoch == 0 {
+            entries.push(SiteManifestEntry {
+                relative: rel_guess,
+                epoch: 0,
+                writer: None,
+                name,
+                manifest: None,
+            });
+            continue;
+        }
+        let Ok(Some(bytes)) = site.read_object(&format!("manifest/{name}")) else {
+            continue;
+        };
+        match serde_json::from_slice::<ErasureManifest>(&bytes) {
+            Ok(parsed) => {
+                // A legacy manifest literally named `x.e<digits>.json`
+                // (or `x.e<digits>.<suffix>.json`) has no `path` field —
+                // re-key it under its literal stem at epoch 0 instead of
+                // the ambiguous guess.
+                let (relative, epoch) = match &parsed.path {
+                    Some(path) => (path.clone(), epoch),
+                    None => (name.strip_suffix(".json").unwrap_or(&name).to_string(), 0),
+                };
+                entries.push(SiteManifestEntry {
+                    relative,
+                    epoch,
+                    writer,
+                    name,
+                    manifest: Some(parsed),
+                });
+            }
+            Err(_) => {
+                eprintln!(
+                    "agentfs: WARNING: unparseable manifest object manifest/{name} on {}; ignoring it",
+                    site.describe()
+                );
+            }
+        }
+    }
+    Ok(entries)
 }
 
 fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String {
@@ -6398,6 +6732,333 @@ fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String 
         "data/{relative}/{}",
         erasure_named_shard_file(index, digest)
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ErasureLease {
+    writer: String,
+    epoch: u64,
+    deadline_unix_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ErasureSpreadOptions {
+    /// Unique identity of this writer; sanitized to `[A-Za-z0-9._-]` so it
+    /// is safe inside remote shell temp names.
+    writer: String,
+    /// Lease duration; expired leases are fair game for takeover.
+    lease_ttl_ms: u64,
+    /// How long to wait for a contended lease before refusing.
+    lease_wait_ms: u64,
+}
+
+impl Default for ErasureSpreadOptions {
+    fn default() -> Self {
+        ErasureSpreadOptions {
+            writer: erasure_writer_id(),
+            lease_ttl_ms: 120_000,
+            lease_wait_ms: 300_000,
+        }
+    }
+}
+
+/// The writer identity is embedded in manifest object names and remote
+/// shell temp names — restrict it to a shell-safe charset.
+fn validate_erasure_writer(writer: &str) -> Result<()> {
+    let ok = !writer.is_empty()
+        && writer.len() <= 64
+        && writer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !ok {
+        return Err(anyhow!(
+            "writer identity must be 1-64 characters of [A-Za-z0-9._-]; got {writer:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Process-unique writer identity, restricted to shell-safe characters.
+fn erasure_writer_id() -> String {
+    let seed = format!(
+        "{}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::thread::current().id()
+    );
+    let digest = blake3::hash(seed.as_bytes()).to_hex().to_string();
+    format!("afs-{}-{}", std::process::id(), &digest[..8])
+}
+
+fn erasure_lease_rel(writer: &str) -> String {
+    format!("lease-{writer}.json")
+}
+
+/// Epoch arbitration object: `lease-holder-e<epoch>.json` is created
+/// with create-if-absent, so at most one writer per site can ever own a
+/// given fencing epoch — this is what serializes writers whose scans
+/// raced past each other's lease files.
+fn erasure_holder_rel(epoch: u64) -> String {
+    format!("lease-holder-e{epoch}.json")
+}
+
+fn erasure_holder_epoch(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("lease-holder-e")?.strip_suffix(".json")?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// A writer that lost epoch arbitration or discovered a higher live
+/// epoch withdraws its own claim: removes its lease file and its
+/// holder-e<epoch> copies (only where the content still names it —
+/// another site's holder for the same epoch may belong to the winner).
+fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64) {
+    let holder_rel = erasure_holder_rel(epoch);
+    for site in sites {
+        if let Ok(Some(bytes)) = site.read_object(&holder_rel) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if value.get("writer").and_then(|writer| writer.as_str())
+                    == Some(opts.writer.as_str())
+                {
+                    let _ = site.remove_object(&holder_rel);
+                }
+            }
+        }
+        let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+    }
+}
+
+fn erasure_now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Every `lease-*.json` object on a site: (writer, lease). Malformed
+/// entries are skipped; expired entries still floor the next epoch.
+fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
+    let mut leases = Vec::new();
+    for name in site.list_lease_names()? {
+        if erasure_holder_epoch(&name).is_some() {
+            continue;
+        }
+        if let Ok(Some(bytes)) = site.read_object(&name) {
+            if let Ok(lease) = serde_json::from_slice::<ErasureLease>(&bytes) {
+                leases.push(lease);
+            }
+        }
+    }
+    Ok(leases)
+}
+
+/// The current holder of a site's lease set: the live lease with the
+/// highest fencing epoch, writer identity breaking ties deterministically.
+fn live_lease_holder(leases: &[ErasureLease], now_ms: u64) -> Option<ErasureLease> {
+    leases
+        .iter()
+        .filter(|lease| lease.deadline_unix_ms > now_ms)
+        .max_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.writer.cmp(&b.writer)))
+        .cloned()
+}
+
+/// Acquire the writer lease on every site and return the common fencing
+/// epoch. Per-writer lease files mean a crashed writer's object is never
+/// overwritten — it expires on its deadline — and a takeover only happens
+/// after that deadline, so a paused holder keeps its lease for the TTL.
+/// The epoch floor is the maximum epoch ever seen on any site, live or
+/// expired, so epochs increase monotonically across writers.
+fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result<ErasureLease> {
+    let deadline_at = erasure_now_unix_ms() + opts.lease_wait_ms;
+    loop {
+        let now = erasure_now_unix_ms();
+        let mut floor = 0u64;
+        let mut contender: Option<(String, ErasureLease)> = None;
+        for site in sites {
+            for name in site.list_lease_names()? {
+                if let Some(epoch) = erasure_holder_epoch(&name) {
+                    floor = floor.max(epoch);
+                }
+            }
+            let leases = list_site_leases(site)?;
+            for lease in &leases {
+                floor = floor.max(lease.epoch);
+            }
+            if let Some(holder) = live_lease_holder(&leases, now) {
+                if holder.writer != opts.writer {
+                    contender = Some((site.describe(), holder));
+                }
+            }
+        }
+        match contender {
+            None => {
+                let epoch = floor + 1;
+                let lease = ErasureLease {
+                    writer: opts.writer.clone(),
+                    epoch,
+                    deadline_unix_ms: erasure_now_unix_ms() + opts.lease_ttl_ms,
+                };
+                let bytes = serde_json::to_vec(&lease)?;
+                for site in sites {
+                    site.write_object_atomic(
+                        &opts.writer,
+                        &erasure_lease_rel(&opts.writer),
+                        &bytes,
+                    )?;
+                }
+                // Arbitrate the epoch: `lease-holder-e<epoch>.json` is
+                // create-if-absent, so at most one writer per site owns
+                // a given epoch — two writers whose scans raced past
+                // each other's lease files cannot both proceed at the
+                // same fencing epoch.
+                let holder_rel = erasure_holder_rel(epoch);
+                let holder_bytes = serde_json::to_vec(&serde_json::json!({
+                    "writer": opts.writer,
+                    "epoch": epoch,
+                }))?;
+                let mut lost = false;
+                for site in sites {
+                    match site.create_object_new(&holder_rel, &holder_bytes) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let mine = site
+                                .read_object(&holder_rel)
+                                .ok()
+                                .flatten()
+                                .and_then(|bytes| {
+                                    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                                })
+                                .and_then(|value| {
+                                    value
+                                        .get("writer")
+                                        .and_then(|writer| writer.as_str())
+                                        .map(str::to_string)
+                                })
+                                .map(|writer| writer == opts.writer)
+                                .unwrap_or(false);
+                            if !mine {
+                                lost = true;
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if lost {
+                    // The epoch is taken by a peer — withdraw our claim
+                    // and loop; their live lease is now visible, so the
+                    // next iteration waits on it like any contender.
+                    withdraw_claim(sites, opts, epoch);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                // Settle window, then a final rescan: a writer whose
+                // floor came from an incomplete scan can hold a lower
+                // epoch concurrently. The greater epoch wins; on seeing
+                // a greater live epoch we withdraw and wait like a
+                // normal contender.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let now = erasure_now_unix_ms();
+                let mut superseded = false;
+                for site in sites {
+                    let leases = list_site_leases(site)?;
+                    if let Some(holder) = live_lease_holder(&leases, now) {
+                        if holder.writer != opts.writer && holder.epoch > epoch {
+                            superseded = true;
+                        }
+                    }
+                }
+                if superseded {
+                    withdraw_claim(sites, opts, epoch);
+                    continue;
+                }
+                // Prune expired lease files: they are already ignored
+                // for liveness but would otherwise accumulate
+                // forever. Removal is expiry-based only — a lease
+                // that could still be live is never touched.
+                let now = erasure_now_unix_ms();
+                for site in sites {
+                    if let Ok(names) = site.list_lease_names() {
+                        for name in names {
+                            if name == erasure_lease_rel(&opts.writer)
+                                || erasure_holder_epoch(&name).is_some()
+                            {
+                                continue;
+                            }
+                            if let Ok(Some(bytes)) = site.read_object(&name) {
+                                if let Ok(old) = serde_json::from_slice::<ErasureLease>(&bytes) {
+                                    if old.deadline_unix_ms <= now {
+                                        let _ = site.remove_object(&name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(lease);
+            }
+            Some((site_name, holder)) => {
+                if erasure_now_unix_ms() >= deadline_at {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::LeaseContended,
+                        &site_name,
+                        format!(
+                            "site-set writer lease held by {} at epoch {} until unix-ms {}; refusing to race its commits",
+                            holder.writer, holder.epoch, holder.deadline_unix_ms
+                        ),
+                    )
+                    .into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// Extend the held lease on every site. Also detects fencing loss: if a
+/// higher-epoch live lease appeared, this writer was presumed dead and
+/// must stop — its remaining commits land at a losing epoch name anyway,
+/// but failing fast is honest.
+fn renew_lease_set(
+    sites: &[ErasureSite],
+    opts: &ErasureSpreadOptions,
+    lease: &mut ErasureLease,
+) -> Result<()> {
+    erasure_fault("lease-renewal");
+    lease.deadline_unix_ms = erasure_now_unix_ms() + opts.lease_ttl_ms;
+    let bytes = serde_json::to_vec(lease)?;
+    for site in sites {
+        site.write_object_atomic(&opts.writer, &erasure_lease_rel(&opts.writer), &bytes)?;
+    }
+    let now = erasure_now_unix_ms();
+    for site in sites {
+        if let Some(holder) = live_lease_holder(&list_site_leases(site)?, now) {
+            if holder.epoch > lease.epoch {
+                return Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    &site.describe(),
+                    format!(
+                        "lease epoch {} superseded by {} at epoch {}; aborting so no late commits land",
+                        lease.epoch, holder.writer, holder.epoch
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Release the held lease on every site (best effort).
+fn release_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) {
+    for site in sites {
+        let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+    }
 }
 
 /// Split every file of `input` into `data + parity` shards and place shard
@@ -6414,11 +7075,38 @@ fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String 
 /// spread rather than overwritten. Every site must accept its shard —
 /// the command fails loudly naming the site rather than reporting
 /// success with reduced redundancy. Empty directories are not preserved.
+/// Test convenience wrapper: default options (auto writer, 120 s TTL).
+#[cfg(test)]
 fn erasure_spread(
     input: &Path,
     sites: &[ErasureSite],
     data: usize,
     parity: usize,
+) -> Result<serde_json::Value> {
+    erasure_spread_opts(input, sites, data, parity, &ErasureSpreadOptions::default())
+}
+
+/// Semantic identity of a manifest for divergence checks: every field
+/// except writer identity, fencing epoch, and the self-describing path
+/// (metadata about who placed it, not what it contains).
+fn erasure_manifest_key(manifest: &ErasureManifest) -> serde_json::Value {
+    serde_json::json!({
+        "version": manifest.version,
+        "data": manifest.data,
+        "parity": manifest.parity,
+        "original_len": manifest.original_len,
+        "blake3": manifest.blake3,
+        "shard_len": manifest.shard_len,
+        "shard_digests": manifest.shard_digests,
+    })
+}
+
+fn erasure_spread_opts(
+    input: &Path,
+    sites: &[ErasureSite],
+    data: usize,
+    parity: usize,
+    opts: &ErasureSpreadOptions,
 ) -> Result<serde_json::Value> {
     if data == 0 {
         return Err(anyhow!("--data must be at least 1"));
@@ -6436,12 +7124,59 @@ fn erasure_spread(
         .into());
     }
     let sites = &sites[..total];
+    validate_erasure_writer(&opts.writer)?;
+    // Writer coordination: claim the site-set lease before touching any
+    // object. Manifest commits are epoch-namespaced, so even a writer
+    // whose fencing token went stale cannot overwrite a winner's commit —
+    // its late manifest lands at a losing name (gather reads the highest
+    // epoch only). The lease serializes the normal case; the naming
+    // fences the residual race.
+    let mut lease = claim_lease_set(sites, opts)?;
+    let result = erasure_spread_inner(input, sites, data, parity, opts, &mut lease);
+    // Release on every exit — success, refusal, or error: a cleanly
+    // exiting process must not leave a live lease behind for its TTL.
+    release_lease_set(sites, opts);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn erasure_spread_inner(
+    input: &Path,
+    sites: &[ErasureSite],
+    data: usize,
+    parity: usize,
+    opts: &ErasureSpreadOptions,
+    lease: &mut ErasureLease,
+) -> Result<serde_json::Value> {
+    let mut next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+    // Per-site manifest listing, fetched once while the lease makes it
+    // authoritative for the spread. Epoch-named entries carry their
+    // pre-parsed manifest; legacy entries are read lazily below.
+    let mut site_manifests: Vec<Vec<SiteManifestEntry>> = Vec::new();
+    for site in sites {
+        site_manifests.push(
+            list_site_manifests(site)
+                .with_context(|| format!("listing manifests on {}", site.describe()))?,
+        );
+    }
     let mut files = Vec::new();
     collect_tree_files(input, input, &mut files)?;
     files.sort();
+    // Phase 1 — preflight: encode every file and probe every site's
+    // committed manifests for this path. A committed manifest is the
+    // spread's record that the file is fully placed on that site:
+    // semantically identical (any epoch/writer) is adopted as a no-op;
+    // different is a divergent spread. Because the refusal happens
+    // before a single object is written, a refused spread leaves zero
+    // residue — no orphan shards, no partial manifest generation.
+    struct Planned {
+        relative: String,
+        manifest: ErasureManifest,
+        manifest_bytes: Vec<u8>,
+        adopted: Vec<bool>,
+    }
+    let mut planned: Vec<Planned> = Vec::new();
     let mut bytes = 0u64;
-    let mut uploaded = 0u64;
-    let mut skipped = 0u64;
     for (relative, path) in &files {
         validate_erasure_relative(relative)
             .map_err(|detail| anyhow!("input tree produced {detail}"))?;
@@ -6461,49 +7196,108 @@ fn erasure_spread(
                 .iter()
                 .map(|shard| blake3::hash(shard).to_hex().to_string())
                 .collect(),
+            path: Some(relative.clone()),
+            writer: Some(opts.writer.clone()),
+            epoch: Some(lease.epoch),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        let manifest_rel = erasure_site_manifest_rel(relative);
+        let manifest_key = erasure_manifest_key(&manifest);
+        let mut adopted = vec![false; sites.len()];
         for (index, site) in sites.iter().enumerate() {
             let site_name = site.describe();
-            // A committed manifest for this path is the spread's record
-            // that the file is fully placed on this site: identical is a
-            // no-op, different is a divergent spread and is refused.
-            match site
-                .read_object(&manifest_rel)
-                .with_context(|| format!("probing {site_name}"))?
+            for entry in site_manifests[index]
+                .iter()
+                .filter(|entry| entry.relative == *relative)
             {
-                Some(existing) if existing == manifest_bytes => {
-                    skipped += 1;
+                let existing = match &entry.manifest {
+                    Some(existing) => Some(existing.clone()),
+                    None => site
+                        .read_object(&format!("manifest/{}", entry.name))
+                        .with_context(|| format!("probing {site_name}"))?
+                        .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
+                };
+                let Some(existing) = existing else {
+                    continue;
+                };
+                if erasure_manifest_key(&existing) == manifest_key {
+                    adopted[index] = true;
                     continue;
                 }
-                Some(_) => {
-                    return Err(ErasureSiteError::new(
-                        ErasureSiteErrorKind::Divergent,
-                        &site_name,
-                        format!(
-                            "manifest for {relative} already exists with different contents; refusing to overwrite another spread"
-                        ),
-                    )
-                    .into());
-                }
-                None => {}
+                let holder = match (&existing.writer, existing.epoch) {
+                    (Some(writer), Some(epoch)) => {
+                        format!(" (placed by writer {writer} at epoch {epoch})")
+                    }
+                    (None, Some(epoch)) => format!(" (epoch {epoch})"),
+                    _ => format!(" (epoch {})", entry.epoch),
+                };
+                return Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Divergent,
+                    &site_name,
+                    format!(
+                        "manifest for {relative} already exists with different contents{holder}; refusing to overwrite another spread"
+                    ),
+                )
+                .into());
             }
-            let shard_rel = erasure_site_shard_rel(relative, index, &manifest.shard_digests[index]);
+        }
+        planned.push(Planned {
+            relative: relative.clone(),
+            manifest,
+            manifest_bytes,
+            adopted,
+        });
+        if erasure_now_unix_ms() >= next_renew_ms {
+            renew_lease_set(sites, opts, lease).with_context(|| "renewing erasure writer lease")?;
+            next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+        }
+    }
+    // Phase 2 — commit: each file's shard then its epoch+writer-named
+    // manifest on every site. The encode is recomputed here so the
+    // shard bytes never have to be held in memory across the preflight.
+    let mut uploaded = 0u64;
+    let mut skipped = 0u64;
+    for (file_index, plan) in planned.iter().enumerate() {
+        let (_, path) = &files[file_index];
+        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let file_bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
+        let coded = agentfs::erasure_encode(&file_bytes, data, parity)?;
+        let manifest_rel = erasure_site_manifest_rel(&plan.relative, lease.epoch, &opts.writer);
+        if erasure_now_unix_ms() >= next_renew_ms {
+            renew_lease_set(sites, opts, lease).with_context(|| "renewing erasure writer lease")?;
+            next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+        }
+        for (index, site) in sites.iter().enumerate() {
+            let site_name = site.describe();
+            if plan.adopted[index] {
+                skipped += 1;
+                continue;
+            }
+            let shard_rel =
+                erasure_site_shard_rel(&plan.relative, index, &plan.manifest.shard_digests[index]);
             let intact = site
                 .object_size(&shard_rel)
                 .with_context(|| format!("probing {site_name}"))?
-                == Some(manifest.shard_len as u64);
+                == Some(plan.manifest.shard_len as u64);
             if intact {
                 skipped += 1;
             } else {
-                site.write_object_atomic(&shard_rel, &coded.shards[index])
+                site.write_object_atomic(&opts.writer, &shard_rel, &coded.shards[index])
                     .with_context(|| format!("uploading to {site_name}"))?;
                 uploaded += 1;
             }
             erasure_fault("post-rename");
-            site.write_object_atomic(&manifest_rel, &manifest_bytes)
+            site.write_object_atomic(&opts.writer, &manifest_rel, &plan.manifest_bytes)
                 .with_context(|| format!("committing manifest on {site_name}"))?;
+            site_manifests[index].push(SiteManifestEntry {
+                relative: plan.relative.clone(),
+                epoch: lease.epoch,
+                writer: Some(opts.writer.clone()),
+                name: manifest_rel
+                    .strip_prefix("manifest/")
+                    .unwrap_or(&manifest_rel)
+                    .to_string(),
+                manifest: Some(plan.manifest.clone()),
+            });
             erasure_fault("post-manifest");
         }
     }
@@ -6511,6 +7305,7 @@ fn erasure_spread(
     // its shard index even when given a subset or a different order.
     for (index, site) in sites.iter().enumerate() {
         site.write_object_atomic(
+            &opts.writer,
             ".site-index",
             format!(
                 "{index}
@@ -6523,9 +7318,11 @@ fn erasure_spread(
     Ok(serde_json::json!({
         "files": files.len(),
         "bytes": bytes,
-        "sites": total,
+        "sites": sites.len(),
         "data": data,
         "parity": parity,
+        "epoch": lease.epoch,
+        "writer": opts.writer,
         "objects_uploaded": uploaded,
         "objects_already_present": skipped,
     }))
@@ -6534,20 +7331,27 @@ fn erasure_spread(
 /// Every manifest discoverable across the reachable sites, keyed by the
 /// file's relative path. An unreachable site is a lost site, not a fatal
 /// error: surviving sites still describe the tree.
+/// (epoch, writer, position in `sites`, listing entry) per discovered
+/// manifest.
+type GatherManifestEntry = (u64, Option<String>, usize, SiteManifestEntry);
+
 fn gather_manifest_names(
     sites: &[Option<(usize, ErasureSite)>],
-) -> Result<BTreeMap<String, usize>> {
-    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+) -> Result<BTreeMap<String, Vec<GatherManifestEntry>>> {
+    let mut found: BTreeMap<String, Vec<GatherManifestEntry>> = BTreeMap::new();
     for (position, slot) in sites.iter().enumerate() {
         let Some((index, site)) = slot else {
             continue;
         };
-        match site.list_objects("manifest") {
-            Ok(names) => {
-                for name in names {
-                    if let Some(relative) = name.strip_suffix(".json") {
-                        found.entry(relative.to_string()).or_insert(position);
-                    }
+        match list_site_manifests(site) {
+            Ok(entries) => {
+                for entry in entries {
+                    found.entry(entry.relative.clone()).or_default().push((
+                        entry.epoch,
+                        entry.writer.clone(),
+                        position,
+                        entry,
+                    ));
                 }
             }
             Err(error) => {
@@ -6578,29 +7382,107 @@ fn erasure_gather_sites(
     }
     fs::create_dir_all(output)?;
     let mut files = 0usize;
+    let mut files_incomplete = 0usize;
     let mut bytes = 0u64;
-    for (relative, manifest_position) in &manifests {
+    for (relative, locations) in &manifests {
         validate_erasure_relative(relative)
             .map_err(|detail| anyhow!("manifest tree produced {detail}"))?;
-        let manifest_rel = erasure_site_manifest_rel(relative);
-        // Fetch the manifest from the site that listed it; if it is
-        // unreadable or invalid there, try the other sites that also
-        // listed the file before failing.
-        let _ = manifest_position;
-        let mut manifest: Option<ErasureManifest> = None;
-        for (_, site) in sites.iter().flatten() {
-            match site.read_object(&manifest_rel) {
-                Ok(Some(bytes)) => {
-                    if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
-                        manifest = Some(parsed);
-                        break;
+        // Fencing resolution: the highest-epoch manifest wins; a stale
+        // writer's late commit under a lower epoch is shadowed, never
+        // able to overwrite the winner. Two writers can land in the SAME
+        // epoch (both scanned before either lease was visible), so
+        // same-epoch manifests carry the writer identity in their names
+        // and the deterministic winner is the greatest writer id —
+        // mirroring the lease tiebreak.
+        let winner_epoch = locations
+            .iter()
+            .map(|(epoch, _, _, _)| *epoch)
+            .max()
+            .unwrap_or(0);
+        let winner_entries: Vec<&(u64, Option<String>, usize, SiteManifestEntry)> = locations
+            .iter()
+            .filter(|(epoch, _, _, _)| *epoch == winner_epoch)
+            .collect();
+        let (_, _, _, winner_entry) = winner_entries
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.3.name.cmp(&b.3.name)))
+            .ok_or_else(|| anyhow!("no manifest entries for {relative}"))?;
+        let manifest = match &winner_entry.manifest {
+            Some(parsed) => parsed.clone(),
+            None => {
+                let mut manifest: Option<ErasureManifest> = None;
+                for (_, _, position, entry) in &winner_entries {
+                    if entry.name != winner_entry.name {
+                        continue;
+                    }
+                    let Some(Some((_, site))) = sites.get(*position) else {
+                        continue;
+                    };
+                    if let Ok(Some(bytes)) = site.read_object(&format!("manifest/{}", entry.name)) {
+                        if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
+                            manifest = Some(parsed);
+                            break;
+                        }
                     }
                 }
-                _ => continue,
+                manifest.ok_or_else(|| {
+                    anyhow!("no readable manifest for {relative} on any reachable site")
+                })?
+            }
+        };
+        // Publish quorum counts every site holding a manifest with the
+        // winner's CONTENT — an identical manifest committed at an older
+        // epoch is the same commit record (adoption leaves earlier epochs
+        // in place), so the count spans epochs but not content.
+        let winner_key_for_count = erasure_manifest_key(&manifest);
+        let mut winner_sites = 0usize;
+        for (_, _, position, entry) in locations {
+            let same = match &entry.manifest {
+                Some(parsed) => erasure_manifest_key(parsed) == winner_key_for_count,
+                None => sites
+                    .get(*position)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|(_, site)| {
+                        site.read_object(&format!("manifest/{}", entry.name))
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok())
+                    .is_some_and(|parsed| erasure_manifest_key(&parsed) == winner_key_for_count),
+            };
+            if same {
+                winner_sites += 1;
             }
         }
-        let manifest = manifest
-            .ok_or_else(|| anyhow!("no readable manifest for {relative} on any reachable site"))?;
+        // Shadowed manifests (lower epoch, or same epoch with a losing
+        // writer): inert by construction, but a divergent one is
+        // contention residue worth reporting.
+        let winner_key = winner_key_for_count;
+        for (epoch, _, position, entry) in locations {
+            if *epoch == winner_epoch && entry.name == winner_entry.name {
+                continue;
+            }
+            let shadow = match &entry.manifest {
+                Some(parsed) => Some(parsed.clone()),
+                None => sites
+                    .get(*position)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|(_, site)| {
+                        site.read_object(&format!("manifest/{}", entry.name))
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
+            };
+            if let Some(shadow) = shadow {
+                if erasure_manifest_key(&shadow) != winner_key {
+                    eprintln!(
+                        "agentfs: WARNING: divergent manifest for {relative} at epoch {epoch} shadowed by epoch {winner_epoch} (writer {:?}); ignoring it",
+                        shadow.writer
+                    );
+                }
+            }
+        }
         if manifest.version != 1 {
             return Err(anyhow!(
                 "unsupported erasure manifest version {} for {relative}",
@@ -6608,6 +7490,21 @@ fn erasure_gather_sites(
             ));
         }
         let total = manifest.data + manifest.parity;
+        // Publish rule: a file only counts once its winning manifest is
+        // committed on >= data sites (the manifest is written after its
+        // shard, so >= data manifests imply >= data shards). Fewer means
+        // an in-flight or crash-orphaned spread — skip with a warning
+        // rather than erroring the whole gather: gather during a live
+        // spread is a consistent snapshot of committed files.
+        if winner_sites < manifest.data {
+            eprintln!(
+                "agentfs: WARNING: {relative} manifest committed on only {} of {} required sites (in-flight or orphaned spread); skipping",
+                winner_sites,
+                manifest.data
+            );
+            files_incomplete += 1;
+            continue;
+        }
         let verify_shards = manifest.shard_digests.len() == total;
         let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
         for index in 0..total {
@@ -6672,7 +7569,11 @@ fn erasure_gather_sites(
         files += 1;
         bytes += manifest.original_len;
     }
-    Ok(serde_json::json!({ "files": files, "bytes": bytes }))
+    Ok(serde_json::json!({
+        "files": files,
+        "bytes": bytes,
+        "files_incomplete": files_incomplete,
+    }))
 }
 
 /// Resolve `--site` arguments for gather: each reachable site's
@@ -7353,12 +8254,21 @@ mod tests {
             .unwrap()
             .path();
         std::fs::remove_file(&shard).unwrap();
-        std::fs::remove_file(temp.path().join("s2/manifest/a.txt.json")).unwrap();
+        let manifest_name = std::fs::read_dir(temp.path().join("s2/manifest"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("a.txt"))
+            .unwrap();
+        std::fs::remove_file(temp.path().join("s2/manifest").join(manifest_name)).unwrap();
         let report = erasure_spread(&input, &sites, 3, 2).unwrap();
         // Only the shard is a counted upload; the manifest commit object
         // is rewritten unconditionally per missing/divergent-free pass.
         assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 1);
-        assert!(temp.path().join("s2/manifest/a.txt.json").exists());
+        assert!(std::fs::read_dir(temp.path().join("s2/manifest"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("a.txt")));
 
         // A different file at the same site path is a divergent spread:
         // refused, never overwritten.
@@ -7396,7 +8306,7 @@ mod tests {
         assert_eq!(site_error.kind, ErasureSiteErrorKind::Transport);
         assert!(site_error.site.contains("127.0.0.1"));
         let error = site
-            .write_object_atomic("data/x/shard-000-0000000000000000.bin", b"x")
+            .write_object_atomic("t", "data/x/shard-000-0000000000000000.bin", b"x")
             .err()
             .unwrap();
         let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
@@ -9005,6 +9915,16 @@ mod tests {
             .unwrap()
     }
 
+    /// Short lease TTL in fault tests: a crashed child holds its lease
+    /// until expiry, and the parent's resume must take over quickly.
+    fn erasure_fault_opts(writer: &str) -> super::ErasureSpreadOptions {
+        super::ErasureSpreadOptions {
+            writer: writer.to_string(),
+            lease_ttl_ms: 800,
+            lease_wait_ms: 30_000,
+        }
+    }
+
     fn erasure_fault_spread_child(remote: bool) -> ! {
         let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
         let input = erasure_fault_fixture(&root);
@@ -9013,7 +9933,7 @@ mod tests {
         } else {
             erasure_fault_local_sites(&root)
         };
-        let _ = super::erasure_spread(&input, &sites, 3, 2);
+        let _ = super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-child"));
         std::process::exit(42); // reaching here means the fault never fired
     }
 
@@ -9023,8 +9943,11 @@ mod tests {
         let input = erasure_fault_fixture(root);
         let sites = erasure_fault_local_sites(root);
         // First post-crash run is the resume; second must be a no-op.
-        super::erasure_spread(&input, &sites, 3, 2).unwrap();
-        let report = super::erasure_spread(&input, &sites, 3, 2).unwrap();
+        // A different writer id: the resume is a true takeover, not the
+        // dead writer continuing.
+        let resume = erasure_fault_opts("w-resume");
+        super::erasure_spread_opts(&input, &sites, 3, 2, &resume).unwrap();
+        let report = super::erasure_spread_opts(&input, &sites, 3, 2, &resume).unwrap();
         assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 0);
         let output = root.join("restored");
         super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
@@ -9072,7 +9995,14 @@ mod tests {
 
         // Resume converges; the stale temp is cleaned by the writer.
         let input = erasure_fault_fixture(temp.path());
-        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+        super::erasure_spread_opts(
+            &input,
+            &erasure_fault_local_sites(temp.path()),
+            3,
+            2,
+            &erasure_fault_opts("w-resume"),
+        )
+        .unwrap();
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -9131,13 +10061,24 @@ mod tests {
         assert_eq!(status.code(), Some(137));
 
         // Crash landed after a manifest commit but before .site-index
-        // markers: manifests exist, no site index marker does.
-        assert!(temp.path().join("s0/manifest/a.txt.json").exists());
+        // markers: an epoch-named manifest exists, no site index marker.
+        let manifest_dir = temp.path().join("s0/manifest");
+        assert!(std::fs::read_dir(&manifest_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("a.txt.e")));
         assert!(!temp.path().join("s0/.site-index").exists());
 
         // Resume converges and rewrites the markers.
         let input = erasure_fault_fixture(temp.path());
-        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+        super::erasure_spread_opts(
+            &input,
+            &erasure_fault_local_sites(temp.path()),
+            3,
+            2,
+            &erasure_fault_opts("w-resume"),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(temp.path().join("s0/.site-index"))
                 .unwrap()
@@ -9157,7 +10098,14 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let input = erasure_fault_fixture(temp.path());
-        super::erasure_spread(&input, &erasure_fault_local_sites(temp.path()), 3, 2).unwrap();
+        super::erasure_spread_opts(
+            &input,
+            &erasure_fault_local_sites(temp.path()),
+            3,
+            2,
+            &erasure_fault_opts("w-setup"),
+        )
+        .unwrap();
 
         let status = erasure_run_faulted_child(
             "erasure_fault_gather_pre_publish_no_partial_output",
@@ -9201,7 +10149,7 @@ mod tests {
 
         // Resume over SSH converges; stale remote .upload-* temps are
         // removed by the next upload into that directory.
-        super::erasure_spread(&input, &sites, 3, 2).unwrap();
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-resume")).unwrap();
         let leftover = ["r0", "r1", "r2", "r3", "r4"]
             .iter()
             .flat_map(|site| {
@@ -9246,13 +10194,18 @@ mod tests {
 
     #[test]
     fn erasure_stale_temps_ignored_and_cleaned() {
-        use super::{erasure_gather_sites, erasure_spread};
+        use super::erasure_gather_sites;
         let temp = tempfile::tempdir().unwrap();
         let input = erasure_fault_fixture(temp.path());
         let sites = erasure_fault_local_sites(temp.path());
 
         // Pre-seed a first spread so stale temps sit beside live objects.
-        erasure_spread(&input, &sites, 3, 2).unwrap();
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-stale".to_string(),
+            lease_ttl_ms: 800,
+            lease_wait_ms: 30_000,
+        };
+        super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
 
         // Simulate an interrupted upload on s0: committed shard + manifest
         // gone, a foreign-PID staging temp and a remote-style .upload-*
@@ -9267,10 +10220,16 @@ mod tests {
             .find(|n| n.starts_with("shard-"))
             .unwrap();
         std::fs::remove_file(dir.join(&committed)).unwrap();
-        std::fs::remove_file(temp.path().join("s0/manifest/a.txt.json")).unwrap();
-        std::fs::write(dir.join(format!(".{committed}.tmp-99999")), b"torn").unwrap();
-        std::fs::write(dir.join(".upload-99999"), b"torn-remote").unwrap();
-        erasure_spread(&input, &sites, 3, 2).unwrap();
+        let manifest_name = std::fs::read_dir(temp.path().join("s0/manifest"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("a.txt"))
+            .unwrap();
+        std::fs::remove_file(temp.path().join("s0/manifest").join(manifest_name)).unwrap();
+        std::fs::write(dir.join(format!(".{committed}.tmp-99999999")), b"torn").unwrap();
+        std::fs::write(dir.join(".upload-99999999"), b"torn-remote").unwrap();
+        super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -9282,7 +10241,7 @@ mod tests {
         );
         // The .upload-* stray is ignored rather than deleted: only the
         // remote writer that owns that namespace may clean it.
-        assert!(names.iter().any(|n| n == ".upload-99999"));
+        assert!(names.iter().any(|n| n == ".upload-99999999"));
         // Live shards untouched.
         assert!(names.iter().any(|n| n.starts_with("shard-000-")));
 
@@ -9348,5 +10307,526 @@ mod tests {
             assert_eq!(status.code(), Some(137), "round {round} ({fault})");
             erasure_fault_assert_converged(temp.path());
         }
+    }
+    // ---- writer coordination: lease, fencing epoch, takeover, zombies ----
+
+    fn erasure_coord_opts(writer: &str) -> super::ErasureSpreadOptions {
+        super::ErasureSpreadOptions {
+            writer: writer.to_string(),
+            lease_ttl_ms: 30_000,
+            lease_wait_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn erasure_concurrent_same_content_converges() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let root = temp.path().to_path_buf();
+        let run = |writer: &'static str| {
+            let input = input.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let sites: Vec<super::ErasureSite> = (0..5)
+                    .map(|i| super::ErasureSite::Local(root.join(format!("s{i}"))))
+                    .collect();
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_coord_opts(writer))
+            })
+        };
+        let a = run("w-alpha");
+        let b = run("w-beta");
+        // Both writers converge: the loser waited out the lease, then
+        // adopted the winner's identical manifests.
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    #[test]
+    fn erasure_concurrent_divergent_writers_one_winner() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_a = erasure_fault_fixture(temp.path());
+        let input_b = temp.path().join("other");
+        std::fs::create_dir_all(&input_b).unwrap();
+        std::fs::write(input_b.join("a.txt"), b"completely-different".repeat(300)).unwrap();
+        let root = temp.path().to_path_buf();
+        let run = |writer: &'static str, input: std::path::PathBuf| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let sites: Vec<super::ErasureSite> = (0..5)
+                    .map(|i| super::ErasureSite::Local(root.join(format!("s{i}"))))
+                    .collect();
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_coord_opts(writer))
+            })
+        };
+        let a = run("w-alpha", input_a.clone());
+        let b = run("w-beta", input_b.clone());
+        let results = [a.join().unwrap(), b.join().unwrap()];
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "exactly one divergent writer may commit");
+        let refusal = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+        let site_error = refusal.downcast_ref::<super::ErasureSiteError>().unwrap();
+        // The loser is refused — either serialized out by the lease or by
+        // the manifest divergence check once the winner's epoch commits.
+        assert!(matches!(
+            site_error.kind,
+            super::ErasureSiteErrorKind::Divergent
+                | super::ErasureSiteErrorKind::LeaseContended
+                | super::ErasureSiteErrorKind::Fenced
+        ));
+        // The winner is whichever writer held the lease; the gathered
+        // tree must equal the winner's input exactly — no mixed
+        // generation, no extra files.
+        let winner_input = if results[0].is_ok() {
+            &input_a
+        } else {
+            &input_b
+        };
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        let mut expected = Vec::new();
+        super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
+        let mut actual = Vec::new();
+        super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        assert_eq!(
+            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            "gathered tree must contain exactly the winner's files"
+        );
+        for (rel, _) in &expected {
+            assert_eq!(
+                std::fs::read(winner_input.join(rel)).unwrap(),
+                std::fs::read(output.join(rel)).unwrap(),
+                "{rel} must restore byte-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_gather_during_live_spread_sees_committed_snapshot() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            // `-slow` pauses rather than kills: the child finishes its
+            // spread and exits 0.
+            let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+            let input = erasure_fault_fixture(&root);
+            let sites = erasure_fault_local_sites(&root);
+            let _ =
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-child"));
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        // Child spreads with a 1.5s pause after every manifest commit —
+        // a wide deterministic window where a.txt is committed on fewer
+        // than data sites.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::erasure_gather_during_live_spread_sees_committed_snapshot",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("AGENTFS_FAULT_CHILD", "1")
+            .env("AGENTFS_FAULT_ROOT", temp.path())
+            .env("AGENTFS_ERASURE_FAULT", "post-manifest-slow")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Wait until the first manifest lands on s0 (at most one site can
+        // have it while the child sleeps between commits).
+        let first = temp.path().join("s0/manifest");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            let committed = std::fs::read_dir(&first)
+                .map(|d| {
+                    d.flatten()
+                        .any(|e| e.file_name().to_string_lossy().starts_with("a.txt.e"))
+                })
+                .unwrap_or(false);
+            if committed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let output = temp.path().join("restored-mid");
+        let report = super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output);
+        if let Ok(report) = report {
+            // Every file gather produced must be whole and byte-identical
+            // to the input — a partial or mixed-generation file is never
+            // published. Files whose manifest has not reached quorum are
+            // skipped (counted in files_incomplete).
+            for relative in ["a.txt", "sub/b.bin"] {
+                let path = output.join(relative);
+                if path.exists() {
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        std::fs::read(input.join(relative)).unwrap(),
+                        "a published file is always complete"
+                    );
+                }
+            }
+            let mut strays = Vec::new();
+            super::collect_tree_files(&output, &output, &mut strays).unwrap();
+            assert!(
+                strays
+                    .iter()
+                    .all(|(rel, _)| rel == "a.txt" || rel == "sub/b.bin"),
+                "no unexpected files published: {strays:?}"
+            );
+            let _ = report;
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "slow child completes its spread");
+        // After the spread, a gather restores the complete tree.
+        let output = temp.path().join("restored-final");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(output.join(relative)).unwrap(),
+                std::fs::read(input.join(relative)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_concurrent_mixed_sites_same_content_converges() {
+        let temp = tempfile::tempdir().unwrap();
+        let Some(_) = erasure_fault_remote_sites(temp.path()) else {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        };
+        let input = erasure_fault_fixture(temp.path());
+        let root = temp.path().to_path_buf();
+        // Mixed set: sites 0-1 local, sites 2-4 over real SSH.
+        let make_sites = |root: &std::path::Path| -> Vec<super::ErasureSite> {
+            let mut sites: Vec<super::ErasureSite> = (0..2)
+                .map(|i| super::ErasureSite::Local(root.join(format!("s{i}"))))
+                .collect();
+            for i in 2..5 {
+                sites.push(
+                    super::ErasureSite::parse(
+                        &format!("localhost:{}", root.join(format!("r{i}")).display()),
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            sites
+        };
+        let run = |writer: &'static str| {
+            let input = input.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                super::erasure_spread_opts(
+                    &input,
+                    &make_sites(&root),
+                    3,
+                    2,
+                    &erasure_coord_opts(writer),
+                )
+            })
+        };
+        let a = run("w-alpha");
+        let b = run("w-beta");
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = make_sites(temp.path())
+            .into_iter()
+            .enumerate()
+            .map(|(index, site)| Some((index, site)))
+            .collect();
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&mapped, &output).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(output.join(relative)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_concurrent_mixed_sites_divergent_one_winner() {
+        let temp = tempfile::tempdir().unwrap();
+        let Some(_) = erasure_fault_remote_sites(temp.path()) else {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        };
+        let input_a = erasure_fault_fixture(temp.path());
+        let input_b = temp.path().join("other");
+        std::fs::create_dir_all(&input_b).unwrap();
+        std::fs::write(input_b.join("a.txt"), b"completely-different".repeat(300)).unwrap();
+        let root = temp.path().to_path_buf();
+        let make_sites = |root: &std::path::Path| -> Vec<super::ErasureSite> {
+            let mut sites: Vec<super::ErasureSite> = (0..2)
+                .map(|i| super::ErasureSite::Local(root.join(format!("s{i}"))))
+                .collect();
+            for i in 2..5 {
+                sites.push(
+                    super::ErasureSite::parse(
+                        &format!("localhost:{}", root.join(format!("r{i}")).display()),
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            sites
+        };
+        let run = |writer: &'static str, input: std::path::PathBuf| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                super::erasure_spread_opts(
+                    &input,
+                    &make_sites(&root),
+                    3,
+                    2,
+                    &erasure_coord_opts(writer),
+                )
+            })
+        };
+        let a = run("w-alpha", input_a.clone());
+        let b = run("w-beta", input_b.clone());
+        let results = [a.join().unwrap(), b.join().unwrap()];
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "exactly one divergent writer may commit");
+        let refusal = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+        let site_error = refusal.downcast_ref::<super::ErasureSiteError>().unwrap();
+        assert!(matches!(
+            site_error.kind,
+            super::ErasureSiteErrorKind::Divergent
+                | super::ErasureSiteErrorKind::LeaseContended
+                | super::ErasureSiteErrorKind::Fenced
+        ));
+        let winner_input = if results[0].is_ok() {
+            &input_a
+        } else {
+            &input_b
+        };
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = make_sites(temp.path())
+            .into_iter()
+            .enumerate()
+            .map(|(index, site)| Some((index, site)))
+            .collect();
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&mapped, &output).unwrap();
+        let mut expected = Vec::new();
+        super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
+        let mut actual = Vec::new();
+        super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        assert_eq!(
+            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            "gathered tree must contain exactly the winner's files"
+        );
+        for (rel, _) in &expected {
+            assert_eq!(
+                std::fs::read(winner_input.join(rel)).unwrap(),
+                std::fs::read(output.join(rel)).unwrap(),
+                "{rel} must restore byte-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_zombie_late_commit_is_inert() {
+        // A writer holding fencing token epoch 9 commits a file; a zombie
+        // writer (crashed, presumed dead, resumed with stale token epoch
+        // 8) then commits a DIVERGENT manifest for the same file under
+        // its own epoch-8 name. Gather must still resolve to the epoch-9
+        // winner — the late write can never overwrite because epochs and
+        // writers are names, not mutable slots.
+        use super::erasure_gather_sites;
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        // Seed an expired epoch-8 lease so the winner claims epoch 9.
+        let stale = super::ErasureLease {
+            writer: "w-zombie".to_string(),
+            epoch: 8,
+            deadline_unix_ms: 1,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-zombie",
+                &super::erasure_lease_rel("w-zombie"),
+                &serde_json::to_vec(&stale).unwrap(),
+            )
+            .unwrap();
+        }
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-winner".to_string(),
+            lease_ttl_ms: 1_500,
+            lease_wait_ms: 20_000,
+        };
+        let report = super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+        assert_eq!(report["epoch"].as_u64().unwrap(), 9);
+
+        // The zombie's late commit: a divergent manifest at its stale
+        // epoch under its own writer name — exactly what a stale-token
+        // commit writes — on EVERY site, quorum and all.
+        let zombie_manifest = serde_json::json!({
+            "version": 1, "data": 3, "parity": 2,
+            "original_len": 6, "blake3": "deadbeef".repeat(8),
+            "shard_len": 2, "shard_digests": ["00", "11", "22", "33", "44"],
+            "path": "a.txt", "writer": "w-zombie", "epoch": 8,
+        });
+        for site_dir in (0..5).map(|i| temp.path().join(format!("s{i}"))) {
+            std::fs::write(
+                site_dir.join("manifest/a.txt.e8.w-zombie.json"),
+                serde_json::to_vec_pretty(&zombie_manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        // Gathering still yields the winner's committed content; the
+        // zombie manifest is shadowed and reported, never used.
+        let output = temp.path().join("restored");
+        erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        assert_eq!(
+            std::fs::read(output.join("a.txt")).unwrap(),
+            std::fs::read(input.join("a.txt")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(output.join("sub/b.bin")).unwrap(),
+            std::fs::read(input.join("sub/b.bin")).unwrap()
+        );
+    }
+
+    #[test]
+    fn erasure_lease_takeover_after_holder_crash() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = erasure_run_faulted_child(
+            "erasure_lease_takeover_after_holder_crash",
+            temp.path(),
+            "post-manifest",
+        );
+        assert_eq!(status.code(), Some(137));
+        // The child's lease is held but dead — the resume writer takes
+        // over at a higher epoch once the TTL expires.
+        let lease_file = temp.path().join("s0/lease-w-child.json");
+        assert!(lease_file.exists(), "crashed holder must leave its lease");
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        let report =
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-taker"))
+                .unwrap();
+        assert!(report["epoch"].as_u64().unwrap() > 1);
+        // Takeover released cleanly: no live lease remains on the sites.
+        assert!(!lease_file.exists());
+        erasure_fault_assert_converged(temp.path());
+    }
+
+    #[test]
+    fn erasure_fenced_writer_aborts_on_renewal() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        let opts = erasure_coord_opts("w-old");
+        let mut lease = super::claim_lease_set(&sites, &opts).unwrap();
+        // A higher-epoch live lease appears (takeover while we were
+        // paused past our deadline — simulated directly).
+        let usurper = super::ErasureLease {
+            writer: "w-new".to_string(),
+            epoch: lease.epoch + 5,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-new",
+                &super::erasure_lease_rel("w-new"),
+                &serde_json::to_vec(&usurper).unwrap(),
+            )
+            .unwrap();
+        }
+        let error = super::renew_lease_set(&sites, &opts, &mut lease)
+            .err()
+            .unwrap();
+        let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, super::ErasureSiteErrorKind::Fenced);
+    }
+
+    #[test]
+    fn erasure_lease_expired_and_future_deadlines() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        // Clock skew forward: a lease whose deadline is far in the future
+        // (skewed holder) is honored — the contender waits then refuses.
+        let skewed = super::ErasureLease {
+            writer: "w-skewed".to_string(),
+            epoch: 7,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 3_600_000,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-skewed",
+                &super::erasure_lease_rel("w-skewed"),
+                &serde_json::to_vec(&skewed).unwrap(),
+            )
+            .unwrap();
+        }
+        let contender = super::ErasureSpreadOptions {
+            writer: "w-contender".to_string(),
+            lease_ttl_ms: 1_500,
+            lease_wait_ms: 600,
+        };
+        let error = super::claim_lease_set(&sites, &contender).err().unwrap();
+        let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, super::ErasureSiteErrorKind::LeaseContended);
+
+        // Clock skew backward: a lease already expired is fair game —
+        // takeover proceeds without waiting.
+        let expired = super::ErasureLease {
+            writer: "w-skewed".to_string(),
+            epoch: 8,
+            deadline_unix_ms: 1,
+        };
+        for site in &sites {
+            site.write_object_atomic(
+                "w-skewed",
+                &super::erasure_lease_rel("w-skewed"),
+                &serde_json::to_vec(&expired).unwrap(),
+            )
+            .unwrap();
+        }
+        let lease = super::claim_lease_set(&sites, &contender).unwrap();
+        assert!(lease.epoch > 8, "epoch must advance past the stale floor");
+    }
+
+    #[test]
+    fn erasure_gather_skips_inflight_file_publishes_committed() {
+        use super::erasure_gather_sites;
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-setup")).unwrap();
+        // Simulate an in-flight second file: shard + manifest committed
+        // on only 2 of 5 sites (below data=3 publish threshold).
+        for site_dir in (0..2).map(|i| temp.path().join(format!("s{i}"))) {
+            std::fs::create_dir_all(site_dir.join("manifest")).unwrap();
+            let m = serde_json::json!({
+                "version":1,"data":3,"parity":2,"original_len":4,
+                "blake3":"ab".repeat(32),"shard_len":2,
+                "shard_digests":["aa","bb","cc","dd","ee"],
+                "path":"inflight.bin","writer":"w-mid","epoch":9
+            });
+            std::fs::write(
+                site_dir.join("manifest/inflight.bin.e9.json"),
+                serde_json::to_vec(&m).unwrap(),
+            )
+            .unwrap();
+        }
+        let output = temp.path().join("restored");
+        let report =
+            erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        assert_eq!(report["files_incomplete"].as_u64().unwrap(), 1);
+        assert!(!output.join("inflight.bin").exists());
+        assert_eq!(
+            std::fs::read(input.join("a.txt")).unwrap(),
+            std::fs::read(output.join("a.txt")).unwrap()
+        );
     }
 }
