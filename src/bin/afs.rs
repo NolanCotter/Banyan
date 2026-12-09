@@ -252,6 +252,12 @@ enum Commands {
         /// Accept a different replica set than the one already recorded.
         #[arg(long)]
         adopt_membership: bool,
+        /// Enter the joint C_old,new membership state.
+        #[arg(long, conflicts_with = "joint_finalize")]
+        joint_begin: bool,
+        /// Leave the joint state, committing to the given --member set.
+        #[arg(long)]
+        joint_finalize: bool,
     },
     /// Renew the current replication lease (remote protocol endpoint).
     #[command(hide = true)]
@@ -905,7 +911,9 @@ fn main() -> Result<()> {
                 replication_lease_epoch: lease.map(|lease| lease.epoch),
                 replication_lease_expires_unix_ms: lease.map(|lease| lease.expires_unix_ms),
                 replication_lease_active: lease.map(|lease| now_unix_ms() < lease.expires_unix_ms),
-                replication_membership: read_replication_membership(&path)?.unwrap_or_default(),
+                replication_membership: read_replication_membership(&path)?
+                    .map(|membership| membership.effective().to_vec())
+                    .unwrap_or_default(),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -925,9 +933,24 @@ fn main() -> Result<()> {
             break_lease,
             member,
             adopt_membership,
+            joint_begin,
+            joint_finalize,
         } => {
             let _probe = Volume::open_read_only_with_options(&volume, &options)?;
-            let epoch = claim_replication_epoch(&volume, break_lease, &member, adopt_membership)?;
+            let joint = if joint_begin {
+                Some(JointPhase::Begin)
+            } else if joint_finalize {
+                Some(JointPhase::Finalize)
+            } else {
+                None
+            };
+            let epoch = claim_replication_epoch_with_joint(
+                &volume,
+                break_lease,
+                &member,
+                adopt_membership,
+                joint,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({ "epoch": epoch }))?
@@ -1862,8 +1885,41 @@ fn write_replication_lease_locked(path: &Path, lease: &ReplicationLease) -> Resu
 
 /// Replica-set membership recorded on a replica, canonicalized (sorted,
 /// deduplicated) so ordering of `--sync-ssh`/`--replica` arguments never
-/// matters.
-fn read_replication_membership(path: &Path) -> Result<Option<Vec<String>>> {
+/// matters. `Joint` is the intermediate C_old,new state of a two-phase
+/// reconfiguration: while it is recorded, writers must be able to fence a
+/// majority of *both* sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReplicationMembership {
+    Plain(Vec<String>),
+    Joint { old: Vec<String>, new: Vec<String> },
+}
+
+/// Line separating the old and new sets in a joint membership file.
+const JOINT_MEMBERSHIP_SEPARATOR: &str = "--new--";
+
+impl ReplicationMembership {
+    /// The set a writer should report/use (the new set while joint).
+    fn effective(&self) -> &[String] {
+        match self {
+            Self::Plain(members) => members,
+            Self::Joint { new, .. } => new,
+        }
+    }
+
+    /// Whether `set` contains a majority of every configuration a writer
+    /// must fence (one set when plain, both when joint).
+    fn fences(&self, set: &[String]) -> bool {
+        let majority_in = |members: &[String], set: &[String]| {
+            members.iter().filter(|member| set.contains(member)).count() * 2 > members.len()
+        };
+        match self {
+            Self::Plain(members) => majority_in(members, set),
+            Self::Joint { old, new } => majority_in(old, set) && majority_in(new, set),
+        }
+    }
+}
+
+fn read_replication_membership(path: &Path) -> Result<Option<ReplicationMembership>> {
     let membership_path = path.join("replication.membership");
     match fs::symlink_metadata(&membership_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
@@ -1874,24 +1930,54 @@ fn read_replication_membership(path: &Path) -> Result<Option<Vec<String>>> {
         Err(error) => return Err(error.into()),
     }
     let text = fs::read_to_string(&membership_path)?;
-    Ok(Some(
-        text.lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect(),
-    ))
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let Some(separator) = lines
+        .iter()
+        .position(|line| line == JOINT_MEMBERSHIP_SEPARATOR)
+    else {
+        return Ok(Some(ReplicationMembership::Plain(lines)));
+    };
+    let old = lines[..separator].to_vec();
+    let new = lines[separator + 1..].to_vec();
+    if old.is_empty() || new.is_empty() {
+        return Err(anyhow!("joint replication membership is missing a set"));
+    }
+    Ok(Some(ReplicationMembership::Joint { old, new }))
 }
 
 /// Write membership atomically; the caller must hold the epoch lock.
-fn write_replication_membership_locked(path: &Path, members: &[String]) -> Result<()> {
+fn write_replication_membership_locked(
+    path: &Path,
+    membership: &ReplicationMembership,
+) -> Result<()> {
     let temporary = path.join(format!(
         ".replication.membership.tmp-{}",
         std::process::id()
     ));
     let mut text = String::new();
-    for member in members {
-        text.push_str(member);
-        text.push('\n');
+    match membership {
+        ReplicationMembership::Plain(members) => {
+            for member in members {
+                text.push_str(member);
+                text.push('\n');
+            }
+        }
+        ReplicationMembership::Joint { old, new } => {
+            for member in old {
+                text.push_str(member);
+                text.push('\n');
+            }
+            text.push_str(JOINT_MEMBERSHIP_SEPARATOR);
+            text.push('\n');
+            for member in new {
+                text.push_str(member);
+                text.push('\n');
+            }
+        }
     }
     fs::write(&temporary, text)?;
     fs::File::open(&temporary)?.sync_all()?;
@@ -1907,44 +1993,111 @@ fn canonical_membership(membership: &[String]) -> Vec<String> {
     canonical
 }
 
+/// Explicit membership transition phase for a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JointPhase {
+    /// Enter the intermediate C_old,new state.
+    Begin,
+    /// Leave the intermediate state, committing to C_new.
+    Finalize,
+}
+
 /// Claim the next epoch, refusing while another writer's lease is valid
 /// unless `break_lease` is set (an operator-confirmed takeover).
 ///
-/// A non-empty `membership` binds the replica to that static replica set:
-/// claiming with a different set is refused unless `adopt_membership` is
-/// set (an explicit operator reconfiguration). This is a guard against
-/// silent membership changes, not joint consensus.
+/// A non-empty `membership` binds the replica to that static replica set.
+/// Claiming with a different set is refused unless `adopt_membership` is
+/// set. Reconfiguration should use the two-phase joint protocol
+/// (`JointPhase`): begin records C_old,new (writers must fence a majority
+/// of both sets), then finalize commits C_new. A one-shot adoption is
+/// still accepted only when the new set can fence the old one.
+#[cfg(test)]
 fn claim_replication_epoch(
     path: &Path,
     break_lease: bool,
     membership: &[String],
     adopt_membership: bool,
 ) -> Result<u64> {
+    claim_replication_epoch_with_joint(path, break_lease, membership, adopt_membership, None)
+}
+
+fn claim_replication_epoch_with_joint(
+    path: &Path,
+    break_lease: bool,
+    membership: &[String],
+    adopt_membership: bool,
+    joint: Option<JointPhase>,
+) -> Result<u64> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
     let canonical = canonical_membership(membership);
+    let mut membership_write: Option<ReplicationMembership> = None;
     if !canonical.is_empty() {
-        if let Some(recorded) = read_replication_membership(path)? {
-            if recorded != canonical {
-                if !adopt_membership {
+        let recorded = read_replication_membership(path)?;
+        match (&recorded, joint) {
+            (None, _) => membership_write = Some(ReplicationMembership::Plain(canonical.clone())),
+            (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Begin)) => {
+                if *recorded == canonical {
                     return Err(anyhow!(
-                        "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
+                        "replica already belongs to {recorded:?}; nothing to transition"
                     ));
                 }
-                // Even an explicit adoption must be able to fence the old
-                // writer: the new set has to contain a majority of the old
-                // set, so a claim under the new configuration reaches at
-                // least one replica the old writer's majority depends on.
-                // This is a one-step joint-consensus guard, not a full
-                // C_old,new transition.
-                let old_majority_in_new = recorded
-                    .iter()
-                    .filter(|member| canonical.contains(member))
-                    .count()
-                    * 2
-                    > recorded.len();
-                if !old_majority_in_new {
+                if !replication_reconfiguration_allowed(recorded, &canonical) {
+                    return Err(replication_reconfiguration_error(recorded, &canonical));
+                }
+                membership_write = Some(ReplicationMembership::Joint {
+                    old: recorded.clone(),
+                    new: canonical.clone(),
+                });
+            }
+            (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Finalize)) => {
+                return Err(anyhow!(
+                    "replica is not in a joint membership transition (recorded {recorded:?})"
+                ));
+            }
+            (Some(ReplicationMembership::Plain(recorded)), None) => {
+                if *recorded != canonical {
+                    if !adopt_membership {
+                        return Err(anyhow!(
+                            "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
+                        ));
+                    }
+                    if !replication_reconfiguration_allowed(recorded, &canonical) {
+                        return Err(replication_reconfiguration_error(recorded, &canonical));
+                    }
+                    membership_write = Some(ReplicationMembership::Plain(canonical.clone()));
+                }
+            }
+            (
+                Some(joint_recorded @ ReplicationMembership::Joint { .. }),
+                Some(JointPhase::Begin),
+            ) => {
+                return Err(anyhow!(
+                    "replica is already in a joint transition ({joint_recorded:?})"
+                ));
+            }
+            (Some(ReplicationMembership::Joint { old, new }), Some(JointPhase::Finalize)) => {
+                if canonical != *new {
                     return Err(anyhow!(
-                        "refusing replica-set reconfiguration {recorded:?} -> {canonical:?}: the new set does not contain a majority of the old set, so it cannot fence the old writer; perform a two-phase joint transition instead"
+                        "joint membership is transitioning to {new:?}; refusing to finalize to {canonical:?}"
+                    ));
+                }
+                let joint_state = ReplicationMembership::Joint {
+                    old: old.clone(),
+                    new: new.clone(),
+                };
+                if !joint_state.fences(&canonical) {
+                    return Err(anyhow!(
+                        "finalizing to {canonical:?} would leave a majority of the old set unfenceable"
+                    ));
+                }
+                membership_write = Some(ReplicationMembership::Plain(canonical.clone()));
+            }
+            (Some(joint_recorded @ ReplicationMembership::Joint { .. }), None) => {
+                // While joint, a writer is only safe if it can fence a
+                // majority of both configurations.
+                if !joint_recorded.fences(&canonical) {
+                    return Err(anyhow!(
+                        "replica is in joint transition {joint_recorded:?}; replica set {canonical:?} cannot fence a majority of both sets"
                     ));
                 }
             }
@@ -1975,10 +2128,22 @@ fn claim_replication_epoch(
             expires_unix_ms: now_unix_ms() + REPLICATION_LEASE_TTL.as_millis() as u64,
         },
     )?;
-    if !canonical.is_empty() {
-        write_replication_membership_locked(path, &canonical)?;
+    if let Some(membership) = &membership_write {
+        write_replication_membership_locked(path, membership)?;
     }
     Ok(next)
+}
+
+/// One-shot reconfiguration is only safe when the new set can fence the
+/// old writer: it must contain a majority of the old set.
+fn replication_reconfiguration_allowed(recorded: &[String], canonical: &[String]) -> bool {
+    ReplicationMembership::Plain(recorded.to_vec()).fences(canonical)
+}
+
+fn replication_reconfiguration_error(recorded: &[String], canonical: &[String]) -> anyhow::Error {
+    anyhow!(
+        "refusing replica-set reconfiguration {recorded:?} -> {canonical:?}: the new set does not contain a majority of the old set, so it cannot fence the old writer; use the two-phase joint transition instead"
+    )
 }
 
 /// Extend this writer's lease. Fails if the epoch was superseded or the
@@ -4921,9 +5086,9 @@ fn print_bench_report(report: &BenchReport) {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_replication_epoch, generation_link, managed_generation_leaf,
-        newest_appendable_replication_files, newest_hex_managed_file, now_unix_ms,
-        open_read_volume, open_volume, parse_pruned_generation_output,
+        claim_replication_epoch, claim_replication_epoch_with_joint, generation_link,
+        managed_generation_leaf, newest_appendable_replication_files, newest_hex_managed_file,
+        now_unix_ms, open_read_volume, open_volume, parse_pruned_generation_output,
         parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
         read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
         release_replication_lease, remote_doctor_identity, remote_parent, rename_noreplace,
@@ -4931,8 +5096,8 @@ mod tests {
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
         ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
         synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
-        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, ReplicationLease,
-        SshRestoreConfig,
+        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, JointPhase,
+        ReplicationLease, ReplicationMembership, SshRestoreConfig,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::Parser as _;
@@ -5213,7 +5378,7 @@ mod tests {
         );
         assert_eq!(
             read_replication_membership(root).unwrap(),
-            Some(superset.clone())
+            Some(ReplicationMembership::Plain(superset.clone()))
         );
 
         // Removing one member from a three-member set still keeps a
@@ -5224,7 +5389,77 @@ mod tests {
             claim_replication_epoch(root, false, &reduced, true).unwrap(),
             4
         );
-        assert_eq!(read_replication_membership(root).unwrap(), Some(reduced));
+        assert_eq!(
+            read_replication_membership(root).unwrap(),
+            Some(ReplicationMembership::Plain(reduced))
+        );
+    }
+
+    #[test]
+    fn joint_membership_transition_is_two_phase() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = vec![
+            "a@example:/r1".to_string(),
+            "b@example:/r2".to_string(),
+            "c@example:/r3".to_string(),
+        ];
+        let new = vec![
+            "a@example:/r1".to_string(),
+            "b@example:/r2".to_string(),
+            "d@example:/r4".to_string(),
+        ];
+        assert_eq!(
+            claim_replication_epoch(root, false, &old, false).unwrap(),
+            1
+        );
+        release_replication_lease(root, 1).unwrap();
+
+        // Phase 1 records the intermediate C_old,new state.
+        assert_eq!(
+            claim_replication_epoch_with_joint(root, false, &new, false, Some(JointPhase::Begin))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            read_replication_membership(root).unwrap(),
+            Some(ReplicationMembership::Joint {
+                old: old.clone(),
+                new: new.clone()
+            })
+        );
+        release_replication_lease(root, 2).unwrap();
+
+        // Finalizing to anything but C_new is refused.
+        assert!(claim_replication_epoch_with_joint(
+            root,
+            false,
+            &old,
+            false,
+            Some(JointPhase::Finalize)
+        )
+        .is_err());
+
+        // Phase 2 commits C_new.
+        assert_eq!(
+            claim_replication_epoch_with_joint(
+                root,
+                false,
+                &new,
+                false,
+                Some(JointPhase::Finalize)
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            read_replication_membership(root).unwrap(),
+            Some(ReplicationMembership::Plain(new.clone()))
+        );
+        release_replication_lease(root, 3).unwrap();
+
+        // The old configuration is no longer accepted without adoption.
+        assert!(claim_replication_epoch(root, false, &old, false).is_err());
     }
 
     #[test]
