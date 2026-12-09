@@ -74,6 +74,9 @@ enum Commands {
         /// Acknowledge synchronous writes after this many replicas commit instead of all of them. Must be a majority of the --sync-ssh destinations; lagging replicas catch up at the next mount startup. Defaults to all destinations.
         #[arg(long)]
         sync_ssh_quorum: Option<usize>,
+        /// Accept a different replica set than the one recorded on the replicas.
+        #[arg(long)]
+        adopt_sync_membership: bool,
         /// Remote afs binary used by --sync-ssh.
         #[arg(long, default_value = "afs")]
         sync_remote_afs: String,
@@ -243,6 +246,12 @@ enum Commands {
         /// Break an active lease (operator-confirmed takeover only).
         #[arg(long)]
         break_lease: bool,
+        /// Member of the static replica set this replica belongs to. Repeatable.
+        #[arg(long)]
+        member: Vec<String>,
+        /// Accept a different replica set than the one already recorded.
+        #[arg(long)]
+        adopt_membership: bool,
     },
     /// Renew the current replication lease (remote protocol endpoint).
     #[command(hide = true)]
@@ -393,6 +402,9 @@ enum Commands {
         /// previous primary is dead; otherwise wait for the lease to expire.
         #[arg(long)]
         break_lease: bool,
+        /// Accept a different replica set than the one recorded on the replicas.
+        #[arg(long)]
+        adopt_membership: bool,
     },
     /// Inspect SSH replication health and transaction lag without mutating either side.
     StatusSsh {
@@ -564,6 +576,7 @@ fn main() -> Result<()> {
             read_only,
             sync_ssh,
             sync_ssh_quorum,
+            adopt_sync_membership,
             sync_remote_afs,
             sync_remote_key_file,
             sync_ssh_port,
@@ -608,6 +621,8 @@ fn main() -> Result<()> {
                             destination,
                             sync_config,
                             allow_catch_up,
+                            &sync_ssh,
+                            adopt_sync_membership,
                         )?);
                     }
                     let coordinator = std::sync::Arc::new(SshReplicationCoordinator {
@@ -906,9 +921,11 @@ fn main() -> Result<()> {
         Commands::ReplicationClaim {
             volume,
             break_lease,
+            member,
+            adopt_membership,
         } => {
             let _probe = Volume::open_read_only_with_options(&volume, &options)?;
-            let epoch = claim_replication_epoch(&volume, break_lease)?;
+            let epoch = claim_replication_epoch(&volume, break_lease, &member, adopt_membership)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({ "epoch": epoch }))?
@@ -1176,6 +1193,7 @@ fn main() -> Result<()> {
             ssh_port,
             identity_file,
             break_lease,
+            adopt_membership,
         } => {
             if at.is_some() {
                 return Err(agentfs::Error::InvalidInput(
@@ -1199,6 +1217,7 @@ fn main() -> Result<()> {
                     },
                     &options,
                     break_lease,
+                    adopt_membership,
                 )?)?
             );
         }
@@ -1833,10 +1852,77 @@ fn write_replication_lease_locked(path: &Path, lease: &ReplicationLease) -> Resu
     Ok(())
 }
 
+/// Replica-set membership recorded on a replica, canonicalized (sorted,
+/// deduplicated) so ordering of `--sync-ssh`/`--replica` arguments never
+/// matters.
+fn read_replication_membership(path: &Path) -> Result<Option<Vec<String>>> {
+    let membership_path = path.join("replication.membership");
+    match fs::symlink_metadata(&membership_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(anyhow!("replication membership file is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let text = fs::read_to_string(&membership_path)?;
+    Ok(Some(
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+    ))
+}
+
+/// Write membership atomically; the caller must hold the epoch lock.
+fn write_replication_membership_locked(path: &Path, members: &[String]) -> Result<()> {
+    let temporary = path.join(format!(
+        ".replication.membership.tmp-{}",
+        std::process::id()
+    ));
+    let mut text = String::new();
+    for member in members {
+        text.push_str(member);
+        text.push('\n');
+    }
+    fs::write(&temporary, text)?;
+    fs::File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, path.join("replication.membership"))?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn canonical_membership(membership: &[String]) -> Vec<String> {
+    let mut canonical: Vec<String> = membership.to_vec();
+    canonical.sort();
+    canonical.dedup();
+    canonical
+}
+
 /// Claim the next epoch, refusing while another writer's lease is valid
 /// unless `break_lease` is set (an operator-confirmed takeover).
-fn claim_replication_epoch(path: &Path, break_lease: bool) -> Result<u64> {
+///
+/// A non-empty `membership` binds the replica to that static replica set:
+/// claiming with a different set is refused unless `adopt_membership` is
+/// set (an explicit operator reconfiguration). This is a guard against
+/// silent membership changes, not joint consensus.
+fn claim_replication_epoch(
+    path: &Path,
+    break_lease: bool,
+    membership: &[String],
+    adopt_membership: bool,
+) -> Result<u64> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
+    let canonical = canonical_membership(membership);
+    if !canonical.is_empty() {
+        if let Some(recorded) = read_replication_membership(path)? {
+            if recorded != canonical && !adopt_membership {
+                return Err(anyhow!(
+                    "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
+                ));
+            }
+        }
+    }
     let current = read_replication_epoch(path)?.unwrap_or(0);
     if let Some(lease) = read_replication_lease(path)? {
         let now = now_unix_ms();
@@ -1862,6 +1948,9 @@ fn claim_replication_epoch(path: &Path, break_lease: bool) -> Result<u64> {
             expires_unix_ms: now_unix_ms() + REPLICATION_LEASE_TTL.as_millis() as u64,
         },
     )?;
+    if !canonical.is_empty() {
+        write_replication_membership_locked(path, &canonical)?;
+    }
     Ok(next)
 }
 
@@ -1965,16 +2054,16 @@ struct SshReplicationEndpoint {
 }
 
 impl SshReplicationEndpoint {
-    fn new(destination: &str, config: SshRestoreConfig<'_>) -> Result<Self> {
-        Self::new_with_break(destination, config, false)
-    }
-
     /// Claim an epoch; `break_lease` is only for an operator-confirmed
     /// takeover of a replica whose previous writer is known to be dead.
-    fn new_with_break(
+    /// `membership` binds the replica to a static replica set, and
+    /// `adopt_membership` accepts an explicit reconfiguration.
+    fn new_with_options(
         destination: &str,
         config: SshRestoreConfig<'_>,
         break_lease: bool,
+        membership: &[String],
+        adopt_membership: bool,
     ) -> Result<Self> {
         let remote = parse_ssh_destination(destination)?;
         let control_path = synchronous_control_path(&remote, config)?;
@@ -1991,6 +2080,13 @@ impl SshReplicationEndpoint {
         let mut claim = coordinator.endpoint("replication-claim");
         if break_lease {
             claim.push_str(" --break-lease");
+        }
+        if adopt_membership {
+            claim.push_str(" --adopt-membership");
+        }
+        for member in membership {
+            claim.push_str(" --member ");
+            claim.push_str(&shell_quote(member));
         }
         let mut ssh = ssh_control_command(
             &coordinator.target,
@@ -2285,12 +2381,20 @@ fn open_reconciled_sync_replica(
     destination: &str,
     config: SshRestoreConfig<'_>,
     allow_catch_up: bool,
+    membership: &[String],
+    adopt_membership: bool,
 ) -> Result<SshReplicationEndpoint> {
     // Fence before inspecting or reconciling. Otherwise an older writer could
     // commit into the replica in the gap between validation and the epoch
     // claim. The claim itself is metadata-only; validation still decides
     // whether this replica is safe to use afterward.
-    let replica = SshReplicationEndpoint::new(destination, config)?;
+    let replica = SshReplicationEndpoint::new_with_options(
+        destination,
+        config,
+        false,
+        membership,
+        adopt_membership,
+    )?;
     let inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
@@ -3398,6 +3502,7 @@ fn failover_ssh_command(
     config: SshRestoreConfig<'_>,
     options: &VolumeOpenOptions,
     break_lease: bool,
+    adopt_membership: bool,
 ) -> Result<FailoverSshReport> {
     if replicas.is_empty() {
         return Err(anyhow!("failover-ssh requires at least one --replica"));
@@ -3495,8 +3600,13 @@ fn failover_ssh_command(
     let mut claimed_epochs = 0usize;
     let mut claimed: BTreeMap<String, u64> = BTreeMap::new();
     for observation in &observations {
-        match SshReplicationEndpoint::new_with_break(&observation.destination, config, break_lease)
-        {
+        match SshReplicationEndpoint::new_with_options(
+            &observation.destination,
+            config,
+            break_lease,
+            replicas,
+            adopt_membership,
+        ) {
             Ok(endpoint) => {
                 claimed.insert(observation.destination.clone(), endpoint.epoch);
                 claimed_epochs += 1;
@@ -4776,9 +4886,9 @@ mod tests {
         newest_appendable_replication_files, newest_hex_managed_file, now_unix_ms,
         open_read_volume, open_volume, parse_pruned_generation_output,
         parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
-        read_bounded, read_replication_epoch, read_replication_lease, release_replication_lease,
-        remote_doctor_identity, remote_parent, rename_noreplace, renew_replication_lease,
-        shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
+        read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
+        release_replication_lease, remote_doctor_identity, remote_parent, rename_noreplace,
+        renew_replication_lease, shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
         ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
         synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
@@ -4967,11 +5077,17 @@ mod tests {
     #[test]
     fn replication_epoch_claims_are_monotonic_and_strict() {
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(claim_replication_epoch(temp.path(), false).unwrap(), 1);
+        assert_eq!(
+            claim_replication_epoch(temp.path(), false, &[], false).unwrap(),
+            1
+        );
         // The active lease blocks a takeover...
-        assert!(claim_replication_epoch(temp.path(), false).is_err());
+        assert!(claim_replication_epoch(temp.path(), false, &[], false).is_err());
         // ...until an explicit break-lease claim supersedes it.
-        assert_eq!(claim_replication_epoch(temp.path(), true).unwrap(), 2);
+        assert_eq!(
+            claim_replication_epoch(temp.path(), true, &[], false).unwrap(),
+            2
+        );
         assert_eq!(read_replication_epoch(temp.path()).unwrap(), Some(2));
         validate_replication_epoch(temp.path(), 2).unwrap();
         assert!(validate_replication_epoch(temp.path(), 1).is_err());
@@ -4983,7 +5099,7 @@ mod tests {
     fn replication_lease_blocks_takeover_until_renewed_or_released() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert_eq!(claim_replication_epoch(root, false).unwrap(), 1);
+        assert_eq!(claim_replication_epoch(root, false, &[], false).unwrap(), 1);
 
         // Renewal keeps the same epoch and extends its expiry.
         let before = read_replication_lease(root).unwrap().unwrap();
@@ -4992,7 +5108,7 @@ mod tests {
         let after = read_replication_lease(root).unwrap().unwrap();
         assert_eq!(after.epoch, 1);
         assert!(after.expires_unix_ms > before.expires_unix_ms);
-        assert!(claim_replication_epoch(root, false).is_err());
+        assert!(claim_replication_epoch(root, false, &[], false).is_err());
 
         // Renewing a stale epoch is refused.
         assert!(renew_replication_lease(root, 2).is_err());
@@ -5000,7 +5116,7 @@ mod tests {
         // Release frees the set for the next claim without lowering epoch.
         release_replication_lease(root, 1).unwrap();
         assert_eq!(read_replication_lease(root).unwrap(), None);
-        assert_eq!(claim_replication_epoch(root, false).unwrap(), 2);
+        assert_eq!(claim_replication_epoch(root, false, &[], false).unwrap(), 2);
 
         // An expired lease no longer blocks a claim.
         write_replication_lease_locked(
@@ -5011,7 +5127,39 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(claim_replication_epoch(root, false).unwrap(), 3);
+        assert_eq!(claim_replication_epoch(root, false, &[], false).unwrap(), 3);
+    }
+
+    #[test]
+    fn replication_membership_requires_explicit_reconfiguration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let set_a = vec!["b@example:/r2".to_string(), "a@example:/r1".to_string()];
+        let set_b = vec!["a@example:/r1".to_string()];
+
+        assert_eq!(
+            claim_replication_epoch(root, false, &set_a, false).unwrap(),
+            1
+        );
+        release_replication_lease(root, 1).unwrap();
+        // Same set in a different order is the same membership.
+        let reordered = vec!["a@example:/r1".to_string(), "b@example:/r2".to_string()];
+        assert_eq!(
+            claim_replication_epoch(root, false, &reordered, false).unwrap(),
+            2
+        );
+        release_replication_lease(root, 2).unwrap();
+
+        // A different set is refused without explicit adoption.
+        assert!(claim_replication_epoch(root, false, &set_b, false).is_err());
+        assert_eq!(
+            claim_replication_epoch(root, false, &set_b, true).unwrap(),
+            3
+        );
+        assert_eq!(
+            read_replication_membership(root).unwrap(),
+            Some(set_b.clone())
+        );
     }
 
     #[test]
