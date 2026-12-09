@@ -14331,6 +14331,11 @@ mod tests {
             };
             let step_a = step();
             let step_b = step();
+            // Third concurrent writer (input "c") joining the race
+            // mid-flight — widens the arbitration to a three-way epoch
+            // contest with its own clock rate.
+            let third_writer = next(&mut state) % 6 == 0;
+            let rate_c = ["1/1", "2/1", "1/2"][(next(&mut state) % 3) as usize];
             let ttl = ["2_000", "10_000"][(next(&mut state) % 2) as usize];
             // Power-cut dims: a torn write or lost rename landing inside
             // the writer's own spread (the hook fires at write time, so
@@ -14388,6 +14393,11 @@ mod tests {
                             || lost_b.is_some()),
                 ),
                 ("step_clock", step_a.is_some() || step_b.is_some()),
+                ("third_writer", third_writer),
+                (
+                    "third_writer+step",
+                    third_writer && (step_a.is_some() || step_b.is_some()),
+                ),
                 (
                     "step_clock+powercut",
                     (step_a.is_some() || step_b.is_some())
@@ -14406,7 +14416,7 @@ mod tests {
                  kill_a={kill_a:?} kill_b={kill_b:?} rate_a={rate_a} rate_b={rate_b} ttl={ttl} \
                  same_name={same_name} tear_a={tear_a:?} tear_b={tear_b:?} \
                  lost_a={lost_a:?} lost_b={lost_b:?} damage={post_damage:?} \
-                 step_a={step_a:?} step_b={step_b:?}"
+                 step_a={step_a:?} step_b={step_b:?} third={third_writer}"
             );
 
             let mut envs_a = vec![
@@ -14462,8 +14472,25 @@ mod tests {
                 _ => {}
             }
             let beta = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_b);
+            let gamma = third_writer.then(|| {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    100 + next(&mut state) % 400,
+                ));
+                erasure_spawn_child(
+                    "erasure_containment_seeded_fuzz",
+                    &root,
+                    &[
+                        ("AGENTFS_CHILD_WRITER", "w-gamma"),
+                        ("AGENTFS_CHILD_INPUT", "c"),
+                        ("AGENTFS_CHILD_TTL_MS", ttl),
+                        ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                        ("AGENTFS_ERASURE_CLOCK_RATE", rate_c),
+                    ],
+                )
+            });
             let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(300));
             let out_b = erasure_wait_bounded(beta, std::time::Duration::from_secs(300));
+            let out_c = gamma.map(|g| erasure_wait_bounded(g, std::time::Duration::from_secs(300)));
 
             // Vacuous-eligible = the writer's scans hid the peer's
             // writer-named evidence; its Ok proves nothing about peers.
@@ -14472,6 +14499,11 @@ mod tests {
             let nonvac_oks = [
                 (out_a.status.success(), vacuous_a),
                 (out_b.status.success(), vacuous_b),
+                // gamma never hides evidence — any Ok is non-vacuous.
+                (
+                    out_c.as_ref().map(|o| o.status.success()).unwrap_or(false),
+                    false,
+                ),
             ]
             .iter()
             .filter(|(ok, vacuous)| *ok && !vacuous)
@@ -14522,7 +14554,11 @@ mod tests {
                     }
                 }
             }
-            for (name, out) in [("a", &out_a), ("b", &out_b)] {
+            let mut outs: Vec<(&str, &std::process::Output)> = vec![("a", &out_a), ("b", &out_b)];
+            if let Some(out) = &out_c {
+                outs.push(("c", out));
+            }
+            for (name, out) in outs {
                 if !out.status.success() && out.status.code() != Some(137) {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     assert!(
@@ -14557,7 +14593,8 @@ mod tests {
                     if report1["files_incomplete"].as_u64().unwrap() == 0 {
                         assert!(
                             map1 == erasure_tree_map(&root.join("tree"))
-                                || map1 == erasure_tree_map(&other),
+                                || map1 == erasure_tree_map(&other)
+                                || map1 == erasure_tree_map(&third),
                             "seed {seed}: complete gather must equal one full input"
                         );
                     }
@@ -14574,7 +14611,20 @@ mod tests {
                     // reported Ok committed+released one). With only
                     // incomplete generations left by dead/refused
                     // writers, takeover legitimately shadows them.
-                    let sealed = out_a.status.success() || out_b.status.success();
+                    // A sealed generation whose content differs from the
+                    // takeover's input must refuse Divergent; a sealed
+                    // generation of identical content (e.g. the gamma
+                    // child committed `third`) legally recommits.
+                    let sealed_same = [
+                        (out_a.status.success(), root.join("tree")),
+                        (out_b.status.success(), other.clone()),
+                        (
+                            out_c.as_ref().map(|o| o.status.success()).unwrap_or(false),
+                            third.clone(),
+                        ),
+                    ]
+                    .iter()
+                    .any(|(ok, dir)| *ok && *dir == third);
                     match super::erasure_spread_opts(
                         &third,
                         &sites,
@@ -14588,8 +14638,8 @@ mod tests {
                         ),
                         Ok(_) => {
                             assert!(
-                                !sealed,
-                                "seed {seed}: takeover Ok over a sealed divergent                                  generation — silent overwrite"
+                                sealed_same,
+                                "seed {seed}: takeover Ok over a sealed divergent generation — silent overwrite"
                             );
                             let (_, map4) = gather("g4").unwrap();
                             assert_eq!(
@@ -15971,6 +16021,468 @@ mod tests {
                 tree == erasure_tree_map(&root.join("tree"))
                     || tree == erasure_tree_map(&root.join("other")),
                 "(b) gather must equal exactly one committed input"
+            );
+        }
+    }
+
+    /// Forward-step battery: a clock stepped hours *ahead* writes
+    /// deadlines peers can never out-wait — the lease looks immortal.
+    /// Peers must refuse bounded-typed, never hang, never double-win.
+    #[test]
+    fn erasure_forward_step_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let typed = |out: &std::process::Output| {
+            out.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+                || out.status.code() == Some(137)
+        };
+
+        // ---- (a) +2h-stepped holder vs honest contender: the holder's
+        // deadlines sit two hours beyond real time; ratchet evidence
+        // keeps ratcheting (live-looking) — the contender can neither
+        // supersede nor wait it out, so it must refuse bounded-typed.
+        let root = temp.path().join("a-holder");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let holder = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "60_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "20_000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "7_200_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let started = std::time::Instant::now();
+        let contender = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+            ],
+        );
+        let out_b = erasure_wait_bounded(contender, std::time::Duration::from_secs(120));
+        let elapsed = started.elapsed();
+        assert!(
+            typed(&out_b),
+            "(a) contender outcome must be typed or successful: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(60),
+            "(a) forward-stepped holder must not hang a peer, took {elapsed:?}"
+        );
+        let out_a = erasure_wait_bounded(holder, std::time::Duration::from_secs(240));
+        let oks = [out_a.status.success(), out_b.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(a) never two winners");
+
+        // ---- (b) +24h-stepped contender racing an honest holder: the
+        // stepped writer's evidence is immortal-looking but otherwise
+        // ordinary — outcome is still <=1 winner and typed losers.
+        let root = temp.path().join("b-contender");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let honest = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        let stepped = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
+            ],
+        );
+        let out_s = erasure_wait_bounded(stepped, std::time::Duration::from_secs(180));
+        let elapsed = started.elapsed();
+        assert!(
+            typed(&out_s),
+            "(b) stepped contender outcome must be typed or successful: {}",
+            String::from_utf8_lossy(&out_s.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(120),
+            "(b) stepped contender must terminate bounded, took {elapsed:?}"
+        );
+        let out_h = erasure_wait_bounded(honest, std::time::Duration::from_secs(240));
+        let oks = [out_h.status.success(), out_s.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(b) never two winners");
+        for out in [&out_h, &out_s] {
+            if !out.status.success() {
+                assert!(
+                    erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+                    "(b) loser must be typed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        // ---- (c) forward-stepped zombie: a dead stepped writer's
+        // immortal-looking residue vs a resume — bounded outcome.
+        let root = temp.path().join("c-zombie");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let killed = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let started = std::time::Instant::now();
+        let resumed = erasure_spawn_child(
+            "erasure_forward_step_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+        );
+        erasure_divergent_input(&root, "other");
+        let out_r = erasure_wait_bounded(resumed, std::time::Duration::from_secs(240));
+        let elapsed = started.elapsed();
+        assert!(
+            typed(&out_r),
+            "(c) resume outcome must be typed or successful: {}",
+            String::from_utf8_lossy(&out_r.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(120),
+            "(c) stepped-zombie resume must terminate bounded, took {elapsed:?}"
+        );
+        // Whatever committed, gather is one complete input or absent.
+        let output = root.join("g");
+        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other")),
+                "(c) gather must equal exactly one committed input"
+            );
+        }
+        let _ = sites;
+    }
+
+    /// Three-writer composition: three divergent writers with faults
+    /// distributed across them — scan-hiding on one, power-cut on
+    /// another, skew on the third. At most one non-vacuous winner,
+    /// typed losers, deterministic gather.
+    #[test]
+    fn erasure_three_writer_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        // ---- (a) hiding + torn lease + slow clock, one per writer.
+        let root = temp.path().join("a-spread");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        erasure_divergent_input(&root, "third");
+        let a = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let b = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_TEAR", "lease-w@s2,lease-w@s3"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let c = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-gamma"),
+                ("AGENTFS_CHILD_INPUT", "c"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "1/4"),
+            ],
+        );
+        let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(240));
+        let out_b = erasure_wait_bounded(b, std::time::Duration::from_secs(240));
+        let out_c = erasure_wait_bounded(c, std::time::Duration::from_secs(240));
+        // alpha's vacuous Ok (it hid w-beta's evidence) proves nothing;
+        // count only non-vacuous winners.
+        let nonvac = [
+            (out_a.status.success(), true), // scan hid a peer -> vacuous-eligible
+            (out_b.status.success(), false),
+            (out_c.status.success(), false),
+        ]
+        .iter()
+        .filter(|(ok, vac)| *ok && !vac)
+        .count();
+        assert!(
+            nonvac <= 1,
+            "(a) at most one non-vacuous winner, a={:?} b={:?} c={:?}",
+            out_a.status,
+            out_b.status,
+            out_c.status
+        );
+        for (name, out) in [("a", &out_a), ("b", &out_b), ("c", &out_c)] {
+            if !out.status.success() {
+                assert!(
+                    erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+                    "(a) {name} must refuse typed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        // Gather: one committed input exactly, or absent.
+        let output = root.join("g");
+        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other"))
+                    || tree == erasure_tree_map(&root.join("third")),
+                "(a) gather must equal exactly one committed input"
+            );
+        }
+        // A clean recovery writer converges to one generation.
+        let sites = erasure_fault_local_sites(&root);
+        if super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .is_ok()
+        {
+            let output = root.join("g2");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&root.join("tree"))
+            );
+        }
+
+        // ---- (b) three writers, two same-named + backwards clock on
+        // the third: one lease lineage with a foreign nonce plus an
+        // independent backwards-clock writer.
+        let root = temp.path().join("b-incarn");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let a = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let z = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let r = erasure_spawn_child(
+            "erasure_three_writer_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-gamma"),
+                ("AGENTFS_CHILD_INPUT", "c"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+            ],
+        );
+        erasure_divergent_input(&root, "third");
+        let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(240));
+        let out_z = erasure_wait_bounded(z, std::time::Duration::from_secs(240));
+        let out_r = erasure_wait_bounded(r, std::time::Duration::from_secs(240));
+        // Same-name pair serialises to <=1 Ok between them.
+        let name_oks = [out_a.status.success(), out_z.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(name_oks <= 1, "(b) same-name pair must serialise");
+        for (name, out) in [("a", &out_a), ("z", &out_z), ("r", &out_r)] {
+            if !out.status.success() {
+                assert!(
+                    erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+                        || out.status.code() == Some(137),
+                    "(b) {name} must refuse typed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    /// Mixed-transport variants of the newest compositions: the same
+    /// faults over 2 local + 3 SSH sites, proving the bounds hold when
+    /// coordination round trips cost real network time.
+    #[test]
+    fn erasure_mixed_step_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(true);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        if erasure_fault_mixed_sites(root).is_none() {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        }
+        erasure_fault_fixture(root);
+        erasure_divergent_input(root, "other");
+
+        // ---- backwards-clock contender + parent-side manifest tear on
+        // an SSH-managed dir + honest holder over mixed sites.
+        let holder = erasure_spawn_child(
+            "erasure_mixed_step_battery",
+            root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "60_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "15_000"),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let started = std::time::Instant::now();
+        let stepped = erasure_spawn_child(
+            "erasure_mixed_step_battery",
+            root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
+                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+            ],
+        );
+        let out_s = erasure_wait_bounded(stepped, std::time::Duration::from_secs(300));
+        let elapsed = started.elapsed();
+        assert!(
+            out_s.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out_s.stderr))
+                || out_s.status.code() == Some(137),
+            "mixed backwards contender must be typed: {}",
+            String::from_utf8_lossy(&out_s.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(180),
+            "mixed backwards contender must terminate bounded, took {elapsed:?}"
+        );
+        // Parent-side damage on an SSH-dir while the holder finishes:
+        // a manifest in r3 comes back torn.
+        for dir in ["r2", "r3", "r4"] {
+            let mdir = root.join(dir).join("manifest");
+            if let Some(entry) = std::fs::read_dir(&mdir)
+                .map(|d| d.flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|e| e.file_name().to_string_lossy().contains(".e"))
+            {
+                let len = std::fs::metadata(entry.path())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .and_then(|f| f.set_len(len / 2));
+                break;
+            }
+        }
+        let out_h = erasure_wait_bounded(holder, std::time::Duration::from_secs(300));
+        let oks = [out_h.status.success(), out_s.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "mixed: never two winners");
+        // Gather over the mixed map must yield one committed input at most.
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = erasure_fault_mixed_sites(root)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| Some((i, s)))
+            .collect();
+        let output = root.join("g");
+        if super::erasure_gather_sites(&mapped, &output).is_ok() {
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other")),
+                "mixed: gather must equal exactly one committed input"
             );
         }
     }
