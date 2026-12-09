@@ -452,6 +452,24 @@ enum Commands {
         #[arg(long)]
         identity_file: Option<PathBuf>,
     },
+    /// Split one host file into Reed-Solomon erasure shards
+    /// (k data + m parity) with an integrity manifest.
+    ErasureEncode {
+        input: PathBuf,
+        /// Fresh (or empty) shard directory to create.
+        output: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        data: usize,
+        #[arg(long, default_value_t = 2)]
+        parity: usize,
+    },
+    /// Reconstruct one host file from any k available shards, verifying
+    /// the manifest's BLAKE3 digest before publishing the output.
+    ErasureDecode {
+        /// Shard directory produced by `erasure-encode`.
+        input: PathBuf,
+        output: PathBuf,
+    },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -1465,6 +1483,23 @@ fn main() -> Result<()> {
                     "synchronous replica set is not in a safe state (see report)"
                 ));
             }
+        }
+        Commands::ErasureEncode {
+            input,
+            output,
+            data,
+            parity,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&erasure_encode_file(&input, &output, data, parity)?)?
+            );
+        }
+        Commands::ErasureDecode { input, output } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&erasure_decode_file(&input, &output)?)?
+            );
         }
         Commands::Promote { replica, source } => {
             println!(
@@ -5584,6 +5619,126 @@ fn read_dag_json(file: Option<&Path>) -> Result<Vec<u8>> {
     }
 }
 
+/// Raw input cap for single-file erasure encoding (memory-resident).
+const MAX_ERASURE_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Integrity metadata stored beside the shards. Reed-Solomon cannot detect a
+/// corrupted shard by itself, so the manifest carries the original length and
+/// BLAKE3 digest; decode verifies the digest before publishing anything.
+#[derive(Serialize, Deserialize)]
+struct ErasureManifest {
+    version: u32,
+    data: usize,
+    parity: usize,
+    original_len: u64,
+    blake3: String,
+    shard_len: usize,
+}
+
+fn erasure_shard_path(directory: &Path, index: usize) -> PathBuf {
+    directory.join(format!("shard-{index:03}.bin"))
+}
+
+/// Atomically write `bytes` to `path` (synced temporary file + rename +
+/// parent directory sync).
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("output path `{}` has no file name", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    fs::write(&temporary, bytes)?;
+    fs::File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn erasure_encode_file(
+    input: &Path,
+    output: &Path,
+    data: usize,
+    parity: usize,
+) -> Result<serde_json::Value> {
+    let file = fs::File::open(input).with_context(|| format!("reading {}", input.display()))?;
+    let bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
+    let coded = agentfs::erasure_encode(&bytes, data, parity)?;
+    fs::create_dir_all(output)?;
+    for (index, shard) in coded.shards.iter().enumerate() {
+        write_file_atomically(&erasure_shard_path(output, index), shard)?;
+    }
+    let manifest = ErasureManifest {
+        version: 1,
+        data,
+        parity,
+        original_len: coded.original_len,
+        blake3: blake3::hash(&bytes).to_hex().to_string(),
+        shard_len: coded.shards.first().map(Vec::len).unwrap_or(0),
+    };
+    write_file_atomically(
+        &output.join("manifest.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(serde_json::json!({
+        "shards": coded.shards.len(),
+        "data": data,
+        "parity": parity,
+        "original_len": manifest.original_len,
+        "blake3": manifest.blake3,
+    }))
+}
+
+fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value> {
+    let manifest_bytes = fs::read(input.join("manifest.json"))
+        .with_context(|| format!("reading {}", input.join("manifest.json").display()))?;
+    let manifest: ErasureManifest =
+        serde_json::from_slice(&manifest_bytes).context("erasure manifest is not valid JSON")?;
+    if manifest.version != 1 {
+        return Err(anyhow!(
+            "unsupported erasure manifest version {}",
+            manifest.version
+        ));
+    }
+    let total = manifest.data + manifest.parity;
+    let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
+    for index in 0..total {
+        let path = erasure_shard_path(input, index);
+        let shard = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(shard) = &shard {
+            if shard.len() != manifest.shard_len {
+                return Err(anyhow!(
+                    "shard {index} is {} bytes; manifest says {}",
+                    shard.len(),
+                    manifest.shard_len
+                ));
+            }
+        }
+        shards.push(shard);
+    }
+    let bytes = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    if digest != manifest.blake3 {
+        return Err(anyhow!(
+            "reconstructed content BLAKE3 {digest} does not match manifest {} (a shard is corrupt)",
+            manifest.blake3
+        ));
+    }
+    write_file_atomically(output, &bytes)?;
+    Ok(serde_json::json!({ "bytes": bytes.len(), "blake3": digest }))
+}
+
 fn parse_attrs(attrs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for attr in attrs {
@@ -6082,6 +6237,44 @@ mod tests {
     fn bounded_read_rejects_over_limit() {
         let result = read_bounded(std::io::Cursor::new(b"hello!"), 5);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn erasure_file_round_trips_after_shard_loss() {
+        use super::{erasure_decode_file, erasure_encode_file};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.bin");
+        let data: Vec<u8> = (0..10_000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&input, &data).unwrap();
+        let shards = temp.path().join("shards");
+        erasure_encode_file(&input, &shards, 4, 2).unwrap();
+
+        std::fs::remove_file(shards.join("shard-000.bin")).unwrap();
+        std::fs::remove_file(shards.join("shard-003.bin")).unwrap();
+        let output = temp.path().join("output.bin");
+        erasure_decode_file(&shards, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), data);
+    }
+
+    #[test]
+    fn erasure_file_decode_detects_corrupt_shard() {
+        use super::{erasure_decode_file, erasure_encode_file};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.bin");
+        let data: Vec<u8> = (0..4096u32).map(|index| (index % 97) as u8).collect();
+        std::fs::write(&input, &data).unwrap();
+        let shards = temp.path().join("shards");
+        erasure_encode_file(&input, &shards, 3, 2).unwrap();
+
+        let shard = shards.join("shard-001.bin");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&shard, &bytes).unwrap();
+
+        let output = temp.path().join("output.bin");
+        let error = erasure_decode_file(&shards, &output).err().unwrap();
+        assert!(error.to_string().contains("BLAKE3"), "{error}");
+        assert!(!output.exists(), "no output may be published on mismatch");
     }
 
     #[test]
