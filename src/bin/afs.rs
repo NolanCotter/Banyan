@@ -600,10 +600,10 @@ fn main() -> Result<()> {
                 } else {
                     Volume::open_read_only_with_options(&volume, &options)?
                 };
-                agentfs::mount_readonly(volume, worldline, &mountpoint)
+                agentfs::mount_readonly(std::sync::Arc::new(volume), worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
-                let volume = Volume::open_with_options(&volume, &options)?;
+                let volume = std::sync::Arc::new(Volume::open_with_options(&volume, &options)?);
                 let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 #[allow(clippy::type_complexity)]
                 let mut sync_shutdown: Option<(
@@ -611,6 +611,7 @@ fn main() -> Result<()> {
                     std::sync::Arc<std::sync::atomic::AtomicBool>,
                 )> = None;
                 let mut renewal_handle: Option<std::thread::JoinHandle<()>> = None;
+                let mut reintegration_handle: Option<std::thread::JoinHandle<()>> = None;
                 if !sync_ssh.is_empty() {
                     let sync_config = SshRestoreConfig {
                         remote_afs: &sync_remote_afs,
@@ -676,25 +677,39 @@ fn main() -> Result<()> {
                             .map(|worker| worker.join().expect("replica startup worker panicked"))
                             .collect::<Vec<_>>()
                     });
-                    let mut replicas = Vec::new();
+                    // Outcomes arrive in declaration order, so zipping with
+                    // sync_ssh rebuilds the configured replica set exactly.
+                    let mut slots: Vec<(String, ReplicaSlot)> = Vec::new();
+                    let mut connected: Vec<std::sync::Arc<SshReplicationEndpoint>> = Vec::new();
                     let mut degraded = Vec::new();
                     let mut fatal = Vec::new();
-                    for outcome in outcomes {
+                    for (destination, outcome) in sync_ssh.iter().zip(outcomes) {
                         match outcome {
-                            ReplicaStartup::Connected(replica) => replicas.push(replica),
-                            ReplicaStartup::Degraded(warning) => degraded.push(warning),
+                            ReplicaStartup::Connected(replica) => {
+                                let endpoint = std::sync::Arc::new(replica);
+                                connected.push(endpoint.clone());
+                                slots.push((destination.clone(), ReplicaSlot::Live(endpoint)));
+                            }
+                            ReplicaStartup::Degraded(warning) => {
+                                degraded.push(warning);
+                                slots.push((destination.clone(), ReplicaSlot::Degraded));
+                            }
                             ReplicaStartup::Fatal(error) => fatal.push(error),
                         }
                     }
                     if let Some(error) = fatal.into_iter().next() {
-                        release_aborted_startup_leases(&replicas);
+                        for endpoint in &connected {
+                            endpoint.release_inner();
+                        }
                         return Err(error);
                     }
-                    if replicas.len() < quorum {
-                        release_aborted_startup_leases(&replicas);
+                    if connected.len() < quorum {
+                        for endpoint in &connected {
+                            endpoint.release_inner();
+                        }
                         return Err(anyhow!(
                             "synchronous replication startup connected only {} of {} replicas, below quorum {}: refusing to write without a quorum intersection guarantee (degraded: {})",
-                            replicas.len(),
+                            connected.len(),
                             sync_ssh.len(),
                             quorum,
                             degraded.join("; ")
@@ -706,7 +721,7 @@ fn main() -> Result<()> {
                         );
                     }
                     let coordinator = std::sync::Arc::new(SshReplicationCoordinator {
-                        replicas,
+                        slots: std::sync::Mutex::new(slots),
                         quorum,
                         fenced: std::sync::atomic::AtomicBool::new(false),
                     });
@@ -719,21 +734,53 @@ fn main() -> Result<()> {
                     // FUSE session ends, this writer stops renewing and releases
                     // its leases instead of making the next writer wait out the
                     // lease TTL.
+                    let renewal_coordinator = coordinator.clone();
+                    let renewal_shutdown = shutdown.clone();
                     renewal_handle = Some(std::thread::spawn(move || loop {
                         for _ in 0..40 {
-                            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                            if renewal_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(500));
                         }
-                        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                        if renewal_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
-                        if coordinator.renew().is_err() {
+                        if renewal_coordinator.renew().is_err() {
                             eprintln!(
                                 "agentfs: synchronous replication lease renewal failed; further writes will be refused"
                             );
                         }
+                    }));
+                    // Reintegrate degraded replicas in the background for
+                    // the whole life of the mount: a replica that was
+                    // unreachable at startup, lost its agent mid-mount, or
+                    // fell behind and recovered no longer has to wait for
+                    // the next remount before the set regains redundancy.
+                    let reintegration_coordinator = coordinator.clone();
+                    let reintegration_volume = volume.clone();
+                    let reintegration_shutdown = shutdown.clone();
+                    let reintegration_destinations = sync_ssh.clone();
+                    let reintegration_config = SyncReintegrationConfig {
+                        remote_afs: sync_remote_afs.clone(),
+                        remote_key_file: sync_remote_key_file.clone(),
+                        ssh_port: sync_ssh_port,
+                        identity_file: sync_identity_file.clone(),
+                        local_external_key: matches!(
+                            options.key_source,
+                            agentfs::KeySource::External(_)
+                        ),
+                        membership: sync_ssh.clone(),
+                        adopt_membership: adopt_sync_membership,
+                    };
+                    reintegration_handle = Some(std::thread::spawn(move || {
+                        reintegration_loop(
+                            reintegration_volume,
+                            reintegration_coordinator,
+                            reintegration_destinations,
+                            reintegration_config,
+                            reintegration_shutdown,
+                        );
                     }));
                 }
                 let mount_result = agentfs::mount_writable(volume, worldline, &mountpoint)
@@ -744,6 +791,9 @@ fn main() -> Result<()> {
                     // out the lease TTL. A crash or kill skips this path,
                     // which is exactly what lease expiry protects.
                     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(handle) = reintegration_handle.take() {
+                        let _ = handle.join();
+                    }
                     if let Some(handle) = renewal_handle.take() {
                         // The renewal thread holds the last coordinator Arc
                         // clone; joining it (bounded by the shutdown flag)
@@ -2535,6 +2585,11 @@ struct SshReplicationEndpoint {
     /// so the replica writer lock is observably free before this mount
     /// takes ownership of it.
     worker: std::sync::OnceLock<std::sync::mpsc::SyncSender<EndpointOp>>,
+    /// Set by the endpoint worker when the agent transport breaks (the
+    /// ssh process or pipe died, as opposed to the replica reporting a
+    /// remote error): the agent cannot recover, so the reintegration loop
+    /// replaces this endpoint instead of failing every later operation.
+    poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SshReplicationEndpoint {
@@ -2561,6 +2616,7 @@ impl SshReplicationEndpoint {
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
             worker: std::sync::OnceLock::new(),
+            poisoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let mut claim = coordinator.endpoint("replication-claim");
         if break_lease {
@@ -2643,62 +2699,76 @@ impl SshReplicationEndpoint {
             }
         }
         let epoch = self.epoch;
+        let poisoned = self.poisoned.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel::<EndpointOp>(ENDPOINT_QUEUE_DEPTH);
         std::thread::spawn(move || {
             let mut agent = process;
+            // A transport failure (broken pipe, dead ssh process) means the
+            // agent is unrecoverable: every later request would fail the
+            // same way. Poison the endpoint so the reintegration loop
+            // replaces it instead of burning a round trip per operation
+            // for the rest of the mount.
+            let request = |agent: &mut ReplicationAgentProcess,
+                           request: &ReplicationAgentRequest|
+             -> Result<ReplicationAgentResponse> {
+                agent.request(request).inspect_err(|_| {
+                    poisoned.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            };
             while let Ok(op) = receiver.recv() {
                 match op {
                     EndpointOp::Prepare { frame, reply } => {
-                        let result = agent
-                            .request(&ReplicationAgentRequest::Prepare { epoch, frame })
-                            .and_then(|response| match response {
-                                ReplicationAgentResponse::Prepare(Ok(_)) => Ok(()),
-                                ReplicationAgentResponse::Prepare(Err(error)) => {
-                                    Err(anyhow!("remote replication prepare failed: {error}"))
-                                }
-                                _ => {
-                                    Err(anyhow!("replication agent returned a mismatched response"))
-                                }
-                            });
+                        let result = request(
+                            &mut agent,
+                            &ReplicationAgentRequest::Prepare { epoch, frame },
+                        )
+                        .and_then(|response| match response {
+                            ReplicationAgentResponse::Prepare(Ok(_)) => Ok(()),
+                            ReplicationAgentResponse::Prepare(Err(error)) => {
+                                Err(anyhow!("remote replication prepare failed: {error}"))
+                            }
+                            _ => Err(anyhow!("replication agent returned a mismatched response")),
+                        });
                         let _ = reply.send(result);
                     }
                     EndpointOp::Commit { tx, reply } => {
-                        let result = agent
-                            .request(&ReplicationAgentRequest::Commit { epoch, tx })
-                            .and_then(|response| match response {
-                                ReplicationAgentResponse::Commit(Ok(report)) if report.tx == tx => {
-                                    Ok(())
-                                }
-                                ReplicationAgentResponse::Commit(Ok(report)) => Err(anyhow!(
-                                    "remote replication commit reported tx {} instead of {tx}",
-                                    report.tx
-                                )),
-                                ReplicationAgentResponse::Commit(Err(error)) => {
-                                    Err(anyhow!("remote replication commit failed: {error}"))
-                                }
-                                _ => {
-                                    Err(anyhow!("replication agent returned a mismatched response"))
-                                }
-                            });
+                        let result =
+                            request(&mut agent, &ReplicationAgentRequest::Commit { epoch, tx })
+                                .and_then(|response| match response {
+                                    ReplicationAgentResponse::Commit(Ok(report))
+                                        if report.tx == tx =>
+                                    {
+                                        Ok(())
+                                    }
+                                    ReplicationAgentResponse::Commit(Ok(report)) => Err(anyhow!(
+                                        "remote replication commit reported tx {} instead of {tx}",
+                                        report.tx
+                                    )),
+                                    ReplicationAgentResponse::Commit(Err(error)) => {
+                                        Err(anyhow!("remote replication commit failed: {error}"))
+                                    }
+                                    _ => Err(anyhow!(
+                                        "replication agent returned a mismatched response"
+                                    )),
+                                });
                         let _ = reply.send(result);
                     }
                     EndpointOp::Abort { tx, reply } => {
-                        let result = agent
-                            .request(&ReplicationAgentRequest::Abort { epoch, tx })
-                            .and_then(|response| match response {
-                                ReplicationAgentResponse::Abort(Ok(_)) => Ok(()),
-                                ReplicationAgentResponse::Abort(Err(error)) => {
-                                    Err(anyhow!("remote replication abort failed: {error}"))
-                                }
-                                _ => {
-                                    Err(anyhow!("replication agent returned a mismatched response"))
-                                }
-                            });
+                        let result =
+                            request(&mut agent, &ReplicationAgentRequest::Abort { epoch, tx })
+                                .and_then(|response| match response {
+                                    ReplicationAgentResponse::Abort(Ok(_)) => Ok(()),
+                                    ReplicationAgentResponse::Abort(Err(error)) => {
+                                        Err(anyhow!("remote replication abort failed: {error}"))
+                                    }
+                                    _ => Err(anyhow!(
+                                        "replication agent returned a mismatched response"
+                                    )),
+                                });
                         let _ = reply.send(result);
                     }
                     EndpointOp::Renew { reply } => {
-                        let result = agent
-                            .request(&ReplicationAgentRequest::Renew { epoch })
+                        let result = request(&mut agent, &ReplicationAgentRequest::Renew { epoch })
                             .and_then(|response| match response {
                                 ReplicationAgentResponse::Renew(Ok(())) => Ok(()),
                                 ReplicationAgentResponse::Renew(Err(error)) => {
@@ -2864,11 +2934,26 @@ impl Drop for SshReplicationEndpoint {
     }
 }
 
+/// One configured synchronous replica destination. The slot count never
+/// changes for the life of a mount: quorum is defined over the configured
+/// set, so a degraded replica still counts toward the denominator even
+/// though no operation can be dispatched to it.
+enum ReplicaSlot {
+    Live(std::sync::Arc<SshReplicationEndpoint>),
+    /// Transport-unreachable at startup, diverged beyond catch-up, or an
+    /// endpoint whose agent transport died mid-mount. The reintegration
+    /// loop retries these in the background; writes never wait for them.
+    Degraded,
+}
+
 struct SshReplicationCoordinator {
-    replicas: Vec<SshReplicationEndpoint>,
+    /// Every configured destination in declaration order, live or not.
+    /// Locked only long enough to snapshot the live endpoints or swap one
+    /// slot — never across a network round trip.
+    slots: std::sync::Mutex<Vec<(String, ReplicaSlot)>>,
     /// Replica commits required to acknowledge a write. Defaults to all
     /// replicas; a majority quorum lets minority replicas lag and catch
-    /// up from journal frames at the next mount startup.
+    /// up while the mount keeps writing.
     quorum: usize,
     /// Set when lease renewal can no longer reach a quorum: another writer
     /// may take over, so every later prepare/commit is refused.
@@ -2906,19 +2991,90 @@ impl SshReplicationCoordinator {
     /// ends early when success is already guaranteed or mathematically
     /// impossible; when neither is known yet the wait must continue,
     /// because correctness forbids guessing at quorum.
+    /// Destinations whose slot is degraded, plus live endpoints whose
+    /// agent transport died (poisoned): both are reintegration candidates.
+    /// Poisoned endpoints are demoted here so their replacement can claim
+    /// a fresh epoch without the dead agent's writer lock in the way.
+    fn reintegration_candidates(&self) -> Vec<String> {
+        let mut slots = self.slots.lock().expect("replication slots lock poisoned");
+        let mut candidates = Vec::new();
+        for (destination, slot) in slots.iter_mut() {
+            match slot {
+                ReplicaSlot::Degraded => candidates.push(destination.clone()),
+                ReplicaSlot::Live(endpoint)
+                    if endpoint.poisoned.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    *slot = ReplicaSlot::Degraded;
+                    candidates.push(destination.clone());
+                }
+                ReplicaSlot::Live(_) => {}
+            }
+        }
+        candidates
+    }
+
+    /// Install a reintegrated endpoint. The endpoint must already hold its
+    /// epoch claim and agent; catch-up frames stream through its ordered
+    /// queue after insertion, so no write-path synchronization is needed:
+    /// the FIFO orders catch-up behind nothing and live operations behind
+    /// catch-up in exactly issue order, and contiguity enforcement on the
+    /// replica rejects any operation that arrives before its base.
+    fn install_live_endpoint(
+        &self,
+        destination: &str,
+        endpoint: std::sync::Arc<SshReplicationEndpoint>,
+    ) {
+        let mut slots = self.slots.lock().expect("replication slots lock poisoned");
+        for (existing, slot) in slots.iter_mut() {
+            if existing == destination {
+                *slot = ReplicaSlot::Live(endpoint);
+                return;
+            }
+        }
+    }
+
+    /// Demote a live endpoint whose catch-up failed irrecoverably this
+    /// round; the next reintegration round starts it over.
+    fn demote_endpoint(&self, destination: &str) {
+        let mut slots = self.slots.lock().expect("replication slots lock poisoned");
+        for (existing, slot) in slots.iter_mut() {
+            if existing == destination {
+                *slot = ReplicaSlot::Degraded;
+                return;
+            }
+        }
+    }
+
+    fn live_endpoints(&self) -> Vec<std::sync::Arc<SshReplicationEndpoint>> {
+        self.slots
+            .lock()
+            .expect("replication slots lock poisoned")
+            .iter()
+            .filter_map(|(_, slot)| match slot {
+                ReplicaSlot::Live(endpoint) => Some(endpoint.clone()),
+                ReplicaSlot::Degraded => None,
+            })
+            .collect()
+    }
+
     fn scatter_quorum(
         &self,
         dispatch: impl Fn(&SshReplicationEndpoint, std::sync::mpsc::Sender<Result<()>>) -> Result<()>,
     ) -> (usize, Option<String>) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let endpoints = self.live_endpoints();
         let mut dispatched = 0usize;
-        for replica in &self.replicas {
+        for replica in &endpoints {
             if dispatch(replica, reply_tx.clone()).is_ok() {
                 dispatched += 1;
             }
         }
         drop(reply_tx);
-        let total = self.replicas.len();
+        let total = self
+            .slots
+            .lock()
+            .expect("replication slots lock poisoned")
+            .len();
         let mut successes = 0usize;
         let mut failures = total - dispatched;
         let mut first_error = None;
@@ -2960,7 +3116,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             // queue as the prepares they cancel, so they can never pass a
             // prepare still in flight. Any abort failure remains visible as a
             // pending prepare for fail-closed startup recovery.
-            for replica in &self.replicas {
+            for replica in self.live_endpoints() {
                 let (reply, _wait) = std::sync::mpsc::channel();
                 let _ = replica.enqueue(EndpointOp::Abort {
                     tx: frame.tx,
@@ -2969,7 +3125,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             }
             return Err(agentfs::Error::InvalidInput(format!(
                 "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {}",
-                self.replicas.len(),
+                self.slots.lock().expect("replication slots lock poisoned").len(),
                 self.quorum,
                 first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
@@ -2986,7 +3142,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         if committed < self.quorum {
             return Err(agentfs::Error::InvalidInput(format!(
                 "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {}",
-                self.replicas.len(),
+                self.slots.lock().expect("replication slots lock poisoned").len(),
                 self.quorum,
                 first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
@@ -3012,8 +3168,270 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
     }
 
     fn release(&self) {
-        for replica in &self.replicas {
+        for replica in self.live_endpoints() {
             replica.release_inner();
+        }
+    }
+}
+
+/// Owned copy of the ssh tuning a mount uses for its synchronous replica
+/// set, so the background reintegration thread can open replicas exactly
+/// the way startup did without borrowing the CLI arguments.
+#[derive(Clone)]
+struct SyncReintegrationConfig {
+    remote_afs: String,
+    remote_key_file: Option<String>,
+    ssh_port: Option<u16>,
+    identity_file: Option<PathBuf>,
+    local_external_key: bool,
+    membership: Vec<String>,
+    adopt_membership: bool,
+}
+
+impl SyncReintegrationConfig {
+    fn ssh_config(&self) -> SshRestoreConfig<'_> {
+        SshRestoreConfig {
+            remote_afs: &self.remote_afs,
+            remote_key_file: self.remote_key_file.as_deref(),
+            ssh_port: self.ssh_port,
+            identity_file: self.identity_file.as_deref(),
+            local_external_key: self.local_external_key,
+        }
+    }
+}
+
+/// One reintegration round for a single degraded replica: probe, claim a
+/// fresh epoch, validate identity and consistency, reconcile any prepared
+/// transaction exactly the way startup does, spawn the persistent agent,
+/// install the endpoint live, then stream catch-up frames through its
+/// ordered queue until the replica reaches the current source head.
+///
+/// The streaming design is what makes reintegration safe under a moving
+/// write load without any write-path locking: every operation for this
+/// replica — catch-up or live — travels in one FIFO, the replica enforces
+/// frame contiguity, and every round re-exports from the replica's actual
+/// committed height, so holes left by live operations that arrived before
+/// their base are refilled by later rounds. The loop only terminates when
+/// the replica's committed height reaches the source head, which means no
+/// hole can survive past it.
+fn attempt_replica_reintegration(
+    volume: &std::sync::Arc<Volume>,
+    coordinator: &std::sync::Arc<SshReplicationCoordinator>,
+    destination: &str,
+    config: &SyncReintegrationConfig,
+    shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let ssh_config = config.ssh_config();
+    probe_sync_replica_transport(destination, ssh_config)?;
+    let replica = SshReplicationEndpoint::new_with_options(
+        destination,
+        ssh_config,
+        false,
+        &config.membership,
+        config.adopt_membership,
+    )?;
+    let inspection = validate_direct_sync_replica(volume, destination, ssh_config, true)?;
+    if let Some(prepared_tx) = inspection.prepared_replication_tx {
+        let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
+        if volume.head_tx() == prepared_tx
+            && prepared_digest == Some(volume.state_digest().as_str())
+        {
+            replica.commit_inner(prepared_tx)?;
+        } else if volume.head_tx() + 1 == prepared_tx {
+            replica.abort_inner(prepared_tx)?;
+        } else {
+            return Err(anyhow!(
+                "cannot reconcile prepared synchronous transaction {prepared_tx} during reintegration"
+            ));
+        }
+    }
+    replica.spawn_agent()?;
+    let endpoint = std::sync::Arc::new(replica);
+    coordinator.install_live_endpoint(destination, endpoint.clone());
+    eprintln!(
+        "agentfs: synchronous replica {destination} reintegrated; catching up from journal frames"
+    );
+    let result = stream_replica_catch_up(volume, &endpoint, destination, config, shutdown);
+    if result.is_err() {
+        coordinator.demote_endpoint(destination);
+    }
+    result
+}
+
+/// Feed a reintegrated replica every transaction it missed, round by
+/// round, until its committed height reaches the source head. Progress is
+/// measured by inspecting the replica rather than trusting operation
+/// replies, because live writes interleaved into the same FIFO can leave
+/// holes that only a fresh contiguous export provably refills.
+fn stream_replica_catch_up(
+    volume: &std::sync::Arc<Volume>,
+    endpoint: &std::sync::Arc<SshReplicationEndpoint>,
+    destination: &str,
+    config: &SyncReintegrationConfig,
+    shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let ssh_config = config.ssh_config();
+    let remote = parse_ssh_destination(destination)?;
+    let remote_afs_command = shell_quote_remote(ssh_config.remote_afs);
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(anyhow!("mount is shutting down"));
+        }
+        if endpoint.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow!("replica agent transport died during catch-up"));
+        }
+        let inspection = remote_volume_inspection(
+            &remote.target,
+            ssh_config.ssh_port,
+            ssh_config.identity_file,
+            &remote_afs_command,
+            ssh_config.remote_key_file,
+            &remote.path,
+        )?;
+        let head = volume.head_tx();
+        if inspection.last_tx >= head {
+            if inspection.state_digest != volume.state_digest() {
+                return Err(anyhow!(
+                    "reintegrated replica reached source height {} but digests differ; operator reconciliation required",
+                    head
+                ));
+            }
+            eprintln!(
+                "agentfs: synchronous replica {destination} caught up at tx {head}; fully live"
+            );
+            return Ok(());
+        }
+        let frames = volume
+            .replication_frames_since(inspection.last_tx, usize::MAX)
+            .with_context(|| {
+                format!("cannot export catch-up frames for reintegrating replica {destination}")
+            })?;
+        if frames.is_empty() {
+            return Err(anyhow!(
+                "replica lags at tx {} below head {head} but no frames export; history may be pruned",
+                inspection.last_tx
+            ));
+        }
+        let mut backlog = false;
+        for frame in &frames {
+            let (prepare_reply, _prepare_wait) = std::sync::mpsc::channel();
+            if endpoint
+                .enqueue(EndpointOp::Prepare {
+                    frame: frame.clone(),
+                    reply: prepare_reply,
+                })
+                .is_err()
+            {
+                backlog = true;
+                break;
+            }
+            let (commit_reply, _commit_wait) = std::sync::mpsc::channel();
+            if endpoint
+                .enqueue(EndpointOp::Commit {
+                    tx: frame.tx,
+                    reply: commit_reply,
+                })
+                .is_err()
+            {
+                backlog = true;
+                break;
+            }
+        }
+        if backlog {
+            // The bounded queue is full of older work; give the worker a
+            // round-trip interval to drain before re-exporting. Nothing is
+            // lost: the next round re-exports from the replica's actual
+            // committed height either way.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // Barrier: renewals share the endpoint FIFO, so a completed renewal
+        // proves every catch-up operation enqueued before it has executed
+        // (successfully or not). The next round's inspect then measures
+        // exactly how far contiguity carried the replica.
+        let (barrier_reply, barrier_wait) = std::sync::mpsc::channel();
+        if endpoint
+            .enqueue(EndpointOp::Renew {
+                reply: barrier_reply,
+            })
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // Poll the barrier in short slices so a clean unmount never waits
+        // out a hung replica: shutdown means the whole endpoint is being
+        // torn down anyway, and a genuinely stuck replica is retried by
+        // the outer reintegration loop after demotion.
+        let mut waited = std::time::Duration::ZERO;
+        let slice = std::time::Duration::from_millis(500);
+        loop {
+            match barrier_wait.recv_timeout(slice) {
+                Ok(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(anyhow!("mount is shutting down"));
+                    }
+                    waited += slice;
+                    if waited >= std::time::Duration::from_secs(120) {
+                        return Err(anyhow!(
+                            "replica catch-up barrier timed out; treating the endpoint as degraded"
+                        ));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("replica endpoint worker died during catch-up"));
+                }
+            }
+        }
+    }
+}
+
+/// Background loop driving replica reintegration for the life of a mount.
+/// Runs on the same shutdown flag as lease renewal; failures leave the
+/// replica degraded and are retried every interval, because most causes
+/// (network partitions, restarted replica hosts, crashed agents) are
+/// transient in production.
+fn reintegration_loop(
+    volume: std::sync::Arc<Volume>,
+    coordinator: std::sync::Arc<SshReplicationCoordinator>,
+    destinations: Vec<String>,
+    config: SyncReintegrationConfig,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    loop {
+        for _ in 0..20 {
+            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if coordinator.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            // A fenced writer is about to lose its leases; reintegrating
+            // replicas for it cannot help correctness any more.
+            continue;
+        }
+        for destination in coordinator.reintegration_candidates() {
+            if !destinations
+                .iter()
+                .any(|configured| configured == &destination)
+            {
+                continue;
+            }
+            if let Err(error) = attempt_replica_reintegration(
+                &volume,
+                &coordinator,
+                &destination,
+                &config,
+                &shutdown,
+            ) {
+                eprintln!(
+                    "agentfs: synchronous replica {destination} reintegration failed (retrying): {error:#}"
+                );
+            }
         }
     }
 }
@@ -3111,18 +3529,6 @@ enum ReplicaStartup {
     Degraded(String),
     /// Reachable but inconsistent or unreconcilable: always fatal.
     Fatal(anyhow::Error),
-}
-
-/// Best-effort lease release after an aborted mount startup. Claims made
-/// during startup are speculative fencing only — the FUSE session never
-/// started, so no write could exist under them. Releasing them avoids a
-/// lease-TTL penalty on the immediate retry or failover that the operator
-/// is about to run, while the durable epoch increment (never lowered)
-/// continues to fence any older writer.
-fn release_aborted_startup_leases(replicas: &[SshReplicationEndpoint]) {
-    for replica in replicas {
-        replica.release_inner();
-    }
 }
 
 /// Lightweight transport probe for a synchronous replica: proves the ssh

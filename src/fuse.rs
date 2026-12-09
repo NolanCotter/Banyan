@@ -111,7 +111,7 @@ struct OpenHandle {
 /// both `a` as a file and `a/b` as a descendant) are deterministically omitted
 /// rather than silently aliased.
 pub struct AgentFuse {
-    volume: Volume,
+    volume: std::sync::Arc<Volume>,
     worldline: String,
     nodes: Vec<FuseNode>,
     ino_index: HashMap<u64, usize>,
@@ -328,13 +328,16 @@ fn coalesce_writes(writes: VecDeque<DirtyWrite>) -> VecDeque<DirtyWrite> {
 }
 
 impl AgentFuse {
-    pub fn snapshot(volume: Volume, worldline: impl Into<String>) -> Result<Self> {
+    pub fn snapshot(volume: std::sync::Arc<Volume>, worldline: impl Into<String>) -> Result<Self> {
         let worldline = worldline.into();
         let files = volume.list(&worldline, "/")?;
         Ok(Self::from_files(volume, worldline, &files))
     }
 
-    pub fn writable_snapshot(volume: Volume, worldline: impl Into<String>) -> Result<Self> {
+    pub fn writable_snapshot(
+        volume: std::sync::Arc<Volume>,
+        worldline: impl Into<String>,
+    ) -> Result<Self> {
         let worldline = worldline.into();
         // A crashed or killed writable mount can leave orphaned open-unlinked
         // objects. The single-writer lock means no previous mount can still own
@@ -352,7 +355,7 @@ impl AgentFuse {
         Ok(fs)
     }
 
-    fn from_files(volume: Volume, worldline: String, files: &[FileInfo]) -> Self {
+    fn from_files(volume: std::sync::Arc<Volume>, worldline: String, files: &[FileInfo]) -> Self {
         let mut inodes = InodeAllocator::new();
         let (nodes, omitted_conflicts, ino_index) = build_nodes(files, &mut inodes);
         inodes.retain_nodes(&nodes);
@@ -2316,7 +2319,7 @@ impl Filesystem for AgentFuse {
 /// Mount a blocking read-only POSIX projection. This call owns the FUSE session
 /// until the filesystem is unmounted or the process exits.
 pub fn mount_readonly(
-    volume: Volume,
+    volume: std::sync::Arc<Volume>,
     worldline: impl Into<String>,
     mountpoint: &Path,
 ) -> Result<()> {
@@ -2339,7 +2342,7 @@ pub fn mount_readonly(
 /// at flush, fsync, release, or memory-pressure boundaries. Namespace mutations
 /// are committed synchronously before success is returned.
 pub fn mount_writable(
-    volume: Volume,
+    volume: std::sync::Arc<Volume>,
     worldline: impl Into<String>,
     mountpoint: &Path,
 ) -> Result<()> {
@@ -2382,7 +2385,7 @@ mod tests {
         Volume::create(&root).unwrap();
         let volume = Volume::open(&root).unwrap();
         let files = vec![info("src/main.rs"), info("src/lib.rs"), info("README.md")];
-        let fs = AgentFuse::from_files(volume, "main".into(), &files);
+        let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         let root = &fs.nodes[0];
         let src = *root.children.get("src").unwrap();
         let src_node = &fs.nodes[src as usize];
@@ -2398,7 +2401,7 @@ mod tests {
         Volume::create(&root).unwrap();
         let volume = Volume::open(&root).unwrap();
         volume.put("main", "file", Vec::new()).unwrap();
-        let mut fs = AgentFuse::writable_snapshot(volume, "main").unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
         fs.queue_write("file".into(), 0, b"abcdef").unwrap();
         fs.queue_write("file".into(), 6, b"ghij").unwrap();
         fs.queue_write("file".into(), 1, b"XY").unwrap();
@@ -2415,7 +2418,7 @@ mod tests {
         Volume::create(&root).unwrap();
         let volume = Volume::open(&root).unwrap();
         let files = vec![info("a"), info("a/b")];
-        let fs = AgentFuse::from_files(volume, "main".into(), &files);
+        let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         assert_eq!(fs.omitted_conflicts(), 1);
     }
 }
