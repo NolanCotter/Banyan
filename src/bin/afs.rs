@@ -601,6 +601,12 @@ fn main() -> Result<()> {
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
                 let volume = Volume::open_with_options(&volume, &options)?;
+                let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                #[allow(clippy::type_complexity)]
+                let mut sync_shutdown: Option<(
+                    std::sync::Arc<SshReplicationCoordinator>,
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                )> = None;
                 if !sync_ssh.is_empty() {
                     let sync_config = SshRestoreConfig {
                         remote_afs: &sync_remote_afs,
@@ -637,11 +643,24 @@ fn main() -> Result<()> {
                         fenced: std::sync::atomic::AtomicBool::new(false),
                     });
                     volume.set_replication_coordinator(Some(coordinator.clone()));
+                    sync_shutdown = Some((coordinator.clone(), shutdown.clone()));
                     // Keep the writer's leases alive; if renewal cannot reach a
                     // quorum the coordinator fences itself and later writes fail
-                    // instead of writing without a fencing guarantee.
+                    // instead of writing without a fencing guarantee. The loop
+                    // wakes frequently so clean unmount is prompt: after the
+                    // FUSE session ends, this writer stops renewing and releases
+                    // its leases instead of making the next writer wait out the
+                    // lease TTL.
                     std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        for _ in 0..40 {
+                            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         if coordinator.renew().is_err() {
                             eprintln!(
                                 "agentfs: synchronous replication lease renewal failed; further writes will be refused"
@@ -649,8 +668,17 @@ fn main() -> Result<()> {
                         }
                     });
                 }
-                agentfs::mount_writable(volume, worldline, &mountpoint)
-                    .with_context(|| format!("mounting {}", mountpoint.display()))?;
+                let mount_result = agentfs::mount_writable(volume, worldline, &mountpoint)
+                    .with_context(|| format!("mounting {}", mountpoint.display()));
+                if let Some((coordinator, shutdown)) = sync_shutdown {
+                    // Clean shutdown only: stop renewing and release this
+                    // writer's leases so a restart or failover does not wait
+                    // out the lease TTL. A crash or kill skips this path,
+                    // which is exactly what lease expiry protects.
+                    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+                    coordinator.release();
+                }
+                mount_result?;
             }
         }
         Commands::ReadRange {
