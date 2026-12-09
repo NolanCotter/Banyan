@@ -7424,6 +7424,18 @@ fn claim_lease_set(
                     // and loop; their live lease is now visible, so the
                     // next iteration waits on it like any contender.
                     withdraw_claim(sites, opts, epoch);
+                    // A peer whose lease evidence is hidden can keep the
+                    // epoch occupied without ever becoming a visible
+                    // contender, which would loop forever. Bound it by the
+                    // same wait deadline as every other coordination wait.
+                    if erasure_now_unix_ms() >= deadline_at {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::LeaseContended,
+                            "(site set)",
+                            "claim epochs were repeatedly taken by a peer whose lease evidence never became visible",
+                        )
+                        .into());
+                    }
                     if floor_blind {
                         blind_attempts += 1;
                         if blind_attempts > 8 {
@@ -11455,6 +11467,35 @@ mod tests {
     /// Spawn the named test as a child process with extra env vars,
     /// capturing stdout/stderr so the parent can check exit status and
     /// the typed refusal text.
+    /// Wait for a child with a hard cap: on timeout the child is killed so a
+    /// pathological coordination wait becomes a bounded, diagnosable failure
+    /// instead of hanging the suite.
+    fn erasure_wait_bounded(
+        child: std::process::Child,
+        cap: std::time::Duration,
+    ) -> std::process::Output {
+        let pid = child.id();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watched = done.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + cap;
+            while std::time::Instant::now() < deadline {
+                if watched.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !watched.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+            }
+        });
+        let output = child.wait_with_output().unwrap();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        output
+    }
+
     fn erasure_spawn_child(
         test_name: &str,
         root: &std::path::Path,
@@ -13413,6 +13454,7 @@ mod tests {
                     ("AGENTFS_CHILD_WRITER", "w-shifted"),
                     ("AGENTFS_CHILD_INPUT", "a"),
                     ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
                     ("AGENTFS_ERASURE_CLOCK_RATE", rate),
                 ],
             );
@@ -13426,8 +13468,8 @@ mod tests {
                     ("AGENTFS_CHILD_TTL_MS", "30_000"),
                 ],
             );
-            let out_shifted = shifted.wait_with_output().unwrap();
-            let out_honest = honest.wait_with_output().unwrap();
+            let out_shifted = erasure_wait_bounded(shifted, std::time::Duration::from_secs(180));
+            let out_honest = erasure_wait_bounded(honest, std::time::Duration::from_secs(180));
             let oks = [out_shifted.status.success(), out_honest.status.success()]
                 .iter()
                 .filter(|ok| **ok)
@@ -13489,13 +13531,14 @@ mod tests {
                 ("AGENTFS_CHILD_WRITER", "w-sneak"),
                 ("AGENTFS_CHILD_INPUT", "b"),
                 ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
                 // Hide lease-holder evidence on every site starting after
                 // 20 list calls: contact first, lies later.
                 ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:20:lease-holder"),
             ],
         );
-        let out_victim = victim.wait_with_output().unwrap();
-        let out_sneak = sneak.wait_with_output().unwrap();
+        let out_victim = erasure_wait_bounded(victim, std::time::Duration::from_secs(180));
+        let out_sneak = erasure_wait_bounded(sneak, std::time::Duration::from_secs(180));
         let oks = [out_victim.status.success(), out_sneak.status.success()]
             .iter()
             .filter(|ok| **ok)
