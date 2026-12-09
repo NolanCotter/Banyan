@@ -2007,6 +2007,34 @@ impl Drop for ReplicationAgentProcess {
     }
 }
 
+/// Write-phase operations dispatched to one per-endpoint worker thread.
+/// The worker owns the replication-agent connection and executes operations
+/// strictly in queue order, so a slow replica can fall arbitrarily behind
+/// in time without ever observing out-of-order transactions. Replies for
+/// one transaction share a single channel: the write path only needs a
+/// quorum of interchangeable successes, not per-endpoint attribution.
+enum EndpointOp {
+    Prepare {
+        frame: ReplicationFrame,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    Commit {
+        tx: u64,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    Abort {
+        tx: u64,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+}
+
+/// Operations an endpoint worker may queue behind before the write path
+/// stops offering new work. A full queue means the endpoint missed whole
+/// transactions; contiguity then makes every later prepare fail until the
+/// replica is caught up at the next mount startup, so the bound only
+/// controls memory, not correctness.
+const ENDPOINT_QUEUE_DEPTH: usize = 8;
+
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
     let epoch_path = path.join("replication.epoch");
     match fs::symlink_metadata(&epoch_path) {
@@ -2466,11 +2494,12 @@ struct SshReplicationEndpoint {
     remote_key_file: Option<String>,
     ssh_port: Option<u16>,
     identity_file: Option<PathBuf>,
-    /// Persistent agent connection for the write phase. `None` during
-    /// startup validation/reconciliation, which deliberately uses transient
-    /// one-shot commands so the replica writer lock is observably free
-    /// before this mount takes ownership of it.
-    agent: std::sync::Mutex<Option<ReplicationAgentProcess>>,
+    /// Operation queue of the per-endpoint worker thread, set once when the
+    /// persistent agent spawns. `None` during startup validation and
+    /// reconciliation, which deliberately use transient one-shot commands
+    /// so the replica writer lock is observably free before this mount
+    /// takes ownership of it.
+    worker: std::sync::OnceLock<std::sync::mpsc::SyncSender<EndpointOp>>,
 }
 
 impl SshReplicationEndpoint {
@@ -2496,7 +2525,7 @@ impl SshReplicationEndpoint {
             remote_key_file: config.remote_key_file.map(str::to_string),
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
-            agent: std::sync::Mutex::new(None),
+            worker: std::sync::OnceLock::new(),
         };
         let mut claim = coordinator.endpoint("replication-claim");
         if break_lease {
@@ -2578,33 +2607,92 @@ impl SshReplicationEndpoint {
                 return Err(anyhow!("replication agent handshake failed: {error:#}"));
             }
         }
-        *self.agent.lock().expect("replication agent mutex poisoned") = Some(process);
+        let epoch = self.epoch;
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<EndpointOp>(ENDPOINT_QUEUE_DEPTH);
+        std::thread::spawn(move || {
+            let mut agent = process;
+            while let Ok(op) = receiver.recv() {
+                match op {
+                    EndpointOp::Prepare { frame, reply } => {
+                        let result = agent
+                            .request(&ReplicationAgentRequest::Prepare { epoch, frame })
+                            .and_then(|response| match response {
+                                ReplicationAgentResponse::Prepare(Ok(_)) => Ok(()),
+                                ReplicationAgentResponse::Prepare(Err(error)) => {
+                                    Err(anyhow!("remote replication prepare failed: {error}"))
+                                }
+                                _ => {
+                                    Err(anyhow!("replication agent returned a mismatched response"))
+                                }
+                            });
+                        let _ = reply.send(result);
+                    }
+                    EndpointOp::Commit { tx, reply } => {
+                        let result = agent
+                            .request(&ReplicationAgentRequest::Commit { epoch, tx })
+                            .and_then(|response| match response {
+                                ReplicationAgentResponse::Commit(Ok(report)) if report.tx == tx => {
+                                    Ok(())
+                                }
+                                ReplicationAgentResponse::Commit(Ok(report)) => Err(anyhow!(
+                                    "remote replication commit reported tx {} instead of {tx}",
+                                    report.tx
+                                )),
+                                ReplicationAgentResponse::Commit(Err(error)) => {
+                                    Err(anyhow!("remote replication commit failed: {error}"))
+                                }
+                                _ => {
+                                    Err(anyhow!("replication agent returned a mismatched response"))
+                                }
+                            });
+                        let _ = reply.send(result);
+                    }
+                    EndpointOp::Abort { tx, reply } => {
+                        let result = agent
+                            .request(&ReplicationAgentRequest::Abort { epoch, tx })
+                            .and_then(|response| match response {
+                                ReplicationAgentResponse::Abort(Ok(_)) => Ok(()),
+                                ReplicationAgentResponse::Abort(Err(error)) => {
+                                    Err(anyhow!("remote replication abort failed: {error}"))
+                                }
+                                _ => {
+                                    Err(anyhow!("replication agent returned a mismatched response"))
+                                }
+                            });
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+            // The endpoint was dropped: `agent` (the persistent process)
+            // dies here with its owner rather than leaking a writer lock.
+        });
+        let _ = self.worker.set(sender);
         Ok(())
     }
 
+    /// Offer one operation to the endpoint worker. A full or closed queue
+    /// is an error for the caller's quorum accounting, never a block: the
+    /// whole point of the queue is that a slow replica must not stall
+    /// writes the quorum does not need.
+    fn enqueue(&self, op: EndpointOp) -> Result<()> {
+        let Some(sender) = self.worker.get() else {
+            return Err(anyhow!("replication endpoint has no agent worker"));
+        };
+        sender
+            .try_send(op)
+            .map_err(|error| anyhow!("replication endpoint queue is full or closed: {error}"))
+    }
+
     fn prepare_inner(&self, frame: &ReplicationFrame) -> Result<()> {
-        {
-            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
-            if let Some(agent) = guard.as_mut() {
-                let response = agent.request(&ReplicationAgentRequest::Prepare {
-                    epoch: self.epoch,
-                    frame: frame.clone(),
-                })?;
-                return match response {
-                    ReplicationAgentResponse::Prepare(Ok(report)) if report.tx == frame.tx => {
-                        Ok(())
-                    }
-                    ReplicationAgentResponse::Prepare(Ok(report)) => Err(anyhow!(
-                        "remote replication prepare reported tx {} instead of {}",
-                        report.tx,
-                        frame.tx
-                    )),
-                    ReplicationAgentResponse::Prepare(Err(error)) => {
-                        Err(anyhow!("remote replication prepare failed: {error}"))
-                    }
-                    _ => Err(anyhow!("replication agent returned a mismatched response")),
-                };
-            }
+        if self.worker.get().is_some() {
+            let (reply, wait) = std::sync::mpsc::channel();
+            self.enqueue(EndpointOp::Prepare {
+                frame: frame.clone(),
+                reply,
+            })?;
+            return wait
+                .recv()
+                .context("replication endpoint worker dropped a prepare reply")?;
         }
         let payload = bincode::serialize(&ReplicationPrepareEnvelope {
             epoch: self.epoch,
@@ -2631,25 +2719,12 @@ impl SshReplicationEndpoint {
     }
 
     fn commit_inner(&self, tx: u64) -> Result<()> {
-        {
-            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
-            if let Some(agent) = guard.as_mut() {
-                let response = agent.request(&ReplicationAgentRequest::Commit {
-                    epoch: self.epoch,
-                    tx,
-                })?;
-                return match response {
-                    ReplicationAgentResponse::Commit(Ok(report)) if report.tx == tx => Ok(()),
-                    ReplicationAgentResponse::Commit(Ok(report)) => Err(anyhow!(
-                        "remote replication commit reported tx {} instead of {tx}",
-                        report.tx
-                    )),
-                    ReplicationAgentResponse::Commit(Err(error)) => {
-                        Err(anyhow!("remote replication commit failed: {error}"))
-                    }
-                    _ => Err(anyhow!("replication agent returned a mismatched response")),
-                };
-            }
+        if self.worker.get().is_some() {
+            let (reply, wait) = std::sync::mpsc::channel();
+            self.enqueue(EndpointOp::Commit { tx, reply })?;
+            return wait
+                .recv()
+                .context("replication endpoint worker dropped a commit reply")?;
         }
         let mut ssh = ssh_control_command(
             &self.target,
@@ -2705,21 +2780,12 @@ impl SshReplicationEndpoint {
 
 impl SshReplicationEndpoint {
     fn abort_inner(&self, tx: u64) -> Result<()> {
-        {
-            let mut guard = self.agent.lock().expect("replication agent mutex poisoned");
-            if let Some(agent) = guard.as_mut() {
-                let response = agent.request(&ReplicationAgentRequest::Abort {
-                    epoch: self.epoch,
-                    tx,
-                })?;
-                return match response {
-                    ReplicationAgentResponse::Abort(Ok(_)) => Ok(()),
-                    ReplicationAgentResponse::Abort(Err(error)) => {
-                        Err(anyhow!("remote replication abort failed: {error}"))
-                    }
-                    _ => Err(anyhow!("replication agent returned a mismatched response")),
-                };
-            }
+        if self.worker.get().is_some() {
+            let (reply, wait) = std::sync::mpsc::channel();
+            self.enqueue(EndpointOp::Abort { tx, reply })?;
+            return wait
+                .recv()
+                .context("replication endpoint worker dropped an abort reply")?;
         }
         let payload = bincode::serialize(&ReplicationAbortEnvelope {
             epoch: self.epoch,
@@ -2795,41 +2861,81 @@ impl SshReplicationCoordinator {
     }
 }
 
+impl SshReplicationCoordinator {
+    /// Fan one operation out to every endpoint worker and wait only until
+    /// the quorum outcome is decided — never for stragglers. Operations
+    /// ride per-endpoint FIFO queues, so a slow replica receives them in
+    /// issue order no matter how far it lags; a full or closed queue counts
+    /// as an immediate failure instead of stalling the write. Waiting only
+    /// ends early when success is already guaranteed or mathematically
+    /// impossible; when neither is known yet the wait must continue,
+    /// because correctness forbids guessing at quorum.
+    fn scatter_quorum(
+        &self,
+        dispatch: impl Fn(&SshReplicationEndpoint, std::sync::mpsc::Sender<Result<()>>) -> Result<()>,
+    ) -> (usize, Option<String>) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let mut dispatched = 0usize;
+        for replica in &self.replicas {
+            if dispatch(replica, reply_tx.clone()).is_ok() {
+                dispatched += 1;
+            }
+        }
+        drop(reply_tx);
+        let total = self.replicas.len();
+        let mut successes = 0usize;
+        let mut failures = total - dispatched;
+        let mut first_error = None;
+        while successes < self.quorum
+            && failures <= total - self.quorum
+            && successes + failures < total
+        {
+            match reply_rx.recv() {
+                Ok(Ok(())) => successes += 1,
+                Ok(Err(error)) => {
+                    failures += 1;
+                    if first_error.is_none() {
+                        first_error = Some(format!("{error:#}"));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (successes, first_error)
+    }
+}
+
 impl ReplicationCoordinator for SshReplicationCoordinator {
     fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
-        let results = std::thread::scope(|scope| {
-            let workers: Vec<_> = self
-                .replicas
-                .iter()
-                .map(|replica| scope.spawn(|| replica.prepare_inner(frame)))
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("replication prepare worker panicked"))
-                .collect::<Vec<_>>()
+        let (prepared, first_error) = self.scatter_quorum(|replica, reply| {
+            replica.enqueue(EndpointOp::Prepare {
+                frame: frame.clone(),
+                reply,
+            })
         });
-        let prepared = results.iter().filter(|result| result.is_ok()).count();
         if prepared < self.quorum {
             // The primary has not journaled this transaction yet, so every
             // replica-side prepare can safely be aborted. Abort even endpoints
             // whose prepare reply was lost: their remote state is ambiguous and
-            // a no-op/abort failure is harmless. Any abort failure remains
-            // visible as a pending prepare for fail-closed startup recovery.
+            // a no-op/abort failure is harmless. Aborts ride the same FIFO
+            // queue as the prepares they cancel, so they can never pass a
+            // prepare still in flight. Any abort failure remains visible as a
+            // pending prepare for fail-closed startup recovery.
             for replica in &self.replicas {
-                let _ = replica.abort_inner(frame.tx);
+                let (reply, _wait) = std::sync::mpsc::channel();
+                let _ = replica.enqueue(EndpointOp::Abort {
+                    tx: frame.tx,
+                    reply,
+                });
             }
-            let error = results
-                .into_iter()
-                .filter_map(Result::err)
-                .next()
-                .expect("quorum failure implies at least one prepare error");
             return Err(agentfs::Error::InvalidInput(format!(
-                "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {error}",
+                "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {}",
                 self.replicas.len(),
-                self.quorum
+                self.quorum,
+                first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
         }
         Ok(())
@@ -2839,28 +2945,14 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
-        let results = std::thread::scope(|scope| {
-            let workers: Vec<_> = self
-                .replicas
-                .iter()
-                .map(|replica| scope.spawn(|| replica.commit_inner(tx)))
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("replication commit worker panicked"))
-                .collect::<Vec<_>>()
-        });
-        let committed = results.iter().filter(|result| result.is_ok()).count();
+        let (committed, first_error) =
+            self.scatter_quorum(|replica, reply| replica.enqueue(EndpointOp::Commit { tx, reply }));
         if committed < self.quorum {
-            let error = results
-                .into_iter()
-                .filter_map(Result::err)
-                .next()
-                .expect("quorum failure implies at least one commit error");
             return Err(agentfs::Error::InvalidInput(format!(
-                "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {error}",
+                "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {}",
                 self.replicas.len(),
-                self.quorum
+                self.quorum,
+                first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
         }
         Ok(())
