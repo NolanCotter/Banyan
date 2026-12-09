@@ -13569,6 +13569,103 @@ mod tests {
         erasure_fault_assert_converged_to(temp.path(), &winner_input);
     }
 
+    /// Seeded interleaving fuzz over the combined fault space: clock rate,
+    /// mid-phase visibility hiding, lease TTL and writer start delay vary
+    /// with a deterministic xorshift seed, so every failure reproduces from
+    /// its printed seed. The default run is light; set
+    /// `AGENTFS_FUZZ_SEEDS` for a heavy soak.
+    #[test]
+    fn erasure_seeded_interleaving_fuzz() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        fn next(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        }
+        let seeds: u64 = std::env::var("AGENTFS_FUZZ_SEEDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
+        for seed in 1..=seeds {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let rate = ["1/2", "2/1", "1/4", "1/1"][(next(&mut state) % 4) as usize];
+            let hide = match next(&mut state) % 4 {
+                0 => None,
+                1 => Some("hide-after:20:lease-holder".to_string()),
+                2 => Some("hide-after:10:lease-holder".to_string()),
+                _ => Some("hide-after:5:lease".to_string()),
+            };
+            let ttl = ["2_000", "10_000", "30_000"][(next(&mut state) % 3) as usize];
+            let delay_ms = 300 + next(&mut state) % 1_200;
+            eprintln!("fuzz seed {seed}: rate {rate} hide {hide:?} ttl {ttl} delay {delay_ms}ms");
+
+            let temp = tempfile::tempdir().unwrap();
+            erasure_fault_fixture(temp.path());
+            let other_dir = temp.path().join("other");
+            std::fs::create_dir_all(&other_dir).unwrap();
+            std::fs::write(other_dir.join("a.txt"), b"second".repeat(200)).unwrap();
+            let first = erasure_spawn_child(
+                "erasure_seeded_interleaving_fuzz",
+                temp.path(),
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-first"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", ttl),
+                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let mut second_envs = vec![
+                ("AGENTFS_CHILD_WRITER", "w-second"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", ttl),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", rate),
+            ];
+            if let Some(hide) = &hide {
+                second_envs.push(("AGENTFS_ERASURE_SCAN_FAULT", hide));
+            }
+            let second = erasure_spawn_child(
+                "erasure_seeded_interleaving_fuzz",
+                temp.path(),
+                &second_envs,
+            );
+            let out_first = erasure_wait_bounded(first, std::time::Duration::from_secs(240));
+            let out_second = erasure_wait_bounded(second, std::time::Duration::from_secs(240));
+            let oks = [out_first.status.success(), out_second.status.success()]
+                .iter()
+                .filter(|ok| **ok)
+                .count();
+            assert_eq!(
+                oks, 1,
+                "seed {seed}: exactly one winner, got first={:?} second={:?}",
+                out_first.status, out_second.status
+            );
+            for out in [&out_first, &out_second] {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains("(Divergent)")
+                            || stderr.contains("(Fenced)")
+                            || stderr.contains("(LeaseContended)")
+                            || stderr.contains("(Visibility)")
+                            || stderr.contains("(ClockSkew)"),
+                        "seed {seed}: loser must be refused typed, got: {stderr}"
+                    );
+                }
+            }
+            let winner_input = if out_first.status.success() {
+                erasure_fault_fixture(temp.path())
+            } else {
+                temp.path().join("other")
+            };
+            erasure_fault_assert_converged_to(temp.path(), &winner_input);
+        }
+    }
+
     /// Skewed-AHEAD dead writer: a crashed writer whose clock was far
     /// ahead leaves a lease with a far-future deadline. The ratchet rule
     /// bounds the takeover to one freeze window — the frozen deadline
