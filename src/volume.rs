@@ -3537,11 +3537,17 @@ impl Volume {
             .map(|pair| pair[1].0.saturating_sub(pair[0].0).saturating_sub(1))
             .sum::<u64>() as usize;
 
-        // Every checkpoint manifest must parse and sit at or below head.
+        // Every checkpoint manifest must parse, sit at or below head, and
+        // describe exactly the transaction its filename names.
         let manifests = manifest_segments(&self.root.join("manifests"))?;
         let corrupt_manifests = manifests
             .iter()
-            .filter(|(tx, path)| *tx > last_tx || try_load_manifest(path).is_none())
+            .filter(|(tx, path)| {
+                *tx > last_tx
+                    || try_load_manifest(path)
+                        .map(|state| state.last_tx != *tx)
+                        .unwrap_or(true)
+            })
             .count();
 
         // Retained-history references: chunk hashes named by upserts in
@@ -4035,9 +4041,11 @@ impl Volume {
         }
         let manifest_bad = manifest_segments(&destination.join("manifests"))
             .map(|segments| {
-                segments
-                    .iter()
-                    .any(|(_, path)| try_load_manifest(path).is_none())
+                segments.iter().any(|(tx, path)| {
+                    try_load_manifest(path)
+                        .map(|state| state.last_tx != *tx)
+                        .unwrap_or(true)
+                })
             })
             .unwrap_or(false);
         if metadata_mismatch
@@ -4449,7 +4457,12 @@ impl Volume {
             let head = self.head_tx();
             manifest_segments(&self.root.join("manifests"))?
                 .iter()
-                .any(|(tx, path)| *tx > head || try_load_manifest(path).is_none())
+                .any(|(tx, path)| {
+                    *tx > head
+                        || try_load_manifest(path)
+                            .map(|state| state.last_tx != *tx)
+                            .unwrap_or(true)
+                })
         };
         let checkpoint_tx = if needs_checkpoint {
             Some(self.checkpoint()?)
@@ -4484,7 +4497,10 @@ impl Volume {
         let head = self.state.read().expect("state lock poisoned").last_tx;
         let mut removed_manifests = 0usize;
         for (tx, path) in manifest_segments(&self.root.join("manifests"))? {
-            if tx > head || try_load_manifest(&path).is_none() {
+            let mismatched = try_load_manifest(&path)
+                .map(|state| state.last_tx != tx)
+                .unwrap_or(true);
+            if tx > head || mismatched {
                 std::fs::remove_file(&path)?;
                 removed_manifests += 1;
             }
@@ -6606,10 +6622,19 @@ fn prune_watermark(root: &Path) -> Result<u64> {
     }
 }
 
+/// A manifest is only usable when the transaction embedded in its payload
+/// equals the transaction in its filename. A renamed or misplaced manifest
+/// would otherwise seed replay at the wrong base (possibly ahead of the
+/// requested historical target), so mismatches are skipped and reported by
+/// `doctor` instead.
+fn usable_manifest(tx: u64, path: &Path) -> Option<State> {
+    try_load_manifest(path).filter(|state| state.last_tx == tx)
+}
+
 fn load_manifest_at_or_before(root: &Path, limit: u64) -> Result<Option<State>> {
     let segments = manifest_segments(&root.join("manifests"))?;
-    for (_, path) in segments.iter().rev().filter(|(tx, _)| *tx <= limit) {
-        if let Some(state) = try_load_manifest(path) {
+    for (tx, path) in segments.iter().rev().filter(|(tx, _)| *tx <= limit) {
+        if let Some(state) = usable_manifest(*tx, path) {
             return Ok(Some(state));
         }
     }
@@ -6618,8 +6643,8 @@ fn load_manifest_at_or_before(root: &Path, limit: u64) -> Result<Option<State>> 
 
 fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
     let segments = manifest_segments(&root.join("manifests"))?;
-    for (_, path) in segments.iter().rev() {
-        if let Some(state) = try_load_manifest(path) {
+    for (tx, path) in segments.iter().rev() {
+        if let Some(state) = usable_manifest(*tx, path) {
             return Ok(Some(state));
         }
     }
