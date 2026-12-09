@@ -6876,23 +6876,32 @@ fn live_lease_holder(leases: &[ErasureLease], now_ms: u64) -> Option<ErasureLeas
 /// expired, so epochs increase monotonically across writers.
 fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result<ErasureLease> {
     let deadline_at = erasure_now_unix_ms() + opts.lease_wait_ms;
+    // Fault-injection hook (env-gated, off by default): a writer whose
+    // scan pretends to see no coordination state at all. This forces the
+    // racing-claim interleaving that real latency could produce — the
+    // writer claims floor+1 = 1 regardless of committed history — so
+    // post-commit arbitration can be proven deterministically.
+    let floor_blind = erasure_fault_armed("claim-floor-blind");
+    let mut blind_attempts = 0u32;
     loop {
         let now = erasure_now_unix_ms();
         let mut floor = 0u64;
         let mut contender: Option<(String, ErasureLease)> = None;
-        for site in sites {
-            for name in site.list_lease_names()? {
-                if let Some(epoch) = erasure_holder_epoch(&name) {
-                    floor = floor.max(epoch);
+        if !floor_blind {
+            for site in sites {
+                for name in site.list_lease_names()? {
+                    if let Some(epoch) = erasure_holder_epoch(&name) {
+                        floor = floor.max(epoch);
+                    }
                 }
-            }
-            let leases = list_site_leases(site)?;
-            for lease in &leases {
-                floor = floor.max(lease.epoch);
-            }
-            if let Some(holder) = live_lease_holder(&leases, now) {
-                if holder.writer != opts.writer {
-                    contender = Some((site.describe(), holder));
+                let leases = list_site_leases(site)?;
+                for lease in &leases {
+                    floor = floor.max(lease.epoch);
+                }
+                if let Some(holder) = live_lease_holder(&leases, now) {
+                    if holder.writer != opts.writer {
+                        contender = Some((site.describe(), holder));
+                    }
                 }
             }
         }
@@ -6954,6 +6963,17 @@ fn claim_lease_set(sites: &[ErasureSite], opts: &ErasureSpreadOptions) -> Result
                     // and loop; their live lease is now visible, so the
                     // next iteration waits on it like any contender.
                     withdraw_claim(sites, opts, epoch);
+                    if floor_blind {
+                        blind_attempts += 1;
+                        if blind_attempts > 8 {
+                            return Err(ErasureSiteError::new(
+                                ErasureSiteErrorKind::LeaseContended,
+                                "(site set)",
+                                "floor-blind claim could not arbitrate an epoch",
+                            )
+                            .into());
+                        }
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     continue;
                 }
@@ -7099,6 +7119,103 @@ fn erasure_manifest_key(manifest: &ErasureManifest) -> serde_json::Value {
         "shard_len": manifest.shard_len,
         "shard_digests": manifest.shard_digests,
     })
+}
+
+/// Post-commit arbitration: before a spread reports success, re-scan
+/// every site with exactly the deterministic winner rule gather uses.
+/// A divergent manifest for any file this spread touched, at a greater
+/// (epoch, writer) than ours, means our committed generation is the one
+/// gather would shadow — report a typed refusal naming that winner
+/// rather than a misleading success. A live lease at a higher epoch
+/// means a writer that will outrank us is mid-flight: wait a bounded
+/// time for it to resolve (it either fails and releases, or its
+/// manifests become visible evidence), then refuse as fenced. Two
+/// consecutive clean passes are required so a peer's commit trailing
+/// exactly one scan pass is still observed.
+fn erasure_confirm_commit(
+    sites: &[ErasureSite],
+    opts: &ErasureSpreadOptions,
+    lease: &ErasureLease,
+    planned: &[(String, serde_json::Value)],
+) -> Result<()> {
+    erasure_fault("confirm-pre");
+    let deadline = erasure_now_unix_ms() + opts.lease_wait_ms.min(120_000);
+    let mut clean_passes = 0u32;
+    loop {
+        // Settle before each scan so a racing peer's in-flight commits
+        // and claims have a network round-trip to become visible.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = erasure_now_unix_ms();
+        let mut clean = true;
+        for site in sites {
+            let site_name = site.describe();
+            let entries = list_site_manifests(site)
+                .with_context(|| format!("confirm scan on {site_name}"))?;
+            for (relative, our_key) in planned {
+                for entry in entries.iter().filter(|entry| entry.relative == *relative) {
+                    let senior = entry.epoch > lease.epoch
+                        || (entry.epoch == lease.epoch
+                            && entry.writer.as_deref() > Some(opts.writer.as_str()));
+                    if !senior {
+                        continue;
+                    }
+                    let key = match &entry.manifest {
+                        Some(parsed) => Some(erasure_manifest_key(parsed)),
+                        None => site
+                            .read_object(&format!("manifest/{}", entry.name))
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<ErasureManifest>(&bytes).ok()
+                            })
+                            .map(|parsed| erasure_manifest_key(&parsed)),
+                    };
+                    if let Some(key) = key {
+                        if key != *our_key {
+                            return Err(ErasureSiteError::new(
+                                ErasureSiteErrorKind::Divergent,
+                                &site_name,
+                                format!(
+                                    "a concurrent spread committed a different manifest for {relative} at epoch {} (writer {:?}); this spread's generation is shadowed — refusing to report a false success",
+                                    entry.epoch, entry.writer
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+            // A live lease at a higher epoch: a writer that will outrank
+            // us is mid-flight — wait (bounded) for it to resolve rather
+            // than racing it to a success report.
+            for other in list_site_leases(site)? {
+                if other.deadline_unix_ms > now
+                    && other.epoch > lease.epoch
+                    && other.writer != opts.writer
+                {
+                    clean = false;
+                }
+            }
+        }
+        if clean {
+            clean_passes += 1;
+            if clean_passes >= 2 {
+                return Ok(());
+            }
+            continue;
+        }
+        if erasure_now_unix_ms() >= deadline {
+            return Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::Fenced,
+                "(site set)",
+                format!(
+                    "a higher-epoch writer lease superseded this spread at epoch {}; its commits may be shadowed — refusing to report a false success",
+                    lease.epoch
+                ),
+            )
+            .into());
+        }
+    }
 }
 
 fn erasure_spread_opts(
@@ -7315,6 +7432,14 @@ fn erasure_spread_inner(
         )
         .with_context(|| format!("marking site index on {}", site.describe()))?;
     }
+    // Post-commit arbitration: prove our generation is the one gather
+    // would publish before claiming success — a losing writer gets a
+    // typed refusal naming the winner instead of a false Ok.
+    let planned_keys: Vec<(String, serde_json::Value)> = planned
+        .iter()
+        .map(|plan| (plan.relative.clone(), erasure_manifest_key(&plan.manifest)))
+        .collect();
+    erasure_confirm_commit(sites, opts, lease, &planned_keys)?;
     Ok(serde_json::json!({
         "files": files.len(),
         "bytes": bytes,
@@ -9891,6 +10016,104 @@ mod tests {
         })
     }
 
+    /// Mixed site set: indices 0-1 local, 2-4 over real SSH. None when
+    /// ssh localhost is unavailable (the test skips).
+    fn erasure_fault_mixed_sites(root: &std::path::Path) -> Option<Vec<super::ErasureSite>> {
+        erasure_fault_remote_sites(root)?;
+        let mut sites: Vec<super::ErasureSite> = (0..2)
+            .map(|index| super::ErasureSite::Local(root.join(format!("s{index}"))))
+            .collect();
+        for index in 2..5 {
+            sites.push(
+                super::ErasureSite::parse(
+                    &format!("localhost:{}", root.join(format!("r{index}")).display()),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        Some(sites)
+    }
+
+    /// Spawn the named test as a child process with extra env vars,
+    /// capturing stdout/stderr so the parent can check exit status and
+    /// the typed refusal text.
+    fn erasure_spawn_child(
+        test_name: &str,
+        root: &std::path::Path,
+        envs: &[(&str, &str)],
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                format!("tests::{test_name}"),
+                "--exact".to_string(),
+                "--include-ignored".to_string(),
+                "--nocapture".to_string(),
+            ])
+            .env("AGENTFS_FAULT_CHILD", "1")
+            .env("AGENTFS_FAULT_ROOT", root)
+            .env("AGENTFS_CHILD_WRITER", "w-unset")
+            .env("AGENTFS_CHILD_INPUT", "a")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command.spawn().unwrap()
+    }
+
+    /// Child arm for the racing-claim tests: spread the input named by
+    /// AGENTFS_CHILD_INPUT ("a" = the shared fixture, "b" = the divergent
+    /// `other/` tree the parent wrote) as AGENTFS_CHILD_WRITER, exit 0 on
+    /// success or 2 with the typed error on stderr.
+    fn erasure_coord_child(mixed: bool) -> ! {
+        let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+        let writer = std::env::var("AGENTFS_CHILD_WRITER").unwrap();
+        let input = match std::env::var("AGENTFS_CHILD_INPUT").unwrap().as_str() {
+            "b" => root.join("other"),
+            _ => erasure_fault_fixture(&root),
+        };
+        let sites = if mixed {
+            erasure_fault_mixed_sites(&root).expect("ssh localhost required for fault child")
+        } else {
+            erasure_fault_local_sites(&root)
+        };
+        match super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_coord_opts(&writer)) {
+            Ok(_) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    /// Seed an expired lease at a known epoch so a normal claimant is
+    /// forced to a higher epoch — combined with a floor-blind writer
+    /// claiming epoch 1, this deterministically produces the
+    /// different-epoch racing-commit interleaving.
+    fn erasure_seed_expired_lease(
+        root: &std::path::Path,
+        sites: &[super::ErasureSite],
+        epoch: u64,
+    ) {
+        let _ = root;
+        let stale = super::ErasureLease {
+            writer: "w-old".to_string(),
+            epoch,
+            deadline_unix_ms: 1,
+        };
+        for site in sites {
+            site.write_object_atomic(
+                "w-old",
+                &super::erasure_lease_rel("w-old"),
+                &serde_json::to_vec(&stale).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
     /// Re-run the named test in a child process with a fault point armed.
     /// The child dies at the fault (exit 137); the parent verifies the
     /// crash state and drives the resume.
@@ -10299,7 +10522,7 @@ mod tests {
         if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
-        let faults = ["upload-mid", "post-rename", "post-manifest"];
+        let faults = ["upload-mid", "post-rename", "post-manifest", "confirm-pre"];
         for round in 0..12u64 {
             let temp = tempfile::tempdir().unwrap();
             let fault = faults[(round % faults.len() as u64) as usize];
@@ -10692,6 +10915,233 @@ mod tests {
             std::fs::read(output.join("sub/b.bin")).unwrap(),
             std::fs::read(input.join("sub/b.bin")).unwrap()
         );
+    }
+
+    #[test]
+    fn erasure_blind_divergent_race_one_winner() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input_a = erasure_fault_fixture(temp.path());
+        let input_b = temp.path().join("other");
+        std::fs::create_dir_all(&input_b).unwrap();
+        std::fs::write(input_b.join("a.txt"), b"completely-different".repeat(300)).unwrap();
+        // Seed an expired epoch-4 lease: the honest writer claims epoch
+        // 5 while the floor-blind writer claims epoch 1 — a deterministic
+        // different-epoch racing-commit interleaving, the exact residual
+        // case.
+        let sites = erasure_fault_local_sites(temp.path());
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+        let a = erasure_spawn_child(
+            "erasure_blind_divergent_race_one_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+            ],
+        );
+        let b = erasure_spawn_child(
+            "erasure_blind_divergent_race_one_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+            ],
+        );
+        let a = a.wait_with_output().unwrap();
+        let b = b.wait_with_output().unwrap();
+        let outcomes = [a, b];
+        let oks = outcomes.iter().filter(|o| o.status.success()).count();
+        assert_eq!(
+            oks, 1,
+            "exactly one divergent writer may report success: {outcomes:?}"
+        );
+        let loser = outcomes.iter().find(|o| !o.status.success()).unwrap();
+        let stderr = String::from_utf8_lossy(&loser.stderr);
+        assert!(
+            stderr.contains("(Divergent)")
+                || stderr.contains("(Fenced)")
+                || stderr.contains("(LeaseContended)"),
+            "loser must carry a typed refusal, got: {stderr}"
+        );
+        // Gather must return exactly the successful writer's tree.
+        let winner_input = if outcomes[0].status.success() {
+            &input_a
+        } else {
+            &input_b
+        };
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        let mut expected = Vec::new();
+        super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
+        let mut actual = Vec::new();
+        super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        assert_eq!(
+            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            "gathered tree must contain exactly the winner's files"
+        );
+        for (rel, _) in &expected {
+            assert_eq!(
+                std::fs::read(winner_input.join(rel)).unwrap(),
+                std::fs::read(output.join(rel)).unwrap(),
+                "{rel} must restore byte-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_blind_same_content_race_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+        let a = erasure_spawn_child(
+            "erasure_blind_same_content_race_converges",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+            ],
+        );
+        let b = erasure_spawn_child(
+            "erasure_blind_same_content_race_converges",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+            ],
+        );
+        let a = a.wait_with_output().unwrap();
+        let b = b.wait_with_output().unwrap();
+        assert!(
+            a.status.success() && b.status.success(),
+            "same-content racing writers must both converge: {:?} / {:?}",
+            String::from_utf8_lossy(&a.stderr),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        // Byte-identical gather and a verified no-op re-run.
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(output.join(relative)).unwrap()
+            );
+        }
+        let report = super::erasure_spread_opts(
+            &input,
+            &erasure_fault_local_sites(temp.path()),
+            3,
+            2,
+            &erasure_fault_opts("w-verify"),
+        )
+        .unwrap();
+        assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 0);
+    }
+
+    #[test]
+    fn erasure_blind_divergent_race_mixed_sites_one_winner() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(true);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let Some(sites) = erasure_fault_mixed_sites(temp.path()) else {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        };
+        let input_a = erasure_fault_fixture(temp.path());
+        let input_b = temp.path().join("other");
+        std::fs::create_dir_all(&input_b).unwrap();
+        std::fs::write(input_b.join("a.txt"), b"completely-different".repeat(300)).unwrap();
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+        let a = erasure_spawn_child(
+            "erasure_blind_divergent_race_mixed_sites_one_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+            ],
+        );
+        let b = erasure_spawn_child(
+            "erasure_blind_divergent_race_mixed_sites_one_winner",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+            ],
+        );
+        let a = a.wait_with_output().unwrap();
+        let b = b.wait_with_output().unwrap();
+        let outcomes = [a, b];
+        let oks = outcomes.iter().filter(|o| o.status.success()).count();
+        assert_eq!(
+            oks, 1,
+            "exactly one divergent writer may report success: {outcomes:?}"
+        );
+        let loser = outcomes.iter().find(|o| !o.status.success()).unwrap();
+        let stderr = String::from_utf8_lossy(&loser.stderr);
+        assert!(
+            stderr.contains("(Divergent)")
+                || stderr.contains("(Fenced)")
+                || stderr.contains("(LeaseContended)"),
+            "loser must carry a typed refusal, got: {stderr}"
+        );
+        let winner_input = if outcomes[0].status.success() {
+            &input_a
+        } else {
+            &input_b
+        };
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> =
+            erasure_fault_mixed_sites(temp.path())
+                .unwrap()
+                .into_iter()
+                .enumerate()
+                .map(|(index, site)| Some((index, site)))
+                .collect();
+        let output = temp.path().join("restored");
+        super::erasure_gather_sites(&mapped, &output).unwrap();
+        let mut expected = Vec::new();
+        super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
+        let mut actual = Vec::new();
+        super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        assert_eq!(
+            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            "gathered tree must contain exactly the winner's files"
+        );
+        for (rel, _) in &expected {
+            assert_eq!(
+                std::fs::read(winner_input.join(rel)).unwrap(),
+                std::fs::read(output.join(rel)).unwrap(),
+                "{rel} must restore byte-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_fault_confirm_pre_takeover_converges() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_fault_spread_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = erasure_run_faulted_child(
+            "erasure_fault_confirm_pre_takeover_converges",
+            temp.path(),
+            "confirm-pre",
+        );
+        assert_eq!(status.code(), Some(137));
+        // The child committed every manifest and died entering confirm:
+        // the resuming writer takes over at a higher epoch, adopts the
+        // identical committed generation, and converges.
+        erasure_fault_assert_converged(temp.path());
     }
 
     #[test]
