@@ -4272,6 +4272,37 @@ fn cli_worldlines_and_export_overwrite_guard() {
 }
 
 #[test]
+fn misnamed_manifest_is_ignored_for_replay_and_reported() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a", b"one".to_vec()).unwrap();
+    volume.put("main", "a", b"two".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    let manifest = std::fs::read_dir(root.join("manifests"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .expect("manifest");
+    // Rename the tx-2 manifest to tx 1: its payload still says tx 2.
+    std::fs::rename(
+        &manifest,
+        root.join("manifests").join("0000000000000001.manifest"),
+    )
+    .unwrap();
+
+    assert!(
+        volume.doctor().unwrap().corrupt_manifests >= 1,
+        "mismatched manifest must be reported"
+    );
+    drop(volume);
+
+    // Historical replay must not trust the misnamed manifest.
+    let at_one = Volume::open_at(&root, 1).unwrap();
+    assert_eq!(at_one.get("main", "a").unwrap(), b"one");
+    assert_eq!(at_one.head_tx(), 1);
+}
+
+#[test]
 fn dag_slice_out_of_range_errors_without_panicking() {
     let (_temp, volume) = new_volume();
     for (offset, len) in [(2u64, u64::MAX), (3, 1), (u64::MAX, 1)] {
