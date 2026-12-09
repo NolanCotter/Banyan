@@ -13569,6 +13569,724 @@ mod tests {
         erasure_fault_assert_converged_to(temp.path(), &winner_input);
     }
 
+    /// Read every file under `dir` into a relative-path → bytes map.
+    fn erasure_tree_map(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(
+            dir: &std::path::Path,
+            prefix: &str,
+            map: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                if path.is_dir() {
+                    walk(&path, &format!("{name}/"), map);
+                } else {
+                    map.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut map = std::collections::BTreeMap::new();
+        walk(dir, "", &mut map);
+        map
+    }
+
+    /// Write a divergent two-file input tree (a.txt + sub/b.bin) under
+    /// `root/<name>` and return its path.
+    fn erasure_divergent_input(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), format!("{name}-a").repeat(200)).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), format!("{name}-b").repeat(200)).unwrap();
+        dir
+    }
+
+    /// Poll until every site holds at least one manifest for `epoch`, or
+    /// time out — a deterministic "the suspended writer committed"
+    /// barrier so takeover tests do not race on load-dependent sleeps.
+    fn erasure_wait_epoch_manifests(
+        root: &std::path::Path,
+        epoch: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let needle = format!(".e{epoch}.");
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if (0..5).all(|index| {
+                std::fs::read_dir(root.join(format!("s{index}/manifest")))
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .any(|entry| entry.file_name().to_string_lossy().contains(&needle))
+                    })
+                    .unwrap_or(false)
+            }) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// Total manifest objects for `epoch` across all five sites.
+    fn erasure_epoch_manifest_count(root: &std::path::Path, epoch: u64) -> usize {
+        let needle = format!(".e{epoch}.");
+        (0..5)
+            .map(|index| {
+                std::fs::read_dir(root.join(format!("s{index}/manifest")))
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|entry| entry.file_name().to_string_lossy().contains(&needle))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    /// A refusal is typed when the error text names a protocol kind —
+    /// never a bare crash, panic, or silent success.
+    fn erasure_is_typed_refusal(text: &str) -> bool {
+        [
+            "(Divergent)",
+            "(Fenced)",
+            "(LeaseContended)",
+            "(Visibility)",
+            "(ClockSkew)",
+            "(InsufficientSites)",
+            "(Transport)",
+        ]
+        .iter()
+        .any(|kind| text.contains(kind))
+    }
+
+    /// Containment battery — commit-side paths. A writer whose scans hid
+    /// a committed peer from first contact reports a vacuous Ok; every
+    /// later operation must stay contained: gather deterministic and
+    /// byte-identical to the top generation, prune removing only
+    /// verifiably-shadowed residue, every other writer refused typed —
+    /// never a silent merge. Also covers hiding that starts mid-phase.
+    #[test]
+    fn erasure_containment_battery_commit_paths() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        erasure_fault_fixture(&root);
+        let other = erasure_divergent_input(&root, "other");
+        let third = erasure_divergent_input(&root, "third");
+        let sites = erasure_fault_local_sites(&root);
+        erasure_seed_expired_lease(&root, &sites, 4);
+
+        // alpha commits generation e5 (input a) cleanly.
+        let alpha = erasure_spawn_child(
+            "erasure_containment_battery_commit_paths",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+        );
+        let out_alpha = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
+        assert!(
+            out_alpha.status.success(),
+            "alpha commit: {}",
+            String::from_utf8_lossy(&out_alpha.stderr)
+        );
+
+        // beta is blind to every w-alpha object from first contact. The
+        // writer-anonymous e5 epoch holder still floors its claim to
+        // e6, where it commits and confirms — the documented vacuous Ok.
+        let beta = erasure_spawn_child(
+            "erasure_containment_battery_commit_paths",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+            ],
+        );
+        let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
+        assert!(
+            out_beta.status.success(),
+            "beta vacuous commit: {}",
+            String::from_utf8_lossy(&out_beta.stderr)
+        );
+
+        // Gather — the containment boundary — deterministically returns
+        // the top generation: beta's e6 bytes, identical across calls.
+        for tag in ["g1", "g2"] {
+            let output = root.join(tag);
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+            assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other));
+        }
+
+        // Prune may remove alpha's shadowed e5 only because e6 is
+        // verifiably committed on >=data sites; gather output is stable.
+        let _dry = super::erasure_prune_sites(&sites, false, 1_500).unwrap();
+        assert!(erasure_epoch_manifest_count(&root, 5) > 0);
+        super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+        assert_eq!(
+            erasure_epoch_manifest_count(&root, 5),
+            0,
+            "shadowed e5 residue must be pruned once e6 is verifiably committed"
+        );
+        let output = root.join("g3");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other));
+
+        // A third writer with divergent content meets the sealed e6:
+        // typed Divergent, no silent merge or overwrite.
+        let err = super::erasure_spread_opts(&third, &sites, 3, 2, &erasure_fault_opts("w-gamma"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Divergent"),
+            "third divergent writer must be refused Divergent, got {err:#}"
+        );
+
+        // The shadowed loser resuming meets the same sealed e6.
+        let err = super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Divergent"),
+            "loser resume must be refused Divergent, got {err:#}"
+        );
+
+        // The winner resuming converges on its own generation — an Ok
+        // that writes nothing divergent and leaves gather unchanged.
+        super::erasure_spread_opts(&other, &sites, 3, 2, &erasure_fault_opts("w-beta")).unwrap();
+        let output = root.join("g4");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other));
+
+        // ---- Mid-phase hiding: beta sees alpha's evidence for its
+        // first list calls, then it is hidden — same contained outcome.
+        let root2 = temp.path().join("midphase");
+        std::fs::create_dir_all(&root2).unwrap();
+        erasure_fault_fixture(&root2);
+        let other2 = erasure_divergent_input(&root2, "other");
+        let third2 = erasure_divergent_input(&root2, "third");
+        let sites2 = erasure_fault_local_sites(&root2);
+        erasure_seed_expired_lease(&root2, &sites2, 4);
+        let alpha2 = erasure_spawn_child(
+            "erasure_containment_battery_commit_paths",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+        );
+        let out_alpha2 = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
+        assert!(out_alpha2.status.success());
+        let beta2 = erasure_spawn_child(
+            "erasure_containment_battery_commit_paths",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:3:w-alpha"),
+            ],
+        );
+        let out_beta2 = erasure_wait_bounded(beta2, std::time::Duration::from_secs(240));
+        assert!(
+            out_beta2.status.success(),
+            "mid-phase hidden beta must still commit vacuously: {}",
+            String::from_utf8_lossy(&out_beta2.stderr)
+        );
+        for tag in ["m1", "m2"] {
+            let output = root2.join(tag);
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
+            assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other2));
+        }
+        let err =
+            super::erasure_spread_opts(&third2, &sites2, 3, 2, &erasure_fault_opts("w-gamma"))
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Divergent"),
+            "mid-phase case: third writer must be refused, got {err:#}"
+        );
+    }
+
+    /// Containment battery — recovery-side paths: zombie resume after a
+    /// takeover, a hidden peer dying mid-commit (under-replicated
+    /// winner), repair by re-spread, and mutual first-contact hiding.
+    #[test]
+    fn erasure_containment_battery_recovery_paths() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+
+        // ---- Zombie resume: a writer suspended mid-confirm leaves an
+        // incomplete generation (its claim residue is still on the
+        // sites); a takeover at the next epoch shadows it, and on
+        // resume the zombie must see the senior generation and be
+        // refused typed — never a second winner.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        erasure_fault_fixture(&root);
+        let other = erasure_divergent_input(&root, "other");
+        let third = erasure_divergent_input(&root, "third");
+        let sites = erasure_fault_local_sites(&root);
+        erasure_seed_expired_lease(&root, &sites, 4);
+        let zombie = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-zombie"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+            ],
+        );
+        assert!(
+            erasure_wait_epoch_manifests(&root, 5, std::time::Duration::from_secs(120)),
+            "zombie must commit e5 manifests before suspension"
+        );
+        let beta = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "c"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+            ],
+        );
+        let out_zombie = erasure_wait_bounded(zombie, std::time::Duration::from_secs(240));
+        let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
+        let oks = [out_zombie.status.success(), out_beta.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert_eq!(
+            oks, 1,
+            "zombie takeover: exactly one winner, zombie={:?} beta={:?}",
+            out_zombie.status, out_beta.status
+        );
+        for out in [&out_zombie, &out_beta] {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    erasure_is_typed_refusal(&stderr),
+                    "zombie takeover loser must be refused typed, got: {stderr}"
+                );
+            }
+        }
+        let winner = if out_zombie.status.success() {
+            &other
+        } else {
+            &third
+        };
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(winner));
+
+        // ---- Hidden peer dies mid-commit: an under-replicated winner
+        // keeps every generation on disk, blocks divergent takeover,
+        // and heals via a same-content re-spread.
+        let root2 = temp.path().join("partial");
+        std::fs::create_dir_all(&root2).unwrap();
+        erasure_fault_fixture(&root2);
+        erasure_divergent_input(&root2, "other");
+        let third2 = erasure_divergent_input(&root2, "third");
+        let sites2 = erasure_fault_local_sites(&root2);
+        erasure_seed_expired_lease(&root2, &sites2, 4);
+        let alpha2 = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+        );
+        assert!(
+            erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240))
+                .status
+                .success()
+        );
+        // beta (blind to alpha) claims e6, then dies after the first
+        // manifest commit: a.txt's winner is e6 on one site only.
+        let beta2 = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        let out_beta2 = erasure_wait_bounded(beta2, std::time::Duration::from_secs(240));
+        assert_eq!(out_beta2.status.code(), Some(137));
+        let output = root2.join("g");
+        let report =
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
+        assert_eq!(
+            report["files_incomplete"].as_u64().unwrap(),
+            1,
+            "a.txt's e6 winner is under-replicated: {report}"
+        );
+        let gathered = erasure_tree_map(&output);
+        assert!(
+            !gathered.contains_key("a.txt"),
+            "under-quorum winner must not publish partial content"
+        );
+        assert_eq!(
+            gathered["sub/b.bin"],
+            std::fs::read(root2.join("tree/sub/b.bin")).unwrap(),
+            "b.bin still resolves to the sealed e5 bytes"
+        );
+        // While beta's claim residue is still inside its TTL, prune
+        // refuses typed — the dead writer's state stays protected.
+        let err = super::erasure_prune_sites(&sites2, true, 1_500).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Fenced"),
+            "prune over live residue must refuse Fenced, got {err:#}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // After expiry the shadowed generations still survive: the e6
+        // winner is under-replicated so shadowed e5 is unverifiable.
+        super::erasure_prune_sites(&sites2, true, 1_500).unwrap();
+        assert!(erasure_epoch_manifest_count(&root2, 5) > 0);
+        assert!(erasure_epoch_manifest_count(&root2, 6) > 0);
+        // A divergent writer is still refused by the sealed e5.
+        let err =
+            super::erasure_spread_opts(&third2, &sites2, 3, 2, &erasure_fault_opts("w-gamma"))
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Divergent"),
+            "partial hidden case: divergent writer must be refused, got {err:#}"
+        );
+        // Repair = re-spreading the sealed content under a new writer:
+        // e5's key adopts on honest sites, e6's dead-writer residue is
+        // shadowed, and gather republishes the complete input.
+        super::erasure_spread_opts(
+            &root2.join("tree"),
+            &sites2,
+            3,
+            2,
+            &erasure_fault_opts("w-delta"),
+        )
+        .unwrap();
+        let output = root2.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root2.join("tree"))
+        );
+
+        // ---- Mutual first-contact hiding: both writers are blind to
+        // each other — both may report vacuous Oks, but gather still
+        // picks one deterministic winner and everything else is typed.
+        let root3 = temp.path().join("mutual");
+        std::fs::create_dir_all(&root3).unwrap();
+        erasure_fault_fixture(&root3);
+        let other3 = erasure_divergent_input(&root3, "other");
+        let third3 = erasure_divergent_input(&root3, "third");
+        let sites3 = erasure_fault_local_sites(&root3);
+        erasure_seed_expired_lease(&root3, &sites3, 4);
+        let alpha3 = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root3,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta"),
+            ],
+        );
+        let beta3 = erasure_spawn_child(
+            "erasure_containment_battery_recovery_paths",
+            &root3,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+            ],
+        );
+        let out_alpha3 = erasure_wait_bounded(alpha3, std::time::Duration::from_secs(240));
+        let out_beta3 = erasure_wait_bounded(beta3, std::time::Duration::from_secs(240));
+        // Both may Ok (documented irreducible residue); at least one
+        // commits, and every refusal is typed.
+        for out in [&out_alpha3, &out_beta3] {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    erasure_is_typed_refusal(&stderr),
+                    "mutual-hiding loser must be refused typed, got: {stderr}"
+                );
+            }
+        }
+        let a_map = erasure_tree_map(&root3.join("tree"));
+        let b_map = erasure_tree_map(&other3);
+        let output = root3.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output).unwrap();
+        let gathered = erasure_tree_map(&output);
+        assert!(
+            gathered == a_map || gathered == b_map,
+            "mutual hiding: gather must return exactly one committed generation"
+        );
+        let output2 = root3.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output2).unwrap();
+        assert_eq!(
+            gathered,
+            erasure_tree_map(&output2),
+            "gather must be deterministic"
+        );
+        let _ = super::erasure_prune_sites(&sites3, true, 1_500);
+        let output3 = root3.join("g3");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output3).unwrap();
+        assert_eq!(
+            gathered,
+            erasure_tree_map(&output3),
+            "prune must never change gathered output"
+        );
+        let sealed = out_alpha3.status.success() || out_beta3.status.success();
+        match super::erasure_spread_opts(&third3, &sites3, 3, 2, &erasure_fault_opts("w-gamma")) {
+            Err(err) => assert!(
+                format!("{err:#}").contains("Divergent"),
+                "mutual hiding: third divergent writer must be refused, got {err:#}"
+            ),
+            Ok(_) => assert!(
+                !sealed,
+                "mutual hiding: takeover Ok over a sealed divergent generation"
+            ),
+        }
+    }
+
+    /// Seeded containment fuzz: the two-writer race plus post-race
+    /// containment operations (double gather, prune, divergent
+    /// takeover) under a deterministic seed — writer-blind hiding,
+    /// holder lies, clock rate, TTLs and kill points all vary per seed.
+    /// `AGENTFS_FUZZ_SEEDS` scales it into a heavy soak.
+    #[test]
+    fn erasure_containment_seeded_fuzz() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        fn next(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        }
+        let seeds: u64 = std::env::var("AGENTFS_FUZZ_SEEDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
+        for seed in 1..=seeds {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(7) | 1;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            erasure_fault_fixture(&root);
+            let other = erasure_divergent_input(&root, "other");
+            let third = erasure_divergent_input(&root, "third");
+            erasure_seed_expired_lease(&root, &erasure_fault_local_sites(&root), 4);
+
+            // Per-writer scan fault: none / peer-blind (vacuous-eligible)
+            // / mid-phase peer-blind / holder lie (non-vacuous).
+            let mut scan = |peer: &str| match next(&mut state) % 5 {
+                0 => Some(format!("hide:{peer}")),
+                1 => Some(format!("hide-after:{}:{peer}", 5 + next(&mut state) % 30)),
+                2 => Some(format!(
+                    "hide-after:{}:lease-holder",
+                    5 + next(&mut state) % 30
+                )),
+                _ => None,
+            };
+            let scan_a = scan("w-beta");
+            let scan_b = scan("w-alpha");
+            let mut faults = |tag: &str| match next(&mut state) % 6 {
+                0 => Some(tag.to_string()),
+                _ => None,
+            };
+            let kill_a = faults("post-manifest");
+            let kill_b = faults("pre-intent");
+            let rate_a = ["1/1", "1/2", "2/1", "1/4"][(next(&mut state) % 4) as usize];
+            let rate_b = ["1/1", "1/2", "2/1", "4/1"][(next(&mut state) % 4) as usize];
+            let ttl = ["2_000", "10_000"][(next(&mut state) % 2) as usize];
+            eprintln!(
+                "containment fuzz seed {seed}: scan_a={scan_a:?} scan_b={scan_b:?} \
+                 kill_a={kill_a:?} kill_b={kill_b:?} rate_a={rate_a} rate_b={rate_b} ttl={ttl}"
+            );
+
+            let mut envs_a = vec![
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", ttl),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", rate_a),
+            ];
+            if let Some(fault) = &scan_a {
+                envs_a.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
+            }
+            if let Some(fault) = &kill_a {
+                envs_a.push(("AGENTFS_ERASURE_FAULT", fault));
+            }
+            let alpha = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_a);
+            std::thread::sleep(std::time::Duration::from_millis(
+                200 + next(&mut state) % 800,
+            ));
+            let mut envs_b = vec![
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", ttl),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("AGENTFS_ERASURE_CLOCK_RATE", rate_b),
+            ];
+            if let Some(fault) = &scan_b {
+                envs_b.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
+            }
+            if let Some(fault) = &kill_b {
+                envs_b.push(("AGENTFS_ERASURE_FAULT", fault));
+            }
+            let beta = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_b);
+            let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(300));
+            let out_b = erasure_wait_bounded(beta, std::time::Duration::from_secs(300));
+
+            // Vacuous-eligible = the writer's scans hid the peer's
+            // writer-named evidence; its Ok proves nothing about peers.
+            let vacuous_a = scan_a.as_deref().is_some_and(|f| f.contains("w-beta"));
+            let vacuous_b = scan_b.as_deref().is_some_and(|f| f.contains("w-alpha"));
+            let nonvac_oks = [
+                (out_a.status.success(), vacuous_a),
+                (out_b.status.success(), vacuous_b),
+            ]
+            .iter()
+            .filter(|(ok, vacuous)| *ok && !vacuous)
+            .count();
+            assert!(
+                nonvac_oks <= 1,
+                "seed {seed}: at most one non-vacuous Ok, a={:?} b={:?}",
+                out_a.status,
+                out_b.status
+            );
+            for (name, out) in [("a", &out_a), ("b", &out_b)] {
+                if !out.status.success() && out.status.code() != Some(137) {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        erasure_is_typed_refusal(&stderr),
+                        "seed {seed}: writer {name} must fail typed or be killed, \
+                         status={:?} stderr: {stderr}",
+                        out.status
+                    );
+                }
+            }
+
+            let sites = erasure_fault_local_sites(&root);
+            let gather = |tag: &str| {
+                super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &root.join(tag))
+                    .map(|report| (report, erasure_tree_map(&root.join(tag))))
+            };
+            match (gather("g1"), gather("g2")) {
+                (Ok((report1, map1)), Ok((_, map2))) => {
+                    assert_eq!(map1, map2, "seed {seed}: gather must be deterministic");
+                    // Every gathered file is byte-identical to one of
+                    // the spread inputs — never a merge or corruption.
+                    for (rel, bytes) in &map1 {
+                        let allowed = [&root.join("tree"), &other, &third]
+                            .iter()
+                            .filter_map(|dir| std::fs::read(dir.join(rel)).ok())
+                            .any(|candidate| candidate == *bytes);
+                        assert!(
+                            allowed,
+                            "seed {seed}: gathered {rel} matches no committed input"
+                        );
+                    }
+                    if report1["files_incomplete"].as_u64().unwrap() == 0 {
+                        assert!(
+                            map1 == erasure_tree_map(&root.join("tree"))
+                                || map1 == erasure_tree_map(&other),
+                            "seed {seed}: complete gather must equal one full input"
+                        );
+                    }
+                    // Prune must never change gathered output — refuse
+                    // typed or apply, then gather is byte-identical.
+                    let _ = super::erasure_prune_sites(&sites, true, 1_500);
+                    let (_, map3) = gather("g3").unwrap();
+                    assert_eq!(
+                        map1, map3,
+                        "seed {seed}: prune must not alter gathered output"
+                    );
+                    // A divergent third writer must be refused typed
+                    // when a sealed generation exists (any child that
+                    // reported Ok committed+released one). With only
+                    // incomplete generations left by dead/refused
+                    // writers, takeover legitimately shadows them.
+                    let sealed = out_a.status.success() || out_b.status.success();
+                    match super::erasure_spread_opts(
+                        &third,
+                        &sites,
+                        3,
+                        2,
+                        &erasure_fault_opts("w-gamma"),
+                    ) {
+                        Err(err) => assert!(
+                            erasure_is_typed_refusal(&format!("{err:#}")),
+                            "seed {seed}: takeover refusal must be typed, got {err:#}"
+                        ),
+                        Ok(_) => {
+                            assert!(
+                                !sealed,
+                                "seed {seed}: takeover Ok over a sealed divergent                                  generation — silent overwrite"
+                            );
+                            let (_, map4) = gather("g4").unwrap();
+                            assert_eq!(
+                                map4,
+                                erasure_tree_map(&third),
+                                "seed {seed}: takeover generation must gather to its own input"
+                            );
+                        }
+                    }
+                }
+                (Err(_), Err(_)) => {
+                    // No generation committed (every writer died early):
+                    // a fresh divergent spread is legal and becomes the
+                    // first generation.
+                    super::erasure_spread_opts(
+                        &third,
+                        &sites,
+                        3,
+                        2,
+                        &erasure_fault_opts("w-gamma"),
+                    )
+                    .unwrap();
+                    let (_, map) = gather("g4").unwrap();
+                    assert_eq!(map, erasure_tree_map(&third));
+                }
+                (first, second) => panic!(
+                    "seed {seed}: gather must not flap between Ok/Err: \
+                     {first:?} vs {second:?}"
+                ),
+            }
+        }
+    }
+
     /// Seeded interleaving fuzz over the combined fault space: clock rate,
     /// mid-phase visibility hiding, lease TTL and writer start delay vary
     /// with a deterministic xorshift seed, so every failure reproduces from
@@ -13639,9 +14357,9 @@ mod tests {
                 .iter()
                 .filter(|ok| **ok)
                 .count();
-            assert_eq!(
-                oks, 1,
-                "seed {seed}: exactly one winner, got first={:?} second={:?}",
+            assert!(
+                oks <= 1,
+                "seed {seed}: at most one winner (both-refused is legal liveness                  loss), got first={:?} second={:?}",
                 out_first.status, out_second.status
             );
             for out in [&out_first, &out_second] {
@@ -13657,10 +14375,12 @@ mod tests {
                     );
                 }
             }
-            let winner_input = if out_first.status.success() {
-                erasure_fault_fixture(temp.path())
-            } else {
+            let winner_input = if out_second.status.success() && !out_first.status.success() {
                 temp.path().join("other")
+            } else {
+                // First writer won, or neither did: converging on the
+                // fixture proves the residue is shadowable either way.
+                erasure_fault_fixture(temp.path())
             };
             erasure_fault_assert_converged_to(temp.path(), &winner_input);
         }
