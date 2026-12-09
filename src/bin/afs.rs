@@ -470,6 +470,19 @@ enum Commands {
         input: PathBuf,
         output: PathBuf,
     },
+    /// Spread one directory tree across erasure shard sites
+    /// (`site-NN/` directories, k data + m parity), one shard per site.
+    ErasureSpread {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        data: usize,
+        #[arg(long, default_value_t = 2)]
+        parity: usize,
+    },
+    /// Reconstruct a spread tree from any k available shard sites,
+    /// verifying every file's manifest digest.
+    ErasureGather { input: PathBuf, output: PathBuf },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -1499,6 +1512,23 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&erasure_decode_file(&input, &output)?)?
+            );
+        }
+        Commands::ErasureSpread {
+            input,
+            output,
+            data,
+            parity,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&erasure_spread(&input, &output, data, parity)?)?
+            );
+        }
+        Commands::ErasureGather { input, output } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&erasure_gather(&input, &output)?)?
             );
         }
         Commands::Promote { replica, source } => {
@@ -5739,6 +5769,128 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
     Ok(serde_json::json!({ "bytes": bytes.len(), "blake3": digest }))
 }
 
+/// Collect regular files under `root` as `(relative path, absolute path)`,
+/// refusing symlinks and other non-regular entries.
+fn collect_tree_files(root: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(root).with_context(|| format!("reading {}", root.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_tree_files(&path, base, out)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(base)
+                .with_context(|| format!("stripping {}", base.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((relative, path));
+        } else {
+            return Err(anyhow!(
+                "erasure spread refuses non-regular file {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Split every file of `input` into `data + parity` shards and place shard
+/// `i` under `output/site-XX/data/<relative path>`, with the per-file
+/// integrity manifest under `output/manifest/<relative path>.json`.
+/// Empty directories are not preserved.
+fn erasure_spread(
+    input: &Path,
+    output: &Path,
+    data: usize,
+    parity: usize,
+) -> Result<serde_json::Value> {
+    if data == 0 {
+        return Err(anyhow!("--data must be at least 1"));
+    }
+    let total = data + parity;
+    let mut files = Vec::new();
+    collect_tree_files(input, input, &mut files)?;
+    files.sort();
+    fs::create_dir_all(output)?;
+    let scratch = output.join(format!(".encode-{}", std::process::id()));
+    let mut bytes = 0u64;
+    for (relative, path) in &files {
+        let _ = fs::remove_dir_all(&scratch);
+        bytes += fs::metadata(path)?.len();
+        erasure_encode_file(path, &scratch, data, parity)?;
+        for index in 0..total {
+            let target = output
+                .join(format!("site-{index:02}"))
+                .join("data")
+                .join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(scratch.join(format!("shard-{index:03}.bin")), &target)?;
+        }
+        let manifest_target = output.join("manifest").join(format!("{relative}.json"));
+        if let Some(parent) = manifest_target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(scratch.join("manifest.json"), &manifest_target)?;
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    Ok(serde_json::json!({
+        "files": files.len(),
+        "bytes": bytes,
+        "sites": total,
+        "data": data,
+        "parity": parity,
+    }))
+}
+
+/// Reconstruct every manifest entry under `base` into `output` from the
+/// shard sites that are still present, verifying each file's manifest
+/// digest before publishing it.
+fn erasure_gather(base: &Path, output: &Path) -> Result<serde_json::Value> {
+    let manifest_root = base.join("manifest");
+    let mut manifests = Vec::new();
+    if manifest_root.exists() {
+        collect_tree_files(&manifest_root, &manifest_root, &mut manifests)?;
+    }
+    if manifests.is_empty() {
+        return Err(anyhow!("no manifests under {}", manifest_root.display()));
+    }
+    manifests.sort();
+    fs::create_dir_all(output)?;
+    let scratch = output.join(format!(".gather-{}", std::process::id()));
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for (relative, manifest_path) in &manifests {
+        let relative = relative
+            .strip_suffix(".json")
+            .ok_or_else(|| anyhow!("manifest {} has no .json suffix", manifest_path.display()))?;
+        let manifest: ErasureManifest = serde_json::from_slice(&fs::read(manifest_path)?)
+            .context("invalid erasure manifest")?;
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch)?;
+        let mut available = 0usize;
+        for index in 0..manifest.data + manifest.parity {
+            let shard = base
+                .join(format!("site-{index:02}"))
+                .join("data")
+                .join(relative);
+            if shard.exists() {
+                fs::copy(&shard, scratch.join(format!("shard-{index:03}.bin")))?;
+                available += 1;
+            }
+        }
+        fs::copy(manifest_path, scratch.join("manifest.json"))?;
+        erasure_decode_file(&scratch, &output.join(relative))
+            .with_context(|| format!("reconstructing {relative} from {available} shards"))?;
+        files += 1;
+        bytes += manifest.original_len;
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    Ok(serde_json::json!({ "files": files, "bytes": bytes }))
+}
+
 fn parse_attrs(attrs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for attr in attrs {
@@ -6275,6 +6427,54 @@ mod tests {
         let error = erasure_decode_file(&shards, &output).err().unwrap();
         assert!(error.to_string().contains("BLAKE3"), "{error}");
         assert!(!output.exists(), "no output may be published on mismatch");
+    }
+
+    #[test]
+    fn erasure_spread_and_gather_round_trip_with_lost_sites() {
+        use super::{erasure_gather, erasure_spread};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(input.join("nested")).unwrap();
+        let alpha = b"alpha".repeat(100);
+        let binary: Vec<u8> = (0..5000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(input.join("a.txt"), &alpha).unwrap();
+        std::fs::write(input.join("nested/b.bin"), &binary).unwrap();
+        std::fs::write(input.join("empty.txt"), b"").unwrap();
+        let sites = temp.path().join("sites");
+        erasure_spread(&input, &sites, 4, 2).unwrap();
+
+        // Lose two of six sites: four remain, exactly the data shard count.
+        std::fs::remove_dir_all(sites.join("site-00")).unwrap();
+        std::fs::remove_dir_all(sites.join("site-03")).unwrap();
+        let output = temp.path().join("restored");
+        erasure_gather(&sites, &output).unwrap();
+
+        assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), alpha);
+        assert_eq!(std::fs::read(output.join("nested/b.bin")).unwrap(), binary);
+        assert_eq!(
+            std::fs::read(output.join("empty.txt")).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn erasure_gather_detects_corrupt_site_shard() {
+        use super::{erasure_gather, erasure_spread};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"corruption-detection".repeat(50)).unwrap();
+        let sites = temp.path().join("sites");
+        erasure_spread(&input, &sites, 3, 2).unwrap();
+
+        let shard = sites.join("site-01/data/a.txt");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&shard, &bytes).unwrap();
+
+        let output = temp.path().join("restored");
+        let error = erasure_gather(&sites, &output).err().unwrap();
+        assert!(format!("{error:#}").contains("BLAKE3"), "{error:#}");
     }
 
     #[test]
