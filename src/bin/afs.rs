@@ -3683,6 +3683,7 @@ fn status_sync_ssh_command(
         status.same_height_divergent == Some(true)
             || status.ahead_transactions.is_some()
             || status.prepared_replication_tx.is_some()
+            || status.membership_matches_requested == Some(false)
             || status.writer_locked != Some(false) && status.error.is_none()
     });
     let safe = majority_agrees_with_source && !unsafe_replica;
