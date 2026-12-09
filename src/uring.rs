@@ -6,6 +6,10 @@ use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
 const MAX_IOV_PER_WRITE: usize = 1024;
+/// Completion tag for vectored writes. Read batches tag completions with
+/// their request index (0..48 per wave), so writes use a value that cannot
+/// collide with them.
+const WRITE_USER_DATA: u64 = u64::MAX;
 
 thread_local! {
     static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
@@ -136,6 +140,7 @@ pub(crate) fn read_batch(
             let wave_end = (wave_start + WAVE).min(requests.len());
             let mut pending: Vec<usize> = (wave_start..wave_end).collect();
             let mut in_flight = vec![false; requests.len()];
+            let mut wave_error: Option<io::Error> = None;
             while !pending.is_empty() {
                 // Submit only operations that are not already in flight. A
                 // completion for a partial read clears its in-flight marker,
@@ -159,32 +164,60 @@ pub(crate) fn read_batch(
                     // SAFETY: buffers outlive this synchronous wait; the
                     // kernel operation is complete before we reuse them.
                     unsafe {
-                        ring.submission().push(&entry).map_err(|_| {
-                            io::Error::new(
+                        if ring.submission().push(&entry).is_err() {
+                            wave_error = Some(io::Error::new(
                                 io::ErrorKind::WouldBlock,
                                 "io_uring submission queue full",
-                            )
-                        })?;
+                            ));
+                            break;
+                        }
                     }
                     in_flight[idx] = true;
                 }
-                ring.submit_and_wait(1)?;
+                if wave_error.is_none() {
+                    if let Err(error) = ring.submit_and_wait(1) {
+                        wave_error = Some(error);
+                    }
+                }
+                // Always drain completions, even after an error: buffers must
+                // stay alive until the kernel stops referencing them.
                 while let Some(completion) = ring.completion().next() {
                     let idx = completion.user_data() as usize;
-                    in_flight[idx] = false;
-                    let result = completion.result();
-                    if result < 0 {
-                        return Err(io::Error::from_raw_os_error(-result));
+                    if idx < in_flight.len() {
+                        in_flight[idx] = false;
                     }
-                    if result == 0 {
-                        return Err(io::Error::new(
+                    let result = completion.result();
+                    if wave_error.is_some() {
+                        continue;
+                    }
+                    if result < 0 {
+                        wave_error = Some(io::Error::from_raw_os_error(-result));
+                    } else if result == 0 {
+                        wave_error = Some(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "short io_uring batch read",
                         ));
+                    } else {
+                        received[idx] += result as usize;
                     }
-                    received[idx] += result as usize;
+                }
+                if wave_error.is_some() {
+                    break;
                 }
                 pending.retain(|&idx| received[idx] < requests[idx].2);
+            }
+            // Quiesce the ring before any buffer can be freed on return: a
+            // leaked in-flight read would otherwise let the kernel write into
+            // freed memory and leave a stale completion for the next
+            // operation (the intermittent "missing io_uring write
+            // completion" mismatch).
+            let remaining = in_flight.iter().filter(|inflight| **inflight).count();
+            if remaining > 0 {
+                let _ = ring.submit_and_wait(remaining);
+                while ring.completion().next().is_some() {}
+            }
+            if let Some(error) = wave_error {
+                return Err(error);
             }
         }
         Ok(())
@@ -224,7 +257,7 @@ pub(crate) fn writev_at(file: &File, pieces: &[&[u8]], mut offset: u64) -> io::R
             )
             .offset(offset)
             .build()
-            .user_data(1);
+            .user_data(WRITE_USER_DATA);
             // SAFETY: the file and all piece buffers outlive this synchronous wait;
             // the kernel operation is complete before this function returns.
             unsafe {
@@ -233,11 +266,17 @@ pub(crate) fn writev_at(file: &File, pieces: &[&[u8]], mut offset: u64) -> io::R
                 })?;
             }
             ring.submit_and_wait(1)?;
-            let completion = ring
-                .completion()
-                .next()
+            // Only accept our own completion; a stale entry from an earlier
+            // operation must never be mistaken for this write's completion.
+            let mut completion_result = None;
+            while let Some(completion) = ring.completion().next() {
+                if completion.user_data() == WRITE_USER_DATA {
+                    completion_result = Some(completion.result());
+                    break;
+                }
+            }
+            let result = completion_result
                 .ok_or_else(|| io::Error::other("missing io_uring write completion"))?;
-            let result = completion.result();
             if result < 0 {
                 return Err(io::Error::from_raw_os_error(-result));
             }
