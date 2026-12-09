@@ -630,38 +630,65 @@ fn main() -> Result<()> {
                     }
                     let quorum = validate_sync_quorum(sync_ssh.len(), sync_ssh_quorum)?;
                     let allow_catch_up = quorum < sync_ssh.len();
+                    // Probe, claim, validate, reconcile, and spawn every
+                    // replica in parallel: startup latency is the failover
+                    // time an operator waits through, and the per-replica
+                    // steps are independent ssh round trips and volume
+                    // opens. Classification is unchanged: a replica that
+                    // cannot be probed at all is unknown state and may be
+                    // skipped as a degraded minority in quorum mode, while
+                    // one that answers but is inconsistent is a split-brain
+                    // signal and always fails closed.
+                    let volume_ref = &volume;
+                    let sync_ssh_ref = &sync_ssh;
+                    let outcomes = std::thread::scope(|scope| {
+                        let workers: Vec<_> = sync_ssh_ref
+                            .iter()
+                            .map(|destination| {
+                                scope.spawn(move || {
+                                    if let Err(error) =
+                                        probe_sync_replica_transport(destination, sync_config)
+                                    {
+                                        return ReplicaStartup::Degraded(format!(
+                                            "{destination}: {error:#}"
+                                        ));
+                                    }
+                                    match open_reconciled_sync_replica(
+                                        volume_ref,
+                                        destination,
+                                        sync_config,
+                                        allow_catch_up,
+                                        sync_ssh_ref,
+                                        adopt_sync_membership,
+                                    ) {
+                                        Ok(replica) => ReplicaStartup::Connected(replica),
+                                        Err(error) => ReplicaStartup::Fatal(error.context(
+                                            format!(
+                                                "reachable synchronous replica {destination} failed validation or reconciliation"
+                                            ),
+                                        )),
+                                    }
+                                })
+                            })
+                            .collect();
+                        workers
+                            .into_iter()
+                            .map(|worker| worker.join().expect("replica startup worker panicked"))
+                            .collect::<Vec<_>>()
+                    });
                     let mut replicas = Vec::new();
                     let mut degraded = Vec::new();
-                    for destination in &sync_ssh {
-                        // Classify before touching the replica: a replica that
-                        // cannot be probed at all is unknown state and may be
-                        // skipped as a degraded minority in quorum mode. A
-                        // replica that answers but is inconsistent (digest,
-                        // lineage, prepared ambiguity, lease conflict) is a
-                        // split-brain signal and always fails closed.
-                        if let Err(error) = probe_sync_replica_transport(destination, sync_config) {
-                            degraded.push(format!("{destination}: {error:#}"));
-                            continue;
+                    let mut fatal = Vec::new();
+                    for outcome in outcomes {
+                        match outcome {
+                            ReplicaStartup::Connected(replica) => replicas.push(replica),
+                            ReplicaStartup::Degraded(warning) => degraded.push(warning),
+                            ReplicaStartup::Fatal(error) => fatal.push(error),
                         }
-                        let replica = match open_reconciled_sync_replica(
-                            &volume,
-                            destination,
-                            sync_config,
-                            allow_catch_up,
-                            &sync_ssh,
-                            adopt_sync_membership,
-                        ) {
-                            Ok(replica) => replica,
-                            Err(error) => {
-                                release_aborted_startup_leases(&replicas);
-                                return Err(error).with_context(|| {
-                                    format!(
-                                        "reachable synchronous replica {destination} failed validation or reconciliation"
-                                    )
-                                });
-                            }
-                        };
-                        replicas.push(replica);
+                    }
+                    if let Some(error) = fatal.into_iter().next() {
+                        release_aborted_startup_leases(&replicas);
+                        return Err(error);
                     }
                     if replicas.len() < quorum {
                         release_aborted_startup_leases(&replicas);
@@ -3075,6 +3102,15 @@ fn open_reconciled_sync_replica(
     // plus full volume open and journal scan.
     replica.spawn_agent()?;
     Ok(replica)
+}
+
+/// Outcome of one parallel replica startup attempt.
+enum ReplicaStartup {
+    Connected(SshReplicationEndpoint),
+    /// Transport-unreachable: unknown state, degradable in quorum mode.
+    Degraded(String),
+    /// Reachable but inconsistent or unreconcilable: always fatal.
+    Fatal(anyhow::Error),
 }
 
 /// Best-effort lease release after an aborted mount startup. Claims made
