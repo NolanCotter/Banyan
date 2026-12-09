@@ -1876,6 +1876,7 @@ enum ReplicationAgentRequest {
     Prepare { epoch: u64, frame: ReplicationFrame },
     Commit { epoch: u64, tx: u64 },
     Abort { epoch: u64, tx: u64 },
+    Renew { epoch: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1884,6 +1885,7 @@ enum ReplicationAgentResponse {
     Prepare(Result<ReplicationApplyReport, String>),
     Commit(Result<ReplicationApplyReport, String>),
     Abort(Result<u64, String>),
+    Renew(Result<(), String>),
 }
 
 fn write_agent_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<()> {
@@ -1979,6 +1981,9 @@ fn run_replication_agent(path: &Path, options: &VolumeOpenOptions) -> Result<()>
                 replication_agent_abort(path, &volume, epoch, tx)
                     .map_err(|error| format!("{error:#}")),
             ),
+            ReplicationAgentRequest::Renew { epoch } => ReplicationAgentResponse::Renew(
+                renew_replication_lease(path, epoch).map_err(|error| format!("{error:#}")),
+            ),
         };
         if write_agent_frame(&mut stdout, &response).is_err() {
             return Ok(());
@@ -2024,6 +2029,9 @@ enum EndpointOp {
     },
     Abort {
         tx: u64,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    Renew {
         reply: std::sync::mpsc::Sender<Result<()>>,
     },
 }
@@ -2661,6 +2669,20 @@ impl SshReplicationEndpoint {
                             });
                         let _ = reply.send(result);
                     }
+                    EndpointOp::Renew { reply } => {
+                        let result = agent
+                            .request(&ReplicationAgentRequest::Renew { epoch })
+                            .and_then(|response| match response {
+                                ReplicationAgentResponse::Renew(Ok(())) => Ok(()),
+                                ReplicationAgentResponse::Renew(Err(error)) => {
+                                    Err(anyhow!("remote replication lease renewal failed: {error}"))
+                                }
+                                _ => {
+                                    Err(anyhow!("replication agent returned a mismatched response"))
+                                }
+                            });
+                        let _ = reply.send(result);
+                    }
                 }
             }
             // The endpoint was dropped: `agent` (the persistent process)
@@ -2746,19 +2768,6 @@ impl SshReplicationEndpoint {
                 report.tx
             ));
         }
-        Ok(())
-    }
-
-    fn renew_inner(&self) -> Result<()> {
-        let payload = bincode::serialize(&ReplicationLeaseEnvelope { epoch: self.epoch })?;
-        let mut ssh = ssh_control_command(
-            &self.target,
-            self.ssh_port,
-            self.identity_file.as_deref(),
-            &self.endpoint("replication-renew"),
-            &self.control_path,
-        );
-        run_stdin_output(&mut ssh, &payload, "remote replication lease renewal")?;
         Ok(())
     }
 
@@ -2962,18 +2971,12 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
-        let results = std::thread::scope(|scope| {
-            let workers: Vec<_> = self
-                .replicas
-                .iter()
-                .map(|replica| scope.spawn(|| replica.renew_inner()))
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("replication renew worker panicked"))
-                .collect::<Vec<_>>()
-        });
-        let renewed = results.iter().filter(|result| result.is_ok()).count();
+        // Renewals ride the same ordered endpoint queues as writes and
+        // complete at quorum without waiting for stragglers. Waiting for
+        // every replica here would let one hung replica stall renewal
+        // rounds past the lease TTL and fence a healthy writer.
+        let (renewed, _) =
+            self.scatter_quorum(|replica, reply| replica.enqueue(EndpointOp::Renew { reply }));
         if renewed < self.quorum {
             self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(Self::fenced_error());
