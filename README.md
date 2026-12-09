@@ -280,7 +280,7 @@ This remains an experimental synchronous-write mechanism, **not consensus or aut
 
 ## Synchronous replica-set status
 
-`afs status-sync-ssh VOLUME --replica host:/path [--replica ...]` is the non-mutating health view for a synchronous replica set. For each direct replica it reports the head transaction, canonical state digest, prepared transaction, writer-lock observation, lease epoch/expiry, verification count, and its relation to the local source (match, lag, ahead, same-height divergence). It also reports the majority-agreed state and whether that agrees exactly with the source. It exits nonzero unless a majority agrees with the source and no replica is ahead, same-height divergent, prepared, or writer-locked/unknown. It never claims an epoch, prepares anything, or writes to a replica, so it is a probe rather than a fencing primitive.
+`afs status-sync-ssh VOLUME --replica host:/path [--replica ...]` is the non-mutating health view for a synchronous replica set. For each direct replica it reports the head transaction, canonical state digest, prepared transaction, writer-lock observation, lease epoch/expiry, recorded replica-set membership (and whether it matches the requested set), verification count, and its relation to the local source (match, lag, ahead, same-height divergence). It also reports the majority-agreed state and whether that agrees exactly with the source. It exits nonzero unless a majority agrees with the source and no replica is ahead, same-height divergent, prepared, or writer-locked/unknown. It never claims an epoch, prepares anything, or writes to a replica, so it is a probe rather than a fencing primitive.
 
 ## SSH replication status
 
