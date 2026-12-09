@@ -6348,14 +6348,17 @@ impl ErasureSite {
                     }
                     std::process::exit(137);
                 }
-                write_file_atomically(&root.join(relative), bytes).map_err(|error| {
+                let path = root.join(relative);
+                write_file_atomically(&path, bytes).map_err(|error| -> anyhow::Error {
                     ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!("writing {relative}: {error:#}"),
                     )
                     .into()
-                })
+                })?;
+                erasure_powercut_hook(&root.to_string_lossy(), relative, &path);
+                Ok(())
             }
             ErasureSite::Remote { path, .. } => {
                 let full = format!("{path}/{relative}");
@@ -6437,6 +6440,8 @@ impl ErasureSite {
                         if let Some(parent) = path.parent() {
                             fs::File::open(parent)?.sync_all()?;
                         }
+                        drop(file);
+                        erasure_powercut_hook(&root.to_string_lossy(), relative, &path);
                         Ok(true)
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -7164,19 +7169,30 @@ fn erasure_holder_epoch(name: &str) -> Option<u64> {
 /// epoch withdraws its own claim: removes its lease file and its
 /// holder-e<epoch> copies (only where the content still names it —
 /// another site's holder for the same epoch may belong to the winner).
-fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64) {
+fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64, nonce: u64) {
     let holder_rel = erasure_holder_rel(epoch);
     for site in sites {
         if let Ok(Some(bytes)) = site.read_object(&holder_rel) {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if value.get("writer").and_then(|writer| writer.as_str())
                     == Some(opts.writer.as_str())
+                    && value.get("nonce").and_then(|nonce| nonce.as_u64()) == Some(nonce)
                 {
                     let _ = site.remove_object(&holder_rel);
                 }
             }
         }
-        let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+        // Remove our own lease only when it still carries this
+        // incarnation's nonce — a foreign incarnation that superseded
+        // this name owns the object now and must not lose it.
+        if let Ok(Some(bytes)) = site.read_object(&erasure_lease_rel(&opts.writer)) {
+            match serde_json::from_slice::<ErasureLease>(&bytes) {
+                Ok(existing) if existing.nonce != nonce => continue,
+                _ => {
+                    let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+                }
+            }
+        }
     }
 }
 
@@ -7225,6 +7241,46 @@ fn erasure_now_unix_ms() -> u64 {
 /// coordination object a claim publishes carries it, so the writer can
 /// tell "the scan sees what I wrote" from "the scan is replaying an
 /// older view that happens to reuse the name".
+/// Env-gated fault hooks modelling a site that survives power loss with
+/// a torn object or a lost rename: `AGENTFS_ERASURE_TEAR=<substr>[@site]`
+/// truncates each matching committed object to half its length, and
+/// `AGENTFS_ERASURE_LOST=<substr>[@site]` removes it outright. Applied
+/// after the write completes, so the object exists exactly as a
+/// power-cut store could return it: name present, contents partial or
+/// the directory entry gone. Local sites only — a remote host runs the
+/// same atomic-write discipline, so the protocol response is identical.
+fn erasure_powercut_hook(site: &str, relative: &str, path: &std::path::Path) {
+    for (env, tear) in [
+        ("AGENTFS_ERASURE_TEAR", true),
+        ("AGENTFS_ERASURE_LOST", false),
+    ] {
+        let Ok(spec) = std::env::var(env) else {
+            continue;
+        };
+        let (needle, site_filter) = match spec.split_once('@') {
+            Some((needle, filter)) => (needle, Some(filter)),
+            None => (spec.as_str(), None),
+        };
+        if !relative.contains(needle) {
+            continue;
+        }
+        if let Some(filter) = site_filter {
+            if !site.contains(filter) {
+                continue;
+            }
+        }
+        if tear {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = file.set_len(meta.len() / 2);
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn erasure_fresh_nonce() -> u64 {
     let seed = format!(
         "{}-{}-{}",
@@ -7278,6 +7334,13 @@ fn claim_lease_set(
 ) -> Result<ErasureLease> {
     floors.clear();
     floors.resize(sites.len(), 0);
+    // The incarnation token: one nonce for every claim attempt of this
+    // spread. A `lease-<name>` carrying a different nonce belongs to a
+    // foreign incarnation — a second process that reused this writer
+    // name. It is then an ordinary contender: while live it blocks the
+    // claim (typed LeaseContended at the bound — never a silent alias);
+    // once proven dead its name is cleanly superseded.
+    let incarnation = erasure_fresh_nonce();
     let deadline_at = erasure_now_unix_ms() + opts.lease_wait_ms;
     // Fault-injection hook (env-gated, off by default): a writer whose
     // scan pretends to see no coordination state at all. This forces the
@@ -7315,7 +7378,7 @@ fn claim_lease_set(
                     floor = floor.max(other.epoch);
                 }
                 for other in leases {
-                    if other.writer == opts.writer {
+                    if other.writer == opts.writer && other.nonce == incarnation {
                         continue;
                     }
                     match tracker
@@ -7366,7 +7429,7 @@ fn claim_lease_set(
         match contender {
             None => {
                 let epoch = floor + 1;
-                let nonce = erasure_fresh_nonce();
+                let nonce = incarnation;
                 let mut lease = ErasureLease {
                     writer: opts.writer.clone(),
                     epoch,
@@ -7405,12 +7468,13 @@ fn claim_lease_set(
                                     serde_json::from_slice::<serde_json::Value>(&bytes).ok()
                                 })
                                 .and_then(|value| {
-                                    value
+                                    let writer = value
                                         .get("writer")
                                         .and_then(|writer| writer.as_str())
-                                        .map(str::to_string)
+                                        .map(str::to_string)?;
+                                    let holder_nonce = value.get("nonce")?.as_u64()?;
+                                    Some(writer == opts.writer && holder_nonce == nonce)
                                 })
-                                .map(|writer| writer == opts.writer)
                                 .unwrap_or(false);
                             if !mine {
                                 lost = true;
@@ -7423,7 +7487,7 @@ fn claim_lease_set(
                     // The epoch is taken by a peer — withdraw our claim
                     // and loop; their live lease is now visible, so the
                     // next iteration waits on it like any contender.
-                    withdraw_claim(sites, opts, epoch);
+                    withdraw_claim(sites, opts, epoch, nonce);
                     // A peer whose lease evidence is hidden can keep the
                     // epoch occupied without ever becoming a visible
                     // contender, which would loop forever. Bound it by the
@@ -7499,12 +7563,12 @@ fn claim_lease_set(
                     }
                 }
                 if superseded {
-                    withdraw_claim(sites, opts, epoch);
+                    withdraw_claim(sites, opts, epoch, nonce);
                     continue;
                 }
                 if let Some(site_name) = invisible {
                     if erasure_now_unix_ms() >= deadline_at {
-                        withdraw_claim(sites, opts, epoch);
+                        withdraw_claim(sites, opts, epoch, nonce);
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Visibility,
                             &site_name,
@@ -7645,6 +7709,26 @@ fn extend_lease_deadline(
     lease.deadline_unix_ms = erasure_now_unix_ms() + opts.lease_ttl_ms;
     let bytes = serde_json::to_vec(lease)?;
     for site in sites {
+        // Incarnation guard: if this writer name was superseded by a
+        // newer incarnation (our lease went dead-looking to another
+        // process), overwriting it would plant OUR stale nonce where
+        // the survivor's own-evidence check expects its own — a
+        // denial-of-service by name collision. Refuse instead.
+        if let Ok(Some(existing)) = site.read_object(&erasure_lease_rel(&opts.writer)) {
+            if let Ok(existing) = serde_json::from_slice::<ErasureLease>(&existing) {
+                if existing.nonce != lease.nonce {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        &site.describe(),
+                        format!(
+                            "writer name {} superseded by a newer incarnation (nonce {:#x}); aborting",
+                            opts.writer, existing.nonce
+                        ),
+                    )
+                    .into());
+                }
+            }
+        }
         site.write_object_atomic(&opts.writer, &erasure_lease_rel(&opts.writer), &bytes)?;
     }
     Ok(())
@@ -7696,9 +7780,27 @@ fn renew_lease_set(
 
 /// Release the held lease and our intent on every site (best effort).
 /// Both are epoch+writer namespaced so we only ever remove our own.
-fn release_coordination(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64) {
+fn release_coordination(
+    sites: &[ErasureSite],
+    opts: &ErasureSpreadOptions,
+    epoch: u64,
+    nonce: u64,
+) {
     for site in sites {
-        let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+        // Release only this incarnation's lease — if the name was
+        // superseded while we were still running (our lease went
+        // dead-looking to another process) the survivor's object is
+        // not ours to remove.
+        let ours = site
+            .read_object(&erasure_lease_rel(&opts.writer))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<ErasureLease>(&bytes).ok())
+            .map(|existing| existing.nonce == nonce)
+            .unwrap_or(true);
+        if ours {
+            let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
+        }
         let _ = site.remove_object(&erasure_intent_rel(epoch, &opts.writer));
     }
 }
@@ -8261,7 +8363,7 @@ fn erasure_spread_opts(
     // Release on every exit — success, refusal, or error: a cleanly
     // exiting process must not leave a live lease or intent behind for
     // its TTL.
-    release_coordination(sites, opts, lease.epoch);
+    release_coordination(sites, opts, lease.epoch, lease.nonce);
     result
 }
 
@@ -12029,7 +12131,11 @@ mod tests {
     fn erasure_coord_opts(writer: &str) -> super::ErasureSpreadOptions {
         super::ErasureSpreadOptions {
             writer: writer.to_string(),
-            lease_ttl_ms: 30_000,
+            // 60s: nonce-guarded renewals cost a read+write per site, so a
+            // single arbitration pass on SSH sites can exceed 30s under
+            // load — a 30s TTL would lapse inside the pass that is trying
+            // to renew it.
+            lease_ttl_ms: 60_000,
             lease_wait_ms: 180_000,
         }
     }
@@ -14384,6 +14490,469 @@ mod tests {
             };
             erasure_fault_assert_converged_to(temp.path(), &winner_input);
         }
+    }
+
+    /// Writer-incarnation battery (N5): a writer name is owned by the
+    /// incarnation (nonce) holding its lease. A second process reusing a
+    /// live name gets a typed refusal or a bounded wait — never a silent
+    /// alias; a dead name is superseded after proof; a superseded zombie
+    /// is refused; a legitimate restart converges.
+    #[test]
+    fn erasure_writer_incarnation_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+
+        // ---- Live-name collision: beta reuses w-alpha while alpha's
+        // lease is live → beta must be refused typed at the bound.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let sites = erasure_fault_local_sites(&root);
+        erasure_seed_expired_lease(&root, &sites, 4);
+        let alpha = erasure_spawn_child(
+            "erasure_writer_incarnation_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+            ],
+        );
+        assert!(erasure_wait_epoch_manifests(
+            &root,
+            5,
+            std::time::Duration::from_secs(120)
+        ));
+        let beta = erasure_spawn_child(
+            "erasure_writer_incarnation_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "5_000"),
+            ],
+        );
+        let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(120));
+        assert!(
+            !out_beta.status.success(),
+            "live-name collision must not produce a second winner"
+        );
+        let stderr = String::from_utf8_lossy(&out_beta.stderr);
+        assert!(
+            erasure_is_typed_refusal(&stderr),
+            "duplicate live writer name must be refused typed, got: {stderr}"
+        );
+        let out_alpha = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
+        assert!(out_alpha.status.success());
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- Dead-name supersede + zombie incarnation resuming:
+        // alpha is suspended mid-confirm; beta (same name) proves the
+        // lease dead, supersedes it, and commits; alpha then resumes to
+        // a name it no longer owns and is refused typed.
+        let root2 = temp.path().join("supersede");
+        std::fs::create_dir_all(&root2).unwrap();
+        erasure_fault_fixture(&root2);
+        let other2 = erasure_divergent_input(&root2, "other");
+        let sites2 = erasure_fault_local_sites(&root2);
+        erasure_seed_expired_lease(&root2, &sites2, 4);
+        let alpha2 = erasure_spawn_child(
+            "erasure_writer_incarnation_battery",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+            ],
+        );
+        assert!(erasure_wait_epoch_manifests(
+            &root2,
+            5,
+            std::time::Duration::from_secs(120)
+        ));
+        let beta2 = erasure_spawn_child(
+            "erasure_writer_incarnation_battery",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+            ],
+        );
+        let out_alpha2 = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
+        let out_beta2 = erasure_wait_bounded(beta2, std::time::Duration::from_secs(240));
+        let oks = [out_alpha2.status.success(), out_beta2.status.success()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert_eq!(
+            oks, 1,
+            "supersede: exactly one winner, zombie={:?} survivor={:?}",
+            out_alpha2.status, out_beta2.status
+        );
+        for out in [&out_alpha2, &out_beta2] {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    erasure_is_typed_refusal(&stderr),
+                    "supersede loser must be refused typed, got: {stderr}"
+                );
+            }
+        }
+        let winner = if out_beta2.status.success() {
+            &other2
+        } else {
+            &root2.join("tree")
+        };
+        let output = root2.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(winner));
+
+        // ---- Legitimate restart: the crashed writer's name is reused
+        // for its own input — it supersedes the dead lease and
+        // converges to the same bytes.
+        let root3 = temp.path().join("restart");
+        std::fs::create_dir_all(&root3).unwrap();
+        erasure_fault_fixture(&root3);
+        let sites3 = erasure_fault_local_sites(&root3);
+        erasure_seed_expired_lease(&root3, &sites3, 4);
+        let crashed = erasure_spawn_child(
+            "erasure_writer_incarnation_battery",
+            &root3,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+            ],
+        );
+        assert_eq!(
+            erasure_wait_bounded(crashed, std::time::Duration::from_secs(120))
+                .status
+                .code(),
+            Some(137)
+        );
+        super::erasure_spread_opts(
+            &root3.join("tree"),
+            &sites3,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap();
+        let output = root3.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root3.join("tree"))
+        );
+    }
+
+    /// Power-cut recovery battery (N4, simulated): torn writes, lost
+    /// renames, and a post-reboot stale listing at every erasure write
+    /// boundary. On recovery: gather is the old or new sealed
+    /// generation — never a mix; an interrupted writer never gets a
+    /// second non-vacuous Ok; prune/takeover stay typed over
+    /// unverifiable state.
+    #[test]
+    fn erasure_powercut_recovery_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        // ---- Torn shard on one site: gather digests it as lost and
+        // reconstructs from the surviving shards.
+        let root = temp.path().to_path_buf();
+        erasure_fault_fixture(&root);
+        let torn_shard = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_TEAR", "data@s4"),
+            ],
+        );
+        let out = erasure_wait_bounded(torn_shard, std::time::Duration::from_secs(240));
+        assert!(
+            out.status.success() || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+            "torn-shard spread must succeed or fail typed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree")),
+            "a torn shard is digest-verified lost and reconstructed"
+        );
+
+        // ---- Torn manifest on one site: unparseable on that site,
+        // quorum intact → gather still publishes the generation.
+        let root2 = temp.path().join("tear-manifest");
+        std::fs::create_dir_all(&root2).unwrap();
+        erasure_fault_fixture(&root2);
+        let torn_manifest = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root2,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_TEAR", "manifest@s3"),
+            ],
+        );
+        let out = erasure_wait_bounded(torn_manifest, std::time::Duration::from_secs(240));
+        assert!(
+            out.status.success() || erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr))
+        );
+        let output = root2.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root2.join("tree"))
+        );
+
+        // ---- Lost rename of every a.txt manifest: the writer's own
+        // evidence disappears → typed refusal, gather keeps the sealed
+        // file intact (never a mix), resume converges.
+        let root3 = temp.path().join("lost-manifest");
+        std::fs::create_dir_all(&root3).unwrap();
+        erasure_fault_fixture(&root3);
+        let sites3 = erasure_fault_local_sites(&root3);
+        let lost_manifest = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root3,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_LOST", "a.txt.e@s"),
+            ],
+        );
+        let out = erasure_wait_bounded(lost_manifest, std::time::Duration::from_secs(240));
+        assert!(
+            !out.status.success()
+                && erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+            "a writer whose committed manifests vanish must be refused typed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = root3.join("g");
+        let report =
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output).unwrap();
+        assert_eq!(report["files_incomplete"].as_u64().unwrap(), 0);
+        let gathered = erasure_tree_map(&output);
+        assert!(
+            !gathered.contains_key("a.txt"),
+            "lost-manifest generation must not publish a.txt"
+        );
+        assert_eq!(
+            gathered["sub/b.bin"],
+            std::fs::read(root3.join("tree/sub/b.bin")).unwrap()
+        );
+        super::erasure_spread_opts(
+            &root3.join("tree"),
+            &sites3,
+            3,
+            2,
+            &erasure_fault_opts("w-resume"),
+        )
+        .unwrap();
+        let output = root3.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root3.join("tree"))
+        );
+
+        // ---- Kill at post-manifest + parent-side post-reboot damage:
+        // the committed manifest comes back torn on one site, and the
+        // whole newest generation is lost on another — resume must
+        // converge and gather must equal the input exactly.
+        for (tag, damage) in [("torn", true), ("lost", false)] {
+            let root4 = temp.path().join(format!("reboot-{tag}"));
+            std::fs::create_dir_all(&root4).unwrap();
+            erasure_fault_fixture(&root4);
+            let sites4 = erasure_fault_local_sites(&root4);
+            let crashed = erasure_spawn_child(
+                "erasure_powercut_recovery_battery",
+                &root4,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ],
+            );
+            assert_eq!(
+                erasure_wait_bounded(crashed, std::time::Duration::from_secs(120))
+                    .status
+                    .code(),
+                Some(137)
+            );
+            // Site reboots mid-commit: s0 returns the newest manifest
+            // torn; s1 lost the whole generation's manifests.
+            let manifest_dir = root4.join("s0/manifest");
+            if let Some(entry) = std::fs::read_dir(&manifest_dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("a.txt.e"))
+            {
+                if damage {
+                    let path = entry.path();
+                    let len = std::fs::metadata(&path).unwrap().len();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(len / 2)
+                        .unwrap();
+                } else {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+            if !damage {
+                for entry in std::fs::read_dir(root4.join("s1/manifest"))
+                    .map(|d| d.flatten().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                {
+                    if entry.file_name().to_string_lossy().contains(".e") {
+                        std::fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            }
+            super::erasure_spread_opts(
+                &root4.join("tree"),
+                &sites4,
+                3,
+                2,
+                &erasure_fault_opts("w-resume"),
+            )
+            .unwrap();
+            let output = root4.join("g");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root4), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&root4.join("tree")),
+                "{tag}: resume after post-reboot damage must converge byte-identically"
+            );
+        }
+
+        // ---- Torn lease object: the writer's own evidence no longer
+        // parses → typed refusal; the next writer's scan treats it as
+        // absent and converges.
+        let root5 = temp.path().join("tear-lease");
+        std::fs::create_dir_all(&root5).unwrap();
+        erasure_fault_fixture(&root5);
+        let sites5 = erasure_fault_local_sites(&root5);
+        let torn_lease = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root5,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("AGENTFS_ERASURE_TEAR", "lease-w@s"),
+            ],
+        );
+        let out = erasure_wait_bounded(torn_lease, std::time::Duration::from_secs(240));
+        assert!(
+            !out.status.success()
+                && erasure_is_typed_refusal(&String::from_utf8_lossy(&out.stderr)),
+            "a writer whose lease comes back torn must be refused typed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        super::erasure_spread_opts(
+            &root5.join("tree"),
+            &sites5,
+            3,
+            2,
+            &erasure_fault_opts("w-resume"),
+        )
+        .unwrap();
+        let output = root5.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root5), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root5.join("tree"))
+        );
+
+        // ---- Torn manifest on one site over a sealed predecessor:
+        // gather still picks the committed winner, prune still removes
+        // the shadowed residue (winner replicated on 4 >= 3 sites).
+        let root6 = temp.path().join("tear-over-sealed");
+        std::fs::create_dir_all(&root6).unwrap();
+        erasure_fault_fixture(&root6);
+        let other6 = erasure_divergent_input(&root6, "other");
+        let sites6 = erasure_fault_local_sites(&root6);
+        erasure_seed_expired_lease(&root6, &sites6, 4);
+        let alpha6 = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root6,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+            ],
+        );
+        assert!(
+            erasure_wait_bounded(alpha6, std::time::Duration::from_secs(240))
+                .status
+                .success()
+        );
+        let beta6 = erasure_spawn_child(
+            "erasure_powercut_recovery_battery",
+            &root6,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-beta"),
+                ("AGENTFS_CHILD_INPUT", "b"),
+                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("AGENTFS_ERASURE_TEAR", "manifest@s4"),
+            ],
+        );
+        let out_beta6 = erasure_wait_bounded(beta6, std::time::Duration::from_secs(240));
+        // The torn manifest is the writer's own evidence: it may come
+        // back committed-but-invisible → typed refusal is legal. Either
+        // way e5 is committed on 4 sites and wins gather deterministically.
+        assert!(
+            out_beta6.status.success()
+                || erasure_is_typed_refusal(&String::from_utf8_lossy(&out_beta6.stderr)),
+            "beta6 must succeed or be refused typed: {}",
+            String::from_utf8_lossy(&out_beta6.stderr)
+        );
+        let output = root6.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root6), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other6));
+        super::erasure_prune_sites(&sites6, true, 1_500).unwrap();
+        let output = root6.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root6), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other6));
     }
 
     /// Skewed-AHEAD dead writer: a crashed writer whose clock was far
