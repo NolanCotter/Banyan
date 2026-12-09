@@ -2,8 +2,15 @@
 //!
 //! Splits a byte string into `k` data shards plus `m` parity shards. Any `k`
 //! of the `k + m` shards reconstruct the original bytes, so a replica
-//! generation can be spread across sites and survived up to `m` lost or
-//! corrupt shards. The code is systematic: the first `k` shards are the
+//! generation can be spread across sites and survive up to `m` lost shards.
+//!
+//! Erasure coding alone provides **no integrity**: a corrupted shard (as
+//! opposed to a missing one) can silently produce wrong output. Callers
+//! must checksum each shard (for example BLAKE3) and treat a shard that
+//! fails its checksum as lost (`None`) before decoding, and should verify
+//! the reconstructed bytes against a trusted digest.
+//!
+//! The code is systematic: the first `k` shards are the
 //! original data (zero-padded to an equal length), which keeps single-site
 //! reads cheap and makes shard layouts inspectable.
 //!
@@ -158,7 +165,10 @@ fn invert(matrix: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
 /// Systematic generator matrix: the top `k` rows are the identity and the
 /// remaining `m` rows are the parity coefficients.
 #[allow(clippy::needless_range_loop)]
-fn generator_matrix(data_shards: usize, parity_shards: usize) -> Vec<Vec<u8>> {
+fn generator_matrix(
+    data_shards: usize,
+    parity_shards: usize,
+) -> Result<Vec<Vec<u8>>, ErasureError> {
     let total = data_shards + parity_shards;
     // Vandermonde rows [1, r, r^2, ...] over distinct evaluation points r.
     let vandermonde: Vec<Vec<u8>> = (0..total)
@@ -168,8 +178,13 @@ fn generator_matrix(data_shards: usize, parity_shards: usize) -> Vec<Vec<u8>> {
                 .collect()
         })
         .collect();
-    let top_inverse = invert(&vandermonde[..data_shards]).expect("distinct evaluation points");
-    vandermonde
+    let top_inverse = invert(&vandermonde[..data_shards]).ok_or_else(|| {
+        error(
+            ErrorKind::InvalidParameters,
+            "too many shards: GF(256) evaluation points are not distinct",
+        )
+    })?;
+    Ok(vandermonde
         .iter()
         .map(|row| {
             (0..data_shards)
@@ -182,7 +197,7 @@ fn generator_matrix(data_shards: usize, parity_shards: usize) -> Vec<Vec<u8>> {
                 })
                 .collect()
         })
-        .collect()
+        .collect())
 }
 
 /// One erasure-coded split of a byte string.
@@ -195,6 +210,25 @@ pub struct ErasureCoded {
     /// `data_shards + parity_shards` equal-length shards; index `i`
     /// corresponds to row `i` of the generator matrix.
     pub shards: Vec<Vec<u8>>,
+}
+
+impl ErasureCoded {
+    /// Decode a shard set using this encoding's parameters, rejecting a
+    /// shard vector that does not match the encoded layout. Prefer this
+    /// over `erasure_decode`, which cannot detect wrong `k`/length inputs.
+    pub fn decode_with(&self, shards: &[Option<Vec<u8>>]) -> Result<Vec<u8>, ErasureError> {
+        if shards.len() != self.data_shards + self.parity_shards {
+            return Err(error(
+                ErrorKind::InvalidParameters,
+                format!(
+                    "expected {} shard slots for this encoding, got {}",
+                    self.data_shards + self.parity_shards,
+                    shards.len()
+                ),
+            ));
+        }
+        erasure_decode(shards, self.data_shards, self.original_len)
+    }
 }
 
 fn validate_parameters(data_shards: usize, parity_shards: usize) -> Result<(), ErasureError> {
@@ -233,8 +267,8 @@ pub fn erasure_encode(
             shard
         })
         .collect();
-    if shard_len > 0 {
-        let matrix = generator_matrix(data_shards, parity_shards);
+    if shard_len > 0 && parity_shards > 0 {
+        let matrix = generator_matrix(data_shards, parity_shards)?;
         for row in matrix.iter().skip(data_shards) {
             let mut parity = vec![0u8; shard_len];
             for (column, shard) in shards.iter().enumerate().take(data_shards) {
@@ -248,7 +282,7 @@ pub fn erasure_encode(
             }
             shards.push(parity);
         }
-    } else {
+    } else if shard_len == 0 {
         shards.extend((0..parity_shards).map(|_| Vec::new()));
     }
     Ok(ErasureCoded {
@@ -278,6 +312,7 @@ pub fn erasure_decode(
             format!("need {data_shards} shards of {} provided", shards.len()),
         ));
     }
+    validate_parameters(data_shards, shards.len() - data_shards)?;
     let available: Vec<(usize, &Vec<u8>)> = shards
         .iter()
         .enumerate()
@@ -294,26 +329,24 @@ pub fn erasure_decode(
     }
     let chosen = &available[..data_shards];
     let shard_len = chosen[0].1.len();
-    if chosen.iter().any(|(_, shard)| shard.len() != shard_len) {
+    if available.iter().any(|(_, shard)| shard.len() != shard_len) {
         return Err(error(
             ErrorKind::InconsistentShardLengths,
             "available shards have different lengths",
         ));
     }
-    if original_len > (data_shards * shard_len) as u64 {
+    let capacity = (data_shards as u64).saturating_mul(shard_len as u64);
+    if original_len > capacity {
         return Err(error(
             ErrorKind::ShardTooLong,
-            format!(
-                "original length {original_len} exceeds {} bytes of shard capacity",
-                data_shards * shard_len
-            ),
+            format!("original length {original_len} exceeds {capacity} bytes of shard capacity"),
         ));
     }
     if shard_len == 0 {
         return Ok(Vec::new());
     }
     let parity_shards = shards.len() - data_shards;
-    let matrix = generator_matrix(data_shards, parity_shards.max(1));
+    let matrix = generator_matrix(data_shards, parity_shards)?;
     let selected: Vec<Vec<u8>> = chosen
         .iter()
         .map(|(index, _)| matrix[*index].clone())
@@ -353,7 +386,7 @@ mod tests {
 
     #[test]
     fn generator_matrix_is_systematic() {
-        let matrix = generator_matrix(3, 2);
+        let matrix = generator_matrix(3, 2).unwrap();
         for (row, entries) in matrix.iter().take(3).enumerate() {
             for (column, value) in entries.iter().enumerate() {
                 assert_eq!(*value, u8::from(row == column), "row {row} col {column}");
@@ -416,6 +449,58 @@ mod tests {
     fn mismatched_shard_lengths_are_rejected() {
         let shards = vec![Some(vec![1u8; 10]), Some(vec![2u8; 9]), Some(vec![3u8; 10])];
         assert!(erasure_decode(&shards, 3, 10).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_shard_counts_beyond_gf256() {
+        // 257 shards would wrap evaluation points; this must be an error,
+        // never a panic.
+        let shards = vec![Some(vec![0u8; 1]); 257];
+        let error = erasure_decode(&shards, 257, 1).unwrap_err();
+        assert!(error.to_string().contains("255"), "{error}");
+    }
+
+    #[test]
+    fn decode_rejects_length_mismatch_in_unchosen_shards() {
+        let shards = vec![Some(vec![1u8; 10]), Some(vec![2u8; 10]), Some(vec![3u8; 9])];
+        let error = erasure_decode(&shards, 2, 10).unwrap_err();
+        assert!(error.to_string().contains("different lengths"), "{error}");
+    }
+
+    #[test]
+    fn decode_with_validates_the_encoded_layout() {
+        let coded = erasure_encode(&sample(100), 4, 2).unwrap();
+        let full: Vec<Option<Vec<u8>>> = coded.shards.iter().cloned().map(Some).collect();
+        assert_eq!(coded.decode_with(&full).unwrap(), sample(100));
+
+        // Wrong number of shard slots is rejected rather than misdecoded.
+        assert!(coded.decode_with(&full[..4]).is_err());
+
+        // Loss still decodes when k shards remain.
+        let mut lossy = full.clone();
+        lossy[0] = None;
+        lossy[2] = None;
+        assert_eq!(coded.decode_with(&lossy).unwrap(), sample(100));
+    }
+
+    #[test]
+    fn maximum_shard_count_round_trips() {
+        // k=1, m=254 uses all 255 GF(256) evaluation points.
+        let original = sample(31);
+        let coded = erasure_encode(&original, 1, 254).unwrap();
+        assert_eq!(coded.shards.len(), 255);
+        for index in [0usize, 1, 127, 254] {
+            let shards: Vec<Option<Vec<u8>>> = coded
+                .shards
+                .iter()
+                .enumerate()
+                .map(|(slot, shard)| (slot == index).then(|| shard.clone()))
+                .collect();
+            assert_eq!(
+                erasure_decode(&shards, 1, coded.original_len).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]
