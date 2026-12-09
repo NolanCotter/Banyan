@@ -904,6 +904,7 @@ fn main() -> Result<()> {
                     .map(|frame| frame.state_digest.clone()),
                 replication_lease_epoch: lease.map(|lease| lease.epoch),
                 replication_lease_expires_unix_ms: lease.map(|lease| lease.expires_unix_ms),
+                replication_lease_active: lease.map(|lease| now_unix_ms() < lease.expires_unix_ms),
                 replication_membership: read_replication_membership(&path)?.unwrap_or_default(),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1367,6 +1368,9 @@ struct VolumeInspection {
     /// Lease expiry (Unix milliseconds on the replica host's clock).
     #[serde(default)]
     replication_lease_expires_unix_ms: Option<u64>,
+    /// Whether the lease had not expired when this report was taken.
+    #[serde(default)]
+    replication_lease_active: Option<bool>,
     /// Static replica set this replica is bound to, if recorded.
     #[serde(default)]
     replication_membership: Vec<String>,
