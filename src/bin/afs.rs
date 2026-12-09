@@ -2095,6 +2095,26 @@ impl Drop for ReplicationAgentProcess {
 /// in time without ever observing out-of-order transactions. Replies for
 /// one transaction share a single channel: the write path only needs a
 /// quorum of interchangeable successes, not per-endpoint attribution.
+impl EndpointOp {
+    /// Approximate heap footprint of the queued operation: the frame
+    /// payloads dominate everything else. Used for the per-endpoint byte
+    /// budget, not for exact accounting.
+    fn queued_bytes(&self) -> usize {
+        match self {
+            EndpointOp::Prepare { frame, .. } => {
+                frame.event.len()
+                    + frame
+                        .chunks
+                        .iter()
+                        .map(|chunk| chunk.payload.len())
+                        .sum::<usize>()
+                    + 256
+            }
+            _ => 256,
+        }
+    }
+}
+
 enum EndpointOp {
     Prepare {
         frame: ReplicationFrame,
@@ -2118,7 +2138,18 @@ enum EndpointOp {
 /// transactions; contiguity then makes every later prepare fail until the
 /// replica is caught up at the next mount startup, so the bound only
 /// controls memory, not correctness.
-const ENDPOINT_QUEUE_DEPTH: usize = 8;
+/// Queue depth in operations. Count bounds small transactional work while
+/// the byte budget below bounds memory: 256 operations is meaningful lag
+/// tolerance for a transiently slow replica (network blips, restart
+/// storms), and replicas that are persistently slower than the write rate
+/// degrade and reintegrate later regardless of depth.
+const ENDPOINT_QUEUE_DEPTH: usize = 256;
+/// Per-endpoint cap on frame payload bytes in flight. This is the real
+/// memory bound: worst-case frames carry up to the 16 MiB transaction
+/// write cap each, so a pure count bound either tolerates too little lag
+/// or risks too much memory. 64 MiB per endpoint absorbs several
+/// maximum-sized transactions plus long runs of ordinary ones.
+const ENDPOINT_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn read_replication_epoch(path: &Path) -> Result<Option<u64>> {
     let epoch_path = path.join("replication.epoch");
@@ -2590,6 +2621,12 @@ struct SshReplicationEndpoint {
     /// remote error): the agent cannot recover, so the reintegration loop
     /// replaces this endpoint instead of failing every later operation.
     poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Frame payload bytes sitting in the worker queue right now. Shared
+    /// with the worker, which returns the bytes as it dequeues. This is
+    /// the memory half of the queue bound; the count bound alone cannot
+    /// represent both small-transaction lag tolerance and worst-case
+    /// frame memory.
+    in_flight_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SshReplicationEndpoint {
@@ -2617,6 +2654,7 @@ impl SshReplicationEndpoint {
             identity_file: config.identity_file.map(Path::to_path_buf),
             worker: std::sync::OnceLock::new(),
             poisoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_flight_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut claim = coordinator.endpoint("replication-claim");
         if break_lease {
@@ -2700,6 +2738,7 @@ impl SshReplicationEndpoint {
         }
         let epoch = self.epoch;
         let poisoned = self.poisoned.clone();
+        let in_flight_bytes = self.in_flight_bytes.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel::<EndpointOp>(ENDPOINT_QUEUE_DEPTH);
         std::thread::spawn(move || {
             let mut agent = process;
@@ -2716,6 +2755,7 @@ impl SshReplicationEndpoint {
                 })
             };
             while let Ok(op) = receiver.recv() {
+                in_flight_bytes.fetch_sub(op.queued_bytes(), std::sync::atomic::Ordering::SeqCst);
                 match op {
                     EndpointOp::Prepare { frame, reply } => {
                         let result = request(
@@ -2797,9 +2837,41 @@ impl SshReplicationEndpoint {
         let Some(sender) = self.worker.get() else {
             return Err(anyhow!("replication endpoint has no agent worker"));
         };
-        sender
-            .try_send(op)
-            .map_err(|error| anyhow!("replication endpoint queue is full or closed: {error}"))
+        // Byte budget first: reserve with a compare-exchange loop so
+        // concurrent writers cannot overshoot it, and hand the reservation
+        // back if the count-bounded channel turns out to be full. Both
+        // failure modes mean the replica is too far behind to help this
+        // write and count as an immediate failure for quorum purposes.
+        let bytes = op.queued_bytes();
+        let mut in_flight = self
+            .in_flight_bytes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if in_flight + bytes > ENDPOINT_QUEUE_MAX_BYTES {
+                return Err(anyhow!(
+                    "replication endpoint byte budget exhausted ({in_flight} bytes in flight)"
+                ));
+            }
+            match self.in_flight_bytes.compare_exchange_weak(
+                in_flight,
+                in_flight + bytes,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => in_flight = observed,
+            }
+        }
+        match sender.try_send(op) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.in_flight_bytes
+                    .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+                Err(anyhow!(
+                    "replication endpoint queue is full or closed: {error}"
+                ))
+            }
+        }
     }
 
     fn prepare_inner(&self, frame: &ReplicationFrame) -> Result<()> {
