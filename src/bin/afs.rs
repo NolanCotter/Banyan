@@ -474,15 +474,44 @@ enum Commands {
     /// (`site-NN/` directories, k data + m parity), one shard per site.
     ErasureSpread {
         input: PathBuf,
-        output: PathBuf,
+        /// Site base directory expanded into `site-NN` children — a local
+        /// path or `[user@]host:/absolute/path`. Omit when passing
+        /// explicit `--site` destinations instead.
+        output: Option<String>,
+        /// Explicit shard site, repeatable in shard order: a local
+        /// directory or `[user@]host:/absolute/path` reached over ssh.
+        #[arg(long, conflicts_with = "output")]
+        site: Vec<String>,
         #[arg(long, default_value_t = 4)]
         data: usize,
         #[arg(long, default_value_t = 2)]
         parity: usize,
+        /// SSH port for remote sites.
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// SSH identity file for remote sites.
+        #[arg(long)]
+        ssh_identity: Option<PathBuf>,
     },
     /// Reconstruct a spread tree from any k available shard sites,
     /// verifying every file's manifest digest.
-    ErasureGather { input: PathBuf, output: PathBuf },
+    ErasureGather {
+        /// `SITE-BASE OUTPUT` — the base is a local directory or
+        /// `[user@]host:/absolute/path` containing `site-NN` children —
+        /// or just `OUTPUT` when `--site` supplies the sites directly.
+        #[arg(num_args = 1..=2, value_name = "PATHS")]
+        args: Vec<String>,
+        /// Explicit shard site, repeatable in spread order (any subset or
+        /// reordering works: `.site-index` markers carry the real index).
+        #[arg(long)]
+        site: Vec<String>,
+        /// SSH port for remote sites.
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// SSH identity file for remote sites.
+        #[arg(long)]
+        ssh_identity: Option<PathBuf>,
+    },
     /// Promote a verified replica to live, refusing while the source is
     /// still writable by another process.
     Promote {
@@ -1517,18 +1546,51 @@ fn main() -> Result<()> {
         Commands::ErasureSpread {
             input,
             output,
+            site,
             data,
             parity,
+            ssh_port,
+            ssh_identity,
         } => {
+            let sites = match output {
+                Some(base) => {
+                    ErasureSite::parse(&base, ssh_port, ssh_identity.as_deref())?
+                        .children(data + parity)
+                }
+                None => site
+                    .iter()
+                    .map(|spec| ErasureSite::parse(spec, ssh_port, ssh_identity.as_deref()))
+                    .collect::<Result<Vec<_>>>()?,
+            };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&erasure_spread(&input, &output, data, parity)?)?
+                serde_json::to_string_pretty(&erasure_spread(&input, &sites, data, parity)?)?
             );
         }
-        Commands::ErasureGather { input, output } => {
+        Commands::ErasureGather {
+            args,
+            site,
+            ssh_port,
+            ssh_identity,
+        } => {
+            let sites = if site.is_empty() {
+                if args.len() != 2 {
+                    return Err(anyhow!(
+                        "erasure-gather needs SITE-BASE and OUTPUT, or OUTPUT with --site"
+                    ));
+                }
+                ErasureSite::parse(&args[0], ssh_port, ssh_identity.as_deref())?
+                    .list_site_children()?
+            } else {
+                if args.len() != 1 {
+                    return Err(anyhow!("erasure-gather --site takes only OUTPUT"));
+                }
+                gather_arg_sites(&site, ssh_port, ssh_identity.as_deref())?
+            };
+            let output = PathBuf::from(args.last().expect("arg count validated"));
             println!(
                 "{}",
-                serde_json::to_string_pretty(&erasure_gather(&input, &output)?)?
+                serde_json::to_string_pretty(&erasure_gather_sites(&sites, &output)?)?
             );
         }
         Commands::Promote { replica, source } => {
@@ -5663,10 +5725,24 @@ struct ErasureManifest {
     original_len: u64,
     blake3: String,
     shard_len: usize,
+    /// BLAKE3 hex of every shard in layout order. Optional in the file so
+    /// manifests written before this field existed still decode; when
+    /// present it lets decoders reject a corrupt or truncated shard and
+    /// fall back to other sites instead of failing the whole file.
+    #[serde(default)]
+    shard_digests: Vec<String>,
 }
 
 fn erasure_shard_path(directory: &Path, index: usize) -> PathBuf {
     directory.join(format!("shard-{index:03}.bin"))
+}
+
+/// Shard file name inside a spread site's `data/` tree: the first 16 hex
+/// chars of the shard BLAKE3 make the name content-addressed, so a
+/// resuming spread can trust a present same-named shard without
+/// re-uploading or re-hashing it.
+fn erasure_named_shard_file(index: usize, shard_digest: &str) -> String {
+    format!("shard-{index:03}-{}.bin", &shard_digest[..16])
 }
 
 /// Atomically write `bytes` to `path` (synced temporary file + rename +
@@ -5712,6 +5788,11 @@ fn erasure_encode_file(
         original_len: coded.original_len,
         blake3: blake3::hash(&bytes).to_hex().to_string(),
         shard_len: coded.shards.first().map(Vec::len).unwrap_or(0),
+        shard_digests: coded
+            .shards
+            .iter()
+            .map(|shard| blake3::hash(shard).to_hex().to_string())
+            .collect(),
     };
     write_file_atomically(
         &output.join("manifest.json"),
@@ -5738,6 +5819,7 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
         ));
     }
     let total = manifest.data + manifest.parity;
+    let verify_shards = manifest.shard_digests.len() == total;
     let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
     for index in 0..total {
         let path = erasure_shard_path(input, index);
@@ -5746,15 +5828,19 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        if let Some(shard) = &shard {
-            if shard.len() != manifest.shard_len {
-                return Err(anyhow!(
-                    "shard {index} is {} bytes; manifest says {}",
-                    shard.len(),
-                    manifest.shard_len
-                ));
+        let shard = match shard {
+            Some(shard) => {
+                // A wrong-length or digest-mismatched shard is corrupt:
+                // treat it exactly like a lost site so surviving shards
+                // can still reconstruct instead of failing the file.
+                let corrupt = shard.len() != manifest.shard_len
+                    || (verify_shards
+                        && blake3::hash(&shard).to_hex().to_string()
+                            != manifest.shard_digests[index]);
+                if corrupt { None } else { Some(shard) }
             }
-        }
+            None => None,
+        };
         shards.push(shard);
     }
     let bytes = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
@@ -5795,13 +5881,472 @@ fn collect_tree_files(root: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>
     Ok(())
 }
 
+/// Distinguishable erasure site failure categories. Surfaced through
+/// anyhow so command paths stay uniform, but downcastable for tests and
+/// callers that need to react differently (e.g. retry transport, stop on
+/// divergence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErasureSiteErrorKind {
+    /// Host unreachable, auth failure, dropped connection, remote command
+    /// failure: the site cannot be talked to at all.
+    Transport,
+    /// A remote manifest or shard marker for the same path already exists
+    /// with different contents: refusing rather than overwriting what may
+    /// be a different spread's data.
+    Divergent,
+    /// A remote listing produced a path that escapes the site tree.
+    TraversalRejected,
+    /// Fewer sites are reachable than the spread requires to place every
+    /// shard.
+    InsufficientSites,
+}
+
+#[derive(Debug)]
+struct ErasureSiteError {
+    kind: ErasureSiteErrorKind,
+    site: String,
+    detail: String,
+}
+
+impl ErasureSiteError {
+    fn new(kind: ErasureSiteErrorKind, site: &str, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            site: site.to_string(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ErasureSiteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "erasure site {} ({:?}): {}", self.site, self.kind, self.detail)
+    }
+}
+
+impl std::error::Error for ErasureSiteError {}
+
+/// One erasure shard site: a local directory or a remote
+/// `[user@]host:/absolute/path` reached over ssh. Remote operations go
+/// through the same one-shot ssh helpers as the synchronous replication
+/// endpoints; every upload is staged under a temporary remote name and
+/// renamed into place so a reader never observes a partial object.
+#[derive(Clone, Debug)]
+enum ErasureSite {
+    Local(PathBuf),
+    Remote {
+        target: String,
+        path: String,
+        ssh_port: Option<u16>,
+        identity_file: Option<PathBuf>,
+    },
+}
+
+impl ErasureSite {
+    /// Parse one `--site` value: containing ':' before any '/' means
+    /// `[user@]host:/absolute/path`, otherwise a local directory.
+    fn parse(
+        spec: &str,
+        ssh_port: Option<u16>,
+        identity_file: Option<&Path>,
+    ) -> Result<Self> {
+        let looks_remote = spec
+            .find(':')
+            .is_some_and(|colon| spec.find('/').is_none_or(|slash| colon < slash));
+        if !looks_remote {
+            return Ok(ErasureSite::Local(PathBuf::from(spec)));
+        }
+        let remote = parse_ssh_destination(spec)?;
+        Ok(ErasureSite::Remote {
+            target: remote.target,
+            path: remote.path,
+            ssh_port,
+            identity_file: identity_file.map(Path::to_path_buf),
+        })
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            ErasureSite::Local(path) => path.display().to_string(),
+            ErasureSite::Remote { target, path, .. } => format!("{target}:{path}"),
+        }
+    }
+
+    /// The child site at shard `index`: `base/site-NN`, local or remote.
+    fn child_at_index(&self, index: usize) -> Self {
+        match self {
+            ErasureSite::Local(base) => ErasureSite::Local(base.join(format!("site-{index:02}"))),
+            ErasureSite::Remote {
+                target,
+                path,
+                ssh_port,
+                identity_file,
+            } => ErasureSite::Remote {
+                target: target.clone(),
+                path: format!("{path}/site-{index:02}"),
+                ssh_port: *ssh_port,
+                identity_file: identity_file.clone(),
+            },
+        }
+    }
+
+    /// The `count` children a spread writes to: `site-00..site-{count-1}`.
+    fn children(&self, count: usize) -> Vec<Self> {
+        (0..count).map(|index| self.child_at_index(index)).collect()
+    }
+
+    /// Discover existing `site-NN` children under this base for gather:
+    /// returns the per-index site list with `None` holes for lost sites.
+    fn list_site_children(&self) -> Result<Vec<Option<(usize, ErasureSite)>>> {
+        let mut sites: Vec<Option<(usize, ErasureSite)>> = Vec::new();
+        match self {
+            ErasureSite::Local(base) => {
+                if let Ok(entries) = fs::read_dir(base) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        let Some(index) = name
+                            .strip_prefix("site-")
+                            .and_then(|digits| digits.parse::<usize>().ok())
+                        else {
+                            continue;
+                        };
+                        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            continue;
+                        }
+                        while sites.len() <= index {
+                            sites.push(None);
+                        }
+                        sites[index] = Some((index, self.child_at_index(index)));
+                    }
+                }
+            }
+            ErasureSite::Remote { path, .. } => {
+                let script = format!(
+                    "if [ -d {p} ]; then cd {p} && find . -mindepth 1 -maxdepth 1 -type d -name 'site-*' -printf '%f\n'; fi",
+                    p = shell_quote(path)
+                );
+                let mut command = self.remote_command(&script)?;
+                let output = command
+                    .output()
+                    .with_context(|| format!("listing site children on {}", self.describe()))?;
+                if !output.status.success() {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "listing site children: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into());
+                }
+                for name in String::from_utf8_lossy(&output.stdout).lines() {
+                    let Some(index) = name
+                        .strip_prefix("site-")
+                        .and_then(|digits| digits.parse::<usize>().ok())
+                    else {
+                        continue;
+                    };
+                    while sites.len() <= index {
+                        sites.push(None);
+                    }
+                    sites[index] = Some((index, self.child_at_index(index)));
+                }
+            }
+        }
+        Ok(sites)
+    }
+
+    fn remote_command(&self, script: &str) -> Result<Command> {
+        match self {
+            ErasureSite::Local(_) => Err(anyhow!("local site has no remote command")),
+            ErasureSite::Remote {
+                target,
+                ssh_port,
+                identity_file,
+                ..
+            } => Ok(ssh_command(
+                target,
+                *ssh_port,
+                identity_file.as_deref(),
+                script,
+            )),
+        }
+    }
+
+    /// Read the bytes at `relative` inside the site, or `Ok(None)` when
+    /// the object does not exist. Transport problems are typed with the
+    /// site name.
+    fn read_object(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+        match self {
+            ErasureSite::Local(root) => match fs::read(root.join(relative)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Transport,
+                    &self.describe(),
+                    format!("reading {relative}: {error}"),
+                )
+                .into()),
+            },
+            ErasureSite::Remote { path, .. } => {
+                let script = format!(
+                    "if [ -f {p} ]; then cat {p}; else exit 44; fi",
+                    p = shell_quote(&format!("{}/{relative}", path))
+                );
+                let mut command = self.remote_command(&script)?;
+                match command
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                {
+                    Ok(output) if output.status.success() => Ok(Some(output.stdout)),
+                    Ok(output) if output.status.code() == Some(44) => Ok(None),
+                    Ok(output) => Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "reading {relative}: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into()),
+                    Err(error) => Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!("reading {relative}: {error}"),
+                    )
+                    .into()),
+                }
+            }
+        }
+    }
+
+    /// Size of the object at `relative`, or `Ok(None)` when absent.
+    fn object_size(&self, relative: &str) -> Result<Option<u64>> {
+        match self {
+            ErasureSite::Local(root) => match fs::metadata(root.join(relative)) {
+                Ok(meta) => Ok(Some(meta.len())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Transport,
+                    &self.describe(),
+                    format!("stat {relative}: {error}"),
+                )
+                .into()),
+            },
+            ErasureSite::Remote { path, .. } => {
+                let script = format!(
+                    "if [ -f {p} ]; then stat -c %s {p}; else exit 44; fi",
+                    p = shell_quote(&format!("{}/{relative}", path))
+                );
+                let mut command = self.remote_command(&script)?;
+                let output = command.output().with_context(|| {
+                    format!("launching stat on {}", self.describe())
+                })?;
+                if output.status.code() == Some(44) {
+                    return Ok(None);
+                }
+                if !output.status.success() {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "stat {relative}: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into());
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                text.trim()
+                    .parse::<u64>()
+                    .map(Some)
+                    .with_context(|| format!("parsing size reply from {}", self.describe()))
+            }
+        }
+    }
+
+    /// Atomically place `bytes` at `relative` inside the site: staged to a
+    /// temporary name, flushed, then renamed so readers never observe a
+    /// partial object.
+    fn write_object_atomic(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        match self {
+            ErasureSite::Local(root) => {
+                write_file_atomically(&root.join(relative), bytes).map_err(|error| {
+                    ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!("writing {relative}: {error:#}"),
+                    )
+                    .into()
+                })
+            }
+            ErasureSite::Remote { path, .. } => {
+                let full = format!("{path}/{relative}");
+                let dir = remote_parent(&full);
+                // Fixed temp name per remote process ($$ is the remote
+                // shell's PID): the file's own name never enters the
+                // script unquoted, so spaces or quotes in user filenames
+                // cannot word-split the upload path.
+                let script = format!(
+                    concat!(
+                        "set -e; umask 077; mkdir -p {dir}; ",
+                        "t={dir}/.upload-$$; ",
+                        "dd of=\"$t\" bs=1M conv=fsync status=none; ",
+                        "sync -f \"$t\" 2>/dev/null || true; ",
+                        "mv -f \"$t\" {full}"
+                    ),
+                    dir = shell_quote(dir),
+                    full = shell_quote(&full),
+                );
+                let mut command = self.remote_command(&script)?;
+                run_stdin_output(&mut command, bytes, "erasure shard upload").map_err(
+                    |error| {
+                        ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("writing {relative}: {error:#}"),
+                        )
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Regular files under `relative` (a directory inside the site),
+    /// returned as normalized `/`-separated paths relative to it. Every
+    /// name is validated, so a hostile or corrupted remote listing cannot
+    /// steer reads or writes outside the site tree.
+    fn list_objects(&self, relative: &str) -> Result<Vec<String>> {
+        let names: Vec<String> = match self {
+            ErasureSite::Local(root) => {
+                let dir = root.join(relative);
+                let mut names = Vec::new();
+                if dir.is_dir() {
+                    let mut files = Vec::new();
+                    collect_tree_files(&dir, &dir, &mut files).map_err(|error| {
+                        ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("listing {relative}: {error:#}"),
+                        )
+                    })?;
+                    names.extend(files.into_iter().map(|(relative, _)| relative));
+                }
+                names
+            }
+            ErasureSite::Remote { path, .. } => {
+                let script = format!(
+                    "if [ -d {p} ]; then cd {p} && find . -type f -print; fi",
+                    p = shell_quote(&format!("{}/{relative}", path))
+                );
+                let mut command = self.remote_command(&script)?;
+                let output = command.output().with_context(|| {
+                    format!("launching listing on {}", self.describe())
+                })?;
+                if !output.status.success() {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Transport,
+                        &self.describe(),
+                        format!(
+                            "listing {relative}: status {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        ),
+                    )
+                    .into());
+                }
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(|line| {
+                        line.strip_prefix("./").unwrap_or(line).to_string()
+                    })
+                    .collect()
+            }
+        };
+        for name in &names {
+            validate_erasure_relative(name)
+                .map_err(|detail| {
+                    ErasureSiteError::new(
+                        ErasureSiteErrorKind::TraversalRejected,
+                        &self.describe(),
+                        detail,
+                    )
+                })?;
+        }
+        Ok(names)
+    }
+}
+
+/// Reject any site-relative path that could escape the tree: empty,
+/// absolute, containing `..`, backslashes, or control characters. Applied
+/// to remote listings and manifest-derived names alike.
+fn validate_erasure_relative(name: &str) -> Result<(), String> {
+    let bad = name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        || name.chars().any(char::is_control);
+    if bad {
+        return Err(format!("unsafe erasure site path `{name}`"));
+    }
+    Ok(())
+}
+
+/// The committed manifest name under a site's `manifest/` tree. It is
+/// uploaded only after every shard for that file is durable on the site,
+/// so on each site a manifest implies its shard is complete: the commit
+/// point of a resumable spread.
+fn erasure_site_manifest_rel(relative: &str) -> String {
+    format!("manifest/{relative}.json")
+}
+
+fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String {
+    format!("data/{relative}/{}", erasure_named_shard_file(index, digest))
+}
+
 /// Split every file of `input` into `data + parity` shards and place shard
-/// `i` under `output/site-XX/data/<relative path>`, with the per-file
-/// integrity manifest under `output/manifest/<relative path>.json`.
-/// Empty directories are not preserved.
+/// `i` on `sites[i]` under `data/<relative path>`, with the file's
+/// integrity manifest under `manifest/<relative path>.json` on the same
+/// site. Sites may be local directories or `[user@]host:/path` remotes.
+///
+/// Uploads are atomic (temporary name, fsync, rename) and the manifest is
+/// committed last, so a site either carries a complete file or none of it.
+/// Re-running is idempotent and resumable: shard names are
+/// content-addressed by their BLAKE3 prefix, so an interrupted upload
+/// resumes without rewriting intact shards, while a committed manifest
+/// with different contents for the same path is refused as a divergent
+/// spread rather than overwritten. Every site must accept its shard —
+/// the command fails loudly naming the site rather than reporting
+/// success with reduced redundancy. Empty directories are not preserved.
 fn erasure_spread(
     input: &Path,
-    output: &Path,
+    sites: &[ErasureSite],
     data: usize,
     parity: usize,
 ) -> Result<serde_json::Value> {
@@ -5809,86 +6354,274 @@ fn erasure_spread(
         return Err(anyhow!("--data must be at least 1"));
     }
     let total = data + parity;
+    if sites.len() < total {
+        return Err(ErasureSiteError::new(
+            ErasureSiteErrorKind::InsufficientSites,
+            "(site set)",
+            format!(
+                "{} sites configured but {total} shards must be placed (data {data} + parity {parity})",
+                sites.len()
+            ),
+        )
+        .into());
+    }
+    let sites = &sites[..total];
     let mut files = Vec::new();
     collect_tree_files(input, input, &mut files)?;
     files.sort();
-    fs::create_dir_all(output)?;
-    let scratch = output.join(format!(".encode-{}", std::process::id()));
     let mut bytes = 0u64;
+    let mut uploaded = 0u64;
+    let mut skipped = 0u64;
     for (relative, path) in &files {
-        let _ = fs::remove_dir_all(&scratch);
-        bytes += fs::metadata(path)?.len();
-        erasure_encode_file(path, &scratch, data, parity)?;
-        for index in 0..total {
-            let target = output
-                .join(format!("site-{index:02}"))
-                .join("data")
-                .join(relative);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+        validate_erasure_relative(relative)
+            .map_err(|detail| anyhow!("input tree produced {detail}"))?;
+        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let file_bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
+        bytes += file_bytes.len() as u64;
+        let coded = agentfs::erasure_encode(&file_bytes, data, parity)?;
+        let manifest = ErasureManifest {
+            version: 1,
+            data,
+            parity,
+            original_len: coded.original_len,
+            blake3: blake3::hash(&file_bytes).to_hex().to_string(),
+            shard_len: coded.shards.first().map(Vec::len).unwrap_or(0),
+            shard_digests: coded
+                .shards
+                .iter()
+                .map(|shard| blake3::hash(shard).to_hex().to_string())
+                .collect(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let manifest_rel = erasure_site_manifest_rel(relative);
+        for (index, site) in sites.iter().enumerate() {
+            let site_name = site.describe();
+            // A committed manifest for this path is the spread's record
+            // that the file is fully placed on this site: identical is a
+            // no-op, different is a divergent spread and is refused.
+            match site
+                .read_object(&manifest_rel)
+                .with_context(|| format!("probing {site_name}"))?
+            {
+                Some(existing) if existing == manifest_bytes => {
+                    skipped += 1;
+                    continue;
+                }
+                Some(_) => {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Divergent,
+                        &site_name,
+                        format!(
+                            "manifest for {relative} already exists with different contents; refusing to overwrite another spread"
+                        ),
+                    )
+                    .into());
+                }
+                None => {}
             }
-            fs::rename(scratch.join(format!("shard-{index:03}.bin")), &target)?;
+            let shard_rel = erasure_site_shard_rel(relative, index, &manifest.shard_digests[index]);
+            let intact = site
+                .object_size(&shard_rel)
+                .with_context(|| format!("probing {site_name}"))?
+                == Some(manifest.shard_len as u64);
+            if intact {
+                skipped += 1;
+            } else {
+                site.write_object_atomic(&shard_rel, &coded.shards[index])
+                    .with_context(|| format!("uploading to {site_name}"))?;
+                uploaded += 1;
+            }
+            site.write_object_atomic(&manifest_rel, &manifest_bytes)
+                .with_context(|| format!("committing manifest on {site_name}"))?;
         }
-        let manifest_target = output.join("manifest").join(format!("{relative}.json"));
-        if let Some(parent) = manifest_target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(scratch.join("manifest.json"), &manifest_target)?;
     }
-    let _ = fs::remove_dir_all(&scratch);
+    // Site index markers let `erasure-gather --site` map each site back to
+    // its shard index even when given a subset or a different order.
+    for (index, site) in sites.iter().enumerate() {
+        site.write_object_atomic(".site-index", format!("{index}
+").as_bytes())
+            .with_context(|| format!("marking site index on {}", site.describe()))?;
+    }
     Ok(serde_json::json!({
         "files": files.len(),
         "bytes": bytes,
         "sites": total,
         "data": data,
         "parity": parity,
+        "objects_uploaded": uploaded,
+        "objects_already_present": skipped,
     }))
 }
 
-/// Reconstruct every manifest entry under `base` into `output` from the
-/// shard sites that are still present, verifying each file's manifest
-/// digest before publishing it.
-fn erasure_gather(base: &Path, output: &Path) -> Result<serde_json::Value> {
-    let manifest_root = base.join("manifest");
-    let mut manifests = Vec::new();
-    if manifest_root.exists() {
-        collect_tree_files(&manifest_root, &manifest_root, &mut manifests)?;
-    }
-    if manifests.is_empty() {
-        return Err(anyhow!("no manifests under {}", manifest_root.display()));
-    }
-    manifests.sort();
-    fs::create_dir_all(output)?;
-    let scratch = output.join(format!(".gather-{}", std::process::id()));
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for (relative, manifest_path) in &manifests {
-        let relative = relative
-            .strip_suffix(".json")
-            .ok_or_else(|| anyhow!("manifest {} has no .json suffix", manifest_path.display()))?;
-        let manifest: ErasureManifest = serde_json::from_slice(&fs::read(manifest_path)?)
-            .context("invalid erasure manifest")?;
-        let _ = fs::remove_dir_all(&scratch);
-        fs::create_dir_all(&scratch)?;
-        let mut available = 0usize;
-        for index in 0..manifest.data + manifest.parity {
-            let shard = base
-                .join(format!("site-{index:02}"))
-                .join("data")
-                .join(relative);
-            if shard.exists() {
-                fs::copy(&shard, scratch.join(format!("shard-{index:03}.bin")))?;
-                available += 1;
+/// Every manifest discoverable across the reachable sites, keyed by the
+/// file's relative path. An unreachable site is a lost site, not a fatal
+/// error: surviving sites still describe the tree.
+fn gather_manifest_names(
+    sites: &[Option<(usize, ErasureSite)>],
+) -> Result<BTreeMap<String, usize>> {
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for (position, slot) in sites.iter().enumerate() {
+        let Some((index, site)) = slot else {
+            continue;
+        };
+        match site.list_objects("manifest") {
+            Ok(names) => {
+                for name in names {
+                    if let Some(relative) = name.strip_suffix(".json") {
+                        found.entry(relative.to_string()).or_insert(position);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "agentfs: WARNING: erasure site {} (shard index {index}) unreachable, treated as lost: {error:#}",
+                    site.describe()
+                );
             }
         }
-        fs::copy(manifest_path, scratch.join("manifest.json"))?;
-        erasure_decode_file(&scratch, &output.join(relative))
-            .with_context(|| format!("reconstructing {relative} from {available} shards"))?;
+    }
+    Ok(found)
+}
+
+/// Reconstruct every manifest entry across the reachable sites into
+/// `output`, verifying each fetched shard against the manifest's
+/// per-shard digest (a corrupt or truncated remote shard counts as a lost
+/// site and falls back to surviving shards) and the reconstructed file
+/// against the manifest's file digest before atomically publishing it.
+/// `sites` maps shard index → site; `None` marks an index with no
+/// reachable site.
+fn erasure_gather_sites(
+    sites: &[Option<(usize, ErasureSite)>],
+    output: &Path,
+) -> Result<serde_json::Value> {
+    let manifests = gather_manifest_names(sites)?;
+    if manifests.is_empty() {
+        return Err(anyhow!("no erasure manifests found on any reachable site"));
+    }
+    fs::create_dir_all(output)?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for (relative, manifest_position) in &manifests {
+        validate_erasure_relative(relative)
+            .map_err(|detail| anyhow!("manifest tree produced {detail}"))?;
+        let manifest_rel = erasure_site_manifest_rel(relative);
+        // Fetch the manifest from the site that listed it; if it is
+        // unreadable or invalid there, try the other sites that also
+        // listed the file before failing.
+        let _ = manifest_position;
+        let mut manifest: Option<ErasureManifest> = None;
+        for (_, site) in sites.iter().flatten() {
+            match site.read_object(&manifest_rel) {
+                Ok(Some(bytes)) => {
+                    if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
+                        manifest = Some(parsed);
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        let manifest = manifest.ok_or_else(|| {
+            anyhow!("no readable manifest for {relative} on any reachable site")
+        })?;
+        if manifest.version != 1 {
+            return Err(anyhow!(
+                "unsupported erasure manifest version {} for {relative}",
+                manifest.version
+            ));
+        }
+        let total = manifest.data + manifest.parity;
+        let verify_shards = manifest.shard_digests.len() == total;
+        let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
+        for index in 0..total {
+            let Some(Some((_, site))) = sites.get(index) else {
+                shards.push(None);
+                continue;
+            };
+            let digest = if verify_shards {
+                manifest.shard_digests[index].clone()
+            } else {
+                String::new()
+            };
+            let shard_rel = if verify_shards {
+                erasure_site_shard_rel(relative, index, &digest)
+            } else {
+                format!("data/{relative}/shard-{index:03}.bin")
+            };
+            match site.read_object(&shard_rel) {
+                Ok(Some(bytes)) => {
+                    // Verify the shard before use: wrong length or a digest
+                    // mismatch is a corrupt site shard — exactly like a
+                    // lost site — never wrong bytes into the decode.
+                    let corrupt = bytes.len() != manifest.shard_len
+                        || (verify_shards
+                            && blake3::hash(&bytes).to_hex().to_string() != digest);
+                    if corrupt {
+                        eprintln!(
+                            "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                            site.describe()
+                        );
+                        shards.push(None);
+                    } else {
+                        shards.push(Some(bytes));
+                    }
+                }
+                Ok(None) => shards.push(None),
+                Err(error) => {
+                    eprintln!(
+                        "agentfs: WARNING: shard {index} for {relative} unreadable on site {}; treating as lost: {error:#}",
+                        site.describe()
+                    );
+                    shards.push(None);
+                }
+            }
+        }
+        let available = shards.iter().filter(|shard| shard.is_some()).count();
+        if available < manifest.data {
+            return Err(anyhow!(
+                "cannot reconstruct {relative}: only {available} of {} required shards survive",
+                manifest.data
+            ));
+        }
+        let reconstructed =
+            agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
+        let digest = blake3::hash(&reconstructed).to_hex().to_string();
+        if digest != manifest.blake3 {
+            return Err(anyhow!(
+                "reconstructed {relative} BLAKE3 {digest} does not match manifest {} — refusing to publish",
+                manifest.blake3
+            ));
+        }
+        write_file_atomically(&output.join(relative), &reconstructed)?;
         files += 1;
         bytes += manifest.original_len;
     }
-    let _ = fs::remove_dir_all(&scratch);
     Ok(serde_json::json!({ "files": files, "bytes": bytes }))
+}
+
+/// Resolve `--site` arguments for gather: each reachable site's
+/// `.site-index` marker names its shard index; a site without a marker
+/// falls back to its position in the argument list (which is the spread
+/// order for the common re-invocation).
+fn gather_arg_sites(specs: &[String], ssh_port: Option<u16>, identity_file: Option<&Path>) -> Result<Vec<Option<(usize, ErasureSite)>>> {
+    let mut by_index: Vec<Option<(usize, ErasureSite)>> = Vec::new();
+    for (position, spec) in specs.iter().enumerate() {
+        let site = ErasureSite::parse(spec, ssh_port, identity_file)?;
+        let index = match site.read_object(".site-index") {
+            Ok(Some(bytes)) => String::from_utf8_lossy(&bytes)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(position),
+            _ => position,
+        };
+        while by_index.len() <= index {
+            by_index.push(None);
+        }
+        if by_index[index].is_none() {
+            by_index[index] = Some((index, site));
+        }
+    }
+    Ok(by_index)
 }
 
 fn parse_attrs(attrs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -6409,7 +7142,7 @@ mod tests {
     }
 
     #[test]
-    fn erasure_file_decode_detects_corrupt_shard() {
+    fn erasure_file_decode_falls_back_past_corrupt_shards() {
         use super::{erasure_decode_file, erasure_encode_file};
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("input.bin");
@@ -6418,20 +7151,31 @@ mod tests {
         let shards = temp.path().join("shards");
         erasure_encode_file(&input, &shards, 3, 2).unwrap();
 
+        // One corrupt shard of five falls back like a lost site; the file
+        // still reconstructs and the manifest digest still verifies.
         let shard = shards.join("shard-001.bin");
         let mut bytes = std::fs::read(&shard).unwrap();
         bytes[0] ^= 0xff;
         std::fs::write(&shard, &bytes).unwrap();
-
         let output = temp.path().join("output.bin");
+        erasure_decode_file(&shards, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), data);
+
+        // Corrupting three of five drops below k: decode fails and nothing
+        // is published.
+        for name in ["shard-000.bin", "shard-002.bin", "shard-004.bin"] {
+            let shard = shards.join(name);
+            let mut bytes = std::fs::read(&shard).unwrap();
+            bytes[0] ^= 0xff;
+            std::fs::write(&shard, &bytes).unwrap();
+        }
         let error = erasure_decode_file(&shards, &output).err().unwrap();
-        assert!(error.to_string().contains("BLAKE3"), "{error}");
-        assert!(!output.exists(), "no output may be published on mismatch");
+        assert!(format!("{error:#}").contains("shards"), "{error:#}");
     }
 
     #[test]
     fn erasure_spread_and_gather_round_trip_with_lost_sites() {
-        use super::{erasure_gather, erasure_spread};
+        use super::erasure_spread;
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("tree");
         std::fs::create_dir_all(input.join("nested")).unwrap();
@@ -6441,13 +7185,20 @@ mod tests {
         std::fs::write(input.join("nested/b.bin"), &binary).unwrap();
         std::fs::write(input.join("empty.txt"), b"").unwrap();
         let sites = temp.path().join("sites");
-        erasure_spread(&input, &sites, 4, 2).unwrap();
+        let site_list = super::ErasureSite::Local(sites.clone()).children(6);
+        erasure_spread(&input, &site_list, 4, 2).unwrap();
 
         // Lose two of six sites: four remain, exactly the data shard count.
         std::fs::remove_dir_all(sites.join("site-00")).unwrap();
         std::fs::remove_dir_all(sites.join("site-03")).unwrap();
         let output = temp.path().join("restored");
-        erasure_gather(&sites, &output).unwrap();
+        super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites.clone())
+                .list_site_children()
+                .unwrap(),
+            &output,
+        )
+        .unwrap();
 
         assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), alpha);
         assert_eq!(std::fs::read(output.join("nested/b.bin")).unwrap(), binary);
@@ -6459,22 +7210,165 @@ mod tests {
 
     #[test]
     fn erasure_gather_detects_corrupt_site_shard() {
-        use super::{erasure_gather, erasure_spread};
+        use super::erasure_spread;
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("tree");
         std::fs::create_dir_all(&input).unwrap();
         std::fs::write(input.join("a.txt"), b"corruption-detection".repeat(50)).unwrap();
         let sites = temp.path().join("sites");
-        erasure_spread(&input, &sites, 3, 2).unwrap();
+        let site_list = super::ErasureSite::Local(sites.clone()).children(5);
+        erasure_spread(&input, &site_list, 3, 2).unwrap();
 
-        let shard = sites.join("site-01/data/a.txt");
+        let shard_dir = sites.join("site-01/data/a.txt");
+        let shard = std::fs::read_dir(&shard_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let mut bytes = std::fs::read(&shard).unwrap();
         bytes[0] ^= 0xff;
         std::fs::write(&shard, &bytes).unwrap();
 
+        // The corrupt shard counts as a lost site: four clean shards
+        // remain >= k, so the file still verifies and publishes.
         let output = temp.path().join("restored");
-        let error = erasure_gather(&sites, &output).err().unwrap();
-        assert!(format!("{error:#}").contains("BLAKE3"), "{error:#}");
+        super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites.clone())
+                .list_site_children()
+                .unwrap(),
+            &output,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(output.join("a.txt")).unwrap(),
+            b"corruption-detection".repeat(50)
+        );
+    }
+
+    #[test]
+    fn erasure_spread_resumes_and_refuses_divergent_manifests() {
+        use super::{erasure_spread, ErasureSite, ErasureSiteError, ErasureSiteErrorKind};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"resumable".repeat(200)).unwrap();
+        let sites: Vec<ErasureSite> = (0..5)
+            .map(|index| ErasureSite::Local(temp.path().join(format!("s{index}"))))
+            .collect();
+        let report = erasure_spread(&input, &sites, 3, 2).unwrap();
+        assert!(report["objects_uploaded"].as_u64().unwrap() > 0);
+
+        // A full re-run is a no-op: every object is already present.
+        let report = erasure_spread(&input, &sites, 3, 2).unwrap();
+        assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 0);
+
+        // Simulate an interrupted upload on site 2: manifest committed
+        // elsewhere but lost here along with the shard being written.
+        let data_dir = temp.path().join("s2/data/a.txt");
+        let shard = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::remove_file(&shard).unwrap();
+        std::fs::remove_file(temp.path().join("s2/manifest/a.txt.json")).unwrap();
+        let report = erasure_spread(&input, &sites, 3, 2).unwrap();
+        // Only the shard is a counted upload; the manifest commit object
+        // is rewritten unconditionally per missing/divergent-free pass.
+        assert_eq!(report["objects_uploaded"].as_u64().unwrap(), 1);
+        assert!(temp.path().join("s2/manifest/a.txt.json").exists());
+
+        // A different file at the same site path is a divergent spread:
+        // refused, never overwritten.
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("a.txt"), b"different content".repeat(200)).unwrap();
+        let error = erasure_spread(&other, &sites, 3, 2).err().unwrap();
+        let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, ErasureSiteErrorKind::Divergent);
+    }
+
+    #[test]
+    fn erasure_spread_requires_enough_sites() {
+        use super::{erasure_spread, ErasureSite, ErasureSiteError, ErasureSiteErrorKind};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"x").unwrap();
+        let sites: Vec<ErasureSite> = (0..3)
+            .map(|index| ErasureSite::Local(temp.path().join(format!("s{index}"))))
+            .collect();
+        let error = erasure_spread(&input, &sites, 3, 2).err().unwrap();
+        let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, ErasureSiteErrorKind::InsufficientSites);
+    }
+
+    #[test]
+    fn erasure_remote_transport_failures_are_typed() {
+        use super::{ErasureSite, ErasureSiteError, ErasureSiteErrorKind};
+        // Port 1 refuses instantly — a transport failure naming the site,
+        // never a panic or a silent partial success.
+        let site = ErasureSite::parse("127.0.0.1:/tmp/erasure-nowhere", Some(1), None).unwrap();
+        let error = site.read_object("manifest/a.json").err().unwrap();
+        let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, ErasureSiteErrorKind::Transport);
+        assert!(site_error.site.contains("127.0.0.1"));
+        let error = site
+            .write_object_atomic("data/x/shard-000-0000000000000000.bin", b"x")
+            .err()
+            .unwrap();
+        let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, ErasureSiteErrorKind::Transport);
+    }
+
+    #[test]
+    fn erasure_relative_path_validation_rejects_traversal() {
+        use super::validate_erasure_relative;
+        assert!(validate_erasure_relative("a/b.txt").is_ok());
+        assert!(validate_erasure_relative("../evil").is_err());
+        assert!(validate_erasure_relative("a/../../evil").is_err());
+        assert!(validate_erasure_relative("/absolute").is_err());
+        assert!(validate_erasure_relative("a\\b").is_err());
+        assert!(validate_erasure_relative("").is_err());
+        assert!(validate_erasure_relative("a//b").is_err());
+    }
+
+    #[test]
+    fn erasure_gather_uses_site_index_markers_for_out_of_order_sites() {
+        use super::{erasure_gather_sites, erasure_spread, gather_arg_sites, ErasureSite};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        let payload: Vec<u8> = (0..8000u32).map(|index| (index % 211) as u8).collect();
+        std::fs::write(input.join("a.bin"), &payload).unwrap();
+        let site_dirs: Vec<String> = (0..6)
+            .map(|index| {
+                temp.path()
+                    .join(format!("site{index}"))
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let sites: Vec<ErasureSite> = site_dirs
+            .iter()
+            .map(|dir| ErasureSite::parse(dir, None, None).unwrap())
+            .collect();
+        erasure_spread(&input, &sites, 4, 2).unwrap();
+
+        // Gather from a reordered subset (indices 1,2,4,5): .site-index
+        // markers must restore the real shard-index mapping.
+        let subset: Vec<String> = vec![
+            site_dirs[1].clone(),
+            site_dirs[2].clone(),
+            site_dirs[4].clone(),
+            site_dirs[5].clone(),
+        ];
+        let mapped = gather_arg_sites(&subset, None, None).unwrap();
+        let output = temp.path().join("restored");
+        erasure_gather_sites(&mapped, &output).unwrap();
+        assert_eq!(std::fs::read(output.join("a.bin")).unwrap(), payload);
     }
 
     #[test]

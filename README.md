@@ -27,7 +27,7 @@ That matters for agents because agent workloads are not editor workloads. Agents
 - **Sandboxed computation**: DAG `wasm` operations execute importless WebAssembly modules with fuel and memory limits. Modules live in the volume, and successful deterministic transforms are memoized in a persistent derived content-addressed cache.
 - **Intent-bearing journal**: successful DAG executions are journaled as `DagExecution` records containing the canonical graph JSON, graph hash, and resulting transaction IDs; `dag-history` exposes that audit trail.
 - **Cross-process writer exclusion and live snapshot coordination**: writable opens take an advisory exclusive `flock` on `writer.lock`, preventing cooperating processes from corrupting the single-writer journal. Mutation critical sections also hold `snapshot.lock` shared; live backup/replication holds it exclusively, so backups can coordinate with a mounted writer without closing it. Lock-free read-only opens expose the newest consistently replayed journal prefix without truncating recovery tails, and perform no writes at all (no directory/slab/journal scaffold creation, O_RDONLY handles), so snapshots stored on read-only media open cleanly.
-- **Reed-Solomon erasure coding primitive**: `erasure_encode`/`erasure_decode` split a byte string into `k` systematic data shards plus `m` parity shards over GF(256); any `k` shards reconstruct the original bytes exactly. The codec provides no integrity by itself: callers must checksum shards and treat a corrupt shard as lost (`ErasureCoded::decode_with` ties decoding to the encoded layout). This is the library foundation for multi-site shard placement (shard transport and site automation are not wired yet).
+- **Reed-Solomon erasure coding over local and SSH shard sites**: `erasure_encode`/`erasure_decode` split a byte string into `k` systematic data shards plus `m` parity shards over GF(256); any `k` shards reconstruct the original bytes exactly. The codec provides no integrity by itself: callers must checksum shards and treat a corrupt shard as lost (`ErasureCoded::decode_with` ties decoding to the encoded layout). `erasure-spread`/`erasure-gather` place and reassemble whole directory trees across heterogeneous sites — local directories or SSH destinations (`[user@]host:/absolute/path`, with `--ssh-port`/`--ssh-identity`) — one shard index per site. Spread uploads each object through a remote temporary file, `conv=fsync`, and atomic rename, writes digest-named shards and a per-site manifest, and is resumable: committed objects are detected by digest match and skipped, while a manifest that disagrees with a previous spread is refused rather than overwritten. Gather lists the per-site manifest set, verifies each shard against its manifest BLAKE3 before decode (a corrupt shard is warned about and treated as lost), tolerates unreachable sites as shard loss, fails explicitly when fewer than `k` shards survive, and only publishes reconstructed files whose whole-file BLAKE3 matches the manifest. Every site object path is validated against traversal (`..`, absolute, control characters) before use on either end.
 - **Writable POSIX/FUSE projection**: `afs mount` projects one worldline into a hierarchical writable filesystem, optionally synchronously replicating writable commits over SSH. Slash-separated object keys become directories. File data uses bounded writeback caching (64 MiB) and flush/fsync/release commits through copy-on-write atomic journal transactions. Namespace mutations commit synchronously. Recursive directory rewrites are one prefix transaction; open-unlinked files and replaced open rename targets preserve correct handle semantics through hidden orphan objects. Stable inodes, sparse range writes, truncation, chmod/chown metadata, binary `user.*` xattrs, hard links, symbolic links, mmap writeback, `copy_file_range` (explicit-offset form; file-position form falls back to the kernel's generic copy), regular-file `mknod` and real FIFO rendezvous nodes (device/socket nodes are refused rather than faked), and `statfs` (reporting the capacity of the host filesystem holding the volume) are supported. Impossible POSIX file/directory path collisions are deterministically omitted instead of silently aliased.
 
 ## Storage layout
@@ -111,8 +111,18 @@ TOKEN=$(./target/release/afs issue-token "$VOL" experiment --read-only --expires
 ./target/release/afs erasure-decode /mnt/site-shards ./big.restored
 # Or spread a whole tree across one shard site per shard, then gather it back
 # from any k surviving sites (each file is digest-verified on reconstruction).
+# The base may be local or remote (`[user@]host:/absolute/path`); site-NN
+# children are expanded/discovered under it.
 ./target/release/afs erasure-spread ./worktree /mnt/sites --data 4 --parity 2
 ./target/release/afs erasure-gather /mnt/sites ./worktree.restored
+# Sites may also be mixed local + SSH explicitly; --site order is free because
+# each site records its real shard index in a `.site-index` marker. Re-running
+# a spread skips already-committed objects (resumable), and an unreachable
+# site is a typed warning during gather, not a fatal error.
+./target/release/afs erasure-spread ./worktree \
+    --site /mnt/fast/site --site ops@dr.example:/vol/erasure --data 4 --parity 2
+./target/release/afs erasure-gather \
+    --site /mnt/fast/site --site ops@dr.example:/vol/erasure ./worktree.restored
 
 # Bulk operations. Export refuses to overwrite existing host files unless --force is given.
 ./target/release/afs import "$VOL" ./some-directory --prefix corpus --batch 512
@@ -344,7 +354,7 @@ The useful kind of delusion is the one with an implementation path.
 5. **Streaming everywhere**: move the remaining `read_file_meta` consumers onto streaming readers without losing atomicity or small-file throughput.
 6. **Merge-aware structured types**: language-aware source merge plus lockfile and generated-artifact merge operators (line-oriented text and structural JSON merges are implemented).
 7. **Capability-mediated WASI effects**: allowlisted read and write effects (`agentfs.read_file`/`agentfs.write_file`) are implemented; remaining work is broader deterministic host capabilities and compiled-module caching.
-8. **Replicated worldlines**: synchronous content-addressed replication with erasure coding, selective materialization, automatic fenced failover, and multi-site writer coordination beyond the implemented local and asynchronous SSH generation replication paths (the Reed-Solomon encode/decode primitive exists; shard placement, transport, and site automation do not).
+8. **Replicated worldlines**: synchronous content-addressed replication with erasure coding, selective materialization, automatic fenced failover, and multi-site writer coordination beyond the implemented local and asynchronous SSH generation replication paths (the Reed-Solomon codec plus CLI-driven spread/gather over local and SSH sites exist; site placement is operator-driven, with no automatic failover, election, or re-sharding).
 9. **Distributed writers**: leases or consensus for shared multi-node writers rather than advisory single-writer exclusion.
 
 ## Verification
