@@ -797,6 +797,17 @@ impl Volume {
                 }
                 let included = at_tx.is_none_or(|limit| event.tx() <= limit);
                 if included && event.tx() > state.last_tx {
+                    // Journal history must be contiguous: a missing segment or
+                    // dropped transaction must never silently yield a state
+                    // that claims the correct head while skipping writes.
+                    if event.tx() != state.last_tx + 1 {
+                        apply_error = Some(Error::CorruptJournal(format!(
+                            "journal transaction gap: expected tx {} but found tx {}",
+                            state.last_tx + 1,
+                            event.tx()
+                        )));
+                        return;
+                    }
                     if let Err(error) = apply_event(&mut state, &event) {
                         apply_error = Some(error);
                     }
