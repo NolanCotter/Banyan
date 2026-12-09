@@ -3605,6 +3605,51 @@ fn prune_journal_before_discards_covered_segments_safely() {
 }
 
 #[test]
+fn journal_transaction_gap_fails_closed_on_replay() {
+    std::env::set_var("AGENTFS_JOURNAL_SEGMENT_BYTES", "4096");
+    let result = journal_gap_inner();
+    std::env::remove_var("AGENTFS_JOURNAL_SEGMENT_BYTES");
+    result.unwrap();
+}
+
+fn journal_gap_inner() -> Result<(), Box<dyn std::error::Error>> {
+    let (_temp, volume) = new_volume();
+    for batch in 0..20 {
+        let writes: Vec<WriteFile> = (0..20)
+            .map(|i| {
+                WriteFile::new(
+                    format!("gap/file-{batch}-{i}"),
+                    vec![(batch * 20 + i) as u8; 512],
+                )
+            })
+            .collect();
+        volume.put_batch("main", writes)?;
+    }
+    let root = _temp.path().join("volume");
+    drop(volume);
+
+    // Remove the first segment: later segments start at a transaction the
+    // replayed state has never seen, so opening must fail closed rather than
+    // silently fabricate a wrong state at a plausible head.
+    let mut segments: Vec<_> = std::fs::read_dir(root.join("journal"))?
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    segments.sort();
+    assert!(segments.len() >= 2, "need multiple segments for a gap");
+    std::fs::remove_file(&segments[0])?;
+
+    let error = match Volume::open(&root) {
+        Ok(_) => panic!("gapped journal must not open"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("gap"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn journal_rotates_at_segment_size_threshold() {
     std::env::set_var("AGENTFS_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_rotation_inner();
