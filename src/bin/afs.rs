@@ -2023,13 +2023,27 @@ fn newest_appendable_replication_files(volume: &Path) -> Result<Vec<String>> {
 /// never a legitimate response.
 const MAX_PEER_REPLY_BYTES: u64 = 256 << 20;
 
+/// Pipe-activity bounds for remote exchanges. A stalled endpoint
+/// produces no bytes at all, so byte caps alone cannot bound an
+/// exchange: `REMOTE_STALL_TIMEOUT` kills a child that has moved
+/// nothing in either direction for two minutes; `REMOTE_HARD_TIMEOUT`
+/// is the absolute ceiling for coordination reads/listings (replies of
+/// bounded size — a trickling endpoint must not hold one open forever).
+/// Bulk transfers get no hard cap: a legitimate multi-GiB upload can
+/// outlast any fixed deadline and only its progress is attestable.
+const REMOTE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const REMOTE_HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Drain `pipe` fully on a side thread, retaining only the first
 /// `cap` bytes. Draining never stops early — a full pipe blocks the
 /// peer mid-reply — so neither stream can deadlock the exchange, and
 /// retained memory stays bounded no matter how much the peer writes.
+/// Every byte read bumps `progress`: liveness of the exchange is
+/// measured by traffic, not elapsed time.
 fn drain_pipe_bounded(
     mut pipe: impl Read + Send + 'static,
     cap: u64,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut retained = Vec::new();
@@ -2039,6 +2053,7 @@ fn drain_pipe_bounded(
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    progress.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     let room = cap.saturating_sub(retained.len() as u64) as usize;
                     if room > 0 {
                         retained.extend_from_slice(&chunk[..n.min(room)]);
@@ -2051,6 +2066,48 @@ fn drain_pipe_bounded(
         }
         (retained, truncated)
     })
+}
+
+/// Poll a spawned child to exit while its pipes drain on side threads.
+/// Byte caps alone cannot bound an exchange — a peer that stops
+/// answering produces no traffic — so liveness is judged by `progress`
+/// (bytes moved in either direction): no progress for `stall`, or
+/// `hard` total elapsed, kills the child under the caller's own
+/// ownership (no pid-reuse hazard), which closes its pipes and ends
+/// the drains. Returns `(status, timed_out)`.
+fn wait_on_progress(
+    child: &mut std::process::Child,
+    progress: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stall: std::time::Duration,
+    hard: Option<std::time::Duration>,
+    context: &str,
+) -> Result<(std::process::ExitStatus, bool)> {
+    let start = Instant::now();
+    let mut last_progress = progress.load(std::sync::atomic::Ordering::Relaxed);
+    let mut last_move = start;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) => {}
+            Err(error) => return Err(error).with_context(|| format!("waiting for {context}")),
+        }
+        let now = Instant::now();
+        let moved = progress.load(std::sync::atomic::Ordering::Relaxed);
+        if moved != last_progress {
+            last_progress = moved;
+            last_move = now;
+        }
+        let stalled = now.duration_since(last_move) >= stall;
+        let expired = hard.is_some_and(|limit| now.duration_since(start) >= limit);
+        if stalled || expired {
+            let _ = child.kill();
+            let status = child
+                .wait()
+                .with_context(|| format!("reaping timed-out {context}"))?;
+            return Ok((status, true));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// Spawn `command` and collect its reply with bounded memory: both
@@ -2068,13 +2125,27 @@ fn spawn_output_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("launching {context}"))?;
-    let stdout_drain = drain_pipe_bounded(child.stdout.take().expect("piped stdout"), cap);
-    let stderr_drain = drain_pipe_bounded(child.stderr.take().expect("piped stderr"), 64 * 1024);
-    let status = child
-        .wait()
-        .with_context(|| format!("waiting for {context}"))?;
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stdout_drain = drain_pipe_bounded(
+        child.stdout.take().expect("piped stdout"),
+        cap,
+        progress.clone(),
+    );
+    let stderr_drain = drain_pipe_bounded(
+        child.stderr.take().expect("piped stderr"),
+        64 * 1024,
+        progress.clone(),
+    );
+    let (status, timed_out) =
+        wait_on_progress(&mut child, &progress, REMOTE_STALL_TIMEOUT, None, context)?;
     let (stdout, truncated) = stdout_drain.join().unwrap_or_default();
     let (stderr, _) = stderr_drain.join().unwrap_or_default();
+    if timed_out {
+        return Err(anyhow!(
+            "{context}: endpoint stalled — no reply activity for {}s",
+            REMOTE_STALL_TIMEOUT.as_secs()
+        ));
+    }
     if truncated {
         return Err(anyhow!(
             "{context} reply exceeded {cap} bytes — refusing to trust a truncated response"
@@ -2131,21 +2202,56 @@ fn run_stdin_output_capped(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("launching {context}"))?;
-    let stdout_drain = drain_pipe_bounded(child.stdout.take().expect("piped stdout"), cap);
-    let stderr_drain = drain_pipe_bounded(child.stderr.take().expect("piped stderr"), 64 * 1024);
-    let write_result = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(payload)
-        .with_context(|| format!("writing {context} input"));
-    drop(child.stdin.take());
-    let status = child
-        .wait()
-        .with_context(|| format!("waiting for {context}"))?;
-    write_result?;
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stdout_drain = drain_pipe_bounded(
+        child.stdout.take().expect("piped stdout"),
+        cap,
+        progress.clone(),
+    );
+    let stderr_drain = drain_pipe_bounded(
+        child.stderr.take().expect("piped stderr"),
+        64 * 1024,
+        progress.clone(),
+    );
+    // The payload write goes on its own thread: a peer that stops
+    // reading stdin mid-upload must not hold the exchange — bytes out
+    // count toward the same liveness progress as bytes in.
+    let payload = payload.to_vec();
+    let stdin_progress = progress.clone();
+    let mut stdin_pipe = child.stdin.take().expect("piped stdin");
+    let stdin_writer = std::thread::spawn(move || {
+        let mut written = 0usize;
+        while written < payload.len() {
+            match stdin_pipe.write(&payload[written..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written += n;
+                    stdin_progress.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    drop(stdin_pipe);
+                    return Err(error);
+                }
+            }
+        }
+        drop(stdin_pipe);
+        Ok(())
+    });
+    let (status, timed_out) =
+        wait_on_progress(&mut child, &progress, REMOTE_STALL_TIMEOUT, None, context)?;
+    let write_result = stdin_writer
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread died")));
     let (stdout, truncated) = stdout_drain.join().unwrap_or_default();
     let (stderr, _) = stderr_drain.join().unwrap_or_default();
+    if timed_out {
+        return Err(anyhow!(
+            "{context}: endpoint stalled — no exchange activity for {}s",
+            REMOTE_STALL_TIMEOUT.as_secs()
+        ));
+    }
+    write_result.with_context(|| format!("writing {context} input"))?;
     if truncated {
         return Err(anyhow!(
             "{context} reply exceeded {cap} bytes — refusing to trust a truncated response"
@@ -6396,10 +6502,12 @@ impl ErasureSite {
     /// Spawn `script` on the remote host and collect its reply with a
     /// hard client-side byte cap on stdout. `Command::output()` buffers
     /// without bound — a hostile or corrupt endpoint can stream
-    /// forever — so the pipe is drained by hand: stdout past `cap`
-    /// marks the reply truncated and kills the child, and stderr is
-    /// drained concurrently (retaining only its head) so a stderr
-    /// flood can never fill the pipe and deadlock the exchange.
+    /// forever — so both pipes drain on side threads: stdout past
+    /// `cap` marks the reply truncated, stderr retains only its head so
+    /// a flood can never fill the pipe and deadlock the exchange, and a
+    /// progress watchdog kills a child that moves no bytes (a remote
+    /// `cat` on a planted fifo stalls forever — the byte cap cannot
+    /// trip when nothing arrives) or that exceeds the hard ceiling.
     fn remote_reply_capped(&self, script: &str, cap: u64) -> Result<RemoteReply> {
         let mut child = self
             .remote_command(script)?
@@ -6407,42 +6515,40 @@ impl ErasureSite {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("launching remote script on {}", self.describe()))?;
-        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
-        let drainer = std::thread::spawn(move || {
-            let mut retained = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stderr_pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let room = (64 * 1024usize).saturating_sub(retained.len());
-                        retained.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-            }
-            retained
-        });
-        let mut stdout = Vec::new();
-        let read_result = child
-            .stdout
-            .take()
-            .expect("stdout piped")
-            .take(cap.saturating_add(1))
-            .read_to_end(&mut stdout);
-        let truncated = stdout.len() as u64 > cap;
-        if truncated {
-            stdout.truncate(cap as usize);
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stdout_drain = drain_pipe_bounded(
+            child.stdout.take().expect("stdout piped"),
+            cap,
+            progress.clone(),
+        );
+        let stderr_drain = drain_pipe_bounded(
+            child.stderr.take().expect("stderr piped"),
+            64 * 1024,
+            progress.clone(),
+        );
+        let (status, timed_out) = wait_on_progress(
+            &mut child,
+            &progress,
+            REMOTE_STALL_TIMEOUT,
+            Some(REMOTE_HARD_TIMEOUT),
+            &self.describe(),
+        )?;
+        let (stdout, truncated) = stdout_drain.join().unwrap_or_default();
+        let (stderr, _) = stderr_drain.join().unwrap_or_default();
+        if timed_out {
+            return Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::Transport,
+                &self.describe(),
+                format!(
+                    "remote script stalled — no reply progress in {}s or exceeded the {}s ceiling",
+                    REMOTE_STALL_TIMEOUT.as_secs(),
+                    REMOTE_HARD_TIMEOUT.as_secs()
+                ),
+            )
+            .into());
         }
-        if truncated || read_result.is_err() {
-            let _ = child.kill();
-        }
-        let status = child
-            .wait()
-            .with_context(|| format!("waiting on remote script on {}", self.describe()));
-        let stderr = drainer.join().unwrap_or_default();
-        read_result.with_context(|| format!("reading reply from {}", self.describe()))?;
         Ok(RemoteReply {
-            status: status?,
+            status,
             stdout,
             stderr,
             truncated,
@@ -20220,6 +20326,79 @@ mod tests {
             Some(b"0123".to_vec()),
             "stream read must truncate to exactly the cap"
         );
+    }
+
+    /// A remote exchange that moves no bytes must die at the stall
+    /// bound, not hang: `sleep` is the exact shape of a remote `cat`
+    /// blocking on a planted fifo — no output, no exit, forever. The
+    /// progress watchdog kills it and the caller sees `timed_out` —
+    /// never an unbounded `child.wait()`.
+    #[test]
+    fn remote_stalled_exchange_is_killed_not_a_hang() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("8")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let started = std::time::Instant::now();
+        let (status, timed_out) = super::wait_on_progress(
+            &mut child,
+            &progress,
+            std::time::Duration::from_secs(1),
+            None,
+            "stalled test child",
+        )
+        .unwrap();
+        assert!(timed_out, "a silent child must hit the stall bound");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the stall bound must kill promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(!status.success(), "a killed child cannot report success");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "a timed-out child must be reaped, not leaked"
+        );
+    }
+
+    /// The watchdog's other edge: a child that keeps producing bytes is
+    /// live traffic and must never be killed — liveness is measured by
+    /// progress, not by a fixed deadline, so long-moving exchanges
+    /// survive while silent stalls die.
+    #[test]
+    fn remote_progressing_exchange_is_not_killed() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("i=0; while [ $i -lt 6 ]; do echo tick; i=$((i+1)); sleep 0.4; done")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let drain = super::drain_pipe_bounded(
+            child.stdout.take().expect("stdout piped"),
+            4096,
+            progress.clone(),
+        );
+        // Runs ~2.4s total with output every 0.4s — never idle for the
+        // 1s stall bound.
+        let (status, timed_out) = super::wait_on_progress(
+            &mut child,
+            &progress,
+            std::time::Duration::from_secs(1),
+            None,
+            "progressing test child",
+        )
+        .unwrap();
+        let (bytes, _) = drain.join().unwrap_or_default();
+        assert!(!timed_out, "moving traffic must never trip the stall bound");
+        assert!(status.success());
+        assert!(!bytes.is_empty(), "progress bytes must be collected");
     }
 
     /// Forged/corrupt coordination metadata under rotation and respread
