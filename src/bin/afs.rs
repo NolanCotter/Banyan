@@ -17527,6 +17527,24 @@ mod tests {
         }
     }
 
+    fn erasure_test_snapshot_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap().flatten() {
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                erasure_test_snapshot_dir(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    fn erasure_test_restore_dir(snap: &std::path::Path, dst: &std::path::Path) {
+        std::fs::remove_dir_all(dst).unwrap();
+        erasure_test_snapshot_dir(snap, dst);
+    }
+
     /// Rollback/replay: a site that resurrects an older object state
     /// mid-protocol. Sealed generations survive a rolled-back replica
     /// (the remaining sites still quorum-serve them), a rollback during
@@ -17538,21 +17556,7 @@ mod tests {
         if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
-        let snapshot_dir = |src: &std::path::Path, dst: &std::path::Path| {
-            fn go(src: &std::path::Path, dst: &std::path::Path) {
-                std::fs::create_dir_all(dst).unwrap();
-                for entry in std::fs::read_dir(src).unwrap().flatten() {
-                    let path = entry.path();
-                    let target = dst.join(entry.file_name());
-                    if path.is_dir() {
-                        go(&path, &target);
-                    } else {
-                        std::fs::copy(&path, &target).unwrap();
-                    }
-                }
-            }
-            go(src, dst);
-        };
+        let snapshot_dir = erasure_test_snapshot_dir;
 
         // (a) Post-settle rollback: s0 restored to its gen-1-only state
         // after the add-file gen-2 commit. The rolled-back site simply
@@ -17571,8 +17575,7 @@ mod tests {
             super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
                 .unwrap();
             // Roll s0 back to the gen-1 snapshot: its e2 objects vanish.
-            std::fs::remove_dir_all(root.join("s0")).unwrap();
-            snapshot_dir(&snap, &root.join("s0"));
+            erasure_test_restore_dir(&snap, &root.join("s0"));
             let output = root.join("restored");
             super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
             assert_eq!(
@@ -17637,8 +17640,7 @@ mod tests {
                     })
                     .unwrap_or(false);
                 if landed {
-                    std::fs::remove_dir_all(root.join("s0")).unwrap();
-                    snapshot_dir(&snap, &root.join("s0"));
+                    erasure_test_restore_dir(&snap, &root.join("s0"));
                     rewound = true;
                     break;
                 }
@@ -17704,8 +17706,7 @@ mod tests {
             super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
                 .unwrap();
             // Replay the dead lease: s0 goes back to pre-commit state.
-            std::fs::remove_dir_all(root.join("s0")).unwrap();
-            snapshot_dir(&snap, &root.join("s0"));
+            erasure_test_restore_dir(&snap, &root.join("s0"));
             std::fs::write(input.join("c.txt"), b"post-ghost".repeat(200)).unwrap();
             let started = std::time::Instant::now();
             let res =
@@ -17751,8 +17752,7 @@ mod tests {
                 "(d) first prune must clear the orphan: {report}"
             );
             // Replay: the orphan reappears via rollback.
-            std::fs::remove_dir_all(root.join("s1")).unwrap();
-            snapshot_dir(&snap, &root.join("s1"));
+            erasure_test_restore_dir(&snap, &root.join("s1"));
             assert!(root.join("s1/manifest/a.txt.e1.w-aaa.json").exists());
             let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
             assert!(
@@ -17765,6 +17765,194 @@ mod tests {
                 erasure_tree_map(&output),
                 erasure_tree_map(&input),
                 "(d) gather is unchanged across prune replays"
+            );
+        }
+    }
+
+    /// Quorum-scale replay: rolling back a quorum-relevant fraction of
+    /// sites at once. A majority rewind leaves the second generation
+    /// under-replicated — gather serves the surviving generation
+    /// exactly and never synthesizes the lost one; the under-replicated
+    /// winner's manifests are never pruned away as residue; a minority
+    /// rewind still quorum-serves both generations; a total replay is a
+    /// clean slate — the epoch is honestly reusable because no evidence
+    /// of the lost generation survives anywhere; and exactly k intact
+    /// survivors still serve every committed file.
+    #[test]
+    fn erasure_replay_quorum_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let manifest_epochs = |site_dir: &std::path::Path, relative: &str| -> Vec<u64> {
+            let manifest_dir = site_dir
+                .join("manifest")
+                .join(std::path::Path::new(relative).parent().unwrap());
+            let mut epochs: Vec<u64> = std::fs::read_dir(&manifest_dir)
+                .map(|d| {
+                    d.flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            match super::erasure_parse_manifest_name(&name) {
+                                Some((rel, epoch, _)) if rel == relative => Some(epoch),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            epochs.sort_unstable();
+            epochs
+        };
+
+        // (a) Majority rewind: s0,s1,s2 replayed to gen-1 state after
+        // the add-file gen-2 — c.txt's winner survives on only 2 sites.
+        // Gather must not fabricate it; prune must not destroy it.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let gen1_b = std::fs::read(input.join("sub/b.bin")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let mut snaps = Vec::new();
+            for i in 0..3 {
+                let snap = root.join(format!("s{i}-snapshot"));
+                erasure_test_snapshot_dir(&root.join(format!("s{i}")), &snap);
+                snaps.push(snap);
+            }
+            std::fs::write(input.join("c.txt"), b"second-wave".repeat(300)).unwrap();
+            let gen2_c = std::fs::read(input.join("c.txt")).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            for (i, snap) in snaps.iter().enumerate() {
+                erasure_test_restore_dir(snap, &root.join(format!("s{i}")));
+            }
+            let output = root.join("restored");
+            let report =
+                super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
+            assert_eq!(std::fs::read(output.join("sub/b.bin")).unwrap(), gen1_b);
+            assert!(
+                !output.join("c.txt").exists(),
+                "(a) an under-quorum generation must never be fabricated: {report}"
+            );
+            // The surviving e2 evidence is a live committed generation,
+            // not residue — prune applies but must not destroy it.
+            let prune = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+            assert!(prune["safe_to_prune"].as_bool().unwrap());
+            assert!(
+                !manifest_epochs(&root.join("s3"), "c.txt").is_empty(),
+                "(a) under-replicated winner manifests must be kept: {prune}"
+            );
+            // A fresh spread re-replicates c.txt over the rewound sites.
+            let res =
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen3"));
+            assert!(
+                res.is_ok(),
+                "(a) re-replication over rewound sites must converge: {res:?}"
+            );
+            let output = root.join("restored-2");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("c.txt")).unwrap(), gen2_c);
+        }
+
+        // (b) Minority rewind: s0,s1 replayed — 3 manifest sites for
+        // c.txt still meet the data quorum; the union is fully served.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            for i in 0..2 {
+                let snap = root.join(format!("s{i}-snapshot"));
+                erasure_test_snapshot_dir(&root.join(format!("s{i}")), &snap);
+            }
+            std::fs::write(input.join("c.txt"), b"second-wave".repeat(300)).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            for i in 0..2 {
+                erasure_test_restore_dir(
+                    &root.join(format!("s{i}-snapshot")),
+                    &root.join(format!("s{i}")),
+                );
+            }
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) a minority rewind still quorum-serves the union"
+            );
+        }
+
+        // (c) Total replay: every site back to pre-gen-2 — the lost
+        // generation left no evidence anywhere, so the epoch is
+        // honestly reusable: the next spread reclaims epoch 2.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let mut snaps = Vec::new();
+            for i in 0..5 {
+                let snap = root.join(format!("s{i}-snapshot"));
+                erasure_test_snapshot_dir(&root.join(format!("s{i}")), &snap);
+                snaps.push(snap);
+            }
+            std::fs::write(input.join("c.txt"), b"second-wave".repeat(300)).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            for (i, snap) in snaps.iter().enumerate() {
+                erasure_test_restore_dir(snap, &root.join(format!("s{i}")));
+            }
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen3"))
+                .unwrap_or_else(|err| panic!("(c) clean-slate respread must commit: {err:#}"));
+            assert_eq!(
+                manifest_epochs(&root.join("s0"), "c.txt"),
+                vec![2],
+                "(c) a fully replayed generation leaves the epoch honestly reusable"
+            );
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(c) clean-slate recommit gathers byte-identical"
+            );
+        }
+
+        // (d) Exactly k survivors: s0,s1 replayed to a *pre-gen-1*
+        // state (empty), leaving s2-s4 — the minimum quorum — holding
+        // both sealed generations. Every committed file is served.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            std::fs::write(input.join("c.txt"), b"second-wave".repeat(300)).unwrap();
+            let gen2_c = std::fs::read(input.join("c.txt")).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            // s0,s1 lose everything — s2-s4 remain the minimum quorum.
+            for i in 0..2 {
+                std::fs::remove_dir_all(root.join(format!("s{i}"))).unwrap();
+            }
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
+            assert_eq!(
+                std::fs::read(output.join("c.txt")).unwrap(),
+                gen2_c,
+                "(d) exactly-k survivors still serve every committed generation"
             );
         }
     }
