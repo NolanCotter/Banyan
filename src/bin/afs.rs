@@ -6944,13 +6944,35 @@ impl ErasureSite {
         match self {
             ErasureSite::Local(root) => {
                 let mut names = Vec::new();
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name) = name.to_str() else { continue };
-                        if name.starts_with("lease-") && name.ends_with(".json") {
-                            names.push(name.to_string());
+                // A listing failure must surface, not masquerade as an
+                // empty directory: callers deciding deletion treat
+                // "no coordination objects" as live-evidence-free.
+                match fs::read_dir(root) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|error| -> anyhow::Error {
+                                ErasureSiteError::new(
+                                    ErasureSiteErrorKind::Transport,
+                                    &self.describe(),
+                                    format!("listing leases: {error}"),
+                                )
+                                .into()
+                            })?;
+                            let name = entry.file_name();
+                            let Some(name) = name.to_str() else { continue };
+                            if name.starts_with("lease-") && name.ends_with(".json") {
+                                names.push(name.to_string());
+                            }
                         }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("listing leases: {error}"),
+                        )
+                        .into())
                     }
                 }
                 Ok(erasure_scan_fault_filter(&self.describe(), names))
@@ -6999,13 +7021,32 @@ impl ErasureSite {
         match self {
             ErasureSite::Local(root) => {
                 let mut names = Vec::new();
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name) = name.to_str() else { continue };
-                        if name.starts_with("intent-") && name.ends_with(".json") {
-                            names.push(name.to_string());
+                match fs::read_dir(root) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|error| -> anyhow::Error {
+                                ErasureSiteError::new(
+                                    ErasureSiteErrorKind::Transport,
+                                    &self.describe(),
+                                    format!("listing intents: {error}"),
+                                )
+                                .into()
+                            })?;
+                            let name = entry.file_name();
+                            let Some(name) = name.to_str() else { continue };
+                            if name.starts_with("intent-") && name.ends_with(".json") {
+                                names.push(name.to_string());
+                            }
                         }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("listing intents: {error}"),
+                        )
+                        .into())
                     }
                 }
                 Ok(erasure_scan_fault_filter(&self.describe(), names))
@@ -7058,16 +7099,32 @@ impl ErasureSite {
             ErasureSite::Local(root) => {
                 let dir = root.join(relative);
                 let mut names = Vec::new();
-                if dir.is_dir() {
-                    let mut files = Vec::new();
-                    collect_tree_files(&dir, &dir, &mut files).map_err(|error| {
-                        ErasureSiteError::new(
+                // `dir.is_dir()` cannot distinguish a missing directory
+                // from an unreadable one — and an unreadable tree must
+                // surface, since a falsely-empty listing feeds keep-set
+                // and orphan decisions downstream.
+                match fs::metadata(&dir) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        let mut files = Vec::new();
+                        collect_tree_files(&dir, &dir, &mut files).map_err(|error| {
+                            ErasureSiteError::new(
+                                ErasureSiteErrorKind::Transport,
+                                &self.describe(),
+                                format!("listing {relative}: {error:#}"),
+                            )
+                        })?;
+                        names.extend(files.into_iter().map(|(relative, _)| relative));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Transport,
                             &self.describe(),
-                            format!("listing {relative}: {error:#}"),
+                            format!("listing {relative}: {error}"),
                         )
-                    })?;
-                    names.extend(files.into_iter().map(|(relative, _)| relative));
+                        .into())
+                    }
                 }
                 names
             }
@@ -7840,10 +7897,15 @@ fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
         if erasure_holder_epoch(&name).is_some() {
             continue;
         }
-        if let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
-            if let Ok(lease) = serde_json::from_slice::<ErasureLease>(&bytes) {
-                leases.push(lease);
-            }
+        // A listed name that cannot be read is evidence we cannot
+        // judge — propagate the transport error rather than pretend
+        // the lease is absent; a genuinely unparseable body still
+        // skips (it can never present a live deadline).
+        let Some(bytes) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)? else {
+            continue;
+        };
+        if let Ok(lease) = serde_json::from_slice::<ErasureLease>(&bytes) {
+            leases.push(lease);
         }
     }
     Ok(leases)
@@ -7979,7 +8041,7 @@ fn claim_lease_set(
                         persistent = persistent.max(epoch);
                     }
                 }
-                for entry in list_site_manifests(site).unwrap_or_default() {
+                for entry in list_site_manifests(site)? {
                     persistent = persistent.max(entry.epoch);
                 }
                 floors[site_index] = floors[site_index].max(persistent);
@@ -9254,10 +9316,6 @@ fn erasure_spread_inner(
         let manifest_rel = erasure_site_manifest_rel(&plan.relative, lease.epoch, &opts.writer);
         for (index, site) in sites.iter().enumerate() {
             let site_name = site.describe();
-            if plan.adopted[index] {
-                skipped += 1;
-                continue;
-            }
             // Renew per site, not per file: on a slow transport a single
             // file's commit can outlast the TTL between file-level
             // checkpoints.
@@ -9266,13 +9324,21 @@ fn erasure_spread_inner(
                     .with_context(|| "renewing erasure writer lease")?;
                 next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
             }
+            // The shard must verify against the manifest's declared
+            // digest whether or not the manifest itself is adopted —
+            // adoption only skips the manifest WRITE; a corrupt
+            // same-size object under the declared name is re-uploaded,
+            // never trusted.
             let shard_rel =
                 erasure_site_shard_rel(&plan.relative, index, &plan.manifest.shard_digests[index]);
-            let intact = site
-                .object_size(&shard_rel)
-                .with_context(|| format!("probing {site_name}"))?
-                == Some(plan.manifest.shard_len as u64);
-            if intact {
+            if erasure_shard_object_intact(
+                site,
+                &shard_rel,
+                plan.manifest.shard_len,
+                &plan.manifest.shard_digests[index],
+            )
+            .with_context(|| format!("probing {site_name}"))?
+            {
                 skipped += 1;
             } else {
                 site.write_object_atomic(&opts.writer, &shard_rel, &coded.shards[index])
@@ -9280,6 +9346,9 @@ fn erasure_spread_inner(
                 uploaded += 1;
             }
             erasure_fault("post-rename");
+            if plan.adopted[index] {
+                continue;
+            }
             site.write_object_atomic(&opts.writer, &manifest_rel, &plan.manifest_bytes)
                 .with_context(|| format!("committing manifest on {site_name}"))?;
             site_manifests[index].push(SiteManifestEntry {
@@ -9429,7 +9498,18 @@ fn erasure_prune_scan(
                 continue;
             }
         };
-        for lease in list_site_leases(site).unwrap_or_default() {
+        // Coordination evidence must be fail-closed: a listing or read
+        // failure is not "no evidence" — it is unverifiable evidence, so
+        // the site joins unreachable and `--apply` refuses below rather
+        // than deleting state an in-flight writer may still need.
+        let leases = match list_site_leases(site) {
+            Ok(leases) => leases,
+            Err(_) => {
+                unreachable.push(site_name.clone());
+                continue;
+            }
+        };
+        for lease in leases {
             let record = serde_json::json!({
                 "site": site_name, "kind": "lease",
                 "writer": lease.writer, "epoch": lease.epoch,
@@ -9453,27 +9533,45 @@ fn erasure_prune_scan(
                 DeadlineState::Dead => expired_coord += 1,
             }
         }
-        for name in site.list_intent_names().unwrap_or_default() {
-            if let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
-                if let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) {
-                    let record = serde_json::json!({
-                        "site": site_name, "kind": "intent",
-                        "writer": intent.writer, "epoch": intent.epoch,
-                        "deadline_unix_ms": intent.deadline_unix_ms,
-                    });
-                    match tracker
-                        .observe(index, &name, intent.deadline_unix_ms, intent.nonce, now)
-                        .state
-                    {
-                        DeadlineState::Live => live.push(record),
-                        DeadlineState::Pending => {
-                            unproven.push(record);
-                            expired_coord += 1;
-                        }
-                        DeadlineState::Dead => expired_coord += 1,
+        let intent_names = match site.list_intent_names() {
+            Ok(names) => names,
+            Err(_) => {
+                unreachable.push(site_name.clone());
+                continue;
+            }
+        };
+        let mut intent_read_failed = false;
+        for name in intent_names {
+            let bytes = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(_) => {
+                    unreachable.push(site_name.clone());
+                    intent_read_failed = true;
+                    break;
+                }
+            };
+            if let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) {
+                let record = serde_json::json!({
+                    "site": site_name, "kind": "intent",
+                    "writer": intent.writer, "epoch": intent.epoch,
+                    "deadline_unix_ms": intent.deadline_unix_ms,
+                });
+                match tracker
+                    .observe(index, &name, intent.deadline_unix_ms, intent.nonce, now)
+                    .state
+                {
+                    DeadlineState::Live => live.push(record),
+                    DeadlineState::Pending => {
+                        unproven.push(record);
+                        expired_coord += 1;
                     }
+                    DeadlineState::Dead => expired_coord += 1,
                 }
             }
+        }
+        if intent_read_failed {
+            continue;
         }
         for entry in entries {
             by_rel
@@ -9565,6 +9663,31 @@ fn erasure_prune_publishable(
     }
 }
 
+/// Whether the object at `shard_rel` is the shard the manifest
+/// declares — verified against `expected_digest`, never size alone. A
+/// right-size wrong-bytes object (bit-rot, a partial repair, or junk
+/// planted under the declared digest-tag name) must answer `false` so
+/// the caller re-uploads instead of certifying bytes it never checked;
+/// size-only trusting made corruption permanent — every re-spread
+/// skipped the object the manifest claimed was there. The size probe
+/// stays first as the cheap reject before paying for the bytes.
+fn erasure_shard_object_intact(
+    site: &ErasureSite,
+    shard_rel: &str,
+    shard_len: usize,
+    expected_digest: &str,
+) -> Result<bool> {
+    match site.object_size(shard_rel)? {
+        None => return Ok(false),
+        Some(size) if size != shard_len as u64 => return Ok(false),
+        _ => {}
+    }
+    let bytes = site
+        .read_object_stream(shard_rel, (shard_len as u64).saturating_add(1))?
+        .unwrap_or_default();
+    Ok(bytes.len() == shard_len && blake3::hash(&bytes).to_hex().to_string() == expected_digest)
+}
+
 fn erasure_prune_sites(
     sites: &[ErasureSite],
     apply: bool,
@@ -9652,16 +9775,17 @@ fn erasure_prune_sites(
     // scan and the reconstructability shard check both consume the
     // same snapshot, so a deletion verdict can never rest on a listing
     // the keep-set did not see.
-    let site_data: Vec<Vec<String>> = sites
-        .iter()
-        .map(|site| {
-            if unreachable.contains(&site.describe()) {
-                Vec::new()
-            } else {
-                site.list_objects("data").unwrap_or_default()
-            }
-        })
-        .collect();
+    let mut site_data: Vec<Vec<String>> = Vec::with_capacity(sites.len());
+    for site in sites {
+        if unreachable.contains(&site.describe()) {
+            site_data.push(Vec::new());
+        } else {
+            // A shard listing we cannot read feeds the orphan and
+            // keep-set decisions — surface it rather than collect
+            // against a partial view.
+            site_data.push(site.list_objects("data")?);
+        }
+    }
     // Shard object names the reconstructability walks accepted — they
     // must join the keep set so a verdict cannot orphan its own proof.
     let mut justified_shards: std::collections::BTreeSet<String> =
@@ -10944,6 +11068,147 @@ mod tests {
         );
         assert_eq!(report["files_incomplete"].as_u64().unwrap_or(0), 1);
         assert_eq!(report["files_blocked"], serde_json::json!(["a.txt"]));
+    }
+
+    /// A committed shard corrupted IN PLACE (same size, wrong bytes —
+    /// bit-rot, a partial repair, or planted junk under the declared
+    /// digest-tag name) is not "intact": the commit pass must verify
+    /// the object against the manifest's declared digest and re-upload
+    /// when it disagrees. A size-only skip makes the corruption
+    /// permanent — every re-spread skips it again and the gather keeps
+    /// blocking on a manifest that certifies bytes the site lost.
+    #[test]
+    fn erasure_spread_reuploads_size_matching_corrupt_shard() {
+        use super::erasure_spread;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"repairable".repeat(50)).unwrap();
+        let sites = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites.clone()).children(5);
+        // data=3 parity=0: one corrupt shard already blocks the gather.
+        erasure_spread(&input, &site_list, 3, 0).unwrap();
+
+        let corrupt_shard = |site: &str| -> (std::path::PathBuf, Vec<u8>) {
+            let shard_dir = sites.join(site).join("data/a.txt");
+            let shard = std::fs::read_dir(&shard_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let original = std::fs::read(&shard).unwrap();
+            let mut bytes = original.clone();
+            bytes[0] ^= 0xff;
+            std::fs::write(&shard, &bytes).unwrap();
+            (shard, original)
+        };
+        // site-01 keeps its e1 manifest: the re-spread ADOPTS it, so
+        // the shard is never even probed. site-02 loses the manifest:
+        // the commit's intact probe must look past the matching size.
+        let (shard_a, original_a) = corrupt_shard("site-01");
+        let (shard_b, original_b) = corrupt_shard("site-02");
+        std::fs::remove_file(
+            sites.join("site-02/manifest").join(
+                std::fs::read_dir(sites.join("site-02/manifest"))
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with("a.txt.e"))
+                    .unwrap()
+                    .file_name(),
+            ),
+        )
+        .unwrap();
+
+        // Sanity: two corrupt shards already block the gather.
+        let blocked_out = temp.path().join("blocked");
+        let report = super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites.clone())
+                .list_site_children()
+                .unwrap(),
+            &blocked_out,
+        )
+        .unwrap();
+        assert_eq!(report["files_blocked"], serde_json::json!(["a.txt"]));
+
+        // Re-spread must detect the wrong bytes behind the matching
+        // size on BOTH paths and re-upload — after which the gather
+        // serves again.
+        erasure_spread(&input, &site_list, 3, 0).unwrap();
+        for (site, shard, original) in [
+            ("site-01", &shard_a, &original_a),
+            ("site-02", &shard_b, &original_b),
+        ] {
+            assert_eq!(
+                &std::fs::read(shard).unwrap(),
+                original,
+                "{site}: the corrupt object was left in place — re-spread skipped it"
+            );
+        }
+        let healed_out = temp.path().join("healed");
+        let healed = super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites.clone())
+                .list_site_children()
+                .unwrap(),
+            &healed_out,
+        )
+        .unwrap();
+        assert_eq!(healed["files_blocked"], serde_json::json!([]));
+        assert_eq!(
+            std::fs::read(healed_out.join("a.txt")).unwrap(),
+            b"repairable".repeat(50)
+        );
+    }
+
+    /// Coordination evidence must be fail-closed: a `lease-`/`intent-`
+    /// object the listing names but the reader cannot open is
+    /// unverifiable evidence, not absent evidence. With apply-mode
+    /// prune a hidden live lease flips the live-evidence check off,
+    /// so deletion could proceed while a writer is in flight — the
+    /// unreadable object must instead park the site in unreachable and
+    /// refuse the whole operation.
+    #[test]
+    fn erasure_prune_refuses_on_unreadable_coordination_objects() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"guarded".repeat(40)).unwrap();
+        let sites_root = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites_root.clone()).children(3);
+        super::erasure_spread(&input, &site_list, 3, 0).unwrap();
+        // Deletable material so apply has real work to do — under the
+        // bug it proceeds while a live lease sits unread.
+        std::fs::write(
+            sites_root.join("site-00/data/a.txt/shard-000-0000000000000000.bin"),
+            b"orphan",
+        )
+        .unwrap();
+        for name in ["lease-w-live.json", "intent-e9.w-live.json"] {
+            let path = sites_root.join("site-00").join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let result = super::erasure_prune_sites(&site_list, true, 1_500);
+        let restore = |name: &str| {
+            let path = sites_root.join("site-00").join(name);
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&path, perms).unwrap();
+        };
+        restore("lease-w-live.json");
+        restore("intent-e9.w-live.json");
+        let err = result.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("Fenced") && text.contains("unreachable site"),
+            "apply over unreadable coordination evidence must refuse as unreachable, got {text}"
+        );
+        // And with the evidence readable again the orphan still goes.
+        let report = super::erasure_prune_sites(&site_list, true, 1_500).unwrap();
+        assert!(report["objects_removed"].as_u64().unwrap() >= 1);
     }
 
     #[test]
