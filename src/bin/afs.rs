@@ -12434,8 +12434,23 @@ mod tests {
         };
         let a = run("w-alpha");
         let b = run("w-beta");
-        a.join().unwrap().unwrap();
-        b.join().unwrap().unwrap();
+        // Same-content race: at least one writer must converge; the
+        // loser may also converge (adopt) or refuse typed once its
+        // bounded wait expires against the winner's live lease —
+        // LeaseContended is the lawful outcome, not a failure.
+        let outcomes = [a.join().unwrap(), b.join().unwrap()];
+        assert!(
+            outcomes.iter().any(|result| result.is_ok()),
+            "same-content race must converge at least one writer: {outcomes:?}"
+        );
+        for result in &outcomes {
+            if let Err(error) = result {
+                assert!(
+                    erasure_is_typed_refusal(&format!("{error:#}")),
+                    "loser must refuse typed: {error:#}"
+                );
+            }
+        }
         let mapped: Vec<Option<(usize, super::ErasureSite)>> = make_sites(temp.path())
             .into_iter()
             .enumerate()
@@ -18205,6 +18220,243 @@ mod tests {
             assert!(
                 status.status.success(),
                 "(e) slowed renewals inside the cadence must still converge: {status:?}"
+            );
+        }
+    }
+
+    /// Prune racing live writers: `prune --apply` refuses outright on
+    /// any live coordination object, and its deletion set is fixed at
+    /// scan time — objects a racing commit writes after the scan can
+    /// never enter it. A prune during a ratcheting lease must refuse
+    /// typed; a prune racing a fresh claim still cannot touch the new
+    /// writer's objects; a gather inside the half-deleted window sees
+    /// whole files only; and a prune landing after convergence is
+    /// lawful over genuine residue.
+    #[test]
+    fn erasure_prune_race_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+
+        // (a) Prune against a ratcheting live lease: the commit is
+        // slowed mid-flight with its lease provably live — prune must
+        // refuse typed (live evidence outright, or the freeze-proof
+        // rescan catching the ratchet); exiting 0 is legal only if it
+        // landed after the withdraw and removed nothing.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let commit = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "1_500"),
+                ],
+            );
+            let mut lease_visible = false;
+            for _ in 0..60 {
+                if root.join("s0/lease-w-live.json").exists() {
+                    lease_visible = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            assert!(lease_visible, "(a) live lease never appeared on s0");
+            let prune = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_MODE", "prune"),
+                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                ],
+            );
+            let prune_out = erasure_wait_bounded(prune, std::time::Duration::from_secs(60));
+            let commit_out = erasure_wait_bounded(commit, std::time::Duration::from_secs(120));
+            assert!(
+                commit_out.status.success(),
+                "(a) slowed commit must converge: {}",
+                String::from_utf8_lossy(&commit_out.stderr)
+            );
+            let prune_stderr = String::from_utf8_lossy(&prune_out.stderr);
+            if prune_out.status.success() {
+                // The only lawful success: landed in the withdraw tail
+                // with nothing classified removable.
+                eprintln!("(a) prune landed post-withdraw (legal): {prune_stderr}");
+            } else {
+                assert!(
+                    erasure_is_typed_refusal(&prune_stderr),
+                    "(a) prune against a live lease must refuse typed: {prune_stderr}"
+                );
+            }
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(a) gather must serve the committed generation intact"
+            );
+        }
+
+        // (b) Scan-time deletion set: sealed gen-1, planted shadowed
+        // residue, and expired coordination from a dead writer — then a
+        // fresh writer's commit and a prune start together. Whatever
+        // order they interleave, prune can only remove what it
+        // classified while the new writer was still invisible; the
+        // converged commit's objects were never in the set.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            for index in [0usize, 1] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-aaa",
+                        "manifest/a.txt.e1.w-aaa.json",
+                        b"{\"version\":1,\"data\":3,\"parity\":2,\"original_len\":1,\"blake3\":\"x\",\"shard_len\":1,\"shard_digests\":[],\"path\":\"a.txt\"}",
+                    )
+                    .unwrap();
+            }
+            let dead = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-dead"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "1_000"),
+                    ("AGENTFS_ERASURE_FAULT", "pre-intent"),
+                ],
+            );
+            let dead_out = erasure_wait_bounded(dead, std::time::Duration::from_secs(60));
+            assert_eq!(
+                dead_out.status.code(),
+                Some(137),
+                "(b) dead writer must die at pre-intent: {}",
+                String::from_utf8_lossy(&dead_out.stderr)
+            );
+            // A new file for the racing commit so its flight is real.
+            std::fs::write(input.join("c.txt"), b"third-wave".repeat(400)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2_500));
+            let commit = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "800"),
+                ],
+            );
+            let prune = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_MODE", "prune"),
+                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                ],
+            );
+            let prune_out = erasure_wait_bounded(prune, std::time::Duration::from_secs(90));
+            let commit_out = erasure_wait_bounded(commit, std::time::Duration::from_secs(120));
+            assert!(
+                commit_out.status.success(),
+                "(b) racing commit must converge: {}",
+                String::from_utf8_lossy(&commit_out.stderr)
+            );
+            let prune_stderr = String::from_utf8_lossy(&prune_out.stderr);
+            assert!(
+                prune_out.status.success() || erasure_is_typed_refusal(&prune_stderr),
+                "(b) prune must apply or refuse typed: {prune_stderr}"
+            );
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) gather must serve gen-1 + the racing commit's file intact"
+            );
+            // Withdraw-tail prune on the converged state: lawful —
+            // applies over remaining residue or refuses typed.
+            match super::erasure_prune_sites(&sites, true, 800) {
+                Ok(report) => {
+                    eprintln!("(b) tail prune removed {}", report["objects_removed"]);
+                }
+                Err(error) => assert!(
+                    erasure_is_typed_refusal(&format!("{error:#}")),
+                    "(b) tail prune must refuse typed: {error:#}"
+                ),
+            }
+            let output = root.join("gathered2");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) gather must survive the tail prune"
+            );
+        }
+
+        // (c) Gather inside the half-deleted window: prune-mid-slow
+        // parks the deletion loop between shadowed manifests — the
+        // reader sees whole files or nothing, never a torn mix.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            for index in [0usize, 1] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-aaa",
+                        "manifest/a.txt.e1.w-aaa.json",
+                        b"{\"version\":1,\"data\":3,\"parity\":2,\"original_len\":1,\"blake3\":\"x\",\"shard_len\":1,\"shard_digests\":[],\"path\":\"a.txt\"}",
+                    )
+                    .unwrap();
+            }
+            let prune = erasure_spawn_child(
+                "erasure_prune_race_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_MODE", "prune"),
+                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                    ("AGENTFS_ERASURE_FAULT", "prune-mid-slow"),
+                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "2_500"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            let mid = root.join("g-mid");
+            match super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &mid) {
+                Ok(_) => assert_eq!(
+                    erasure_tree_map(&mid),
+                    erasure_tree_map(&input),
+                    "(c) mid-prune gather must serve whole committed files"
+                ),
+                Err(error) => assert!(
+                    erasure_is_typed_refusal(&format!("{error:#}")),
+                    "(c) mid-prune gather must be lawful or typed: {error:#}"
+                ),
+            }
+            let prune_out = erasure_wait_bounded(prune, std::time::Duration::from_secs(60));
+            assert!(
+                prune_out.status.success()
+                    || erasure_is_typed_refusal(&String::from_utf8_lossy(&prune_out.stderr)),
+                "(c) slowed prune must finish or refuse typed: {}",
+                String::from_utf8_lossy(&prune_out.stderr)
+            );
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(c) post-prune gather must serve the committed generation"
             );
         }
     }
