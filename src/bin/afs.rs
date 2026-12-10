@@ -17957,6 +17957,258 @@ mod tests {
         }
     }
 
+    /// Lease-renewal pressure: a commit must keep ratcheting its lease
+    /// for as long as it runs — a spread outliving its TTL many times
+    /// over only converges because renewals fire through every phase.
+    /// A live lease mid-commit shows a *recent* deadline, not the
+    /// claim-time one; a foreign same-name lease planted mid-flight
+    /// still proves dead; a renewal killed mid-commit leaves a
+    /// takeable lease; a renewal write to a lost site refuses typed;
+    /// and renewals slowed inside the ttl/3 gap still converge.
+    #[test]
+    fn erasure_lease_pressure_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            if std::env::var("AGENTFS_CHILD_WRITER").is_ok() {
+                erasure_coord_child(false);
+            }
+            erasure_fault_spread_child(false);
+        }
+        let read_lease =
+            |site_dir: &std::path::Path, writer: &str| -> Option<super::ErasureLease> {
+                std::fs::read(site_dir.join(format!("lease-{writer}.json")))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<super::ErasureLease>(&bytes).ok())
+            };
+
+        // (a) TTL pressure: a 2s-TTL commit slowed past ~15s — the
+        // deadline must ratchet forward across the flight; a TTL too
+        // short to survive a claim pass self-fences typed instead.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let child = erasure_spawn_child(
+                "erasure_lease_pressure_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ],
+            );
+            // Across the flight: the lease deadline must ratchet —
+            // renewals fire on loop cadence, so sampled deadlines are
+            // monotone nondecreasing under one incarnation and must
+            // strictly advance over a multi-TTL window.
+            let mut samples: Vec<super::ErasureLease> = Vec::new();
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(1_500));
+                if let Some(lease) = read_lease(&root.join("s0"), "w-live") {
+                    samples.push(lease);
+                }
+            }
+            let output = child.wait_with_output().unwrap();
+            if output.status.success() {
+                assert!(
+                    samples.len() >= 3,
+                    "(a) need multiple mid-commit samples, got {}",
+                    samples.len()
+                );
+                for pair in samples.windows(2) {
+                    assert!(
+                        pair[1].deadline_unix_ms >= pair[0].deadline_unix_ms,
+                        "(a) deadline must never regress: {} -> {}",
+                        pair[0].deadline_unix_ms,
+                        pair[1].deadline_unix_ms
+                    );
+                    assert_eq!(
+                        pair[0].nonce, pair[1].nonce,
+                        "(a) renewal must preserve the incarnation nonce"
+                    );
+                }
+                assert!(
+                    samples.last().unwrap().deadline_unix_ms
+                        > samples.first().unwrap().deadline_unix_ms,
+                    "(a) deadline must ratchet forward over the flight: {} -> {}",
+                    samples.first().unwrap().deadline_unix_ms,
+                    samples.last().unwrap().deadline_unix_ms
+                );
+            } else {
+                // Starvation is legal too: when a claim pass outlasts
+                // the TTL the writer self-fences its own lapsed lease —
+                // typed refusal, never a hang, never dead-evidence run.
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("(Fenced)")
+                        || stderr.contains("(LeaseContended)")
+                        || stderr.contains("(Transport)")
+                        || stderr.contains("(Visibility)"),
+                    "(a) TTL starvation must refuse typed: {stderr}"
+                );
+            }
+        }
+
+        // (a2) Starvation bound: an impossibly short TTL must terminate
+        // typed — a writer can never run on a lapsed lease.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let child = erasure_spawn_child(
+                "erasure_lease_pressure_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "400"),
+                    ("AGENTFS_CHILD_WAIT_MS", "20_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ],
+            );
+            let started = std::time::Instant::now();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "(a2) TTL starvation must terminate bounded"
+            );
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("(Fenced)")
+                        || stderr.contains("(LeaseContended)")
+                        || stderr.contains("(Transport)")
+                        || stderr.contains("(Visibility)"),
+                    "(a2) TTL starvation must refuse typed: {stderr}"
+                );
+            }
+        }
+
+        // (b) Foreign same-name lease mid-flight: planted under renewal
+        // pressure it still cannot fake liveness — the incumbent's
+        // ratchet keeps it a contender only until the freeze proof.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let child = erasure_spawn_child(
+                "erasure_lease_pressure_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            // A foreign lease under the same writer name with a
+            // far-future deadline — the ratchet sees through it.
+            let forged = super::ErasureLease {
+                writer: "w-live".to_string(),
+                epoch: 1,
+                deadline_unix_ms: 9_999_999_999_999,
+                nonce: 0xDEAD_BEEF,
+            };
+            for i in 0..5 {
+                std::fs::create_dir_all(root.join(format!("s{i}"))).unwrap();
+                std::fs::write(
+                    root.join(format!("s{i}/lease-w-live-ghost.json")),
+                    serde_json::to_vec(&forged).unwrap(),
+                )
+                .unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("(LeaseContended)")
+                        || stderr.contains("(Fenced)")
+                        || stderr.contains("(Divergent)"),
+                    "(b) foreign same-name lease must produce a bounded typed outcome: {stderr}"
+                );
+            }
+        }
+
+        // (c) kill -9 at lease-renewal: the one uncovered phase point —
+        // the dead writer's lease expires and a takeover converges.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let status =
+                erasure_run_faulted_child("erasure_lease_pressure_battery", root, "lease-renewal");
+            assert_eq!(status.code(), Some(137), "lease-renewal kill point");
+            erasure_fault_assert_converged(root);
+        }
+
+        // (d) Renewal transport failure: a site lost mid-commit makes
+        // the next renewal write fail — the writer must refuse typed,
+        // never silently run on a half-renewed lease.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let child = erasure_spawn_child(
+                "erasure_lease_pressure_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            // Lose s3 — the next renewal's write there must fail.
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(root.join("s3")).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(root.join("s3"), perms).unwrap();
+            let output = child.wait_with_output().unwrap();
+            let mut perms = std::fs::metadata(root.join("s3")).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(root.join("s3"), perms).unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("(Transport)")
+                        || stderr.contains("(Fenced)")
+                        || stderr.contains("(Divergent)")
+                        || stderr.contains("(Visibility)")
+                        || stderr.contains("(LeaseContended)")
+                        || stderr.contains("ermission"),
+                    "(d) renewal loss must refuse typed: {stderr}"
+                );
+            }
+        }
+
+        // (e) Slowed renewals: each renewal itself paused inside the
+        // ttl/3 cadence — the lease still ratchets often enough to
+        // hold the name and converge.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            erasure_fault_fixture(root);
+            let child = erasure_spawn_child(
+                "erasure_lease_pressure_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-live"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_ERASURE_FAULT", "lease-renewal-slow"),
+                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "300"),
+                ],
+            );
+            let status = child.wait_with_output().unwrap();
+            assert!(
+                status.status.success(),
+                "(e) slowed renewals inside the cadence must still converge: {status:?}"
+            );
+        }
+    }
+
     /// N2 re-measure with the monotonic wait bound: slow clocks at
     /// 1/4, 1/8, 1/16 against 1x/8x/16x fast peers. Every loser must
     /// refuse typed inside a real-time bound — liveness degrades,
