@@ -9550,6 +9550,7 @@ fn erasure_gather_sites(
     fs::create_dir_all(output)?;
     let mut files = 0usize;
     let mut files_incomplete = 0usize;
+    let mut files_blocked: Vec<String> = Vec::new();
     let mut bytes = 0u64;
     for (relative, locations) in &manifests {
         validate_erasure_relative(relative)
@@ -9662,6 +9663,7 @@ fn erasure_gather_sites(
                 "agentfs: WARNING: {relative} has no manifest content committed on enough sites (in-flight or orphaned spread); skipping"
             );
             files_incomplete += 1;
+            files_blocked.push(relative.clone());
             continue;
         };
         let winner_key = erasure_manifest_key(manifest);
@@ -9679,10 +9681,15 @@ fn erasure_gather_sites(
             }
         }
         if manifest.version != 1 {
-            return Err(anyhow!(
-                "unsupported erasure manifest version {} for {relative}",
+            // A per-file refusal, not a gather abort: one unreadable or
+            // forged winner must not zero output for every other file.
+            eprintln!(
+                "agentfs: WARNING: unsupported erasure manifest version {} for {relative}; skipping",
                 manifest.version
-            ));
+            );
+            files_incomplete += 1;
+            files_blocked.push(relative.clone());
+            continue;
         }
         // Publish rule: a file only counts once its winning manifest is
         // committed on enough sites (the manifest is written after its
@@ -9694,6 +9701,7 @@ fn erasure_gather_sites(
                 "agentfs: WARNING: {relative} manifest committed on only {winner_sites} of {required} required sites (in-flight or orphaned spread); skipping",
             );
             files_incomplete += 1;
+            files_blocked.push(relative.clone());
             continue;
         }
         let verify_shards = manifest.shard_digests.len() == total;
@@ -9772,18 +9780,28 @@ fn erasure_gather_sites(
         }
         let available = shards.iter().filter(|shard| shard.is_some()).count();
         if available < manifest.data {
-            return Err(anyhow!(
-                "cannot reconstruct {relative}: only {available} of {} required shards survive",
+            eprintln!(
+                "agentfs: WARNING: cannot reconstruct {relative}: only {available} of {} required shards survive; skipping",
                 manifest.data
-            ));
+            );
+            files_incomplete += 1;
+            files_blocked.push(relative.clone());
+            continue;
         }
         let reconstructed = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
         let digest = blake3::hash(&reconstructed).to_hex().to_string();
         if digest != manifest.blake3 {
-            return Err(anyhow!(
-                "reconstructed {relative} BLAKE3 {digest} does not match manifest {} — refusing to publish",
+            // A quorum-winning manifest that fails verification is
+            // forged evidence: refuse its bytes loudly, but let every
+            // other file still publish — one poisoned rel must not
+            // zero the whole gather.
+            eprintln!(
+                "agentfs: WARNING: reconstructed {relative} BLAKE3 {digest} does not match manifest {} — refusing to publish",
                 manifest.blake3
-            ));
+            );
+            files_incomplete += 1;
+            files_blocked.push(relative.clone());
+            continue;
         }
         erasure_fault("gather-pre-publish");
         write_file_atomically(&output.join(relative), &reconstructed)?;
@@ -9794,6 +9812,7 @@ fn erasure_gather_sites(
         "files": files,
         "bytes": bytes,
         "files_incomplete": files_incomplete,
+        "files_blocked": files_blocked,
     }))
 }
 
@@ -10479,6 +10498,46 @@ mod tests {
             std::fs::read(output.join("a.txt")).unwrap(),
             b"corruption-detection".repeat(50)
         );
+    }
+
+    #[test]
+    fn erasure_gather_lost_quorum_reports_blocked_not_err() {
+        use super::erasure_spread;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(input.join("sub")).unwrap();
+        std::fs::write(input.join("a.txt"), b"quorum-loss".repeat(100)).unwrap();
+        std::fs::write(input.join("sub/b.bin"), b"quorum-loss-b".repeat(100)).unwrap();
+        let sites = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites.clone()).children(5);
+        erasure_spread(&input, &site_list, 3, 2).unwrap();
+
+        // Destroy a.txt shards on enough sites that fewer than `data`
+        // can possibly be found — the file is unrecoverable but must
+        // not abort the gather: it reports blocked, b.bin still serves.
+        for site in ["site-00", "site-01", "site-02"] {
+            let dir = sites.join(site).join("data/a.txt");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let output = temp.path().join("restored");
+        let report = super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites.clone())
+                .list_site_children()
+                .unwrap(),
+            &output,
+        )
+        .expect("one unrecoverable file must not abort the gather");
+        assert!(!output.join("a.txt").exists());
+        assert_eq!(
+            std::fs::read(output.join("sub/b.bin")).unwrap(),
+            b"quorum-loss-b".repeat(100)
+        );
+        assert_eq!(report["files_incomplete"].as_u64().unwrap_or(0), 1);
+        assert_eq!(report["files_blocked"], serde_json::json!(["a.txt"]));
     }
 
     #[test]
@@ -19490,8 +19549,9 @@ mod tests {
         // (e) A forged manifest that DOES clear the floor (data=3,
         // matching replicas on 3 sites, but wrong blake3 vs. the real
         // shard bytes it claims) reaches decode and fails the whole-file
-        // BLAKE3 — the fail-closed publish refusal holds. The gather
-        // refuses rather than publish bytes the evidence cannot back.
+        // BLAKE3 — the publish refusal is per-file: the poisoned rel is
+        // reported blocked and every other file still gathers. One
+        // poisoned rel must not zero the whole gather's output.
         {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
@@ -19522,14 +19582,22 @@ mod tests {
                     .unwrap();
             }
             let output = root.join("gathered");
-            let refusal = super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output);
-            assert!(
-                refusal.is_err(),
-                "(e) a quorate-but-unverifiable forged winner must fail closed"
-            );
+            let report = super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output)
+                .expect("(e) one poisoned rel must not abort the gather");
             assert!(
                 !output.join("a.txt").exists(),
                 "(e) no partial publish under a forged winner"
+            );
+            assert_eq!(
+                std::fs::read(output.join("sub/b.bin")).unwrap(),
+                std::fs::read(input.join("sub/b.bin")).unwrap(),
+                "(e) unpoisoned files still gather under a forged winner"
+            );
+            assert_eq!(report["files_incomplete"].as_u64().unwrap_or(0), 1);
+            assert_eq!(
+                report["files_blocked"],
+                serde_json::json!(["a.txt"]),
+                "(e) the blocked rel is named for operator cleanup"
             );
         }
 
@@ -20278,9 +20346,19 @@ mod tests {
                 std::collections::BTreeMap::new();
             let mut serving: std::collections::BTreeMap<&'static str, Vec<Vec<u8>>> =
                 std::collections::BTreeMap::new();
-            let mut decode_abort_possible = false;
+            // Per-file refusal contract: a quorum-replicated but
+            // unverifiable winner blocks only its own rel — the rel is
+            // reported in files_incomplete/files_blocked, never serves,
+            // and never aborts the gather. A rel whose passing
+            // candidates are ALL decode-invalid is deterministically
+            // blocked; a mix of invalid and serving candidates resolves
+            // by manifest order, so it sits in the ambiguous band.
+            let mut det_blocked: std::collections::BTreeSet<&'static str> =
+                std::collections::BTreeSet::new();
             let mut expected_incomplete = 0u64;
+            let mut ambiguous_incomplete = 0u64;
             for rel in rels {
+                let any_manifest_object = forges.iter().any(|f| f.rel == rel);
                 let group: Vec<&Forge> =
                     forges.iter().filter(|f| f.rel == rel && f.parsed).collect();
                 let real_floor = if sealed.contains_key(rel) { 3 } else { 0 };
@@ -20298,17 +20376,21 @@ mod tests {
                     .collect();
                 may_win.insert(rel, !passing.is_empty());
                 for f in &passing {
-                    if f.decode_invalid {
-                        decode_abort_possible = true;
-                    }
                     if let Some(payload) = &f.serves {
                         serving.entry(rel).or_default().push(payload.clone());
                     }
                 }
+                let invalid_passing = passing.iter().filter(|f| f.decode_invalid).count();
+                if !passing.is_empty() && invalid_passing == passing.len() {
+                    det_blocked.insert(rel);
+                    expected_incomplete += 1;
+                } else if invalid_passing > 0 {
+                    ambiguous_incomplete += 1;
+                }
                 // A forged-only rel (no sealed generation) reports
-                // incomplete whenever its manifest group exists but no
-                // candidate can lawfully win.
-                if !sealed.contains_key(rel) && passing.is_empty() && !group.is_empty() {
+                // incomplete whenever a manifest object exists for it
+                // — parseable or not — but no candidate can lawfully win.
+                if !sealed.contains_key(rel) && passing.is_empty() && any_manifest_object {
                     expected_incomplete += 1;
                 }
             }
@@ -20352,14 +20434,17 @@ mod tests {
             };
             match &gather {
                 Ok(report) => {
-                    assert!(
-                        !decode_abort_possible,
-                        "seed {seed}: gather should have aborted on the                          decode-invalid winner"
-                    );
                     let (gathered, lawful_forged) = check_tree(&output, "gather");
                     *cover.entry("forged_won_lawful".into()).or_insert(0) += lawful_forged as u64;
                     for rel in sealed.keys() {
                         let present = gathered.get(rel.as_str());
+                        if det_blocked.contains(rel.as_str()) {
+                            assert!(
+                                present.is_none(),
+                                "seed {seed}: {rel} served under an unverifiable winner"
+                            );
+                            continue;
+                        }
                         assert!(
                             present.is_some(),
                             "seed {seed}: sealed {rel} missing from gather output"
@@ -20372,32 +20457,51 @@ mod tests {
                             );
                         }
                     }
-                    assert_eq!(
-                        report["files_incomplete"].as_u64().unwrap_or(u64::MAX),
-                        expected_incomplete,
+                    let incomplete = report["files_incomplete"].as_u64().unwrap_or(u64::MAX);
+                    assert!(
+                        (expected_incomplete..=expected_incomplete + ambiguous_incomplete)
+                            .contains(&incomplete),
                         "seed {seed}: files_incomplete accounting drifted: {report} gathered={:?} forges={forges:?}",
                         gathered.keys().collect::<Vec<_>>()
                     );
+                    // files_blocked names every incomplete rel, 1:1, so
+                    // an operator can delete exactly the poisoned
+                    // manifests.
+                    let blocked = report["files_blocked"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        blocked.len() as u64,
+                        incomplete,
+                        "seed {seed}: files_blocked must name every incomplete rel: {report}"
+                    );
+                    for rel in &det_blocked {
+                        assert!(
+                            blocked.iter().any(|v| v.as_str() == Some(*rel)),
+                            "seed {seed}: deterministically blocked {rel} missing from files_blocked: {report}"
+                        );
+                    }
+                    if !det_blocked.is_empty() {
+                        *cover.entry("gather_blocked".into()).or_insert(0) += 1;
+                    }
                 }
                 Err(error) => {
-                    // A quorum-replicated but decode-invalid manifest
-                    // aborts the whole gather with a typed error — the
-                    // candidate-2 contract, recorded not changed.
-                    assert!(
-                        decode_abort_possible,
-                        "seed {seed}: gather refused without a decode-invalid winner: {error:#}"
-                    );
+                    // Per-file refusals report through files_blocked; a
+                    // whole-gather Err remains lawful for structural
+                    // failures (site listings, manifest-tree, output IO)
+                    // — it must stay typed, and still must not leave
+                    // forged bytes at rels a forgery could not win.
                     let text = format!("{error:#}");
                     assert!(
                         text.contains("reconstruct")
                             || text.contains("shard")
                             || text.contains("manifest")
-                            || text.contains("decod"),
+                            || text.contains("decod")
+                            || text.contains("site"),
                         "seed {seed}: gather refused untyped: {text}"
                     );
                     *cover.entry("gather_err_abort".into()).or_insert(0) += 1;
-                    // Aborted mid-run gathers still may not leave forged
-                    // bytes at rels a forgery could not win.
                     for rel in sealed.keys() {
                         if !may_win[rel.as_str()] && output.join(rel).exists() {
                             assert_eq!(
@@ -20465,7 +20569,7 @@ mod tests {
             let post_output = root.join("post-prune");
             let post = super::erasure_gather_sites(&mapped, &post_output);
             match &post {
-                Ok(_) => {
+                Ok(report) => {
                     let (gathered, lawful_forged) = check_tree(&post_output, "post-prune");
                     *cover.entry("forged_won_lawful".into()).or_insert(0) += lawful_forged as u64;
                     for rel in sealed.keys() {
@@ -20478,11 +20582,31 @@ mod tests {
                             );
                         }
                     }
+                    for rel in &det_blocked {
+                        assert!(
+                            !gathered.contains_key(*rel),
+                            "seed {seed}: post-prune gather served blocked {rel}"
+                        );
+                        assert!(
+                            report["files_blocked"]
+                                .as_array()
+                                .is_some_and(|b| b.iter().any(|v| v.as_str() == Some(*rel))),
+                            "seed {seed}: post-prune gather did not report blocked {rel}: {report}"
+                        );
+                    }
                 }
                 Err(error) => {
+                    // Whole-gather Err is lawful only for structural
+                    // failures; blocked rels report through
+                    // files_blocked now.
+                    let text = format!("{error:#}");
                     assert!(
-                        decode_abort_possible,
-                        "seed {seed}: post-prune gather refused without a                          decode-invalid winner: {error:#}"
+                        text.contains("reconstruct")
+                            || text.contains("shard")
+                            || text.contains("manifest")
+                            || text.contains("decod")
+                            || text.contains("site"),
+                        "seed {seed}: post-prune gather refused untyped: {text}"
                     );
                     *cover.entry("post_prune_err_abort".into()).or_insert(0) += 1;
                 }
@@ -20533,7 +20657,7 @@ mod tests {
             }
             *cover.entry(format!("rotate{rotate}")).or_insert(0) += 1;
             eprintln!(
-                "forged-metadata fuzz seed {seed}: rotate={rotate} injections={injections}                  forges={forges:?} decode_abort={decode_abort_possible}                  gather_err={} objects_removed={}",
+                "forged-metadata fuzz seed {seed}: rotate={rotate} injections={injections}                  forges={forges:?} det_blocked={det_blocked:?}                  gather_err={} objects_removed={}",
                 gather.is_err(),
                 prune["objects_removed"]
             );
