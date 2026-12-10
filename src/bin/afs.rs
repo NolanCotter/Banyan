@@ -9308,12 +9308,19 @@ fn erasure_gather_sites(
 /// Resolve `--site` arguments for gather: each reachable site's
 /// `.site-index` marker names its shard index; a site without a marker
 /// falls back to its position in the argument list (which is the spread
-/// order for the common re-invocation).
+/// order for the common re-invocation). The marker is only a placement
+/// hint — gather binds shards by verified filename, so a stale or
+/// colliding marker may reorder the probe vec but must never evict a
+/// reachable site, and a garbage value must never grow it without bound.
 fn gather_arg_sites(
     specs: &[String],
     ssh_port: Option<u16>,
     identity_file: Option<&Path>,
 ) -> Result<Vec<Option<(usize, ErasureSite)>>> {
+    // Legitimate indices are shard positions, always small. Anything
+    // beyond this bound is a corrupt or forged marker, not a real
+    // spread — fall back to argument position.
+    const MAX_MARKER_INDEX: usize = 4096;
     let mut by_index: Vec<Option<(usize, ErasureSite)>> = Vec::new();
     for (position, spec) in specs.iter().enumerate() {
         let site = ErasureSite::parse(spec, ssh_port, identity_file)?;
@@ -9321,6 +9328,8 @@ fn gather_arg_sites(
             Ok(Some(bytes)) => String::from_utf8_lossy(&bytes)
                 .trim()
                 .parse::<usize>()
+                .ok()
+                .filter(|index| *index < MAX_MARKER_INDEX)
                 .unwrap_or(position),
             _ => position,
         };
@@ -9329,7 +9338,27 @@ fn gather_arg_sites(
         }
         if by_index[index].is_none() {
             by_index[index] = Some((index, site));
+            continue;
         }
+        // Collision: the same site spelled twice is a no-op, but a
+        // different site stays in the set — a rotated spread rewrites
+        // markers on shared sites, so duplicates are normal.
+        let describe = site.describe();
+        if by_index
+            .iter()
+            .flatten()
+            .any(|(_, existing)| existing.describe() == describe)
+        {
+            continue;
+        }
+        let slot = by_index
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(by_index.len());
+        if slot == by_index.len() {
+            by_index.push(None);
+        }
+        by_index[slot] = Some((index, site));
     }
     Ok(by_index)
 }
@@ -18652,6 +18681,87 @@ mod tests {
                 erasure_tree_map(&output),
                 erasure_tree_map(&input),
                 "(d) sealed gen-1 content survives the refused write"
+            );
+        }
+
+        // (e) The marker-stomp regression, banked: gen-1 on s0-s4,
+        // then a same-content respread plus a new file on rotated
+        // s2-s6 restamps `.site-index` on the shared sites. The CLI
+        // path (`gather_arg_sites`) must keep every reachable site
+        // despite colliding markers — pre-fix this dropped s2/s3 from
+        // the original-set probe vec and could strand sealed data.
+        // Both sets must serve the union byte-exact, and a forged
+        // out-of-range marker must degrade to position, not evict or
+        // inflate.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let original = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            std::fs::write(input.join("c.txt"), b"rotated-wave".repeat(300)).unwrap();
+            let rotated = site_set(root, &[2, 3, 4, 5, 6]);
+            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            let stomped = std::fs::read_to_string(root.join("s2/.site-index")).unwrap();
+            assert_eq!(
+                stomped.trim(),
+                "0",
+                "(e) setup: the rotated commit must have restamped the shared-site marker"
+            );
+            let specs = |indices: &[usize]| -> Vec<String> {
+                indices
+                    .iter()
+                    .map(|index| root.join(format!("s{index}")).display().to_string())
+                    .collect()
+            };
+            for (name, indices) in [
+                ("rotated", &[2usize, 3, 4, 5, 6][..]),
+                ("original", &[0usize, 1, 2, 3, 4][..]),
+            ] {
+                let resolved = super::gather_arg_sites(&specs(indices), None, None).unwrap();
+                assert_eq!(
+                    resolved.iter().flatten().count(),
+                    5,
+                    "({name}) colliding markers must not evict a reachable site"
+                );
+                let output = root.join(format!("g-{name}"));
+                super::erasure_gather_sites(&resolved, &output).unwrap();
+                assert_eq!(
+                    erasure_tree_map(&output),
+                    erasure_tree_map(&input),
+                    "({name}) stomped-marker gather must serve the union byte-exact"
+                );
+            }
+            // Literal duplicate --site args still dedup to the same site.
+            let mut dup = specs(&[0, 1, 2, 3, 4]);
+            dup.push(dup[0].clone());
+            let resolved = super::gather_arg_sites(&dup, None, None).unwrap();
+            assert_eq!(
+                resolved.iter().flatten().count(),
+                5,
+                "(e) a repeated --site arg must resolve to one site"
+            );
+            // A forged garbage marker falls back to argument position:
+            // no eviction, no unbounded padding, gather still exact.
+            std::fs::write(root.join("s4/.site-index"), (u64::MAX - 1).to_string()).unwrap();
+            let resolved = super::gather_arg_sites(&specs(&[0, 1, 2, 3, 4]), None, None).unwrap();
+            assert_eq!(
+                resolved.iter().flatten().count(),
+                5,
+                "(e) forged marker must not evict its site"
+            );
+            assert!(
+                resolved.len() < 64,
+                "(e) forged marker must not inflate the probe vec"
+            );
+            let output = root.join("g-forged");
+            super::erasure_gather_sites(&resolved, &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(e) gather over a forged marker still serves the union byte-exact"
             );
         }
     }
