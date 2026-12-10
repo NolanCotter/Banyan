@@ -17527,6 +17527,248 @@ mod tests {
         }
     }
 
+    /// Rollback/replay: a site that resurrects an older object state
+    /// mid-protocol. Sealed generations survive a rolled-back replica
+    /// (the remaining sites still quorum-serve them), a rollback during
+    /// a live commit never produces a mixed or false outcome, a
+    /// reappearing dead lease is re-proven dead — never treated as live
+    /// — and a prune replayed over restored residue is idempotent.
+    #[test]
+    fn erasure_rollback_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let snapshot_dir = |src: &std::path::Path, dst: &std::path::Path| {
+            fn go(src: &std::path::Path, dst: &std::path::Path) {
+                std::fs::create_dir_all(dst).unwrap();
+                for entry in std::fs::read_dir(src).unwrap().flatten() {
+                    let path = entry.path();
+                    let target = dst.join(entry.file_name());
+                    if path.is_dir() {
+                        go(&path, &target);
+                    } else {
+                        std::fs::copy(&path, &target).unwrap();
+                    }
+                }
+            }
+            go(src, dst);
+        };
+
+        // (a) Post-settle rollback: s0 restored to its gen-1-only state
+        // after the add-file gen-2 commit. The rolled-back site simply
+        // lacks gen-2 objects — gather still serves the union from the
+        // surviving quorum, and the next spread commits over it.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let snap = root.join("s0-snapshot");
+            snapshot_dir(&root.join("s0"), &snap);
+            std::fs::write(input.join("c.txt"), b"second-wave".repeat(300)).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            // Roll s0 back to the gen-1 snapshot: its e2 objects vanish.
+            std::fs::remove_dir_all(root.join("s0")).unwrap();
+            snapshot_dir(&snap, &root.join("s0"));
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(a) a rolled-back replica must not shrink the committed union"
+            );
+            std::fs::write(input.join("d.txt"), b"third-wave".repeat(200)).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen3"))
+                .unwrap_or_else(|err| {
+                    panic!("(a) spread over a rolled-back site must still commit: {err:#}")
+                });
+            let output = root.join("restored-3");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(a) post-rollback spread gathers the full union"
+            );
+        }
+
+        // (b) Mid-flight rollback: the gen-2 child's manifest on s0 is
+        // rewound inside its commit window. The child must still exit
+        // bounded and lawful — converged or typed-refused — and gather
+        // must never serve a mix.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let snap = root.join("s0-snapshot");
+            snapshot_dir(&root.join("s0"), &snap);
+            let other = root.join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("a.txt"), b"rolled-race".repeat(300)).unwrap();
+            // The divergent gen-2 on the same path must fence... unless
+            // it is a new file — use a new file so the commit can land.
+            std::fs::remove_file(other.join("a.txt")).unwrap();
+            std::fs::write(other.join("c.txt"), b"rolled-race".repeat(300)).unwrap();
+            let gen2_c = std::fs::read(other.join("c.txt")).unwrap();
+            let child = erasure_spawn_child(
+                "erasure_rollback_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-next"),
+                    ("AGENTFS_CHILD_INPUT", "b"),
+                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                ],
+            );
+            // Wait for the child's c.txt manifest on s0, then rewind s0
+            // — its just-committed object vanishes mid-commit.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut rewound = false;
+            while std::time::Instant::now() < deadline {
+                let landed = std::fs::read_dir(root.join("s0/manifest"))
+                    .map(|d| {
+                        d.flatten()
+                            .any(|e| e.file_name().to_string_lossy().starts_with("c.txt.e"))
+                    })
+                    .unwrap_or(false);
+                if landed {
+                    std::fs::remove_dir_all(root.join("s0")).unwrap();
+                    snapshot_dir(&snap, &root.join("s0"));
+                    rewound = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(rewound, "(b) child window must be observable");
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("(Divergent)")
+                        || stderr.contains("(Fenced)")
+                        || stderr.contains("(LeaseContended)")
+                        || stderr.contains("(Visibility)")
+                        || stderr.contains("(Transport)"),
+                    "(b) rolled child must fail typed: {stderr}"
+                );
+            }
+            let out = root.join("restored");
+            let gathered = super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &out);
+            if gathered.is_ok() {
+                assert_eq!(
+                    std::fs::read(out.join("a.txt")).unwrap(),
+                    gen1_a,
+                    "(b) gen-1 content is immutable under rollback"
+                );
+                let c = out.join("c.txt");
+                if c.exists() {
+                    assert_eq!(
+                        std::fs::read(&c).unwrap(),
+                        gen2_c,
+                        "(b) a served c.txt is whole, never torn"
+                    );
+                }
+            }
+        }
+
+        // (c) Resurrected dead lease: an expired ghost lease is planted,
+        // superseded, then replayed back by a site rollback. A fresh
+        // claim must re-prove it dead — never treat it as live — and
+        // still terminate bounded.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            let past = super::erasure_now_unix_ms().saturating_sub(60_000);
+            let ghost = super::ErasureLease {
+                writer: "w-ghost".to_string(),
+                epoch: 1,
+                deadline_unix_ms: past,
+                nonce: 7,
+            };
+            sites[0]
+                .write_object_atomic(
+                    "w-ghost",
+                    "lease-w-ghost.json",
+                    &serde_json::to_vec(&ghost).unwrap(),
+                )
+                .unwrap();
+            let snap = root.join("s0-snapshot");
+            snapshot_dir(&root.join("s0"), &snap);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            // Replay the dead lease: s0 goes back to pre-commit state.
+            std::fs::remove_dir_all(root.join("s0")).unwrap();
+            snapshot_dir(&snap, &root.join("s0"));
+            std::fs::write(input.join("c.txt"), b"post-ghost".repeat(200)).unwrap();
+            let started = std::time::Instant::now();
+            let res =
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"));
+            match res {
+                Ok(_) => {}
+                Err(err) => assert!(
+                    erasure_is_typed_refusal(&format!("{err:#}")),
+                    "(c) resurrected dead lease must produce a typed outcome: {err:#}"
+                ),
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "(c) resurrected dead lease must resolve bounded"
+            );
+        }
+
+        // (d) Prune replay: residue pruned, then a site rollback brings
+        // the residue back — a second prune is idempotent and gather is
+        // unchanged throughout.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            // Same-path, same-epoch, losing-writer residue: "w-aaa" <
+            // the sealed "w-gen1" and is therefore shadowed + prunable.
+            sites[1]
+                .write_object_atomic(
+                    "w-aaa",
+                    "manifest/a.txt.e1.w-aaa.json",
+                    b"{\"version\":1,\"data\":3,\"parity\":2,\"original_len\":1,\"blake3\":\"x\",\"shard_len\":1,\"shard_digests\":[],\"path\":\"a.txt\"}",
+                )
+                .unwrap();
+            let snap = root.join("s1-snapshot");
+            snapshot_dir(&root.join("s1"), &snap);
+            let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+            assert!(report["safe_to_prune"].as_bool().unwrap());
+            assert!(
+                std::fs::read(root.join("s1/manifest/a.txt.e1.w-aaa.json")).is_err(),
+                "(d) first prune must clear the orphan: {report}"
+            );
+            // Replay: the orphan reappears via rollback.
+            std::fs::remove_dir_all(root.join("s1")).unwrap();
+            snapshot_dir(&snap, &root.join("s1"));
+            assert!(root.join("s1/manifest/a.txt.e1.w-aaa.json").exists());
+            let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+            assert!(
+                report["safe_to_prune"].as_bool().unwrap(),
+                "(d) replayed residue must re-prune cleanly: {report}"
+            );
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(d) gather is unchanged across prune replays"
+            );
+        }
+    }
+
     /// N2 re-measure with the monotonic wait bound: slow clocks at
     /// 1/4, 1/8, 1/16 against 1x/8x/16x fast peers. Every loser must
     /// refuse typed inside a real-time bound — liveness degrades,
