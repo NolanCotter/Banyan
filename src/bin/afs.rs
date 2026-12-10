@@ -8701,6 +8701,9 @@ fn erasure_spread_inner(
     }
     // Site index markers let `erasure-gather --site` map each site back to
     // its shard index even when given a subset or a different order.
+    // Advisory only: shard names self-describe their index and digest,
+    // so a later spread over a different set may restamp these markers
+    // without affecting reconstruction.
     for (index, site) in sites.iter().enumerate() {
         site.write_object_atomic(
             &opts.writer,
@@ -9219,47 +9222,60 @@ fn erasure_gather_sites(
             continue;
         }
         let verify_shards = manifest.shard_digests.len() == total;
-        let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
-        for index in 0..total {
-            let Some(Some((_, site))) = sites.get(index) else {
-                shards.push(None);
-                continue;
-            };
-            let digest = if verify_shards {
-                manifest.shard_digests[index].clone()
-            } else {
-                String::new()
-            };
-            let shard_rel = if verify_shards {
-                erasure_site_shard_rel(relative, index, &digest)
-            } else {
-                format!("data/{relative}/shard-{index:03}.bin")
-            };
-            match site.read_object(&shard_rel) {
-                Ok(Some(bytes)) => {
-                    // Verify the shard before use: wrong length or a digest
-                    // mismatch is a corrupt site shard — exactly like a
-                    // lost site — never wrong bytes into the decode.
-                    let corrupt = bytes.len() != manifest.shard_len
-                        || (verify_shards && blake3::hash(&bytes).to_hex().to_string() != digest);
-                    if corrupt {
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+        // Shards resolve by their self-describing names —
+        // `shard-NNN-<digest>.bin` — verified by length and BLAKE3
+        // before use. Site position and `.site-index` markers are only
+        // hints for where a shard *should* live: a site-set rotation or
+        // a reordered `--site` list must never mis-bind index to
+        // location. A digest-verified filename can carry the right
+        // shard on any site; a wrong one can only waste a probe.
+        for slot in sites.iter().flatten() {
+            let (_, site) = slot;
+            for name in site
+                .list_objects(&format!("data/{relative}"))
+                .unwrap_or_default()
+            {
+                let file = name
+                    .trim_start_matches("./")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                let Some(rest) = file.strip_prefix("shard-") else {
+                    continue;
+                };
+                let Ok(index) = rest.split(['-', '.']).next().unwrap_or("").parse::<usize>() else {
+                    continue;
+                };
+                if index >= total || shards[index].is_some() {
+                    continue;
+                }
+                match site.read_object(&format!("data/{relative}/{file}")) {
+                    Ok(Some(bytes)) => {
+                        let corrupt = bytes.len() != manifest.shard_len
+                            || (verify_shards
+                                && blake3::hash(&bytes).to_hex().to_string()
+                                    != manifest.shard_digests[index]);
+                        if corrupt {
+                            eprintln!(
+                                "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                                site.describe()
+                            );
+                        } else {
+                            shards[index] = Some(bytes);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
                         eprintln!(
-                            "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                            "agentfs: WARNING: shard {index} for {relative} unreadable on site {}; treating as lost: {error:#}",
                             site.describe()
                         );
-                        shards.push(None);
-                    } else {
-                        shards.push(Some(bytes));
                     }
                 }
-                Ok(None) => shards.push(None),
-                Err(error) => {
-                    eprintln!(
-                        "agentfs: WARNING: shard {index} for {relative} unreadable on site {}; treating as lost: {error:#}",
-                        site.describe()
-                    );
-                    shards.push(None);
-                }
+            }
+            if shards.iter().all(Option::is_some) {
+                break;
             }
         }
         let available = shards.iter().filter(|shard| shard.is_some()).count();
@@ -18457,6 +18473,185 @@ mod tests {
                 erasure_tree_map(&output),
                 erasure_tree_map(&input),
                 "(c) post-prune gather must serve the committed generation"
+            );
+        }
+    }
+
+    /// Site-set membership rotation: evidence written by one quorum
+    /// universe then read or contested by a different one. A rotated
+    /// set sharing enough sites still serves every sealed generation;
+    /// a lease parked on a retired site is out-of-set and invisible;
+    /// two fully-disjoint sets are a lawful split-brain — the union
+    /// gather resolves deterministically by writer id, never mixed;
+    /// and a commit made on a rotated set is reconstructable from the
+    /// original set through the shared sites. Guards the marker-stomp
+    /// fix: rotated commits must not orphan sealed shards.
+    #[test]
+    fn erasure_site_rotation_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let site_set = |root: &std::path::Path, indices: &[usize]| -> Vec<super::ErasureSite> {
+            indices
+                .iter()
+                .map(|index| super::ErasureSite::Local(root.join(format!("s{index}"))))
+                .collect()
+        };
+        // Gather resolves shards by vec position: the mapped set must
+        // be index-padded so position i is the site holding shard i.
+        let mapped = |root: &std::path::Path, indices: &[usize]| {
+            let width = indices.iter().max().unwrap() + 1;
+            let mut slots = vec![None; width];
+            for index in indices {
+                slots[*index] = Some((
+                    *index,
+                    super::ErasureSite::Local(root.join(format!("s{index}"))),
+                ));
+            }
+            slots
+        };
+
+        // (a) Partial rotation preserves the union: gen-1 sealed on
+        // s0-s4, then s0+s1 retired and s5+s6 joined — a gen-2 commit on
+        // {s2..s6} adds a file while the shared trio keeps gen-1
+        // quorate. Gather over the rotated set serves both; gather
+        // over the ORIGINAL set reconstructs gen-2 too, because the
+        // shared s2-s4 are quorum inside it as well.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let original = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            std::fs::write(input.join("c.txt"), b"rotated-wave".repeat(300)).unwrap();
+            let rotated = site_set(root, &[2, 3, 4, 5, 6]);
+            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap();
+            let out_rot = root.join("g-rotated");
+            super::erasure_gather_sites(&mapped(root, &[2, 3, 4, 5, 6]), &out_rot).unwrap();
+            assert_eq!(
+                erasure_tree_map(&out_rot),
+                erasure_tree_map(&input),
+                "(a) rotated set must serve gen-1 + gen-2 union"
+            );
+            let out_orig = root.join("g-original");
+            super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &out_orig).unwrap();
+            assert_eq!(
+                erasure_tree_map(&out_orig),
+                erasure_tree_map(&input),
+                "(a) original set must also reconstruct the rotated commit via shared sites"
+            );
+        }
+
+        // (b) Retired-site evidence is out-of-set: a live ghost lease
+        // on s0 cannot block a commit whose set excludes s0 — and a
+        // manifest visible only on retired sites never reaches the
+        // rotated gather.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let ghost = super::ErasureLease {
+                writer: "w-ghost".to_string(),
+                epoch: 1,
+                deadline_unix_ms: u64::MAX / 2,
+                nonce: 0xdead,
+            };
+            super::ErasureSite::Local(root.join("s0"))
+                .write_object_atomic(
+                    "w-ghost",
+                    &super::erasure_lease_rel("w-ghost"),
+                    &serde_json::to_vec(&ghost).unwrap(),
+                )
+                .unwrap();
+            let rotated = site_set(root, &[2, 3, 4, 5, 6]);
+            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-live"))
+                .unwrap_or_else(|error| {
+                    panic!("(b) retired-site lease must not block the rotated set: {error:#}")
+                });
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped(root, &[2, 3, 4, 5, 6]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) rotated gather must serve the commit"
+            );
+        }
+
+        // (c) Fully disjoint sets are a lawful split-brain: no shared
+        // sites means no quorum intersection — both universes commit
+        // divergent content at epoch 1. The union gather resolves to a
+        // single deterministic winner (greatest writer id) serving
+        // whole-file content, identical on repeat, never a mix.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input_a = erasure_fault_fixture(root);
+            let input_b = erasure_divergent_input(root, "other");
+            let set_a = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input_a, &set_a, 3, 2, &erasure_fault_opts("w-alpha"))
+                .unwrap();
+            let set_b = site_set(root, &[5, 6, 7, 8, 9]);
+            super::erasure_spread_opts(&input_b, &set_b, 3, 2, &erasure_fault_opts("w-beta"))
+                .unwrap();
+            let union: Vec<Option<(usize, super::ErasureSite)>> = (0..10)
+                .map(|index| {
+                    Some((
+                        index,
+                        super::ErasureSite::Local(root.join(format!("s{index}"))),
+                    ))
+                })
+                .collect();
+            let expected = if "w-beta" > "w-alpha" {
+                &input_b
+            } else {
+                &input_a
+            };
+            for round in 0..2 {
+                let output = root.join(format!("g-union-{round}"));
+                super::erasure_gather_sites(&union, &output).unwrap();
+                assert_eq!(
+                    erasure_tree_map(&output),
+                    erasure_tree_map(expected),
+                    "(c) union gather round {round} must serve the deterministic winner whole"
+                );
+            }
+        }
+
+        // (d) The write-once fence follows the evidence, not the set:
+        // a rotated set sharing a single site with sealed gen-1 still
+        // fences a divergent write, while identical content converges.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let original = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let almost_disjoint = site_set(root, &[4, 5, 6, 7, 8]);
+            let divergent = erasure_divergent_input(root, "other");
+            let refusal = super::erasure_spread_opts(
+                &divergent,
+                &almost_disjoint,
+                3,
+                2,
+                &erasure_fault_opts("w-div"),
+            );
+            assert!(
+                erasure_is_typed_refusal(&format!("{:#}", refusal.unwrap_err())),
+                "(d) divergent write over shared-site evidence must refuse typed"
+            );
+            // On the almost-disjoint set gen-1 is single-site residue —
+            // under-replicated and skipped; the ORIGINAL set still
+            // serves the sealed generation whole after the refused
+            // write.
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(d) sealed gen-1 content survives the refused write"
             );
         }
     }
