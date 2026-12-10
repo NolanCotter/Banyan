@@ -11711,7 +11711,15 @@ mod tests {
         if let Ok(wait) = std::env::var("AGENTFS_CHILD_WAIT_MS") {
             opts.lease_wait_ms = wait.replace('_', "").parse().unwrap();
         }
-        match super::erasure_spread_opts(&input, &sites, 3, 2, &opts) {
+        let data: usize = std::env::var("AGENTFS_CHILD_DATA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let parity: usize = std::env::var("AGENTFS_CHILD_PARITY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        match super::erasure_spread_opts(&input, &sites, data, parity, &opts) {
             Ok(_) => std::process::exit(0),
             Err(error) => {
                 eprintln!("{error:#}");
@@ -14344,6 +14352,9 @@ mod tests {
             // contest with its own clock rate.
             let third_writer = next(&mut state) % 6 == 0;
             let rate_c = ["1/1", "2/1", "1/2"][(next(&mut state) % 3) as usize];
+            // Quorum dim: 1-in-6 seeds run 2+1 instead of 3+2 — the
+            // children place on the first 3 sites only.
+            let small_quorum = next(&mut state) % 6 == 0;
             let ttl = ["2_000", "10_000"][(next(&mut state) % 2) as usize];
             // Power-cut dims: a torn write or lost rename landing inside
             // the writer's own spread (the hook fires at write time, so
@@ -14354,9 +14365,7 @@ mod tests {
                 2 => Some("lease-w@s".to_string()),
                 // Coordination objects: torn/lost intent or holder
                 // objects landing mid-arbitration.
-                3 if next(&mut state) % 2 == 0 => {
-                    Some("intent-e@s1".to_string())
-                }
+                3 if next(&mut state) % 2 == 0 => Some("intent-e@s1".to_string()),
                 3 => Some("lease-holder-e@s2".to_string()),
                 _ => None,
             };
@@ -14408,6 +14417,7 @@ mod tests {
                 ),
                 ("step_clock", step_a.is_some() || step_b.is_some()),
                 ("third_writer", third_writer),
+                ("small_quorum", small_quorum),
                 (
                     "third_writer+step",
                     third_writer && (step_a.is_some() || step_b.is_some()),
@@ -14430,7 +14440,8 @@ mod tests {
                  kill_a={kill_a:?} kill_b={kill_b:?} rate_a={rate_a} rate_b={rate_b} ttl={ttl} \
                  same_name={same_name} tear_a={tear_a:?} tear_b={tear_b:?} \
                  lost_a={lost_a:?} lost_b={lost_b:?} damage={post_damage:?} \
-                 step_a={step_a:?} step_b={step_b:?} third={third_writer}"
+                 step_a={step_a:?} step_b={step_b:?} third={third_writer} \
+                 small_quorum={small_quorum}"
             );
 
             let mut envs_a = vec![
@@ -14440,6 +14451,10 @@ mod tests {
                 ("AGENTFS_CHILD_WAIT_MS", "60_000"),
                 ("AGENTFS_ERASURE_CLOCK_RATE", rate_a),
             ];
+            if small_quorum {
+                envs_a.push(("AGENTFS_CHILD_DATA", "2"));
+                envs_a.push(("AGENTFS_CHILD_PARITY", "1"));
+            }
             if let Some(fault) = &scan_a {
                 envs_a.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
             }
@@ -14468,6 +14483,10 @@ mod tests {
                 ("AGENTFS_CHILD_WAIT_MS", "60_000"),
                 ("AGENTFS_ERASURE_CLOCK_RATE", rate_b),
             ];
+            if small_quorum {
+                envs_b.push(("AGENTFS_CHILD_DATA", "2"));
+                envs_b.push(("AGENTFS_CHILD_PARITY", "1"));
+            }
             if let Some(fault) = &scan_b {
                 envs_b.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
             }
@@ -16711,6 +16730,228 @@ mod tests {
             );
         }
         let _ = assert_gather_lawful(&root, "e-final");
+    }
+
+    /// Quorum-boundary battery: every battery above fixes 3,2 over 5
+    /// sites. Here: config-time refusals, smaller quorums, minimal
+    /// quorums, and sites lost mid-phase (chmod-unreadable local
+    /// dirs = unreachable transport).
+    #[test]
+    fn erasure_quorum_boundary_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        // ---- (a) config-time refusals: quorum too big for the set.
+        let root = temp.path().join("a-config");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        for (data, parity) in [(4usize, 3usize), (3, 3), (6, 0)] {
+            let err = super::erasure_spread_opts(
+                &root.join("tree"),
+                &sites,
+                data,
+                parity,
+                &erasure_fault_opts("w-alpha"),
+            )
+            .unwrap_err();
+            assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(a) {data}+{parity} over 5 sites must refuse typed, got {err:#}"
+            );
+        }
+
+        // ---- (b) 2+2 over 5 sites: only the first 4 are placed;
+        // commits and gathers behave identically.
+        let root = temp.path().join("b-small");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            2,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap();
+        // Gather with the same slice semantics: site set sliced to 4.
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = (0..4)
+            .map(|i| Some((i, super::ErasureSite::Local(root.join(format!("s{i}"))))))
+            .collect();
+        let output = root.join("g");
+        super::erasure_gather_sites(&mapped, &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (c) minimal quorum 2+1 over 3 sites with a divergent
+        // concurrent writer: still <=1 winner, typed loser, lawful
+        // gather.
+        let root = temp.path().join("c-minimal");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        erasure_divergent_input(&root, "other");
+        let make_sites = |root: &std::path::Path| -> Vec<super::ErasureSite> {
+            (0..3)
+                .map(|i| super::ErasureSite::Local(root.join(format!("s{i}"))))
+                .collect()
+        };
+        let root_a = root.clone();
+        let a = std::thread::spawn(move || {
+            super::erasure_spread_opts(
+                &root_a.join("tree"),
+                &make_sites(&root_a),
+                2,
+                1,
+                &erasure_coord_opts("w-alpha"),
+            )
+        });
+        let root_b = root.clone();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let b = std::thread::spawn(move || {
+            super::erasure_spread_opts(
+                &root_b.join("other"),
+                &make_sites(&root_b),
+                2,
+                1,
+                &erasure_coord_opts("w-beta"),
+            )
+        });
+        let res_a = a.join().unwrap();
+        let res_b = b.join().unwrap();
+        let oks = [res_a.is_ok(), res_b.is_ok()]
+            .iter()
+            .filter(|ok| **ok)
+            .count();
+        assert!(oks <= 1, "(c) never two winners: a={res_a:?} b={res_b:?}");
+        for res in [&res_a, &res_b] {
+            if let Err(err) = res {
+                assert!(
+                    erasure_is_typed_refusal(&format!("{err:#}")),
+                    "(c) loser must refuse typed: {err:#}"
+                );
+            }
+        }
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> = (0..3)
+            .map(|i| Some((i, super::ErasureSite::Local(root.join(format!("s{i}"))))))
+            .collect();
+        let output = root.join("g");
+        if super::erasure_gather_sites(&mapped, &output).is_ok() {
+            let tree = erasure_tree_map(&output);
+            assert!(
+                tree == erasure_tree_map(&root.join("tree"))
+                    || tree == erasure_tree_map(&root.join("other")),
+                "(c) gather must equal exactly one committed input"
+            );
+        }
+
+        // ---- (d) site lost mid-commit: s4 unreadable during a spread.
+        // Placement needs every site — a lost site is a typed refusal
+        // for the writer and a degraded (never mixed) read for gather.
+        let root = temp.path().join("d-sitedown");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let root_w = root.clone();
+        let spread = std::thread::spawn(move || {
+            let sites = erasure_fault_local_sites(&root_w);
+            super::erasure_spread_opts(
+                &root_w.join("tree"),
+                &sites,
+                3,
+                2,
+                &erasure_coord_opts("w-alpha"),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Take s4 down mid-spread.
+        use std::os::unix::fs::PermissionsExt;
+        let s4 = root.join("s4");
+        let _ = std::fs::set_permissions(&s4, std::fs::Permissions::from_mode(0o000));
+        let res = spread.join().unwrap();
+        let _ = std::fs::set_permissions(&s4, std::fs::Permissions::from_mode(0o755));
+        match &res {
+            Ok(_) => {}
+            Err(err) => assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(d) spread over a lost site must refuse typed, got {err:#}"
+            ),
+        }
+        // Gather must stay lawful with s4 back: sealed bytes or absent.
+        let output = root.join("g");
+        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&root.join("tree"))
+            );
+        }
+        // Clean spread after the loss converges byte-identically.
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-final"),
+        )
+        .unwrap();
+        let output = root.join("g2");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
+
+        // ---- (e) quorum exhausted mid-commit: two sites down at 3,2.
+        let root = temp.path().join("e-quorum");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        // Seal a good generation first.
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap();
+        // Down two sites, then a divergent spread: it cannot place
+        // 5 shards on 3 live sites.
+        for idx in [3, 4] {
+            let _ = std::fs::set_permissions(
+                root.join(format!("s{idx}")),
+                std::fs::Permissions::from_mode(0o000),
+            );
+        }
+        erasure_divergent_input(&root, "other");
+        let res = super::erasure_spread_opts(
+            &root.join("other"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-beta"),
+        );
+        assert!(
+            res.is_err() && erasure_is_typed_refusal(&format!("{:#}", res.unwrap_err())),
+            "(e) spread under exhausted quorum must refuse typed"
+        );
+        for idx in [3, 4] {
+            let _ = std::fs::set_permissions(
+                root.join(format!("s{idx}")),
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+        // The sealed generation survives untouched.
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree"))
+        );
     }
 
     /// N2 re-measure with the monotonic wait bound: slow clocks at
