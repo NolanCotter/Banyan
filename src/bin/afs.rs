@@ -7464,7 +7464,17 @@ fn claim_lease_set(
         }
         match contender {
             None => {
-                let epoch = floor + 1;
+                // A forged object can claim epoch u64::MAX: floor + 1
+                // must refuse typed, never panic (debug) or wrap to
+                // epoch 0 and regress the fencing sequence (release).
+                let Some(epoch) = floor.checked_add(1) else {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        "(site set)",
+                        "coordination evidence already sits at the maximum epoch; the fencing sequence is exhausted — refusing rather than regress it",
+                    )
+                    .into());
+                };
                 let nonce = incarnation;
                 let mut lease = ErasureLease {
                     writer: opts.writer.clone(),
@@ -16952,6 +16962,273 @@ mod tests {
             erasure_tree_map(&output),
             erasure_tree_map(&root.join("tree"))
         );
+    }
+
+    /// Forgery battery: objects that parse fine but lie — adversarial
+    /// epochs, wrong digests, fabricated nonces. Every reader and
+    /// claimant must treat them as bounded evidence or skip them,
+    /// never panic, never wrap, never serve bytes they did not
+    /// honestly describe.
+    #[test]
+    fn erasure_forge_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let write_site_file = |root: &std::path::Path, site: usize, name: &str, bytes: &[u8]| {
+            let dir = root.join(format!("s{site}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+        };
+
+        // ---- (a) forged holder at u64::MAX: the epoch floor is
+        // exhausted — every claimant must refuse typed, never panic
+        // on floor+1 and never wrap to epoch 0.
+        let root = temp.path().join("a-maxepoch");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        for i in 0..5 {
+            write_site_file(&root, i, "lease-holder-e18446744073709551615.json", b"{}");
+        }
+        let res = super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        );
+        match res {
+            Err(err) => assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(a) exhausted epoch space must refuse typed, got {err:#}"
+            ),
+            Ok(_) => panic!("(a) spread committed over u64::MAX evidence"),
+        }
+
+        // ---- (b) forged holder at u64::MAX-1 on one site: the claim
+        // can still land at exactly MAX — checked_add must succeed for
+        // the boundary value, not just refuse blindly.
+        let root = temp.path().join("b-maxminus");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        write_site_file(&root, 2, "lease-holder-e18446744073709551614.json", b"{}");
+        let res = super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        );
+        // Ok or typed refusal — what matters is no panic and no
+        // epoch-0 objects anywhere.
+        if let Err(err) = &res {
+            assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(b) boundary claim must be Ok or typed, got {err:#}"
+            );
+        }
+        for i in 0..5 {
+            for entry in std::fs::read_dir(root.join(format!("s{i}")))
+                .map(|d| d.flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                let name = entry.file_name().to_string_lossy().to_string();
+                assert!(
+                    !name.contains(".e0.") && !name.ends_with("e0.json"),
+                    "(b) epoch-0 object written — epoch wrapped: {name}"
+                );
+            }
+        }
+
+        // ---- (c) forged manifest: valid JSON at a senior epoch but
+        // with shard digests that do not match the honest generation's
+        // shards — gather must never serve bytes it cannot verify.
+        let root = temp.path().join("c-digestforge");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap();
+        // Find a committed manifest and forge a senior copy with bad
+        // digests.
+        let mdir = root.join("s1").join("manifest");
+        let real = std::fs::read_dir(&mdir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".e"))
+            .unwrap();
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(real.path()).unwrap()).unwrap();
+        forged["shard_digests"] = serde_json::json!(["00".repeat(32)]);
+        forged["epoch"] = serde_json::json!(99u64);
+        for i in 0..5 {
+            write_site_file(
+                &root,
+                i,
+                "manifest/a.txt.e99.w-forge.json",
+                &serde_json::to_vec(&forged).unwrap(),
+            );
+        }
+        // Gather: the forged senior manifest cannot verify its shards —
+        // the honest generation must still be served, or nothing, but
+        // never corrupt bytes tagged as this file.
+        let output = root.join("g");
+        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
+            let map = erasure_tree_map(&output);
+            if let Some(bytes) = map.get("a.txt") {
+                assert_eq!(
+                    *bytes,
+                    std::fs::read(root.join("tree").join("a.txt")).unwrap(),
+                    "(c) gather served bytes the forged manifest described"
+                );
+            }
+        }
+
+        // ---- (d) silent shard bit-flip: same length, wrong bytes —
+        // digest verification must catch it and rebuild from parity.
+        let root = temp.path().join("d-bitflip");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        )
+        .unwrap();
+        // Flip bytes in a data shard on one site (keep length!).
+        let ddir = root.join("s1").join("data");
+        let mut shard = std::fs::read_dir(&ddir)
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        while shard.is_dir() {
+            shard = std::fs::read_dir(&shard)
+                .unwrap()
+                .flatten()
+                .next()
+                .unwrap()
+                .path();
+        }
+        assert!(shard.is_file(), "shard pick must be a file: {shard:?}");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        for b in bytes.iter_mut().take(64) {
+            *b ^= 0xFF;
+        }
+        std::fs::write(&shard, &bytes).unwrap();
+        let output = root.join("g");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&root.join("tree")),
+            "(d) corrupt shard must be digest-rejected, not served"
+        );
+
+        // ---- (e) forged same-name lease, fabricated nonce: a lease
+        // that was never written by any real process — tracked as a
+        // live contender, bounded typed outcome for the real writer.
+        let root = temp.path().join("e-fakelease");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let forged_lease = serde_json::json!({
+            "writer": "w-alpha",
+            "epoch": 5u64,
+            "deadline_unix_ms": 9_999_999_999_999u64,
+            "nonce": 0xDEADBEEFu64,
+        });
+        for i in 0..5 {
+            write_site_file(
+                &root,
+                i,
+                "lease-w-alpha.json",
+                &serde_json::to_vec(&forged_lease).unwrap(),
+            );
+        }
+        // A fabricated lease cannot fake liveness: its deadline never
+        // ratchets, so after one TTL the tracker proves it dead and the
+        // same-name lineage is superseded — an Ok is then legal. What
+        // must NOT happen is an *instant* win: the claim has to wait
+        // out the freeze proof first.
+        let started = std::time::Instant::now();
+        let res = super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        );
+        let elapsed = started.elapsed();
+        match res {
+            Ok(_) => assert!(
+                elapsed >= std::time::Duration::from_millis(1_500),
+                "(e) instant supersede of a fabricated lease — no freeze proof, took {elapsed:?}"
+            ),
+            Err(err) => assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(e) forged-name lease must be refused typed: {err:#}"
+            ),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(120),
+            "(e) forged lease must be bounded, took {elapsed:?}"
+        );
+
+        // ---- (f) forged intent at a huge-but-valid epoch: floor
+        // ratchets off intent names, claim must land above it or
+        // refuse — never panic, never regress.
+        let root = temp.path().join("f-intentforge");
+        std::fs::create_dir_all(&root).unwrap();
+        erasure_fault_fixture(&root);
+        let sites = erasure_fault_local_sites(&root);
+        let forged_intent = serde_json::json!({
+            "writer": "w-ghost",
+            "epoch": 9_000_000u64,
+            "deadline_unix_ms": 1u64,
+            "nonce": 1u64,
+            "files": {},
+        });
+        for i in 0..5 {
+            write_site_file(
+                &root,
+                i,
+                "intent-e9000000-w-ghost.json",
+                &serde_json::to_vec(&forged_intent).unwrap(),
+            );
+        }
+        let res = super::erasure_spread_opts(
+            &root.join("tree"),
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts("w-alpha"),
+        );
+        match res {
+            Ok(_) => {
+                let output = root.join("g");
+                super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).unwrap();
+                assert_eq!(
+                    erasure_tree_map(&output),
+                    erasure_tree_map(&root.join("tree"))
+                );
+            }
+            Err(err) => assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(f) forged intent claim must be Ok or typed, got {err:#}"
+            ),
+        }
     }
 
     /// N2 re-measure with the monotonic wait bound: slow clocks at
