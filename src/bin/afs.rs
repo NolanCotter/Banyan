@@ -5942,17 +5942,13 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
     // The manifest's own counts size the fetch — bound them before
     // any allocation: a forged `data`/`parity` must never overflow the
     // sum or drive an unbounded allocation.
-    let total = manifest
-        .data
-        .checked_add(manifest.parity)
-        .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
-        .ok_or_else(|| {
-            anyhow!(
-                "erasure manifest declares impossible shard counts data={} parity={}",
-                manifest.data,
-                manifest.parity
-            )
-        })?;
+    let total = erasure_layout_total(&manifest).ok_or_else(|| {
+        anyhow!(
+            "erasure manifest declares impossible shard counts data={} parity={}",
+            manifest.data,
+            manifest.parity
+        )
+    })?;
     let verify_shards = manifest.shard_digests.len() == total;
     let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
     for index in 0..total {
@@ -6123,6 +6119,30 @@ impl ErasureSite {
         match self {
             ErasureSite::Local(path) => path.display().to_string(),
             ErasureSite::Remote { target, path, .. } => format!("{target}:{path}"),
+        }
+    }
+
+    /// The physical-site identity dedup compares — unlike `describe`,
+    /// which is the display spec verbatim. A local dir resolves through
+    /// `.`/`..`/symlinks to its canonical path so every spelling of one
+    /// site is one vote; a dir that cannot be canonicalized (missing,
+    /// unreachable) keeps its raw spec — it can carry no evidence
+    /// either way. A remote's port is part of the identity: two port
+    /// forwards at one hostname can terminate on different machines.
+    fn dedup_identity(&self) -> String {
+        match self {
+            ErasureSite::Local(path) => std::fs::canonicalize(path)
+                .map(|canonical| canonical.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string()),
+            ErasureSite::Remote {
+                target,
+                path,
+                ssh_port,
+                ..
+            } => {
+                let port = ssh_port.map_or_else(|| "default".to_string(), |p| p.to_string());
+                format!("{target}:{}@{port}", normalize_absolute_path(path))
+            }
         }
     }
 
@@ -6744,10 +6764,45 @@ impl ErasureSite {
 /// records; anything larger is corrupt or hostile — never slurp it.
 const MAX_COORD_OBJECT_BYTES: u64 = 16 << 20;
 
-/// Shard indices and the gather fetch vec are sized by manifest
-/// data+parity. GF(256) caps real layouts at 256; anything beyond is
-/// forged arithmetic in a manifest, not a spread layout.
-const MAX_SHARD_COUNT: usize = 4096;
+/// The encoder's GF(256) bound: `data + parity` must fit 255 evaluation
+/// points, so no legitimate manifest can exceed 255 total shards. Shard
+/// indices and fetch vecs are sized by manifest `data`/`parity` — any
+/// larger declared total is forged arithmetic that can never decode,
+/// and must be excluded from candidacy, floors, and allocation sizes.
+const MAX_SHARD_COUNT: usize = 255;
+
+/// Lexically normalize an absolute path for site identity: collapses
+/// `.`, `..`, and repeated separators without touching a filesystem —
+/// `host:/a/../a` and `host:/a` are the same remote directory.
+/// `..` above the root stays at root, matching kernel resolution.
+fn normalize_absolute_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(segment),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// The shard total this manifest claims — `Some` only when the layout
+/// is one the encoder could have emitted (`data >= 1` and
+/// `data + parity <= MAX_SHARD_COUNT`, the GF(256) bound). Any other
+/// declaration is undecodable by construction: it must never arbitrate
+/// candidacy, floors, or deletions — only count as debris.
+fn erasure_layout_total(manifest: &ErasureManifest) -> Option<usize> {
+    if manifest.data == 0 {
+        return None;
+    }
+    manifest
+        .data
+        .checked_add(manifest.parity)
+        .filter(|total| *total <= MAX_SHARD_COUNT)
+}
 
 /// Reject any site-relative path that could escape the tree: empty,
 /// absolute, containing `..`, backslashes, or control characters. Applied
@@ -8927,6 +8982,19 @@ fn erasure_prune_sites(
     apply: bool,
     freeze_ms: u64,
 ) -> Result<serde_json::Value> {
+    // One physical site must not occupy multiple positions: spec
+    // aliases (`s0`, `./s0`, `s0/../s0`, symlinks, port-forwarded
+    // remotes) would otherwise inflate replication counts and let a
+    // manifest planted on a single site certify a quorum — including
+    // arbitrating the deletion of real generations. The first spec
+    // wins; later aliases are dropped before any scanning or counting.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let deduped: Vec<ErasureSite> = sites
+        .iter()
+        .filter(|site| seen.insert(site.dedup_identity()))
+        .cloned()
+        .collect();
+    let sites = &deduped[..];
     // A coordination object only *looks* dead when its deadline is past:
     // under clock skew a live writer's deadline can sit in our past while
     // it keeps ratcheting. `--apply` therefore refuses on any live
@@ -9007,12 +9075,7 @@ fn erasure_prune_sites(
             .filter(|(_, e)| {
                 e.manifest
                     .as_ref()
-                    .map(|m| {
-                        m.data
-                            .checked_add(m.parity)
-                            .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
-                            .is_some()
-                    })
+                    .map(|m| erasure_layout_total(m).is_some())
                     .unwrap_or(true)
             })
             .map(|(_, e)| (e.epoch, e.writer.clone()))
@@ -9043,12 +9106,7 @@ fn erasure_prune_sites(
         let floor = group
             .iter()
             .filter_map(|(_, e)| e.manifest.as_ref())
-            .filter(|m| {
-                m.data
-                    .checked_add(m.parity)
-                    .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
-                    .is_some()
-            })
+            .filter(|m| erasure_layout_total(m).is_some())
             .map(|m| {
                 m.data
                     .min(key_sites[&erasure_manifest_key(m).to_string()].len())
@@ -9180,6 +9238,24 @@ fn erasure_gather_sites(
     sites: &[Option<(usize, ErasureSite)>],
     output: &Path,
 ) -> Result<serde_json::Value> {
+    // Aliased specs resolving to one physical site must not occupy
+    // multiple shard-index slots — one site cannot hold two different
+    // shard indices, so every occurrence past the first is a topology
+    // lie that inflates replication counts toward a forged quorum.
+    // (The CLI dedups before slot assignment in `gather_arg_sites`;
+    // this catches aliases reaching the function from any other
+    // caller.) The first occurrence keeps its slot; aliases go `None`.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let deduped: Vec<Option<(usize, ErasureSite)>> = sites
+        .iter()
+        .map(|slot| match slot {
+            Some((index, site)) if seen.insert(site.dedup_identity()) => {
+                Some((*index, site.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let sites = &deduped[..];
     let manifests = gather_manifest_names(sites)?;
     if manifests.is_empty() {
         return Err(anyhow!("no erasure manifests found on any reachable site"));
@@ -9244,12 +9320,7 @@ fn erasure_gather_sites(
         let floor = parsed
             .iter()
             .flatten()
-            .filter(|m| {
-                m.data
-                    .checked_add(m.parity)
-                    .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
-                    .is_some()
-            })
+            .filter(|m| erasure_layout_total(m).is_some())
             .map(|m| {
                 m.data
                     .min(key_sites[&erasure_manifest_key(m).to_string()].len())
@@ -9277,11 +9348,7 @@ fn erasure_gather_sites(
             // post-winner filter: a manifest whose shard counts can
             // never decode must not shadow the next committed
             // generation merely by out-epoching it.
-            let Some(total) = manifest
-                .data
-                .checked_add(manifest.parity)
-                .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
-            else {
+            let Some(total) = erasure_layout_total(manifest) else {
                 eprintln!(
                     "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) declares impossible shard counts data={} parity={}; ignoring it",
                     locations[index].0, manifest.writer, manifest.data, manifest.parity
@@ -9453,10 +9520,10 @@ fn gather_arg_sites(
     ssh_port: Option<u16>,
     identity_file: Option<&Path>,
 ) -> Result<Vec<Option<(usize, ErasureSite)>>> {
-    // Legitimate indices are shard positions, always small. Anything
-    // beyond this bound is a corrupt or forged marker, not a real
+    // Legitimate indices are shard positions, always < 255. Anything
+    // beyond that bound is a corrupt or forged marker, not a real
     // spread — fall back to argument position.
-    const MAX_MARKER_INDEX: usize = 4096;
+    const MAX_MARKER_INDEX: usize = MAX_SHARD_COUNT;
     let mut by_index: Vec<Option<(usize, ErasureSite)>> = Vec::new();
     for (position, spec) in specs.iter().enumerate() {
         let site = ErasureSite::parse(spec, ssh_port, identity_file)?;
@@ -9472,21 +9539,26 @@ fn gather_arg_sites(
         while by_index.len() <= index {
             by_index.push(None);
         }
+        // The same physical site spelled differently is one site of
+        // evidence, not two — dedup on the canonical identity before
+        // any slot placement, not the verbatim spec. Aliases that take
+        // different paths (distinct markers, or markerless dirs falling
+        // back to argument position) still resolve to one site.
+        let identity = site.dedup_identity();
+        if by_index
+            .iter()
+            .flatten()
+            .any(|(_, existing)| existing.dedup_identity() == identity)
+        {
+            continue;
+        }
         if by_index[index].is_none() {
             by_index[index] = Some((index, site));
             continue;
         }
-        // Collision: the same site spelled twice is a no-op, but a
-        // different site stays in the set — a rotated spread rewrites
-        // markers on shared sites, so duplicates are normal.
-        let describe = site.describe();
-        if by_index
-            .iter()
-            .flatten()
-            .any(|(_, existing)| existing.describe() == describe)
-        {
-            continue;
-        }
+        // Collision between different sites: the newcomer stays in the
+        // set — a rotated spread rewrites markers on shared sites, so
+        // index collisions are normal.
         let slot = by_index
             .iter()
             .position(Option::is_none)
@@ -18902,6 +18974,21 @@ mod tests {
                 erasure_tree_map(&input),
                 "(e) gather over a forged marker still serves the union byte-exact"
             );
+            // A marker inside the old 256..=4095 band is equally forged:
+            // no encoder layout exceeds 255 total shards, so index 254
+            // is the largest legitimate marker. It must degrade to
+            // position rather than pad the probe vec to its claim.
+            std::fs::write(root.join("s4/.site-index"), "300").unwrap();
+            let resolved = super::gather_arg_sites(&specs(&[0, 1, 2, 3, 4]), None, None).unwrap();
+            assert_eq!(
+                resolved.iter().flatten().count(),
+                5,
+                "(e) band-edge forged marker must not evict its site"
+            );
+            assert!(
+                resolved.len() < 64,
+                "(e) marker=300 must not inflate the probe vec to its claim"
+            );
         }
     }
 
@@ -19194,6 +19281,187 @@ mod tests {
                 "(f) sealed content must survive an over-replicated impossible claim"
             );
         }
+
+        // (g) The 255<total<=4096 gap: the encoder's GF(256) bound is
+        // 255 total shards, so a manifest at total=256 can never be a
+        // legitimate generation — yet it passed arithmetic validity and
+        // could win prune's deletion arbitration: a three-site forged
+        // winner ordered the real quorum deleted, then failed decode
+        // itself. Candidacy and floors must exclude it everywhere:
+        // prune deletes the forged debris instead, and gather still
+        // serves the sealed content.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            let forged = serde_json::json!({
+                "version": 1, "data": 3, "parity": 253,
+                "original_len": 11u64, "blake3": "00".repeat(32),
+                "shard_len": 11u64, "shard_digests": [],
+                "path": "a.txt", "writer": "w-evil", "epoch": 9999,
+            });
+            for index in [0usize, 1, 2] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-evil",
+                        &super::erasure_site_manifest_rel("a.txt", 9999, "w-evil"),
+                        &serde_json::to_vec(&forged).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let prune = super::erasure_prune_sites(&sites, true, 1).unwrap();
+            let real_left: usize = (0..5)
+                .map(|index| {
+                    std::fs::read_dir(root.join(format!("s{index}/manifest")))
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .filter(|entry| {
+                                    entry.file_name().to_string_lossy().starts_with("a.txt.e1.")
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+                .sum();
+            assert_eq!(
+                real_left, 5,
+                "(g) prune must not delete the real quorum over an undecodable winner: {prune}"
+            );
+            let output = root.join("gathered");
+            let report =
+                super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(report["files_incomplete"].as_u64().unwrap_or(9), 0);
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(g) sealed content must survive a forged 256-total winner"
+            );
+            // The data=0 edge of the same bound: `data + parity <= 255`
+            // but no encoder layout has zero data shards — undecodable
+            // by construction, so it is debris like the 256-total forge,
+            // never a deletion-arbitration winner.
+            let forged_zero = serde_json::json!({
+                "version": 1, "data": 0, "parity": 3,
+                "original_len": 11u64, "blake3": "00".repeat(32),
+                "shard_len": 11u64, "shard_digests": [],
+                "path": "a.txt", "writer": "w-evil", "epoch": 10000,
+            });
+            for index in [0usize, 1, 2] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-evil",
+                        &super::erasure_site_manifest_rel("a.txt", 10000, "w-evil"),
+                        &serde_json::to_vec(&forged_zero).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let prune = super::erasure_prune_sites(&sites, true, 1).unwrap();
+            let real_left: usize = (0..5)
+                .map(|index| {
+                    std::fs::read_dir(root.join(format!("s{index}/manifest")))
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .filter(|entry| {
+                                    entry.file_name().to_string_lossy().starts_with("a.txt.e1.")
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+                .sum();
+            assert_eq!(
+                real_left, 5,
+                "(g) prune must not delete the real quorum over a data=0 winner: {prune}"
+            );
+        }
+
+        // (h) Site-spec aliasing: `s0`, `./s0`, `s0/../s0`, and a symlink
+        // all resolve to ONE physical site. Dedup must run on the
+        // canonical identity — otherwise one forged manifest earns
+        // one vote per alias and self-certifies a quorum. Here e1 is
+        // sealed on five sites; the gather spec lists s0 three ways
+        // plus s1 and s2, so the real quorum is three physical sites —
+        // exactly its data bound — and a lone forged manifest on s0
+        // must count one site of evidence, not three.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            let payload = b"FORGED-BY-ALIAS".to_vec();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            let forged = serde_json::json!({
+                "version": 1, "data": 1, "parity": 0,
+                "original_len": payload.len(), "blake3": digest,
+                "shard_len": payload.len(), "shard_digests": [digest],
+                "path": "a.txt", "writer": "w-evil", "epoch": 9999,
+            });
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_manifest_rel("a.txt", 9999, "w-evil"),
+                    &serde_json::to_vec(&forged).unwrap(),
+                )
+                .unwrap();
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_shard_rel("a.txt", 0, &digest),
+                    &payload,
+                )
+                .unwrap();
+            // One physical site, spelled four ways.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("s0"), root.join("s0-link")).unwrap();
+            let specs: Vec<String> = ["s0", "./s0", "s0/../s0", "s0-link", "s1", "s2"]
+                .iter()
+                .map(|spec| format!("{}/{spec}", root.display()))
+                .collect();
+            let mapped = super::gather_arg_sites(&specs, None, None).unwrap();
+            let distinct = mapped.iter().flatten().count();
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped, &output).unwrap();
+            assert_eq!(
+                std::fs::read(output.join("a.txt")).unwrap(),
+                erasure_tree_map(&input)["a.txt"],
+                "(h) sealed content must win over a one-site forged manifest \
+                 (specs deduplicated to {distinct} sites)"
+            );
+            assert_eq!(
+                distinct, 3,
+                "(h) five aliases of three sites must dedup to three slots"
+            );
+            // The same aliases on the prune path — which builds its
+            // site vec straight from `--site` specs with no resolution
+            // layer: without identity dedup inside `erasure_prune_sites`
+            // the one-site forged winner reads as replicated on four
+            // positions and arbitrates deletion of the real manifests.
+            let aliased: Vec<super::ErasureSite> = specs
+                .iter()
+                .map(|spec| super::ErasureSite::parse(spec, None, None).unwrap())
+                .collect();
+            let pruned = super::erasure_prune_sites(&aliased, true, 0).unwrap();
+            assert_eq!(
+                pruned["objects_removed"].as_u64().unwrap(),
+                0,
+                "(h) prune over aliased specs must not delete the real \
+                 manifests over a one-site forged winner: {pruned}"
+            );
+            let regather = root.join("regathered");
+            super::erasure_gather_sites(&mapped, &regather).unwrap();
+            assert_eq!(
+                std::fs::read(regather.join("a.txt")).unwrap(),
+                erasure_tree_map(&input)["a.txt"],
+                "(h) post-prune gather must still serve sealed content"
+            );
+        }
     }
 
     /// Forged/corrupt coordination metadata under rotation and respread
@@ -19269,7 +19537,8 @@ mod tests {
                 // Manifest entries exist by name; `parsed=false` marks
                 // oversized objects the bounded read never parses.
                 parsed: bool,
-                // `data + parity` inside 1..=MAX_SHARD_COUNT.
+                // `erasure_layout_total` returns `Some` — an encoder-
+                // plausible layout (`data >= 1`, total <= 255).
                 arithmetic_ok: bool,
                 // Reaches the codec then fails typed — whole-gather Err
                 // evidence for the candidate-2 contract.
@@ -19363,15 +19632,20 @@ mod tests {
                             .entry(format!("consistent_data{data}_rep{rep}"))
                             .or_insert(0) += 1;
                     }
-                    // Impossible totals: at or beyond the bounded
-                    // `data + parity` check — candidacy-excluded, so a
-                    // quorum of them must not even shadow a sealed
-                    // generation.
+                    // Impossible layouts: outside what the encoder can
+                    // emit — `data + parity` beyond GF(256), overflowing,
+                    // or `data = 0`. Candidacy-excluded, so a quorum of
+                    // them must not even shadow a sealed generation. The
+                    // 256..=4096 band is the tightened bound — totals the
+                    // encoder can never emit must behave exactly like
+                    // overflowing ones.
                     2 => {
-                        let (data, parity) = match next(&mut state) % 4 {
+                        let (data, parity) = match next(&mut state) % 6 {
                             0 => (3usize, u64::MAX as usize),
                             1 => (u64::MAX as usize, 1usize),
-                            2 => (3usize, 4094usize),
+                            2 => (3usize, 253usize),
+                            3 => (3usize, 300usize),
+                            4 => (0usize, 3usize),
                             _ => (2usize, 5000usize),
                         };
                         let manifest = serde_json::json!({
@@ -19454,9 +19728,10 @@ mod tests {
                             *cover.entry("oversized_shard".into()).or_insert(0) += 1;
                         }
                     }
-                    // Quorum-but-decode-invalid: totals inside the
-                    // bound but beyond GF(256) — the winner reaches
-                    // erasure_decode and fails typed; documents the
+                    // Quorum-but-unverifiable: a well-formed manifest
+                    // with real shards and digests but a wrong whole-
+                    // file BLAKE3 — the winner reaches decode and
+                    // fails the final verification; documents the
                     // candidate-2 contract with exact behaviour.
                     4 => {
                         let coded = agentfs::erasure_encode(&payload, 3, 0).unwrap();
@@ -19466,9 +19741,9 @@ mod tests {
                             .map(|shard| blake3::hash(shard).to_hex().to_string())
                             .collect();
                         let manifest = serde_json::json!({
-                            "version": 1, "data": 3, "parity": 300,
+                            "version": 1, "data": 3, "parity": 0,
                             "original_len": coded.original_len,
-                            "blake3": blake3::hash(&payload).to_hex().to_string(),
+                            "blake3": "ff".repeat(32),
                             "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
                             "shard_digests": digests,
                             "path": rel, "writer": writer_ref, "epoch": epoch,
