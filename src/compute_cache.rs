@@ -69,8 +69,13 @@ impl ComputeCache {
     /// not. The cache is derived state, so corruption never affects truth.
     pub(crate) fn file_is_healthy(root: &Path) -> bool {
         let path = cache_path(root);
-        if !path.exists() {
-            return true;
+        // `exists()` cannot tell "no cache file" from "cannot stat it" —
+        // an unverifiable cache reports unhealthy so it gets rebuilt
+        // rather than passing a probe it never answered.
+        match std::fs::metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(_) => {}
         }
         let Ok(bytes) = std::fs::read(&path) else {
             return false;

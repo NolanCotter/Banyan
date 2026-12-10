@@ -2229,6 +2229,44 @@ fn backup_prunes_stale_root_key_metadata_before_verification() {
     );
 }
 
+/// `Path::exists()` cannot distinguish "absent" from "cannot stat" —
+/// a source root with +r but no +x lists fine yet fails every stat and
+/// open inside it. A backup must refuse that state outright; treating
+/// it as "no source files" would skip every copy and prune destination
+/// files the source still holds.
+#[test]
+fn backup_refuses_source_children_that_cannot_be_statted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    let volume = Volume::create(&root).unwrap();
+    volume
+        .put("main", "data.txt", b"stat-proof source".to_vec())
+        .unwrap();
+    let backup_root = temp.path().join("backup");
+    volume.backup_to(&backup_root).unwrap();
+    // Give the destination a stale root file the next backup would
+    // prune only after proving the source no longer holds it.
+    std::fs::write(backup_root.join("capability.key.prev"), [7u8; 32]).unwrap();
+
+    // +r -x on the source root: read_dir succeeds, every stat/open on
+    // children fails. Exactly the split `exists()` misreads as absent.
+    // The volume stays open so the refusal is the backup's own evidence
+    // check, not an earlier open-time failure.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let refused = volume.backup_to(&backup_root).is_err();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(volume);
+    assert!(
+        refused,
+        "backup must refuse a source it cannot stat, not report a gutted copy as success"
+    );
+    assert!(
+        backup_root.join("capability.key.prev").exists(),
+        "an unverifiable source must not prune destination files"
+    );
+}
+
 #[test]
 fn update_file_attrs_commits_without_rewriting_content() {
     let (_temp, volume) = new_volume();
