@@ -103,11 +103,18 @@ pub(crate) fn create_slab(dir: &Path, id: u64) -> Result<Arc<File>> {
 
 pub(crate) fn scan_slabs(dir: &Path, read_only: bool) -> Result<SlabScan> {
     let mut ids = Vec::new();
-    if dir.exists() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if let Some(id) = slab_id_from_path(&path) {
-                ids.push(id);
+    // `exists()` cannot distinguish "no slab dir" from "cannot stat it"
+    // — scanning zero slabs when the directory is merely unreachable
+    // would report committed chunks as missing silently.
+    match std::fs::metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if let Some(id) = slab_id_from_path(&path) {
+                    ids.push(id);
+                }
             }
         }
     }

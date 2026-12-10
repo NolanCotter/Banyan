@@ -640,7 +640,7 @@ impl Volume {
                 suffixed_path(&key_path, ".next"),
                 suffixed_path(&key_path, ".prev"),
             ] {
-                if !sidecar.exists() {
+                if !path_present(&sidecar)? {
                     continue;
                 }
                 let sidecar_key = match crate::capability::read_capability_key_file(&sidecar) {
@@ -3531,7 +3531,7 @@ impl Volume {
         // Slab files on disk vs slab ids the index references.
         let slab_dir = self.root.join("slabs");
         let mut disk_slabs: BTreeMap<u64, u64> = BTreeMap::new();
-        if slab_dir.exists() {
+        if path_present(&slab_dir)? {
             for entry in std::fs::read_dir(&slab_dir)? {
                 let path = entry?.path();
                 if let Some(id) = slab_id_from_path(&path) {
@@ -3698,7 +3698,13 @@ impl Volume {
                 }
                 Err(_) => false,
             };
-            (key_ok, suffixed_path(&key_path, ".prev").exists())
+            // An unverifiable `.prev` reports as present — the closed
+            // direction, since callers treat presence as "rotation
+            // possibly in flight" and refuse to disturb it.
+            (
+                key_ok,
+                path_present(&suffixed_path(&key_path, ".prev")).unwrap_or(true),
+            )
         } else {
             let key_path = self.root.join("capability.key");
             let key_ok = match std::fs::read(&key_path) {
@@ -3712,7 +3718,10 @@ impl Volume {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(_) => false,
             };
-            (key_ok, self.root.join("capability.key.prev").exists())
+            (
+                key_ok,
+                path_present(&self.root.join("capability.key.prev")).unwrap_or(true),
+            )
         };
 
         let derived_indexes_ok =
@@ -3862,7 +3871,7 @@ impl Volume {
             }
             for file in self.backup_root_files() {
                 let source = self.root.join(file);
-                if source.exists() {
+                if path_present(&source)? {
                     let target = destination.join(file);
                     let _ = std::fs::remove_file(&target);
                     copy_file_atomically(
@@ -3949,7 +3958,7 @@ impl Volume {
         }
         for file in self.backup_root_files() {
             let source = self.root.join(file);
-            if source.exists() {
+            if path_present(&source)? {
                 copy_file_atomically(
                     &source,
                     &destination.join(file),
@@ -3979,7 +3988,7 @@ impl Volume {
             PRUNE_WATERMARK_FILE,
         ] {
             let stale = destination.join(name);
-            if stale.exists() && !self.root.join(name).exists() {
+            if path_present(&stale)? && !path_present(&self.root.join(name))? {
                 std::fs::remove_file(stale)?;
                 files_pruned += 1;
             }
@@ -4022,7 +4031,7 @@ impl Volume {
         let mut metadata_mismatch = false;
         for file in self.backup_root_files() {
             let source = self.root.join(file);
-            if !source.exists() {
+            if !path_present(&source)? {
                 continue;
             }
             let same = matches!(
@@ -4039,7 +4048,7 @@ impl Volume {
                 break;
             }
             let source_dir = self.root.join(directory);
-            if !source_dir.exists() {
+            if !path_present(&source_dir)? {
                 continue;
             }
             for entry in std::fs::read_dir(&source_dir)? {
@@ -4076,7 +4085,7 @@ impl Volume {
         {
             for file in self.backup_root_files() {
                 let source = self.root.join(file);
-                if source.exists() {
+                if path_present(&source)? {
                     let target = destination.join(file);
                     let _ = std::fs::remove_file(&target);
                     copy_file_atomically(
@@ -4091,7 +4100,7 @@ impl Volume {
             for directory in ["journal", "manifests"] {
                 let source_dir = self.root.join(directory);
                 let dest_dir = destination.join(directory);
-                if !source_dir.exists() {
+                if !path_present(&source_dir)? {
                     continue;
                 }
                 for entry in std::fs::read_dir(&source_dir)? {
@@ -4735,8 +4744,8 @@ impl Volume {
                 "external key file cannot be inside the volume root".into(),
             ));
         }
-        if self.root.join("capability.key.prev").exists()
-            || self.root.join("capability.key.next").exists()
+        if path_present(&self.root.join("capability.key.prev"))?
+            || path_present(&self.root.join("capability.key.next"))?
         {
             return Err(Error::InvalidInput(
                 "cannot migrate while an interrupted internal key rotation leaves key stages behind".into(),
@@ -4744,7 +4753,7 @@ impl Volume {
         }
         let _write_guard = self.mutation_guard()?;
         let key = self.capability_key_material()?;
-        if path.exists() {
+        if path_present(path)? {
             let existing = crate::capability::read_capability_key_file(path)?;
             if existing != key {
                 return Err(Error::InvalidInput(format!(
@@ -4805,15 +4814,15 @@ impl Volume {
         })?;
         if !binding.external
             || binding.previous.is_some()
-            || suffixed_path(&key_path, ".next").exists()
-            || suffixed_path(&key_path, ".prev").exists()
+            || path_present(&suffixed_path(&key_path, ".next"))?
+            || path_present(&suffixed_path(&key_path, ".prev"))?
         {
             return Err(Error::InvalidInput(
                 "cannot migrate while an external key rotation is interrupted; finish or resume rotation first".into(),
             ));
         }
         let key = self.capability_key_material()?;
-        if target.exists() {
+        if path_present(&target)? {
             let existing = crate::capability::read_capability_key_file(&target)?;
             if existing != key {
                 return Err(Error::InvalidInput(
@@ -4830,7 +4839,7 @@ impl Volume {
         // reject both the old and replacement keys. External custody is the
         // mode that needs fail-closed binding metadata.
         let meta = self.root.join(crate::capability::KEY_META_FILE);
-        if meta.exists() {
+        if path_present(&meta)? {
             std::fs::remove_file(meta)?;
             sync_directory(&self.root)?;
         }
@@ -5045,8 +5054,8 @@ impl Volume {
             .read()
             .expect("capability key lock poisoned")
             .ok_or_else(|| Error::InvalidInput("volume capability key is missing".into()))?;
-        let next_exists = next_path.exists();
-        let prev_exists = prev_path.exists();
+        let next_exists = path_present(&next_path)?;
+        let prev_exists = path_present(&prev_path)?;
         let previous_matches_canonical = prev_exists
             && crate::capability::read_capability_key_file(&prev_path)
                 .map(|previous| previous == canonical_bytes)
@@ -5161,12 +5170,12 @@ impl Volume {
         // Remove that artifact instead of bricking a later retry. Once the
         // binding names a staged key, the file is load-bearing and mismatch
         // remains fail-closed.
-        if next_path.exists() && binding.current == main_fp && binding.previous.is_none() {
+        if path_present(&next_path)? && binding.current == main_fp && binding.previous.is_none() {
             std::fs::remove_file(&next_path)?;
             sync_key_parent(&key_path)?;
         }
-        let mut next_exists = next_path.exists();
-        let prev_exists = prev_path.exists();
+        let mut next_exists = path_present(&next_path)?;
+        let prev_exists = path_present(&prev_path)?;
         if next_exists && prev_exists {
             let staged = crate::capability::read_capability_key_file(&next_path)?;
             if crate::capability::key_fingerprint(&staged) == main_fp {
@@ -5934,7 +5943,7 @@ fn copy_flat_directory(
     bytes: &mut u64,
 ) -> Result<()> {
     std::fs::create_dir_all(destination)?;
-    if !source.exists() {
+    if !path_present(source)? {
         return Ok(());
     }
     let mut entries = Vec::new();
@@ -6417,6 +6426,20 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
     })
 }
 
+/// `Path::exists()` cannot distinguish "absent" from "cannot stat" —
+/// a permission failure on any parent component (a directory with +r
+/// but no +x lists fine yet fails every stat inside it) reads as
+/// absent, which would silently skip copies, prune real content, or
+/// ignore staged key material. Decisions that differ on absent vs
+/// present go through this instead.
+fn path_present(path: &Path) -> Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn manifest_path(dir: &Path, tx: u64) -> PathBuf {
     dir.join(format!("{tx:016x}.manifest"))
 }
@@ -6429,11 +6452,18 @@ fn manifest_tx_from_path(path: &Path) -> Option<u64> {
 
 fn manifest_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
-    if dir.exists() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if let Some(tx) = manifest_tx_from_path(&path) {
-                segments.push((tx, path));
+    // `exists()` cannot distinguish "no manifests dir" from "cannot
+    // stat it" — scanning zero manifests when the directory is merely
+    // unreachable would replay state without its anchors silently.
+    match std::fs::metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if let Some(tx) = manifest_tx_from_path(&path) {
+                    segments.push((tx, path));
+                }
             }
         }
     }
@@ -6566,7 +6596,7 @@ fn load_encryption_keys(root: &Path, strict_sidecars: bool) -> Result<Vec<[u8; 3
     // undecryptable while new writes continue.
     for name in ["capability.key.next", "capability.key.prev"] {
         let path = root.join(name);
-        if !path.exists() {
+        if !path_present(&path)? {
             continue;
         }
         match crate::capability::read_capability_key_file(&path) {

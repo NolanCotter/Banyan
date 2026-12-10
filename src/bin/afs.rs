@@ -1149,10 +1149,14 @@ fn main() -> Result<()> {
             let state_digest = volume.state_digest();
             let prepared = volume.prepared_replication_frame()?;
             drop(volume);
-            let writer_locked = if path.join("writer.lock").exists() {
-                probe_writer_lock(&path)
-            } else {
-                Some(false)
+            // `exists()` cannot tell "no lock file" from "cannot stat
+            // it" — probe whenever presence is unproven so an
+            // unverifiable lock reports `None` (unknown) rather than a
+            // falsely affirmative `Some(false)`.
+            let writer_locked = match std::fs::metadata(path.join("writer.lock")) {
+                Ok(_) => probe_writer_lock(&path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+                Err(_) => probe_writer_lock(&path),
             };
             let lease = read_replication_lease(&path)?;
             let report = VolumeInspection {
@@ -1979,8 +1983,17 @@ fn remote_parent(path: &str) -> &str {
 }
 
 fn newest_hex_managed_file(directory: &Path, extension: &str) -> Result<Option<String>> {
-    if !directory.is_dir() {
-        return Ok(None);
+    // `is_dir()` cannot tell a missing directory from one whose parent
+    // is unreadable — propagate the metadata verdict so only a proven
+    // absence reads as "no managed files".
+    match fs::metadata(directory) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("statting managed directory {}", directory.display()));
+        }
     }
     let mut newest: Option<(u64, String)> = None;
     for entry in fs::read_dir(directory)
@@ -6418,23 +6431,55 @@ impl ErasureSite {
         let mut sites: Vec<Option<(usize, ErasureSite)>> = Vec::new();
         match self {
             ErasureSite::Local(base) => {
-                if let Ok(entries) = fs::read_dir(base) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name) = name.to_str() else { continue };
-                        let Some(index) = name
-                            .strip_prefix("site-")
-                            .and_then(|digits| digits.parse::<usize>().ok())
-                        else {
-                            continue;
-                        };
-                        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                            continue;
+                // A missing discovery base means no sites configured;
+                // an unreadable one must surface — silently dropping a
+                // discovered site would understate replication for every
+                // spread built from this listing.
+                match fs::read_dir(base) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|error| {
+                                ErasureSiteError::new(
+                                    ErasureSiteErrorKind::Transport,
+                                    &self.describe(),
+                                    format!("listing site children: {error}"),
+                                )
+                            })?;
+                            let name = entry.file_name();
+                            let Some(name) = name.to_str() else { continue };
+                            let Some(index) = name
+                                .strip_prefix("site-")
+                                .and_then(|digits| digits.parse::<usize>().ok())
+                            else {
+                                continue;
+                            };
+                            if !entry
+                                .file_type()
+                                .map_err(|error| {
+                                    ErasureSiteError::new(
+                                        ErasureSiteErrorKind::Transport,
+                                        &self.describe(),
+                                        format!("statting site child {name}: {error}"),
+                                    )
+                                })?
+                                .is_dir()
+                            {
+                                continue;
+                            }
+                            while sites.len() <= index {
+                                sites.push(None);
+                            }
+                            sites[index] = Some((index, self.child_at_index(index)));
                         }
-                        while sites.len() <= index {
-                            sites.push(None);
-                        }
-                        sites[index] = Some((index, self.child_at_index(index)));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("listing site children: {error}"),
+                        )
+                        .into());
                     }
                 }
             }
@@ -7494,40 +7539,89 @@ fn erasure_parse_manifest_name(name: &str) -> Option<(String, u64, Option<String
 /// relative path — the embedded `path` field for epoch-named manifests,
 /// the literal name stem for legacy ones. `manifest` is pre-parsed for
 /// epoch-named entries (which had to be read anyway to disambiguate the
-/// rel) and lazily read for legacy entries.
+/// rel) and lazily read for legacy entries. `unreadable` marks an object
+/// the listing named but the reader could not open: its (relative,
+/// epoch, writer) still count from the name, but its content can never
+/// be judged — callers must not treat it as absent.
 struct SiteManifestEntry {
     relative: String,
     epoch: u64,
     writer: Option<String>,
     name: String,
     manifest: Option<ErasureManifest>,
+    unreadable: bool,
+}
+
+/// One site's manifest listing: every parseable entry, plus the object
+/// names whose bodies could not be read. Unreadable names keep their
+/// entries (the epoch and writer survive in the name) and additionally
+/// feed the deadline tracker as unverifiable evidence.
+struct SiteManifestScan {
+    entries: Vec<SiteManifestEntry>,
+    unreadable: Vec<String>,
 }
 
 /// List every manifest on a site with its effective relative path and
 /// fencing epoch resolved. Epoch-named entries are read once here so the
 /// `path` field can disambiguate names; unparseable epoch-named objects
-/// are corrupt and skipped with a warning.
-fn list_site_manifests(site: &ErasureSite) -> Result<Vec<SiteManifestEntry>> {
+/// are corrupt and skipped with a warning. A named-but-unreadable object
+/// stays in the listing with `unreadable` set — its fencing metadata is
+/// real evidence even though its content cannot be judged.
+fn list_site_manifests(site: &ErasureSite) -> Result<SiteManifestScan> {
     let mut entries = Vec::new();
+    let mut unreadable = Vec::new();
     for name in site.list_objects("manifest")? {
         let Some((rel_guess, epoch, writer)) = erasure_parse_manifest_name(&name) else {
             continue;
         };
+        let bytes =
+            match site.read_object_bounded(&format!("manifest/{name}"), MAX_COORD_OBJECT_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                // Vanished between listing and read — genuinely absent.
+                Ok(None) => continue,
+                // Listed but unreadable: keep the fencing metadata the name
+                // carries and flag the body as unverifiable evidence.
+                Err(_) => {
+                    unreadable.push(name.clone());
+                    entries.push(SiteManifestEntry {
+                        relative: rel_guess,
+                        epoch,
+                        writer,
+                        name,
+                        manifest: None,
+                        unreadable: true,
+                    });
+                    continue;
+                }
+            };
         if epoch == 0 {
-            entries.push(SiteManifestEntry {
-                relative: rel_guess,
-                epoch: 0,
-                writer: None,
-                name,
-                manifest: None,
-            });
+            // Legacy manifest: the name stem is the relative path and
+            // there is no `path` field to disambiguate — the body only
+            // carries content. Unparseable content is corrupt evidence,
+            // kept flagged like an unreadable body.
+            match serde_json::from_slice::<ErasureManifest>(&bytes) {
+                Ok(parsed) => entries.push(SiteManifestEntry {
+                    relative: rel_guess,
+                    epoch: 0,
+                    writer,
+                    name,
+                    manifest: Some(parsed),
+                    unreadable: false,
+                }),
+                Err(_) => {
+                    unreadable.push(name.clone());
+                    entries.push(SiteManifestEntry {
+                        relative: rel_guess,
+                        epoch: 0,
+                        writer,
+                        name,
+                        manifest: None,
+                        unreadable: true,
+                    });
+                }
+            }
             continue;
         }
-        let Ok(Some(bytes)) =
-            site.read_object_bounded(&format!("manifest/{name}"), MAX_COORD_OBJECT_BYTES)
-        else {
-            continue;
-        };
         match serde_json::from_slice::<ErasureManifest>(&bytes) {
             Ok(parsed) => {
                 // A legacy manifest literally named `x.e<digits>.json`
@@ -7544,17 +7638,30 @@ fn list_site_manifests(site: &ErasureSite) -> Result<Vec<SiteManifestEntry>> {
                     writer,
                     name,
                     manifest: Some(parsed),
+                    unreadable: false,
                 });
             }
             Err(_) => {
                 eprintln!(
-                    "agentfs: WARNING: unparseable manifest object manifest/{name} on {}; ignoring it",
+                    "agentfs: WARNING: unparseable manifest object manifest/{name} on {}; treating as unverifiable evidence",
                     site.describe()
                 );
+                unreadable.push(name.clone());
+                entries.push(SiteManifestEntry {
+                    relative: rel_guess,
+                    epoch,
+                    writer,
+                    name,
+                    manifest: None,
+                    unreadable: true,
+                });
             }
         }
     }
-    Ok(entries)
+    Ok(SiteManifestScan {
+        entries,
+        unreadable,
+    })
 }
 
 fn erasure_site_shard_rel(relative: &str, index: usize, digest: &str) -> String {
@@ -7745,15 +7852,15 @@ fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64
                 }
             }
         }
-        // Remove our own lease only when it still carries this
+        // Remove our own lease only when it provably still carries this
         // incarnation's nonce — a foreign incarnation that superseded
-        // this name owns the object now and must not lose it.
+        // this name owns the object now and must not lose it, and an
+        // unverifiable body cannot be distinguished from that case.
         if let Ok(Some(bytes)) =
             site.read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
         {
-            match serde_json::from_slice::<ErasureLease>(&bytes) {
-                Ok(existing) if existing.nonce != nonce => continue,
-                _ => {
+            if let Ok(existing) = serde_json::from_slice::<ErasureLease>(&bytes) {
+                if existing.nonce == nonce {
                     let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
                 }
             }
@@ -7889,26 +7996,60 @@ fn erasure_fresh_nonce() -> u64 {
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
 }
 
+/// A site's lease evidence, split by verifiability.
+struct SiteLeaseScan {
+    /// Readable, parseable lease bodies.
+    leases: Vec<ErasureLease>,
+    /// `lease-*.json` names the listing returned but whose bodies could
+    /// not be read — unverifiable evidence, never "no evidence". Each
+    /// name must be fed to the deadline tracker as `(deadline 0, nonce
+    /// 0)`: it blocks like an unproven peer for one freeze window, then
+    /// proves dead — a live holder rewrites its lease readable at least
+    /// once per TTL, so a still-unreadable body cannot be live.
+    unreadable: Vec<String>,
+}
+
 /// Every `lease-*.json` object on a site: (writer, lease). Malformed
 /// entries are skipped; expired entries still floor the next epoch.
-fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
+fn list_site_leases(site: &ErasureSite) -> Result<SiteLeaseScan> {
     let mut leases = Vec::new();
+    let mut unreadable = Vec::new();
     for name in site.list_lease_names()? {
         if erasure_holder_epoch(&name).is_some() {
             continue;
         }
-        // A listed name that cannot be read is evidence we cannot
-        // judge — propagate the transport error rather than pretend
-        // the lease is absent; a genuinely unparseable body still
-        // skips (it can never present a live deadline).
-        let Some(bytes) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)? else {
-            continue;
+        let bytes = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => {
+                unreadable.push(name);
+                continue;
+            }
         };
-        if let Ok(lease) = serde_json::from_slice::<ErasureLease>(&bytes) {
-            leases.push(lease);
+        match serde_json::from_slice::<ErasureLease>(&bytes) {
+            Ok(lease) => leases.push(lease),
+            // A body that cannot be judged is unverifiable evidence —
+            // never "no evidence": a garbage lease file can mask a live
+            // writer whose real body failed to land or was corrupted.
+            Err(_) => unreadable.push(name),
         }
     }
-    Ok(leases)
+    Ok(SiteLeaseScan { leases, unreadable })
+}
+
+/// Liveness verdict for a coordination name whose body cannot be read:
+/// observed as `(deadline 0, nonce 0)` — already-expired-looking, so it
+/// is `Pending` until the tracker has watched it unchanged for a full
+/// freeze window, `Dead` after, never `Live` (unreadable evidence can
+/// assert nothing). A live writer cannot stay unreadable through a
+/// window: renewal replaces the object with a fresh readable one.
+fn observe_unreadable(
+    tracker: &mut DeadlineTracker,
+    site_index: usize,
+    name: &str,
+    now: u64,
+) -> DeadlineState {
+    tracker.observe(site_index, name, 0, 0, now).state
 }
 
 /// Acquire the writer lease on every site and return the common fencing
@@ -7976,6 +8117,10 @@ fn claim_lease_set(
         let now = erasure_now_unix_ms();
         let mut floor = 0u64;
         let mut contender: Option<(String, ErasureLease)> = None;
+        // Coordination names whose bodies could not be read this pass:
+        // each blocks until the tracker proves it frozen — one window,
+        // like any dead writer's residue.
+        let mut unresolvable: Vec<String> = Vec::new();
         if !floor_blind {
             let mut corroboration = EpochCorroboration::default();
             for (site_index, site) in sites.iter().enumerate() {
@@ -7993,11 +8138,16 @@ fn claim_lease_set(
                         corroboration.observe(site_index, epoch, Some(&writer));
                     }
                 }
-                let leases = list_site_leases(site)?;
-                for other in &leases {
+                let scan = list_site_leases(site)?;
+                for name in &scan.unreadable {
+                    if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                        unresolvable.push(format!("{}:{name}", site.describe()));
+                    }
+                }
+                for other in &scan.leases {
                     corroboration.observe(site_index, other.epoch, Some(&other.writer));
                 }
-                for other in leases {
+                for other in scan.leases {
                     if other.writer == opts.writer && other.nonce == incarnation {
                         continue;
                     }
@@ -8033,7 +8183,7 @@ fn claim_lease_set(
         // state a later scan must never regress below) is recorded only
         // once the way is clear to claim; while a contender blocks,
         // re-scanning manifests every poll would be pure waste.
-        if contender.is_none() && !floor_blind {
+        if contender.is_none() && unresolvable.is_empty() && !floor_blind {
             for (site_index, site) in sites.iter().enumerate() {
                 let mut persistent = 0u64;
                 for name in site.list_lease_names()? {
@@ -8041,14 +8191,20 @@ fn claim_lease_set(
                         persistent = persistent.max(epoch);
                     }
                 }
-                for entry in list_site_manifests(site)? {
+                let manifest_scan = list_site_manifests(site)?;
+                for name in &manifest_scan.unreadable {
+                    if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                        unresolvable.push(format!("{}:{name}", site.describe()));
+                    }
+                }
+                for entry in &manifest_scan.entries {
                     persistent = persistent.max(entry.epoch);
                 }
                 floors[site_index] = floors[site_index].max(persistent);
             }
         }
         match contender {
-            None => {
+            None if unresolvable.is_empty() => {
                 // A forged object can claim epoch u64::MAX: floor + 1
                 // must refuse typed, never panic (debug) or wrap to
                 // epoch 0 and regress the fencing sequence (release).
@@ -8159,8 +8315,14 @@ fn claim_lease_set(
                 let mut superseded = false;
                 let mut invisible: Option<String> = None;
                 for (site_index, site) in sites.iter().enumerate() {
-                    let leases = list_site_leases(site)?;
-                    for other in &leases {
+                    let scan = list_site_leases(site)?;
+                    for name in &scan.unreadable {
+                        if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead
+                        {
+                            invisible = Some(format!("{} ({name})", site.describe()));
+                        }
+                    }
+                    for other in &scan.leases {
                         if other.writer == opts.writer || other.epoch <= epoch {
                             continue;
                         }
@@ -8184,7 +8346,7 @@ fn claim_lease_set(
                     // lease and holder we just durably wrote is lying
                     // to scans; we wait for it to converge below rather
                     // than proceeding blind.
-                    let own_visible = leases.iter().any(|other| {
+                    let own_visible = scan.leases.iter().any(|other| {
                         other.writer == opts.writer && other.epoch == epoch && other.nonce == nonce
                     }) && site
                         .read_object_bounded(&holder_rel, MAX_COORD_OBJECT_BYTES)
@@ -8235,47 +8397,79 @@ fn claim_lease_set(
                             {
                                 continue;
                             }
-                            if let Ok(Some(bytes)) =
-                                site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)
-                            {
-                                if let Ok(old) = serde_json::from_slice::<ErasureLease>(&bytes) {
-                                    if tracker
-                                        .observe(
-                                            site_index,
-                                            &name,
-                                            old.deadline_unix_ms,
-                                            old.nonce,
-                                            now,
-                                        )
-                                        .state
-                                        == DeadlineState::Dead
-                                    {
-                                        let _ = site.remove_object(&name);
+                            let unverifiable = |tracker: &mut DeadlineTracker| {
+                                observe_unreadable(tracker, site_index, &name, now)
+                                    == DeadlineState::Dead
+                            };
+                            match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+                                Ok(Some(bytes)) => {
+                                    match serde_json::from_slice::<ErasureLease>(&bytes) {
+                                        Ok(old) => {
+                                            if tracker
+                                                .observe(
+                                                    site_index,
+                                                    &name,
+                                                    old.deadline_unix_ms,
+                                                    old.nonce,
+                                                    now,
+                                                )
+                                                .state
+                                                == DeadlineState::Dead
+                                            {
+                                                let _ = site.remove_object(&name);
+                                            }
+                                        }
+                                        // Unreadable or unjudgeable
+                                        // residue is reaped once proven
+                                        // frozen — a poisoned object
+                                        // does not linger.
+                                        Err(_) if unverifiable(tracker) => {
+                                            let _ = site.remove_object(&name);
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
+                                Err(_) if unverifiable(tracker) => {
+                                    let _ = site.remove_object(&name);
+                                }
+                                _ => {}
                             }
                         }
                     }
                     if let Ok(names) = site.list_intent_names() {
                         for name in names {
-                            if let Ok(Some(bytes)) =
-                                site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)
-                            {
-                                if let Ok(old) = serde_json::from_slice::<ErasureIntent>(&bytes) {
-                                    if tracker
-                                        .observe(
-                                            site_index,
-                                            &name,
-                                            old.deadline_unix_ms,
-                                            old.nonce,
-                                            now,
-                                        )
-                                        .state
-                                        == DeadlineState::Dead
-                                    {
-                                        let _ = site.remove_object(&name);
+                            let unverifiable = |tracker: &mut DeadlineTracker| {
+                                observe_unreadable(tracker, site_index, &name, now)
+                                    == DeadlineState::Dead
+                            };
+                            match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+                                Ok(Some(bytes)) => {
+                                    match serde_json::from_slice::<ErasureIntent>(&bytes) {
+                                        Ok(old) => {
+                                            if tracker
+                                                .observe(
+                                                    site_index,
+                                                    &name,
+                                                    old.deadline_unix_ms,
+                                                    old.nonce,
+                                                    now,
+                                                )
+                                                .state
+                                                == DeadlineState::Dead
+                                            {
+                                                let _ = site.remove_object(&name);
+                                            }
+                                        }
+                                        Err(_) if unverifiable(tracker) => {
+                                            let _ = site.remove_object(&name);
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
+                                Err(_) if unverifiable(tracker) => {
+                                    let _ = site.remove_object(&name);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -8307,6 +8501,20 @@ fn claim_lease_set(
                         format!(
                             "site-set writer lease held by {} at epoch {} until unix-ms {}; refusing to race its commits",
                             holder.writer, holder.epoch, holder.deadline_unix_ms
+                        ),
+                    )
+                    .into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            None => {
+                if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        "(site set)",
+                        format!(
+                            "coordination evidence could not be verified (unreadable: {}); refusing to claim on a scan path that cannot judge it",
+                            unresolvable.join(", ")
                         ),
                     )
                     .into());
@@ -8385,7 +8593,20 @@ fn renew_lease_set(
     extend_lease_deadline(sites, opts, lease)?;
     let now = erasure_now_unix_ms();
     for (site_index, site) in sites.iter().enumerate() {
-        for other in list_site_leases(site)? {
+        let scan = list_site_leases(site)?;
+        for name in &scan.unreadable {
+            if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                return Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    &site.describe(),
+                    format!(
+                        "lease object {name} cannot be verified while it is unreadable; refusing to renew under unjudged evidence"
+                    ),
+                )
+                .into());
+            }
+        }
+        for other in &scan.leases {
             if other.writer == opts.writer || other.epoch <= lease.epoch {
                 continue;
             }
@@ -8431,18 +8652,34 @@ fn release_coordination(
         // Release only this incarnation's lease — if the name was
         // superseded while we were still running (our lease went
         // dead-looking to another process) the survivor's object is
-        // not ours to remove.
+        // not ours to remove. An object we cannot verify is likewise
+        // not ours: removing on unverifiable evidence could delete a
+        // live successor's lease, so it is left to expire.
         let ours = site
             .read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<ErasureLease>(&bytes).ok())
             .map(|existing| existing.nonce == nonce)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if ours {
             let _ = site.remove_object(&erasure_lease_rel(&opts.writer));
         }
-        let _ = site.remove_object(&erasure_intent_rel(epoch, &opts.writer));
+        // Same guard on the intent: the name is (epoch, writer)
+        // namespaced but incarnations of one writer can succeed each
+        // other at the same epoch — only a proven-matching nonce is
+        // ours to release.
+        let intent_rel = erasure_intent_rel(epoch, &opts.writer);
+        let ours = site
+            .read_object_bounded(&intent_rel, MAX_COORD_OBJECT_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<ErasureIntent>(&bytes).ok())
+            .map(|existing| existing.nonce == nonce)
+            .unwrap_or(false);
+        if ours {
+            let _ = site.remove_object(&intent_rel);
+        }
     }
 }
 
@@ -8554,6 +8791,10 @@ enum ArbBlock {
     /// Blocking evidence is expired to our clock but unproven — a peer
     /// whose clock may be behind ours by roughly this much.
     PeerClockBehind(u64),
+    /// A coordination object the scan cannot read — evidence that
+    /// cannot be judged. Blocks until the deadline tracker proves it
+    /// frozen, like any unproven peer.
+    UnverifiableEvidence(String),
 }
 
 /// One site's coordination view, collected once per arbitration pass:
@@ -8561,10 +8802,10 @@ enum ArbBlock {
 /// and parsed lease bodies.
 type SiteScanView = (
     String,
-    Vec<SiteManifestEntry>,
+    SiteManifestScan,
     Vec<String>,
     Vec<String>,
-    Vec<ErasureLease>,
+    SiteLeaseScan,
 );
 
 /// One arbitration pass over the site set: scan manifests, intents, and
@@ -8609,6 +8850,7 @@ fn erasure_seniority_scan(
             // evidence untrustworthy.
             (None, _) => true,
             (Some(ArbBlock::SeniorEvidence), _) => true,
+            (Some(ArbBlock::UnverifiableEvidence(_)), _) => true,
             (Some(ArbBlock::PeerClockBehind(_)), ArbBlock::OwnEvidenceHidden(_)) => true,
             (Some(ArbBlock::PeerClockBehind(have)), ArbBlock::PeerClockBehind(new)) => new > have,
             _ => false,
@@ -8627,12 +8869,12 @@ fn erasure_seniority_scan(
     let mut views: Vec<SiteScanView> = Vec::with_capacity(sites.len());
     for (site_index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
-        let entries = list_site_manifests(site)
+        let manifest_scan = list_site_manifests(site)
             .with_context(|| format!("arbitration scan on {site_name}"))?;
         let lease_names = site.list_lease_names()?;
         let intent_names = site.list_intent_names()?;
         let leases = list_site_leases(site)?;
-        for entry in &entries {
+        for entry in &manifest_scan.entries {
             corroboration.observe(site_index, entry.epoch, entry.writer.as_deref());
         }
         for name in &intent_names {
@@ -8640,7 +8882,7 @@ fn erasure_seniority_scan(
                 corroboration.observe(site_index, epoch, Some(&writer));
             }
         }
-        for other in &leases {
+        for other in &leases.leases {
             corroboration.observe(site_index, other.epoch, Some(&other.writer));
         }
         for name in &lease_names {
@@ -8648,12 +8890,14 @@ fn erasure_seniority_scan(
                 corroboration.observe(site_index, epoch, None);
             }
         }
-        views.push((site_name, entries, lease_names, intent_names, leases));
+        views.push((site_name, manifest_scan, lease_names, intent_names, leases));
     }
     // Pass 2: the per-site checks, in the same order as the listings.
-    for (site_index, (site_name, entries, lease_names, intent_names, leases)) in
+    for (site_index, (site_name, manifest_scan, lease_names, intent_names, lease_scan)) in
         views.iter().enumerate()
     {
+        let entries = &manifest_scan.entries;
+        let leases = &lease_scan.leases;
         let site = &sites[site_index];
         let mut persistent = entries.iter().map(|entry| entry.epoch).max().unwrap_or(0);
         for name in lease_names {
@@ -8683,20 +8927,11 @@ fn erasure_seniority_scan(
                 {
                     continue;
                 }
-                let key = match &entry.manifest {
-                    Some(parsed) => Some(erasure_manifest_key(parsed)),
-                    None => site
-                        .read_object_bounded(
-                            &format!("manifest/{}", entry.name),
-                            MAX_COORD_OBJECT_BYTES,
-                        )
-                        .ok()
-                        .flatten()
-                        .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok())
-                        .map(|parsed| erasure_manifest_key(&parsed)),
-                };
-                if let Some(key) = key {
-                    if key != *our_key {
+                // Unreadable entries were already gated by the
+                // unverifiable-evidence block above — a manifest body
+                // that never resolved carries no content verdict.
+                if let Some(existing) = &entry.manifest {
+                    if erasure_manifest_key(existing) != *our_key {
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Divergent,
                             site_name,
@@ -8719,21 +8954,10 @@ fn erasure_seniority_scan(
                     .iter()
                     .filter(|entry| entry.relative == *relative)
                     .any(|entry| {
-                        let key = match &entry.manifest {
-                            Some(parsed) => Some(erasure_manifest_key(parsed)),
-                            None => site
-                                .read_object_bounded(
-                                    &format!("manifest/{}", entry.name),
-                                    MAX_COORD_OBJECT_BYTES,
-                                )
-                                .ok()
-                                .flatten()
-                                .and_then(|bytes| {
-                                    serde_json::from_slice::<ErasureManifest>(&bytes).ok()
-                                })
-                                .map(|parsed| erasure_manifest_key(&parsed)),
-                        };
-                        key.as_ref() == Some(our_key)
+                        entry
+                            .manifest
+                            .as_ref()
+                            .is_some_and(|parsed| erasure_manifest_key(parsed) == *our_key)
                     });
                 if !represented {
                     block(ArbBlock::OwnEvidenceHidden(format!(
@@ -8807,6 +9031,20 @@ fn erasure_seniority_scan(
                 block(ArbBlock::OwnEvidenceHidden(format!("{site_name} (intent)")));
             }
         }
+        // Coordination names the listing gave but the reader could not
+        // open — unverifiable evidence that could mask a senior writer.
+        // It blocks one freeze window, then expires like dead residue.
+        for name in lease_scan
+            .unreadable
+            .iter()
+            .chain(&manifest_scan.unreadable)
+        {
+            if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                block(ArbBlock::UnverifiableEvidence(format!(
+                    "{site_name} ({name})"
+                )));
+            }
+        }
         // Senior intents and leases through the ratchet rule: Live or
         // Pending evidence blocks; Dead is ignored — its committed
         // manifests, if any, are the durable evidence.
@@ -8820,10 +9058,28 @@ fn erasure_seniority_scan(
             {
                 continue;
             }
-            let Ok(Some(bytes)) = site.read_object_bounded(name, MAX_COORD_OBJECT_BYTES) else {
-                continue;
+            let bytes = match site.read_object_bounded(name, MAX_COORD_OBJECT_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(_) => {
+                    // A senior-ranked intent we cannot read: its deadline
+                    // cannot be judged — block until proven frozen.
+                    if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                        block(ArbBlock::UnverifiableEvidence(format!(
+                            "{site_name} ({name})"
+                        )));
+                    }
+                    continue;
+                }
             };
             let Ok(peer_intent) = serde_json::from_slice::<ErasureIntent>(&bytes) else {
+                // Listed but unjudgeable: same unverifiable class as an
+                // unreadable body.
+                if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
+                    block(ArbBlock::UnverifiableEvidence(format!(
+                        "{site_name} ({name})"
+                    )));
+                }
                 continue;
             };
             let obs = tracker.observe(
@@ -8980,6 +9236,12 @@ fn erasure_arbitrate(
                     ),
                 )
                 .into(),
+                Some(ArbBlock::UnverifiableEvidence(detail)) => ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    &detail,
+                    "coordination evidence stayed unverifiable past the wait bound — refusing rather than proceed where a writer's evidence cannot be judged",
+                )
+                .into(),
                 _ => ErasureSiteError::new(
                     ErasureSiteErrorKind::Fenced,
                     "(site set)",
@@ -9088,7 +9350,7 @@ fn erasure_spread_inner(
     // Per-site manifest listing, fetched once while the lease makes it
     // authoritative for the spread. Epoch-named entries carry their
     // pre-parsed manifest; legacy entries are read lazily below.
-    let mut site_manifests: Vec<Vec<SiteManifestEntry>> = Vec::new();
+    let mut site_manifests: Vec<SiteManifestScan> = Vec::new();
     for site in sites {
         site_manifests.push(
             list_site_manifests(site)
@@ -9154,19 +9416,31 @@ fn erasure_spread_inner(
             // already shadows and ignores, whatever they contain.
             let mut top: Option<(u64, Option<String>, serde_json::Value)> = None;
             for entry in site_manifests[index]
+                .entries
                 .iter()
                 .filter(|entry| entry.relative == *relative)
             {
-                let existing = match &entry.manifest {
-                    Some(existing) => Some(existing.clone()),
-                    None => site
-                        .read_object_bounded(
-                            &format!("manifest/{}", entry.name),
-                            MAX_COORD_OBJECT_BYTES,
-                        )
-                        .with_context(|| format!("probing {site_name}"))?
-                        .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
-                };
+                // A manifest the listing names but no reader can open:
+                // its content verdict can never be judged, so it blocks
+                // the commit until the deadline tracker proves it frozen.
+                if entry.unreadable
+                    && observe_unreadable(tracker, index, &entry.name, erasure_now_unix_ms())
+                        != DeadlineState::Dead
+                {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        &site_name,
+                        format!(
+                            "manifest object {} is listed but unreadable and not yet proven dead; refusing to commit under unverifiable evidence",
+                            entry.name
+                        ),
+                    )
+                    .into());
+                }
+                if entry.unreadable {
+                    continue;
+                }
+                let existing = entry.manifest.clone();
                 let Some(existing) = existing else {
                     continue;
                 };
@@ -9351,7 +9625,7 @@ fn erasure_spread_inner(
             }
             site.write_object_atomic(&opts.writer, &manifest_rel, &plan.manifest_bytes)
                 .with_context(|| format!("committing manifest on {site_name}"))?;
-            site_manifests[index].push(SiteManifestEntry {
+            site_manifests[index].entries.push(SiteManifestEntry {
                 relative: plan.relative.clone(),
                 epoch: lease.epoch,
                 writer: Some(opts.writer.clone()),
@@ -9360,6 +9634,7 @@ fn erasure_spread_inner(
                     .unwrap_or(&manifest_rel)
                     .to_string(),
                 manifest: Some(plan.manifest.clone()),
+                unreadable: false,
             });
             erasure_fault("post-manifest");
         }
@@ -9426,8 +9701,8 @@ fn gather_manifest_names(
             continue;
         };
         match list_site_manifests(site) {
-            Ok(entries) => {
-                for entry in entries {
+            Ok(scan) => {
+                for entry in scan.entries {
                     found.entry(entry.relative.clone()).or_default().push((
                         entry.epoch,
                         entry.writer.clone(),
@@ -9491,25 +9766,58 @@ fn erasure_prune_scan(
     let mut by_rel: BTreeMap<String, Vec<(usize, SiteManifestEntry)>> = BTreeMap::new();
     for (index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
-        let entries = match list_site_manifests(site) {
-            Ok(entries) => entries,
+        let manifest_scan = match list_site_manifests(site) {
+            Ok(scan) => scan,
             Err(_) => {
                 unreachable.push(site_name.clone());
                 continue;
             }
         };
+        // Unreadable manifest objects are unverifiable evidence: their
+        // (relative, epoch) survive in the name and the entries still
+        // feed the groups below, but the bodies block apply until the
+        // tracker proves them frozen.
+        for name in &manifest_scan.unreadable {
+            let record = serde_json::json!({
+                "site": site_name, "kind": "unreadable-manifest", "name": name,
+            });
+            match observe_unreadable(tracker, index, name, now) {
+                DeadlineState::Dead => expired_coord += 1,
+                _ => {
+                    unproven.push(record);
+                    expired_coord += 1;
+                }
+            }
+        }
+        let entries = manifest_scan.entries;
         // Coordination evidence must be fail-closed: a listing or read
         // failure is not "no evidence" — it is unverifiable evidence, so
         // the site joins unreachable and `--apply` refuses below rather
         // than deleting state an in-flight writer may still need.
-        let leases = match list_site_leases(site) {
-            Ok(leases) => leases,
+        let scan = match list_site_leases(site) {
+            Ok(scan) => scan,
             Err(_) => {
                 unreachable.push(site_name.clone());
                 continue;
             }
         };
-        for lease in leases {
+        // Unreadable listed names are unverifiable evidence: observed
+        // as (deadline 0, nonce 0) they are Pending until watched for a
+        // full window, then provably dead — an apply-mode prune then
+        // proceeds only after the freeze, exactly like a dead writer.
+        for name in &scan.unreadable {
+            let record = serde_json::json!({
+                "site": site_name, "kind": "unreadable-lease", "name": name,
+            });
+            match observe_unreadable(tracker, index, name, now) {
+                DeadlineState::Dead => expired_coord += 1,
+                _ => {
+                    unproven.push(record);
+                    expired_coord += 1;
+                }
+            }
+        }
+        for lease in scan.leases {
             let record = serde_json::json!({
                 "site": site_name, "kind": "lease",
                 "writer": lease.writer, "epoch": lease.epoch,
@@ -9540,38 +9848,56 @@ fn erasure_prune_scan(
                 continue;
             }
         };
-        let mut intent_read_failed = false;
         for name in intent_names {
             let bytes = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => continue,
                 Err(_) => {
-                    unreachable.push(site_name.clone());
-                    intent_read_failed = true;
-                    break;
+                    let record = serde_json::json!({
+                        "site": site_name, "kind": "unreadable-intent", "name": name,
+                    });
+                    match observe_unreadable(tracker, index, &name, now) {
+                        DeadlineState::Dead => expired_coord += 1,
+                        _ => {
+                            unproven.push(record);
+                            expired_coord += 1;
+                        }
+                    }
+                    continue;
                 }
             };
-            if let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) {
-                let record = serde_json::json!({
-                    "site": site_name, "kind": "intent",
-                    "writer": intent.writer, "epoch": intent.epoch,
-                    "deadline_unix_ms": intent.deadline_unix_ms,
-                });
-                match tracker
-                    .observe(index, &name, intent.deadline_unix_ms, intent.nonce, now)
-                    .state
-                {
-                    DeadlineState::Live => live.push(record),
-                    DeadlineState::Pending => {
-                        unproven.push(record);
-                        expired_coord += 1;
+            match serde_json::from_slice::<ErasureIntent>(&bytes) {
+                Ok(intent) => {
+                    let record = serde_json::json!({
+                        "site": site_name, "kind": "intent",
+                        "writer": intent.writer, "epoch": intent.epoch,
+                        "deadline_unix_ms": intent.deadline_unix_ms,
+                    });
+                    match tracker
+                        .observe(index, &name, intent.deadline_unix_ms, intent.nonce, now)
+                        .state
+                    {
+                        DeadlineState::Live => live.push(record),
+                        DeadlineState::Pending => {
+                            unproven.push(record);
+                            expired_coord += 1;
+                        }
+                        DeadlineState::Dead => expired_coord += 1,
                     }
-                    DeadlineState::Dead => expired_coord += 1,
+                }
+                Err(_) => {
+                    let record = serde_json::json!({
+                        "site": site_name, "kind": "unreadable-intent", "name": name,
+                    });
+                    match observe_unreadable(tracker, index, &name, now) {
+                        DeadlineState::Dead => expired_coord += 1,
+                        _ => {
+                            unproven.push(record);
+                            expired_coord += 1;
+                        }
+                    }
                 }
             }
-        }
-        if intent_read_failed {
-            continue;
         }
         for entry in entries {
             by_rel
@@ -9733,44 +10059,33 @@ fn erasure_prune_sites(
         // skewed writer) or new coordination appeared.
         std::thread::sleep(std::time::Duration::from_millis(freeze_ms));
         let (live2, unproven2, unreachable2, _, _) = erasure_prune_scan(sites, &mut tracker)?;
-        if !live2.is_empty() || !unproven2.is_empty() || !unreachable2.is_empty() {
+        if !live2.is_empty() {
+            return Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::Fenced,
+                "(site set)",
+                format!(
+                    "refusing to prune: {} live coordination object(s) appeared during the freeze window — a writer is in flight",
+                    live2.len()
+                ),
+            )
+            .into());
+        }
+        if !unproven2.is_empty() || !unreachable2.is_empty() {
             return Err(ErasureSiteError::new(
                 ErasureSiteErrorKind::ClockSkew,
                 "(site set)",
                 format!(
                     "refusing to prune: {} coordination object(s) are expired yet still ratcheting or unverifiable — a live writer with a skewed clock may still need this state",
-                    live2.len() + unproven2.len() + unreachable2.len()
+                    unproven2.len() + unreachable2.len()
                 ),
             )
             .into());
         }
         unproven = Vec::new();
     }
-    // Per-file manifest groups across all sites.
-    let mut by_rel = by_rel;
-    // Legacy manifests load lazily — resolve them before deciding
-    // anything: they are kept unless they parse as part of a proven
-    // shadowed generation.
-    for (index, site) in sites.iter().enumerate() {
-        if unreachable.contains(&site.describe()) {
-            continue;
-        }
-        for group in by_rel.values_mut() {
-            for (site_index, entry) in group.iter_mut() {
-                if *site_index != index || entry.manifest.is_some() {
-                    continue;
-                }
-                if let Ok(Some(bytes)) = site.read_object_bounded(
-                    &format!("manifest/{}", entry.name),
-                    MAX_COORD_OBJECT_BYTES,
-                ) {
-                    if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
-                        entry.manifest = Some(parsed);
-                    }
-                }
-            }
-        }
-    }
+    // Per-file manifest groups across all sites. Entries with no parsed
+    // body are exactly the scan's unreadable objects — unverifiable
+    // evidence already gated above, never a verdict by omission.
     // Per-site `data/` object listings, collected once: the orphan
     // scan and the reconstructability shard check both consume the
     // same snapshot, so a deletion verdict can never rest on a listing
@@ -10098,23 +10413,10 @@ fn erasure_gather_sites(
         // manifests can never win — they are corrupt evidence, not
         // commit records.
         let mut parsed: Vec<Option<ErasureManifest>> = Vec::with_capacity(locations.len());
-        for (_, _, position, entry) in locations {
-            let resolved = match &entry.manifest {
-                Some(manifest) => Some(manifest.clone()),
-                None => sites
-                    .get(*position)
-                    .and_then(|slot| slot.as_ref())
-                    .and_then(|(_, site)| {
-                        site.read_object_bounded(
-                            &format!("manifest/{}", entry.name),
-                            MAX_COORD_OBJECT_BYTES,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
-            };
-            parsed.push(resolved);
+        for (_, _, _, entry) in locations {
+            // `manifest: None` is exactly the scan's unreadable objects —
+            // unverifiable evidence the hidden-senior guard below judges.
+            parsed.push(entry.manifest.clone());
         }
         // Replication of each manifest *content* in distinct sites —
         // two same-key copies on one site are one site of evidence.
@@ -10158,7 +10460,9 @@ fn erasure_gather_sites(
         });
         let mut seen_keys = std::collections::BTreeSet::new();
         let mut winner: Option<(u64, &ErasureManifest, usize)> = None;
-        for index in ordered {
+        let mut winner_pos = ordered.len();
+        for (pos, index) in ordered.iter().enumerate() {
+            let index = *index;
             let Some(manifest) = &parsed[index] else {
                 continue;
             };
@@ -10181,6 +10485,7 @@ fn erasure_gather_sites(
             let required = manifest.data.max(floor);
             if replication >= required {
                 winner = Some((locations[index].0, manifest, total));
+                winner_pos = pos;
                 break;
             }
             eprintln!(
@@ -10196,6 +10501,23 @@ fn erasure_gather_sites(
             files_blocked.push(relative.clone());
             continue;
         };
+        // Hidden-senior guard: a manifest object the listing named but
+        // the reader could not open orders above the resolved winner —
+        // its body could be the real committed generation. Refuse the
+        // file rather than silently serve a shadowed one.
+        let hidden = ordered[..winner_pos]
+            .iter()
+            .find(|index| locations[**index].3.unreadable);
+        if let Some(index) = hidden {
+            let (epoch, writer, _, entry) = &locations[*index];
+            eprintln!(
+                "agentfs: WARNING: manifest object {} for {relative} at epoch {epoch} (writer {writer:?}) is listed but unreadable and orders above the readable winner — cannot arbitrate the generation; skipping",
+                entry.name
+            );
+            files_incomplete += 1;
+            files_blocked.push(relative.clone());
+            continue;
+        }
         let winner_key = erasure_manifest_key(manifest);
         // Shadowed manifests (lower epoch, or same epoch with a losing
         // writer): inert by construction, but a divergent one is
@@ -11160,13 +11482,14 @@ mod tests {
         );
     }
 
-    /// Coordination evidence must be fail-closed: a `lease-`/`intent-`
-    /// object the listing names but the reader cannot open is
-    /// unverifiable evidence, not absent evidence. With apply-mode
-    /// prune a hidden live lease flips the live-evidence check off,
-    /// so deletion could proceed while a writer is in flight — the
-    /// unreadable object must instead park the site in unreachable and
-    /// refuse the whole operation.
+    /// Coordination evidence must be fail-closed but not deadlocked:
+    /// a `lease-`/`intent-` object the listing names but the reader
+    /// cannot open is unverifiable evidence — never absent evidence.
+    /// A dry run reports it as unproven; an apply watches it for a full
+    /// freeze window, and only after it stays unverifiable for that
+    /// whole window (no live writer can renew without landing a
+    /// readable body) is it treated as dead residue and the prune
+    /// proceeds.
     #[test]
     fn erasure_prune_refuses_on_unreadable_coordination_objects() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -11177,8 +11500,8 @@ mod tests {
         let sites_root = temp.path().join("sites");
         let site_list = super::ErasureSite::Local(sites_root.clone()).children(3);
         super::erasure_spread(&input, &site_list, 3, 0).unwrap();
-        // Deletable material so apply has real work to do — under the
-        // bug it proceeds while a live lease sits unread.
+        // Deletable material so apply has real work to do once the
+        // unverifiable evidence freezes out.
         std::fs::write(
             sites_root.join("site-00/data/a.txt/shard-000-0000000000000000.bin"),
             b"orphan",
@@ -11191,7 +11514,34 @@ mod tests {
             perms.set_mode(0o000);
             std::fs::set_permissions(&path, perms).unwrap();
         }
-        let result = super::erasure_prune_sites(&site_list, true, 1_500);
+        // Dry run: unverifiable evidence is reported, not ignored — the
+        // scan cannot yet prove it frozen.
+        let report = super::erasure_prune_sites(&site_list, false, 1_500).unwrap();
+        assert_eq!(report["safe_to_prune"], serde_json::json!(false));
+        let unproven = report["expired_unproven_coordination"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            unproven.iter().any(|n| n == "lease-w-live.json")
+                && unproven.iter().any(|n| n == "intent-e9.w-live.json"),
+            "dry run must name the unreadable objects as unproven evidence, got {unproven:?}"
+        );
+        // Apply: the evidence stays unverifiable for a full window, is
+        // proven dead by the freeze rule, and the prune proceeds — no
+        // permanent fence from abandoned unreadable residue.
+        let report = super::erasure_prune_sites(&site_list, true, 1_500).unwrap();
+        assert!(
+            report["objects_removed"].as_u64().unwrap() >= 1,
+            "apply must proceed once unreadable residue is proven dead: {report}"
+        );
+        assert_eq!(
+            report["expired_coordination_objects"].as_u64().unwrap(),
+            2,
+            "both unreadable objects froze out as dead evidence: {report}"
+        );
         let restore = |name: &str| {
             let path = sites_root.join("site-00").join(name);
             let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -11200,15 +11550,374 @@ mod tests {
         };
         restore("lease-w-live.json");
         restore("intent-e9.w-live.json");
+    }
+
+    /// The freeze-out must never flip unverifiable to absent while the
+    /// evidence is live: an object that is unreadable on the first scan
+    /// but readable — and live — by the time the window closes must
+    /// block the apply like any live lease, not sail through on the
+    /// strength of the earlier unverifiable observation.
+    #[test]
+    fn erasure_prune_apply_blocks_when_unreadable_lease_proves_live() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"guarded".repeat(40)).unwrap();
+        let sites_root = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites_root.clone()).children(3);
+        super::erasure_spread(&input, &site_list, 3, 0).unwrap();
+        // A foreign live lease, planted unreadable: scan one cannot
+        // judge it; mid-window it becomes readable and live.
+        let writer = "w-live";
+        let lease = super::ErasureLease {
+            writer: writer.to_string(),
+            epoch: 9,
+            nonce: 0xabc,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+        };
+        let lease_rel = super::erasure_lease_rel(writer);
+        for site in &site_list {
+            let super::ErasureSite::Local(root) = site else {
+                continue;
+            };
+            let path = root.join(&lease_rel);
+            std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let sites_root_bg = sites_root.clone();
+        let lease_rel_bg = lease_rel.clone();
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            for index in 0..3 {
+                let path = sites_root_bg
+                    .join(format!("site-{index:02}"))
+                    .join(&lease_rel_bg);
+                let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o644);
+                std::fs::set_permissions(&path, perms).unwrap();
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = super::erasure_prune_sites(&site_list, true, 1_500);
+        flip.join().unwrap();
         let err = result.unwrap_err();
         let text = format!("{err:#}");
         assert!(
-            text.contains("Fenced") && text.contains("unreachable site"),
-            "apply over unreadable coordination evidence must refuse as unreachable, got {text}"
+            text.contains("Fenced") && text.contains("live"),
+            "apply must refuse once the unreadable object resolves to a live lease, got {text}"
         );
-        // And with the evidence readable again the orphan still goes.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(400),
+            "apply must wait for the evidence to resolve, not proceed on first sight"
+        );
+    }
+
+    /// A stale unreadable lease object must not permanently fence the
+    /// site set: the claim observes it as unverifiable evidence, waits
+    /// one freeze window, and — because no live writer can renew a lease
+    /// without landing a readable body — proves it dead and proceeds.
+    /// A permanently fenced filesystem is the liveness hole this test
+    /// guards against; skipping the object outright is the safety hole
+    /// the sibling test guards against.
+    #[test]
+    fn erasure_spread_freezes_out_unreadable_lease_residue() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = root.join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"resilient".repeat(20)).unwrap();
+        let sites = erasure_fault_local_sites(root);
+        std::fs::create_dir_all(root.join("s0")).unwrap();
+        let poisoned = root.join("s0/lease-ghost.json");
+        std::fs::write(&poisoned, b"{}").unwrap();
+        let mut perms = std::fs::metadata(&poisoned).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&poisoned, perms).unwrap();
+        let started = std::time::Instant::now();
+        let opts = erasure_fault_opts("w-live");
+        let report = super::erasure_spread_opts(&input, &sites, 3, 0, &opts).unwrap();
+        // The claim-path reaper must also remove the proven-dead
+        // residue — a poisoned object cannot linger past its window.
+        assert!(
+            !poisoned.exists(),
+            "proven-dead unreadable residue must be reaped, not left to re-poison later scans"
+        );
+        assert!(report["files"].as_u64().unwrap() >= 1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_800),
+            "claim must observe the unreadable evidence for a window, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(28_000),
+            "claim must proceed after the freeze window, not hit the wait bound, got {elapsed:?}"
+        );
+    }
+
+    /// Cleanup paths must not delete what they cannot verify: a lease
+    /// or intent under our writer name whose body cannot be judged may
+    /// be a successor incarnation's live evidence — the nonce guard
+    /// must never be bypassed by an unverifiable read.
+    #[test]
+    fn erasure_release_never_removes_unverifiable_incarnation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sites = erasure_fault_local_sites(root);
+        let opts = erasure_fault_opts("w-ours");
+        for (index, site) in sites.iter().enumerate() {
+            let super::ErasureSite::Local(site_root) = site else {
+                continue;
+            };
+            std::fs::create_dir_all(site_root).unwrap();
+            // Two unverifiable shapes under OUR writer name: a readable
+            // successor lease (nonce mismatch provable) and a body that
+            // cannot be judged at all — neither is ours to remove.
+            if index < 2 {
+                let successor = super::ErasureLease {
+                    writer: "w-ours".to_string(),
+                    epoch: 4,
+                    deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+                    nonce: 0xdead,
+                };
+                std::fs::write(
+                    site_root.join(super::erasure_lease_rel("w-ours")),
+                    serde_json::to_vec(&successor).unwrap(),
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    site_root.join(super::erasure_lease_rel("w-ours")),
+                    b"not json",
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                site_root.join(super::erasure_intent_rel(4, "w-ours")),
+                b"not json",
+            )
+            .unwrap();
+        }
+        super::release_coordination(&sites, &opts, 4, 0xbeef);
+        super::withdraw_claim(&sites, &opts, 4, 0xbeef);
+        for site in &sites {
+            let super::ErasureSite::Local(site_root) = site else {
+                continue;
+            };
+            assert!(
+                site_root.join(super::erasure_lease_rel("w-ours")).exists(),
+                "release/withdraw must not remove a lease whose nonce it cannot verify"
+            );
+            assert!(
+                site_root
+                    .join(super::erasure_intent_rel(4, "w-ours"))
+                    .exists(),
+                "release must not remove an intent whose nonce it cannot verify"
+            );
+        }
+        // And the positive arm: a lease proven to carry OUR nonce is
+        // released normally.
+        for site in &sites {
+            let super::ErasureSite::Local(site_root) = site else {
+                continue;
+            };
+            let ours = super::ErasureLease {
+                writer: "w-ours".to_string(),
+                epoch: 4,
+                deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+                nonce: 0xbeef,
+            };
+            std::fs::write(
+                site_root.join(super::erasure_lease_rel("w-ours")),
+                serde_json::to_vec(&ours).unwrap(),
+            )
+            .unwrap();
+        }
+        super::release_coordination(&sites, &opts, 4, 0xbeef);
+        for site in &sites {
+            let super::ErasureSite::Local(site_root) = site else {
+                continue;
+            };
+            assert!(
+                !site_root.join(super::erasure_lease_rel("w-ours")).exists(),
+                "a verified own-incarnation lease must release normally"
+            );
+        }
+    }
+
+    /// A coordination object that reads fine but does not parse is just
+    /// as unjudgeable as one that cannot be read: a garbage `lease-*`
+    /// body could be a live writer's corrupted evidence, so it joins
+    /// the same unverifiable-evidence path instead of counting as absent.
+    #[test]
+    fn erasure_prune_reports_garbage_lease_as_unproven() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"guarded".repeat(40)).unwrap();
+        let sites_root = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites_root.clone()).children(3);
+        super::erasure_spread(&input, &site_list, 3, 0).unwrap();
+        std::fs::write(sites_root.join("site-00/lease-trash.json"), b"not json").unwrap();
+        // A manifest object with a senior-looking name but a body that
+        // cannot be judged — same class, at the manifest layer.
+        std::fs::write(
+            sites_root.join("site-00/manifest/a.txt.e9.w-x.json"),
+            b"not json",
+        )
+        .unwrap();
+        let report = super::erasure_prune_sites(&site_list, false, 1_500).unwrap();
+        assert_eq!(report["safe_to_prune"], serde_json::json!(false));
+        let unproven = report["expired_unproven_coordination"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            unproven.iter().any(|n| n == "lease-trash.json")
+                && unproven.iter().any(|n| n == "a.txt.e9.w-x.json"),
+            "unjudgeable lease and manifest must be named as unproven evidence, got {unproven:?}"
+        );
+        // And apply treats it like other unverifiable residue: prove it
+        // frozen for a window, then proceed — never silently skip.
         let report = super::erasure_prune_sites(&site_list, true, 1_500).unwrap();
-        assert!(report["objects_removed"].as_u64().unwrap() >= 1);
+        assert!(
+            report["expired_coordination_objects"].as_u64().unwrap() >= 1,
+            "apply must freeze out the unverifiable lease: {report}"
+        );
+    }
+
+    /// The read side of the same class: a manifest the listing names
+    /// but no reader can judge must not be silently dropped from
+    /// arbitration — if it orders above the readable winner it could be
+    /// the real committed generation, so gather refuses the file rather
+    /// than serve a possibly-shadowed one.
+    #[test]
+    fn erasure_gather_blocks_on_hidden_senior_manifest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"published".repeat(40)).unwrap();
+        let sites_root = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites_root.clone()).children(3);
+        super::erasure_spread(&input, &site_list, 3, 0).unwrap();
+        // A senior-named manifest whose body cannot be judged — its
+        // (rel, epoch, writer) still order above the readable winner.
+        // The body is a *valid* manifest copy so only the read failure
+        // itself is under test, not parse handling.
+        let real = std::fs::read_dir(sites_root.join("site-00/manifest"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let hidden = sites_root.join("site-00/manifest/a.txt.e9.w-x.json");
+        std::fs::copy(&real, &hidden).unwrap();
+        let mut perms = std::fs::metadata(&hidden).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&hidden, perms).unwrap();
+        let output = temp.path().join("out");
+        let report = super::erasure_gather_sites(
+            &super::ErasureSite::Local(sites_root.clone())
+                .list_site_children()
+                .unwrap(),
+            &output,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hidden).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&hidden, perms).unwrap();
+        let blocked = report["files_blocked"].as_array().unwrap();
+        assert!(
+            blocked.iter().any(|f| f.as_str() == Some("a.txt")),
+            "a manifest outranking the readable winner that cannot be judged must block the file, got {report}"
+        );
+        assert!(
+            !output.join("a.txt").exists(),
+            "the file must not be served from a possibly-shadowed generation"
+        );
+    }
+
+    /// The claim-path twin of the prune test: residue that resolves to
+    /// a genuinely live lease mid-window must keep blocking — the
+    /// freeze-out must never have flipped unverifiable to absent.
+    #[test]
+    fn erasure_spread_claim_blocks_when_unreadable_lease_proves_live() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = root.join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"contended".repeat(20)).unwrap();
+        let sites = erasure_fault_local_sites(root);
+        // Floor the claim above the foreign lease's epoch so the
+        // post-claim supersede net cannot rescue an early claim: if the
+        // unreadable evidence were skipped outright, this spread would
+        // complete while a live writer is mid-flight — the exact
+        // fail-open outcome the freeze-out exists to prevent.
+        let lease = super::ErasureLease {
+            writer: "w-peer".to_string(),
+            epoch: 7,
+            deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+            nonce: 0xbeef,
+        };
+        let lease_rel = super::erasure_lease_rel("w-peer");
+        for site in &sites {
+            let super::ErasureSite::Local(site_root) = site else {
+                continue;
+            };
+            std::fs::create_dir_all(site_root).unwrap();
+            std::fs::write(site_root.join("lease-holder-e7.json"), b"{}").unwrap();
+            let path = site_root.join(&lease_rel);
+            std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        // Mid-window the object becomes readable AND keeps ratcheting:
+        // a live writer renews, so each rewrite lands a fresh readable
+        // body with a moved deadline — this is what "proves live" means
+        // under the deadline-ratchet rule, not merely being readable.
+        let root_bg = root.to_path_buf();
+        let lease_rel_bg = lease_rel.clone();
+        let renew_until = std::time::Instant::now() + std::time::Duration::from_millis(9_000);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            while std::time::Instant::now() < renew_until {
+                let renewed = super::ErasureLease {
+                    writer: "w-peer".to_string(),
+                    epoch: 7,
+                    deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+                    nonce: 0xbeef,
+                };
+                for index in 0..5 {
+                    let path = root_bg.join(format!("s{index}")).join(&lease_rel_bg);
+                    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                    perms.set_mode(0o644);
+                    std::fs::set_permissions(&path, perms).unwrap();
+                    std::fs::write(&path, serde_json::to_vec(&renewed).unwrap()).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-ours".to_string(),
+            lease_ttl_ms: 2_000,
+            lease_wait_ms: 8_000,
+        };
+        let result = super::erasure_spread_opts(&input, &sites, 3, 0, &opts);
+        flip.join().unwrap();
+        let err = result.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("LeaseContended") || text.contains("lease"),
+            "claim must refuse once the unreadable lease resolves live, got {text}"
+        );
     }
 
     #[test]

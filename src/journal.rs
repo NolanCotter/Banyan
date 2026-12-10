@@ -81,11 +81,18 @@ pub(crate) fn journal_id_from_path(path: &Path) -> Option<u64> {
 
 pub(crate) fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
-    if dir.exists() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if let Some(id) = journal_id_from_path(&path) {
-                segments.push((id, path));
+    // `exists()` cannot distinguish "no journal dir" from "cannot stat
+    // it" — replaying zero segments when the directory is merely
+    // unreachable would rewind committed state silently.
+    match std::fs::metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if let Some(id) = journal_id_from_path(&path) {
+                    segments.push((id, path));
+                }
             }
         }
     }
