@@ -5939,7 +5939,20 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
             manifest.version
         ));
     }
-    let total = manifest.data + manifest.parity;
+    // The manifest's own counts size the fetch — bound them before
+    // any allocation: a forged `data`/`parity` must never overflow the
+    // sum or drive an unbounded allocation.
+    let total = manifest
+        .data
+        .checked_add(manifest.parity)
+        .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
+        .ok_or_else(|| {
+            anyhow!(
+                "erasure manifest declares impossible shard counts data={} parity={}",
+                manifest.data,
+                manifest.parity
+            )
+        })?;
     let verify_shards = manifest.shard_digests.len() == total;
     let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
     for index in 0..total {
@@ -6271,6 +6284,16 @@ impl ErasureSite {
                     .into()),
                 }
             }
+        }
+    }
+
+    /// Read a small coordination object, refusing to slurp anything
+    /// beyond `max_bytes` — an oversized manifest or lease is corrupt
+    /// evidence, not something to buffer.
+    fn read_object_bounded(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        match self.object_size(relative)? {
+            Some(size) if size > max_bytes => Ok(None),
+            _ => self.read_object(relative),
         }
     }
 
@@ -6717,6 +6740,15 @@ impl ErasureSite {
     }
 }
 
+/// Coordination objects (leases, intents, manifests) are small JSON
+/// records; anything larger is corrupt or hostile — never slurp it.
+const MAX_COORD_OBJECT_BYTES: u64 = 16 << 20;
+
+/// Shard indices and the gather fetch vec are sized by manifest
+/// data+parity. GF(256) caps real layouts at 256; anything beyond is
+/// forged arithmetic in a manifest, not a spread layout.
+const MAX_SHARD_COUNT: usize = 4096;
+
 /// Reject any site-relative path that could escape the tree: empty,
 /// absolute, containing `..`, backslashes, or control characters. Applied
 /// Env-gated crash fault injection for erasure transport testing: when
@@ -7003,7 +7035,9 @@ fn list_site_manifests(site: &ErasureSite) -> Result<Vec<SiteManifestEntry>> {
             });
             continue;
         }
-        let Ok(Some(bytes)) = site.read_object(&format!("manifest/{name}")) else {
+        let Ok(Some(bytes)) =
+            site.read_object_bounded(&format!("manifest/{name}"), MAX_COORD_OBJECT_BYTES)
+        else {
             continue;
         };
         match serde_json::from_slice::<ErasureManifest>(&bytes) {
@@ -7332,7 +7366,7 @@ fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
         if erasure_holder_epoch(&name).is_some() {
             continue;
         }
-        if let Ok(Some(bytes)) = site.read_object(&name) {
+        if let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
             if let Ok(lease) = serde_json::from_slice::<ErasureLease>(&bytes) {
                 leases.push(lease);
             }
@@ -8857,7 +8891,7 @@ fn erasure_prune_scan(
             }
         }
         for name in site.list_intent_names().unwrap_or_default() {
-            if let Ok(Some(bytes)) = site.read_object(&name) {
+            if let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
                 if let Ok(intent) = serde_json::from_slice::<ErasureIntent>(&bytes) {
                     let record = serde_json::json!({
                         "site": site_name, "kind": "intent",
@@ -8947,7 +8981,10 @@ fn erasure_prune_sites(
                 if *site_index != index || entry.manifest.is_some() {
                     continue;
                 }
-                if let Ok(Some(bytes)) = site.read_object(&format!("manifest/{}", entry.name)) {
+                if let Ok(Some(bytes)) = site.read_object_bounded(
+                    &format!("manifest/{}", entry.name),
+                    MAX_COORD_OBJECT_BYTES,
+                ) {
                     if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
                         entry.manifest = Some(parsed);
                     }
@@ -8968,23 +9005,45 @@ fn erasure_prune_sites(
         else {
             continue;
         };
-        // Gather's rule: the winning manifest *content* on >= data
-        // sites. Derive `data` from the winner's manifest parameters.
-        let winner_key = group
+        // Gather's rule: the winning manifest *content* replicated on
+        // enough distinct sites — but the required replication is never
+        // the winner's self-declared `data` alone. It is the strongest
+        // replicated claim present: every manifest's own `data` capped
+        // by its content's actual site count, so a lone forged
+        // low-`data` object cannot certify itself and order real
+        // sealed manifests to their deletion.
+        let winner_entry = group
             .iter()
-            .find(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer)
-            .and_then(|(_, e)| e.manifest.as_ref().map(erasure_manifest_key));
-        let data_needed = group
+            .find(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer);
+        let winner_key = winner_entry
+            .and_then(|(_, e)| e.manifest.as_ref().map(erasure_manifest_key))
+            .map(|key| key.to_string());
+        let winner_data = winner_entry.and_then(|(_, e)| e.manifest.as_ref().map(|m| m.data));
+        let mut key_sites: BTreeMap<String, std::collections::BTreeSet<usize>> = BTreeMap::new();
+        for (index, e) in group {
+            if let Some(manifest) = &e.manifest {
+                key_sites
+                    .entry(erasure_manifest_key(manifest).to_string())
+                    .or_default()
+                    .insert(*index);
+            }
+        }
+        let floor = group
             .iter()
-            .find(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer)
-            .and_then(|(_, e)| e.manifest.as_ref().map(|m| m.data))
-            .unwrap_or(usize::MAX);
-        let winner_replication = group
-            .iter()
-            .filter(|(_, e)| {
-                e.manifest.as_ref().map(erasure_manifest_key).as_ref() == winner_key.as_ref()
+            .filter_map(|(_, e)| e.manifest.as_ref())
+            .map(|m| {
+                m.data
+                    .min(key_sites[&erasure_manifest_key(m).to_string()].len())
             })
-            .count();
+            .max()
+            .unwrap_or(0);
+        let data_needed = winner_data
+            .map(|data| data.max(floor))
+            .unwrap_or(usize::MAX);
+        let winner_replication = winner_key
+            .as_ref()
+            .map(|key| key_sites[key].len())
+            .unwrap_or(0);
         let reconstructable = winner_replication >= data_needed;
         for (index, entry) in group {
             if entry.epoch == winner_epoch && entry.writer == winner_writer {
@@ -9110,88 +9169,101 @@ fn erasure_gather_sites(
         // same-epoch manifests carry the writer identity in their names
         // and the deterministic winner is the greatest writer id —
         // mirroring the lease tiebreak.
-        let winner_epoch = locations
-            .iter()
-            .map(|(epoch, _, _, _)| *epoch)
-            .max()
-            .unwrap_or(0);
-        let winner_entries: Vec<&(u64, Option<String>, usize, SiteManifestEntry)> = locations
-            .iter()
-            .filter(|(epoch, _, _, _)| *epoch == winner_epoch)
-            .collect();
-        let (_, _, _, winner_entry) = winner_entries
-            .iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.3.name.cmp(&b.3.name)))
-            .ok_or_else(|| anyhow!("no manifest entries for {relative}"))?;
-        let manifest = match &winner_entry.manifest {
-            Some(parsed) => parsed.clone(),
-            None => {
-                let mut manifest: Option<ErasureManifest> = None;
-                for (_, _, position, entry) in &winner_entries {
-                    if entry.name != winner_entry.name {
-                        continue;
-                    }
-                    let Some(Some((_, site))) = sites.get(*position) else {
-                        continue;
-                    };
-                    if let Ok(Some(bytes)) = site.read_object(&format!("manifest/{}", entry.name)) {
-                        if let Ok(parsed) = serde_json::from_slice::<ErasureManifest>(&bytes) {
-                            manifest = Some(parsed);
-                            break;
-                        }
-                    }
-                }
-                manifest.ok_or_else(|| {
-                    anyhow!("no readable manifest for {relative} on any reachable site")
-                })?
-            }
-        };
-        // Publish quorum counts every site holding a manifest with the
-        // winner's CONTENT — an identical manifest committed at an older
-        // epoch is the same commit record (adoption leaves earlier epochs
-        // in place), so the count spans epochs but not content.
-        let winner_key_for_count = erasure_manifest_key(&manifest);
-        let mut winner_sites = 0usize;
+        // Resolve every entry's manifest once: winner selection, the
+        // content-key quorum, and the required-replication floor all
+        // work on content, not names. Unparseable or unreadable
+        // manifests can never win — they are corrupt evidence, not
+        // commit records.
+        let mut parsed: Vec<Option<ErasureManifest>> = Vec::with_capacity(locations.len());
         for (_, _, position, entry) in locations {
-            let same = match &entry.manifest {
-                Some(parsed) => erasure_manifest_key(parsed) == winner_key_for_count,
+            let resolved = match &entry.manifest {
+                Some(manifest) => Some(manifest.clone()),
                 None => sites
                     .get(*position)
                     .and_then(|slot| slot.as_ref())
                     .and_then(|(_, site)| {
-                        site.read_object(&format!("manifest/{}", entry.name))
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok())
-                    .is_some_and(|parsed| erasure_manifest_key(&parsed) == winner_key_for_count),
-            };
-            if same {
-                winner_sites += 1;
-            }
-        }
-        // Shadowed manifests (lower epoch, or same epoch with a losing
-        // writer): inert by construction, but a divergent one is
-        // contention residue worth reporting.
-        let winner_key = winner_key_for_count;
-        for (epoch, _, position, entry) in locations {
-            if *epoch == winner_epoch && entry.name == winner_entry.name {
-                continue;
-            }
-            let shadow = match &entry.manifest {
-                Some(parsed) => Some(parsed.clone()),
-                None => sites
-                    .get(*position)
-                    .and_then(|slot| slot.as_ref())
-                    .and_then(|(_, site)| {
-                        site.read_object(&format!("manifest/{}", entry.name))
-                            .ok()
-                            .flatten()
+                        site.read_object_bounded(
+                            &format!("manifest/{}", entry.name),
+                            MAX_COORD_OBJECT_BYTES,
+                        )
+                        .ok()
+                        .flatten()
                     })
                     .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
             };
+            parsed.push(resolved);
+        }
+        // Replication of each manifest *content* in distinct sites —
+        // two same-key copies on one site are one site of evidence.
+        let mut key_sites: BTreeMap<String, std::collections::BTreeSet<usize>> = BTreeMap::new();
+        for ((_, _, position, _), manifest) in locations.iter().zip(parsed.iter()) {
+            if let Some(manifest) = manifest {
+                key_sites
+                    .entry(erasure_manifest_key(manifest).to_string())
+                    .or_default()
+                    .insert(*position);
+            }
+        }
+        // The publish floor: each manifest's own `data` claim capped by
+        // that content's actual replication. A manifest can never
+        // self-certify below the strongest replicated claim present —
+        // a lone forged `data:1` object can out-epoch a real quorum,
+        // but cannot satisfy it.
+        let floor = parsed
+            .iter()
+            .flatten()
+            .map(|m| {
+                m.data
+                    .min(key_sites[&erasure_manifest_key(m).to_string()].len())
+            })
+            .max()
+            .unwrap_or(0);
+        // Candidates by seniority (epoch, writer): the first whose
+        // content is replicated on >= max(its own `data`, floor) sites
+        // is the committed generation. A forged high-epoch manifest
+        // that fails the floor falls through to the real sealed
+        // content; a mid-flight sub-quorum writer likewise never
+        // displaces the last committed snapshot.
+        let mut ordered: Vec<usize> = (0..locations.len()).collect();
+        ordered.sort_by(|a, b| {
+            (locations[*b].0, locations[*b].1.as_deref())
+                .cmp(&(locations[*a].0, locations[*a].1.as_deref()))
+        });
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut winner: Option<(u64, &ErasureManifest)> = None;
+        for index in ordered {
+            let Some(manifest) = &parsed[index] else {
+                continue;
+            };
+            let key = erasure_manifest_key(manifest).to_string();
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let replication = key_sites[&key].len();
+            let required = manifest.data.max(floor);
+            if replication >= required {
+                winner = Some((locations[index].0, manifest));
+                break;
+            }
+            eprintln!(
+                "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) claims quorum on {replication} site(s) with data={} but the strongest replicated claim requires {}; ignoring it",
+                locations[index].0, manifest.writer, manifest.data, required
+            );
+        }
+        let Some((winner_epoch, manifest)) = winner else {
+            eprintln!(
+                "agentfs: WARNING: {relative} has no manifest content committed on enough sites (in-flight or orphaned spread); skipping"
+            );
+            files_incomplete += 1;
+            continue;
+        };
+        let winner_key = erasure_manifest_key(manifest);
+        // Shadowed manifests (lower epoch, or same epoch with a losing
+        // writer): inert by construction, but a divergent one is
+        // contention residue worth reporting.
+        for ((epoch, _, _, _), shadow) in locations.iter().zip(parsed.iter()) {
             if let Some(shadow) = shadow {
-                if erasure_manifest_key(&shadow) != winner_key {
+                if erasure_manifest_key(shadow) != winner_key {
                     eprintln!(
                         "agentfs: WARNING: divergent manifest for {relative} at epoch {epoch} shadowed by epoch {winner_epoch} (writer {:?}); ignoring it",
                         shadow.writer
@@ -9205,18 +9277,29 @@ fn erasure_gather_sites(
                 manifest.version
             ));
         }
-        let total = manifest.data + manifest.parity;
-        // Publish rule: a file only counts once its winning manifest is
-        // committed on >= data sites (the manifest is written after its
-        // shard, so >= data manifests imply >= data shards). Fewer means
-        // an in-flight or crash-orphaned spread — skip with a warning
-        // rather than erroring the whole gather: gather during a live
-        // spread is a consistent snapshot of committed files.
-        if winner_sites < manifest.data {
+        // The shard layout sizes the fetch vec — bound it before any
+        // allocation: a forged `data`/`parity` must never overflow the
+        // sum or drive an unbounded allocation.
+        let Some(total) = manifest
+            .data
+            .checked_add(manifest.parity)
+            .filter(|total| *total >= 1 && *total <= MAX_SHARD_COUNT)
+        else {
             eprintln!(
-                "agentfs: WARNING: {relative} manifest committed on only {} of {} required sites (in-flight or orphaned spread); skipping",
-                winner_sites,
-                manifest.data
+                "agentfs: WARNING: manifest for {relative} declares impossible shard counts data={} parity={}; treating as corrupt",
+                manifest.data, manifest.parity
+            );
+            files_incomplete += 1;
+            continue;
+        };
+        // Publish rule: a file only counts once its winning manifest is
+        // committed on enough sites (the manifest is written after its
+        // shard, so a quorum of manifests implies a quorum of shards).
+        let winner_sites = key_sites[&winner_key.to_string()].len();
+        let required = manifest.data.max(floor);
+        if winner_sites < required {
+            eprintln!(
+                "agentfs: WARNING: {relative} manifest committed on only {winner_sites} of {required} required sites (in-flight or orphaned spread); skipping",
             );
             files_incomplete += 1;
             continue;
@@ -9250,7 +9333,22 @@ fn erasure_gather_sites(
                 if index >= total || shards[index].is_some() {
                     continue;
                 }
-                match site.read_object(&format!("data/{relative}/{file}")) {
+                let shard_rel = format!("data/{relative}/{file}");
+                // Cheap reject before paying for the bytes: a shard
+                // whose size already disagrees with the manifest is
+                // corrupt — never slurp it into memory.
+                match site.object_size(&shard_rel) {
+                    Ok(Some(size)) if size != manifest.shard_len as u64 => {
+                        eprintln!(
+                            "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                            site.describe()
+                        );
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    _ => {}
+                }
+                match site.read_object(&shard_rel) {
                     Ok(Some(bytes)) => {
                         let corrupt = bytes.len() != manifest.shard_len
                             || (verify_shards
@@ -14177,7 +14275,8 @@ mod tests {
                 .success()
         );
         // beta (blind to alpha) claims e6, then dies after the first
-        // manifest commit: a.txt's winner is e6 on one site only.
+        // manifest commit: a.txt's newest claim is e6 on one site only —
+        // under-replicated, so the sealed e5 stays the servable winner.
         let beta2 = erasure_spawn_child(
             "erasure_containment_battery_recovery_paths",
             &root2,
@@ -14197,13 +14296,14 @@ mod tests {
             super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
         assert_eq!(
             report["files_incomplete"].as_u64().unwrap(),
-            1,
-            "a.txt's e6 winner is under-replicated: {report}"
+            0,
+            "an under-replicated e6 claim must not displace the sealed e5 generation: {report}"
         );
         let gathered = erasure_tree_map(&output);
-        assert!(
-            !gathered.contains_key("a.txt"),
-            "under-quorum winner must not publish partial content"
+        assert_eq!(
+            gathered["a.txt"],
+            std::fs::read(root2.join("tree/a.txt")).unwrap(),
+            "a.txt resolves to the sealed e5 bytes, never to partial e6 content"
         );
         assert_eq!(
             gathered["sub/b.bin"],
@@ -14218,8 +14318,9 @@ mod tests {
             "prune over live residue must refuse Fenced, got {err:#}"
         );
         std::thread::sleep(std::time::Duration::from_millis(2_100));
-        // After expiry the shadowed generations still survive: the e6
-        // winner is under-replicated so shadowed e5 is unverifiable.
+        // After expiry the shadowed generations still survive: e6's
+        // under-replicated residue is kept-shadowed, and e5's sealed
+        // manifests are the quorate winner.
         super::erasure_prune_sites(&sites2, true, 1_500).unwrap();
         assert!(erasure_epoch_manifest_count(&root2, 5) > 0);
         assert!(erasure_epoch_manifest_count(&root2, 6) > 0);
@@ -18762,6 +18863,254 @@ mod tests {
                 erasure_tree_map(&output),
                 erasure_tree_map(&input),
                 "(e) gather over a forged marker still serves the union byte-exact"
+            );
+        }
+    }
+
+    /// Forged-manifest metadata: the publish quorum and prune keep-rule
+    /// must derive their strength from replicated evidence, never from a
+    /// manifest's self-declared `data`. A lone forged object must not
+    /// publish forged content, order real manifests to deletion, or
+    //  crash the reader with impossible arithmetic.
+    #[test]
+    fn erasure_forged_metadata_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        let site_set = |root: &std::path::Path, indices: &[usize]| -> Vec<super::ErasureSite> {
+            indices
+                .iter()
+                .map(|index| super::ErasureSite::Local(root.join(format!("s{index}"))))
+                .collect()
+        };
+        let mapped = |root: &std::path::Path, indices: &[usize]| {
+            let width = indices.iter().max().unwrap() + 1;
+            let mut slots = vec![None; width];
+            for index in indices {
+                slots[*index] = Some((
+                    *index,
+                    super::ErasureSite::Local(root.join(format!("s{index}"))),
+                ));
+            }
+            slots
+        };
+
+        // (a) A forged `data:1` manifest + matching shard on one site
+        // wins (epoch, writer) resolution but must NOT publish: the
+        // sealed generation's replicated claim (data=3 on 5 sites)
+        // sets the floor, and the real content still gathers.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            let payload = b"FORGED-CONTENT".to_vec();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            let forged = serde_json::json!({
+                "version": 1, "data": 1, "parity": 0,
+                "original_len": payload.len(), "blake3": digest,
+                "shard_len": payload.len(), "shard_digests": [digest],
+                "path": "a.txt", "writer": "w-evil", "epoch": 9999,
+            });
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_manifest_rel("a.txt", 9999, "w-evil"),
+                    &serde_json::to_vec(&forged).unwrap(),
+                )
+                .unwrap();
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_shard_rel("a.txt", 0, &digest),
+                    &payload,
+                )
+                .unwrap();
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(a) a lone forged low-data manifest must not displace the sealed generation"
+            );
+        }
+
+        // (b) The same forged winner must not arm prune: with the old
+        // self-declared `data` quorum the forged manifest's single site
+        // counted "reconstructable", classifying every real manifest
+        // shadowed — deletion of the sealed generation, then its shards
+        // as orphans. With the floor nothing is removed.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            let payload = b"FORGED-CONTENT".to_vec();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            let forged = serde_json::json!({
+                "version": 1, "data": 1, "parity": 0,
+                "original_len": payload.len(), "blake3": digest,
+                "shard_len": payload.len(), "shard_digests": [digest],
+                "path": "a.txt", "writer": "w-evil", "epoch": 9999,
+            });
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_manifest_rel("a.txt", 9999, "w-evil"),
+                    &serde_json::to_vec(&forged).unwrap(),
+                )
+                .unwrap();
+            let report = super::erasure_prune_sites(&sites, true, 1).unwrap();
+            assert_eq!(
+                report["objects_removed"].as_u64().unwrap_or(u64::MAX),
+                0,
+                "(b) a forged winner must not order real manifests to deletion: {report}"
+            );
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) sealed content must survive a prune over forged evidence"
+            );
+        }
+
+        // (c) Impossible arithmetic: a forged manifest with
+        // parity=u64::MAX replicated on enough sites to satisfy its own
+        // `data` claim must never overflow `data + parity` or size an
+        // allocation from it — the rel is skipped as corrupt while the
+        // real files still gather; `erasure-decode` on a crafted
+        // manifest errors typed instead of panicking.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            let forged = serde_json::json!({
+                "version": 1, "data": 3, "parity": u64::MAX,
+                "original_len": 4, "blake3": "ab".repeat(32),
+                "shard_len": 2, "shard_digests": [],
+                "path": "b.txt", "writer": "w-evil", "epoch": 9999,
+            });
+            for index in [0usize, 1, 2] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-evil",
+                        &super::erasure_site_manifest_rel("b.txt", 9999, "w-evil"),
+                        &serde_json::to_vec(&forged).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let forged_decode = serde_json::json!({
+                "version": 1, "data": u64::MAX, "parity": 1,
+                "original_len": 4, "blake3": "ab".repeat(32),
+                "shard_len": 2, "shard_digests": [],
+            });
+            let output = root.join("gathered");
+            let report =
+                super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(c) forged impossible counts must be skipped, never crash the gather"
+            );
+            assert_eq!(report["files_incomplete"].as_u64().unwrap_or(0), 1);
+            let dir = root.join("crafted");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec(&forged_decode).unwrap(),
+            )
+            .unwrap();
+            let error = super::erasure_decode_file(&dir, &dir.join("out.bin")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("impossible shard counts"),
+                "(c) erasure-decode must refuse impossible counts typed: {error:#}"
+            );
+        }
+
+        // (d) Oversized objects never slurp: a 20 MiB "manifest" is
+        // beyond the coordination bound and reads as absent — it can
+        // neither win resolution nor exhaust memory; and an oversized
+        // shard is rejected by the size pre-check without being read.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            sites[0]
+                .write_object_atomic(
+                    "w-evil",
+                    &super::erasure_site_manifest_rel("b.txt", 9999, "w-evil"),
+                    &vec![b'{'; 20 << 20],
+                )
+                .unwrap();
+            // A shard far larger than any real one under a known rel —
+            // the size pre-check must skip it without reading.
+            sites[1]
+                .write_object_atomic(
+                    "w-evil",
+                    "data/c.txt/shard-000-0000000000000000.bin",
+                    &vec![0u8; 20 << 20],
+                )
+                .unwrap();
+            let output = root.join("gathered");
+            super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(d) oversized forged objects must be skipped without slurping"
+            );
+        }
+
+        // (e) A forged manifest that DOES clear the floor (data=3,
+        // matching replicas on 3 sites, but wrong blake3 vs. the real
+        // shard bytes it claims) reaches decode and fails the whole-file
+        // BLAKE3 — the fail-closed publish refusal holds. The gather
+        // refuses rather than publish bytes the evidence cannot back.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = site_set(root, &[0, 1, 2, 3, 4]);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real"))
+                .unwrap();
+            // Claim the real shard digests but a different file digest.
+            let real_manifest_bytes = sites[0]
+                .read_object("manifest/a.txt.e1.w-real.json")
+                .unwrap()
+                .unwrap();
+            let mut forged: serde_json::Value =
+                serde_json::from_slice(&real_manifest_bytes).unwrap();
+            forged["blake3"] = serde_json::json!("ff".repeat(32));
+            forged["writer"] = serde_json::json!("w-evil");
+            forged["epoch"] = serde_json::json!(9999);
+            for index in [0usize, 1, 2] {
+                sites[index]
+                    .write_object_atomic(
+                        "w-evil",
+                        &super::erasure_site_manifest_rel("a.txt", 9999, "w-evil"),
+                        &serde_json::to_vec(&forged).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let output = root.join("gathered");
+            let refusal = super::erasure_gather_sites(&mapped(root, &[0, 1, 2, 3, 4]), &output);
+            assert!(
+                refusal.is_err(),
+                "(e) a quorate-but-unverifiable forged winner must fail closed"
+            );
+            assert!(
+                !output.join("a.txt").exists(),
+                "(e) no partial publish under a forged winner"
             );
         }
     }
