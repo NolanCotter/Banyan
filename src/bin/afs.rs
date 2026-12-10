@@ -17231,6 +17231,302 @@ mod tests {
         }
     }
 
+    /// The generation seam: erasure paths are write-once — a sealed
+    /// generation can never be silently superseded, only pruned. This
+    /// battery proves the seam: different content over a sealed
+    /// generation refuses typed, identical content adopts, the
+    /// prune-then-respread lifecycle recommits cleanly, a straggler
+    /// site holding sealed evidence still fences a new spread, gathers
+    /// spanning a prune boundary serve whole files or nothing, and
+    /// stale sub-floor residue never blocks the lifecycle.
+    #[test]
+    fn erasure_multigen_battery() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            if std::env::var("AGENTFS_CHILD_MODE").ok().as_deref() == Some("prune") {
+                let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+                let sites = erasure_fault_local_sites(&root);
+                match super::erasure_prune_sites(&sites, true, 1_500) {
+                    Ok(_) => std::process::exit(0),
+                    Err(error) => {
+                        eprintln!("{error:#}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            erasure_coord_child(false);
+        }
+        let manifest_epochs = |site_dir: &std::path::Path, relative: &str| -> Vec<u64> {
+            let manifest_dir = site_dir
+                .join("manifest")
+                .join(std::path::Path::new(relative).parent().unwrap());
+            let mut epochs: Vec<u64> = std::fs::read_dir(&manifest_dir)
+                .map(|d| {
+                    d.flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            match super::erasure_parse_manifest_name(&name) {
+                                Some((rel, epoch, _)) if rel == relative => Some(epoch),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            epochs.sort_unstable();
+            epochs
+        };
+
+        // (a) Write-once: a sealed generation refuses any different
+        // content — same writer or new writer, the path is fenced until
+        // pruned, and the sealed bytes survive untouched.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            std::fs::write(input.join("a.txt"), b"superseding-content".repeat(300)).unwrap();
+            for writer in ["w-gen1", "w-usurper"] {
+                let err =
+                    super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts(writer))
+                        .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("(Divergent)"),
+                    "(a) sealed generation must fence {writer}'s new content: {err:#}"
+                );
+            }
+            assert_eq!(
+                manifest_epochs(&root.join("s0"), "a.txt"),
+                vec![1],
+                "(a) refused spreads must not leave manifest residue"
+            );
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
+        }
+
+        // (b) Adoption: an identical re-commit is a no-op success, never
+        // a divergence — manifest key is semantic, epochs/writers differ.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            for writer in ["w-gen1", "w-recommit"] {
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts(writer))
+                    .unwrap_or_else(|err| panic!("(b) identical respread must adopt: {err:#}"));
+            }
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                erasure_tree_map(&output),
+                erasure_tree_map(&input),
+                "(b) adopted generations gather the committed tree"
+            );
+        }
+
+        // (c) Per-file generations compose: the next spread may add new
+        // files and adopt unchanged ones — sealed files stay at their
+        // own epoch, new files commit at the new floor, and gather
+        // serves the union of the top generation per file.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let gen1_b = std::fs::read(input.join("sub/b.bin")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            // v2: a.txt removed (sealed gen-1 stays), b.bin adopted,
+            // c.txt commits new at epoch 2.
+            std::fs::remove_file(input.join("a.txt")).unwrap();
+            std::fs::write(input.join("c.txt"), b"added-generation".repeat(250)).unwrap();
+            let gen2_c = std::fs::read(input.join("c.txt")).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap_or_else(|err| panic!("(c) add-file respread must commit: {err:#}"));
+            assert_eq!(
+                manifest_epochs(&root.join("s0"), "a.txt"),
+                vec![1],
+                "(c) a removed file's sealed generation is untouched"
+            );
+            let c_epochs = manifest_epochs(&root.join("s0"), "c.txt");
+            assert!(
+                c_epochs.last().copied().unwrap_or(0) >= 2,
+                "(c) the added file commits at the new epoch: {c_epochs:?}"
+            );
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(
+                std::fs::read(output.join("a.txt")).unwrap(),
+                gen1_a,
+                "(c) gather serves the sealed generation for removed files"
+            );
+            assert_eq!(std::fs::read(output.join("sub/b.bin")).unwrap(), gen1_b);
+            assert_eq!(std::fs::read(output.join("c.txt")).unwrap(), gen2_c);
+        }
+
+        // (d) Straggler: a site unreachable during prune retains sealed
+        // evidence — identical content still converges over it, while
+        // divergent content keeps refusing typed.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let straggler = root.join("s4");
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&straggler).unwrap().permissions();
+            let saved = perms.mode();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&straggler, perms.clone()).unwrap();
+            let prune = super::erasure_prune_sites(&sites, true, 1_500);
+            let mut perms = std::fs::metadata(&straggler).unwrap().permissions();
+            perms.set_mode(saved);
+            std::fs::set_permissions(&straggler, perms).unwrap();
+            if let Ok(report) = prune {
+                assert!(
+                    !manifest_epochs(&root.join("s4"), "a.txt").is_empty(),
+                    "(d) unreachable site keeps its sealed generation: {report}"
+                );
+            }
+            // Identical content converges regardless — adoption is
+            // content-keyed, not generation-keyed.
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap_or_else(|err| {
+                    panic!("(d) identical respread must adopt over straggler evidence: {err:#}")
+                });
+            // Divergent content still meets the sealed manifest.
+            std::fs::write(input.join("a.txt"), b"post-straggler".repeat(300)).unwrap();
+            let err =
+                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen3"))
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("(Divergent)"),
+                "(d) divergent content must meet the straggler's sealed generation: {err:#}"
+            );
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
+        }
+
+        // (e) Gather spanning a prune boundary: a prune suspended
+        // mid-deletion never lets a reader assemble a torn generation —
+        // every published file is whole, or absent.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let gen1_b = std::fs::read(input.join("sub/b.bin")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            // Shadowed loser residue gives the pruner a deletion window.
+            sites[0]
+                .write_object_atomic(
+                    "w-loser",
+                    "manifest/junk.e1.w-loser.json",
+                    b"{\"version\":1,\"data\":3,\"parity\":2,\"original_len\":1,\"blake3\":\"x\",\"shard_len\":1,\"shard_digests\":[]}",
+                )
+                .unwrap();
+            let mut child = erasure_spawn_child(
+                "erasure_multigen_battery",
+                root,
+                &[
+                    ("AGENTFS_CHILD_MODE", "prune"),
+                    ("AGENTFS_ERASURE_FAULT", "prune-mid-slow"),
+                ],
+            );
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mid = root.join("restored-mid");
+            if super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &mid).is_ok() {
+                for (relative, want) in [("a.txt", &gen1_a), ("sub/b.bin", &gen1_b)] {
+                    let path = mid.join(relative);
+                    if path.exists() {
+                        assert_eq!(
+                            std::fs::read(&path).unwrap(),
+                            *want,
+                            "(e) mid-prune gather must serve whole files or nothing"
+                        );
+                    }
+                }
+            }
+            let _ = child.wait();
+        }
+
+        // (f) Stale sub-floor residue never blocks the lifecycle:
+        // expired ghost intent+lease beneath a sealed generation is
+        // prunable, the sealed manifest survives, and a new file still
+        // commits at the next epoch.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let input = erasure_fault_fixture(root);
+            let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
+            let sites = erasure_fault_local_sites(root);
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
+                .unwrap();
+            let past = super::erasure_now_unix_ms().saturating_sub(60_000);
+            let ghost_lease = super::ErasureLease {
+                writer: "w-ghost".to_string(),
+                epoch: 1,
+                deadline_unix_ms: past,
+                nonce: 11,
+            };
+            let ghost_intent = super::ErasureIntent {
+                writer: "w-ghost".to_string(),
+                epoch: 1,
+                deadline_unix_ms: past,
+                nonce: 11,
+                files: std::collections::BTreeMap::new(),
+            };
+            for site in &sites {
+                site.write_object_atomic(
+                    "w-ghost",
+                    "intent-e1.w-ghost.json",
+                    &serde_json::to_vec(&ghost_intent).unwrap(),
+                )
+                .unwrap();
+                site.write_object_atomic(
+                    "w-ghost",
+                    "lease-w-ghost.json",
+                    &serde_json::to_vec(&ghost_lease).unwrap(),
+                )
+                .unwrap();
+            }
+            let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+            assert!(
+                report["safe_to_prune"].as_bool().unwrap(),
+                "(f) expired ghost residue must not block prune: {report}"
+            );
+            assert_eq!(
+                manifest_epochs(&root.join("s0"), "a.txt"),
+                vec![1],
+                "(f) prune removes residue, never the sealed generation"
+            );
+            std::fs::write(input.join("c.txt"), b"post-ghost".repeat(200)).unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
+                .unwrap_or_else(|err| {
+                    panic!("(f) new-file spread over ghost residue must commit: {err:#}")
+                });
+            let output = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+            assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
+            assert_eq!(
+                std::fs::read(output.join("c.txt")).unwrap(),
+                b"post-ghost".repeat(200)
+            );
+        }
+    }
+
     /// N2 re-measure with the monotonic wait bound: slow clocks at
     /// 1/4, 1/8, 1/16 against 1x/8x/16x fast peers. Every loser must
     /// refuse typed inside a real-time bound — liveness degrades,
