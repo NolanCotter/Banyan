@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -2015,10 +2016,79 @@ fn newest_appendable_replication_files(volume: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn run_output(command: &mut Command, context: &str) -> Result<std::process::Output> {
-    let output = command
-        .output()
+/// Bound on any single reply a peer command (ssh/rsync) can stream
+/// into memory. Replies past the bound keep being drained — so the
+/// peer never deadlocks on a full pipe — but are discarded and the
+/// call errors: a peer streaming past 256 MiB is hostile or broken,
+/// never a legitimate response.
+const MAX_PEER_REPLY_BYTES: u64 = 256 << 20;
+
+/// Drain `pipe` fully on a side thread, retaining only the first
+/// `cap` bytes. Draining never stops early — a full pipe blocks the
+/// peer mid-reply — so neither stream can deadlock the exchange, and
+/// retained memory stays bounded no matter how much the peer writes.
+fn drain_pipe_bounded(
+    mut pipe: impl Read + Send + 'static,
+    cap: u64,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut retained = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(retained.len() as u64) as usize;
+                    if room > 0 {
+                        retained.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        (retained, truncated)
+    })
+}
+
+/// Spawn `command` and collect its reply with bounded memory: both
+/// pipes drain concurrently, stdout retaining `cap` bytes, stderr the
+/// error-message head. A truncated stdout reply is an error even when
+/// the child exits successfully — the content cannot be trusted.
+fn spawn_output_bounded(
+    command: &mut Command,
+    context: &str,
+    cap: u64,
+) -> Result<std::process::Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("launching {context}"))?;
+    let stdout_drain = drain_pipe_bounded(child.stdout.take().expect("piped stdout"), cap);
+    let stderr_drain = drain_pipe_bounded(child.stderr.take().expect("piped stderr"), 64 * 1024);
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for {context}"))?;
+    let (stdout, truncated) = stdout_drain.join().unwrap_or_default();
+    let (stderr, _) = stderr_drain.join().unwrap_or_default();
+    if truncated {
+        return Err(anyhow!(
+            "{context} reply exceeded {cap} bytes — refusing to trust a truncated response"
+        ));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_output(command: &mut Command, context: &str) -> Result<std::process::Output> {
+    let output = spawn_output_bounded(command, context, MAX_PEER_REPLY_BYTES)?;
     if output.status.success() {
         return Ok(output);
     }
@@ -2040,21 +2110,52 @@ fn run_stdin_output(
     payload: &[u8],
     context: &str,
 ) -> Result<std::process::Output> {
+    run_stdin_output_capped(command, payload, context, MAX_PEER_REPLY_BYTES)
+}
+
+/// `run_stdin_output` with a hard bound on collected reply bytes: the
+/// pipes drain on side threads (discarding past the cap) so a peer that
+/// floods either stream mid-upload can neither deadlock the exchange
+/// nor grow memory without bound — `wait_with_output` buffers both
+/// pipes to their true ends, and the remote end of an object upload is
+/// a trust boundary that may stream forever.
+fn run_stdin_output_capped(
+    command: &mut Command,
+    payload: &[u8],
+    context: &str,
+    cap: u64,
+) -> Result<std::process::Output> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("launching {context}"))?;
-    child
+    let stdout_drain = drain_pipe_bounded(child.stdout.take().expect("piped stdout"), cap);
+    let stderr_drain = drain_pipe_bounded(child.stderr.take().expect("piped stderr"), 64 * 1024);
+    let write_result = child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(payload)
-        .with_context(|| format!("writing {context} input"))?;
-    let output = child
-        .wait_with_output()
+        .with_context(|| format!("writing {context} input"));
+    drop(child.stdin.take());
+    let status = child
+        .wait()
         .with_context(|| format!("waiting for {context}"))?;
+    write_result?;
+    let (stdout, truncated) = stdout_drain.join().unwrap_or_default();
+    let (stderr, _) = stderr_drain.join().unwrap_or_default();
+    if truncated {
+        return Err(anyhow!(
+            "{context} reply exceeded {cap} bytes — refusing to trust a truncated response"
+        ));
+    }
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     if output.status.success() {
         return Ok(output);
     }
@@ -6123,27 +6224,63 @@ impl ErasureSite {
     }
 
     /// The physical-site identity dedup compares — unlike `describe`,
-    /// which is the display spec verbatim. A local dir resolves through
-    /// `.`/`..`/symlinks to its canonical path so every spelling of one
-    /// site is one vote; a dir that cannot be canonicalized (missing,
-    /// unreachable) keeps its raw spec — it can carry no evidence
-    /// either way. A remote's port is part of the identity: two port
-    /// forwards at one hostname can terminate on different machines.
+    /// which is the display spec verbatim. A local dir is its inode:
+    /// `(dev, ino)` survives bind mounts, symlink chains, `/proc`
+    /// paths — every spelling of one directory — and two distinct
+    /// directories can never share it (POSIX forbids directory
+    /// hardlinks), so this key can only ever *merge true aliases*,
+    /// never split or wrongly join distinct sites. A dir that cannot
+    /// be statted keeps its canonical-or-raw path — it can carry no
+    /// evidence either way. For a remote, one ssh round-trip reads the
+    /// directory's `dev:ino` (symlinks followed) plus the host's
+    /// machine-id: identical values mean the same directory on the
+    /// same machine however it was spelled (`..` paths, symlinks,
+    /// hostname synonyms, port aliases). When the host cannot prove
+    /// its machine identity the key stays the normalized spec — it
+    /// merges less, never more.
     fn dedup_identity(&self) -> String {
         match self {
-            ErasureSite::Local(path) => std::fs::canonicalize(path)
-                .map(|canonical| canonical.display().to_string())
-                .unwrap_or_else(|_| path.display().to_string()),
+            ErasureSite::Local(path) => std::fs::metadata(path)
+                .map(|meta| {
+                    use std::os::unix::fs::MetadataExt;
+                    format!("local-inode:{}:{}", meta.dev(), meta.ino())
+                })
+                .or_else(|_| {
+                    std::fs::canonicalize(path)
+                        .map(|canonical| format!("local-path:{}", canonical.display()))
+                })
+                .unwrap_or_else(|_| format!("local-path:{}", path.display())),
             ErasureSite::Remote {
                 target,
                 path,
                 ssh_port,
                 ..
-            } => {
+            } => self.remote_fs_identity(path).unwrap_or_else(|| {
                 let port = ssh_port.map_or_else(|| "default".to_string(), |p| p.to_string());
                 format!("{target}:{}@{port}", normalize_absolute_path(path))
-            }
+            }),
         }
+    }
+
+    /// One ssh round-trip for remote physical identity: the host's
+    /// machine-id plus the directory's `dev:ino` with symlinks
+    /// followed. `None` when the host or directory can't answer —
+    /// callers then keep the normalized spec, so distinct sites can
+    /// never be merged by an unanswered or partial response.
+    fn remote_fs_identity(&self, path: &str) -> Option<String> {
+        let script = format!(
+            "devino=$(stat -L -c '%d:%i' {p} 2>/dev/null) || exit 1; \
+             mid=$(cat /etc/machine-id 2>/dev/null) || exit 1; \
+             [ -n \"$devino\" ] && [ -n \"$mid\" ] || exit 1; \
+             printf '%s:%s' \"$mid\" \"$devino\"",
+            p = shell_quote(path)
+        );
+        let reply = self.remote_reply_capped(&script, 4096).ok()?;
+        if !reply.status.success() || reply.truncated {
+            return None;
+        }
+        let identity = String::from_utf8_lossy(&reply.stdout).trim().to_string();
+        (!identity.is_empty() && identity.contains(':')).then(|| format!("remote:{identity}"))
     }
 
     /// The child site at shard `index`: `base/site-NN`, local or remote.
@@ -6200,18 +6337,20 @@ impl ErasureSite {
                     "if [ -d {p} ]; then cd {p} && find . -mindepth 1 -maxdepth 1 -type d -name 'site-*' -printf '%f\n'; fi",
                     p = shell_quote(path)
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("listing site children on {}", self.describe()))?;
-                if !output.status.success() {
+                let reply = self.remote_reply_capped(&script, MAX_LISTING_REPLY_BYTES)?;
+                if reply.truncated || !reply.status.success() {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "listing site children: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "listing site children: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6220,7 +6359,7 @@ impl ErasureSite {
                     )
                     .into());
                 }
-                for name in String::from_utf8_lossy(&output.stdout).lines() {
+                for name in String::from_utf8_lossy(&reply.stdout).lines() {
                     let Some(index) = name
                         .strip_prefix("site-")
                         .and_then(|digits| digits.parse::<usize>().ok())
@@ -6254,54 +6393,150 @@ impl ErasureSite {
         }
     }
 
-    /// Read the bytes at `relative` inside the site, or `Ok(None)` when
-    /// the object does not exist. Transport problems are typed with the
-    /// site name.
-    fn read_object(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+    /// Spawn `script` on the remote host and collect its reply with a
+    /// hard client-side byte cap on stdout. `Command::output()` buffers
+    /// without bound — a hostile or corrupt endpoint can stream
+    /// forever — so the pipe is drained by hand: stdout past `cap`
+    /// marks the reply truncated and kills the child, and stderr is
+    /// drained concurrently (retaining only its head) so a stderr
+    /// flood can never fill the pipe and deadlock the exchange.
+    fn remote_reply_capped(&self, script: &str, cap: u64) -> Result<RemoteReply> {
+        let mut child = self
+            .remote_command(script)?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("launching remote script on {}", self.describe()))?;
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let drainer = std::thread::spawn(move || {
+            let mut retained = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = (64 * 1024usize).saturating_sub(retained.len());
+                        retained.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+            retained
+        });
+        let mut stdout = Vec::new();
+        let read_result = child
+            .stdout
+            .take()
+            .expect("stdout piped")
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut stdout);
+        let truncated = stdout.len() as u64 > cap;
+        if truncated {
+            stdout.truncate(cap as usize);
+        }
+        if truncated || read_result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting on remote script on {}", self.describe()));
+        let stderr = drainer.join().unwrap_or_default();
+        read_result.with_context(|| format!("reading reply from {}", self.describe()))?;
+        Ok(RemoteReply {
+            status: status?,
+            stdout,
+            stderr,
+            truncated,
+        })
+    }
+
+    /// Read at most `cap` bytes of the object at `relative` —
+    /// `Ok(None)` when absent, exactly `cap` buffered bytes when the
+    /// object is longer (callers that need completeness compare the
+    /// length). A site object is always a regular file: opening with
+    /// O_NONBLOCK and checking the opened descriptor refuses fifos and
+    /// device nodes — a `fs::read` on either blocks or streams without
+    /// end while reporting `len() == 0` to any stat pre-check, so the
+    /// byte count, not the reported size, is the bound that holds.
+    fn read_object_stream(&self, relative: &str, cap: u64) -> Result<Option<Vec<u8>>> {
         match self {
-            ErasureSite::Local(root) => match fs::read(root.join(relative)) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(ErasureSiteError::new(
-                    ErasureSiteErrorKind::Transport,
-                    &self.describe(),
-                    format!("reading {relative}: {error}"),
-                )
-                .into()),
-            },
+            ErasureSite::Local(root) => {
+                let file = match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(root.join(relative))
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("reading {relative}: {error}"),
+                        )
+                        .into())
+                    }
+                };
+                match file.metadata() {
+                    Ok(meta) if !meta.is_file() => return Ok(None),
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("reading {relative}: {error}"),
+                        )
+                        .into())
+                    }
+                }
+                let mut bytes = Vec::new();
+                file.take(cap)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| -> anyhow::Error {
+                        ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("reading {relative}: {error}"),
+                        )
+                        .into()
+                    })?;
+                Ok(Some(bytes))
+            }
             ErasureSite::Remote { path, .. } => {
                 let script = format!(
                     "if [ -f {p} ]; then cat {p}; else exit 44; fi",
                     p = shell_quote(&format!("{}/{relative}", path))
                 );
-                let mut command = self.remote_command(&script)?;
-                match command
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                {
-                    Ok(output) if output.status.success() => Ok(Some(output.stdout)),
-                    Ok(output) if output.status.code() == Some(44) => Ok(None),
-                    Ok(output) => Err(ErasureSiteError::new(
+                let reply = self.remote_reply_capped(&script, cap)?;
+                if reply.truncated {
+                    // The object streams past the cap: the buffered
+                    // `cap` bytes are the truthful prefix — callers
+                    // with a size bound reject on length.
+                    return Ok(Some(reply.stdout));
+                }
+                if reply.status.success() {
+                    Ok(Some(reply.stdout))
+                } else if reply.status.code() == Some(44) {
+                    Ok(None)
+                } else {
+                    Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "reading {relative}: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "reading {relative}: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
                                 .collect::<String>()
                         ),
                     )
-                    .into()),
-                    Err(error) => Err(ErasureSiteError::new(
-                        ErasureSiteErrorKind::Transport,
-                        &self.describe(),
-                        format!("reading {relative}: {error}"),
-                    )
-                    .into()),
+                    .into())
                 }
             }
         }
@@ -6309,12 +6544,16 @@ impl ErasureSite {
 
     /// Read a small coordination object, refusing to slurp anything
     /// beyond `max_bytes` — an oversized manifest or lease is corrupt
-    /// evidence, not something to buffer.
+    /// evidence, not something to buffer. The bound is enforced on the
+    /// stream itself (one round-trip): a stat pre-check would only
+    /// re-request the same object's metadata an extra time, and the
+    /// reported size can lie anyway — a stream grows after the stat, a
+    /// fifo or device node reports length 0, a hostile endpoint answers
+    /// whatever it likes.
     fn read_object_bounded(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-        match self.object_size(relative)? {
-            Some(size) if size > max_bytes => Ok(None),
-            _ => self.read_object(relative),
-        }
+        Ok(self
+            .read_object_stream(relative, max_bytes.saturating_add(1))?
+            .filter(|bytes| bytes.len() as u64 <= max_bytes))
     }
 
     /// Size of the object at `relative`, or `Ok(None)` when absent.
@@ -6335,21 +6574,23 @@ impl ErasureSite {
                     "if [ -f {p} ]; then stat -c %s {p}; else exit 44; fi",
                     p = shell_quote(&format!("{}/{relative}", path))
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("launching stat on {}", self.describe()))?;
-                if output.status.code() == Some(44) {
+                let reply = self.remote_reply_capped(&script, 4096)?;
+                if reply.status.code() == Some(44) {
                     return Ok(None);
                 }
-                if !output.status.success() {
+                if !reply.status.success() || reply.truncated {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "stat {relative}: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "stat {relative}: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6358,7 +6599,7 @@ impl ErasureSite {
                     )
                     .into());
                 }
-                let text = String::from_utf8_lossy(&output.stdout);
+                let text = String::from_utf8_lossy(&reply.stdout);
                 text.trim()
                     .parse::<u64>()
                     .map(Some)
@@ -6448,13 +6689,14 @@ impl ErasureSite {
                     }
                     std::process::exit(137);
                 }
-                run_stdin_output(&mut command, bytes, "erasure shard upload").map_err(|error| {
-                    ErasureSiteError::new(
-                        ErasureSiteErrorKind::Transport,
-                        &self.describe(),
-                        format!("writing {relative}: {error:#}"),
-                    )
-                })?;
+                run_stdin_output_capped(&mut command, bytes, "erasure shard upload", 64 * 1024)
+                    .map_err(|error| {
+                        ErasureSiteError::new(
+                            ErasureSiteErrorKind::Transport,
+                            &self.describe(),
+                            format!("writing {relative}: {error:#}"),
+                        )
+                    })?;
                 Ok(())
             }
         }
@@ -6519,20 +6761,22 @@ impl ErasureSite {
                     payload = payload,
                     full = shell_quote(&full),
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("creating {relative} on {}", self.describe()))?;
-                match output.status.code() {
+                let reply = self.remote_reply_capped(&script, 64 * 1024)?;
+                match reply.status.code() {
                     Some(0) => Ok(true),
                     Some(45) => Ok(false),
                     _ => Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "creating {relative}: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "creating {relative}: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6560,20 +6804,22 @@ impl ErasureSite {
             },
             ErasureSite::Remote { path, .. } => {
                 let script = format!("rm -f {p}", p = shell_quote(&format!("{path}/{relative}")));
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("removing {relative} on {}", self.describe()))?;
-                if output.status.success() {
+                let reply = self.remote_reply_capped(&script, 64 * 1024)?;
+                if reply.status.success() && !reply.truncated {
                     Ok(())
                 } else {
                     Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "removing {relative}: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "removing {relative}: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6608,18 +6854,20 @@ impl ErasureSite {
                     "if [ -d {p} ]; then cd {p} && find . -maxdepth 1 -type f -name 'lease-*.json' -printf '%f\n'; fi",
                     p = shell_quote(path)
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("listing leases on {}", self.describe()))?;
-                if !output.status.success() {
+                let reply = self.remote_reply_capped(&script, MAX_LISTING_REPLY_BYTES)?;
+                if reply.truncated || !reply.status.success() {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "listing leases: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "listing leases: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6630,7 +6878,7 @@ impl ErasureSite {
                 }
                 Ok(erasure_scan_fault_filter(
                     &self.describe(),
-                    String::from_utf8_lossy(&output.stdout)
+                    String::from_utf8_lossy(&reply.stdout)
                         .lines()
                         .map(|line| line.to_string())
                         .collect(),
@@ -6662,18 +6910,20 @@ impl ErasureSite {
 '; fi",
                     p = shell_quote(path)
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("listing intents on {}", self.describe()))?;
-                if !output.status.success() {
+                let reply = self.remote_reply_capped(&script, MAX_LISTING_REPLY_BYTES)?;
+                if reply.truncated || !reply.status.success() {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "listing intents: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "listing intents: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6684,7 +6934,7 @@ impl ErasureSite {
                 }
                 Ok(erasure_scan_fault_filter(
                     &self.describe(),
-                    String::from_utf8_lossy(&output.stdout)
+                    String::from_utf8_lossy(&reply.stdout)
                         .lines()
                         .map(|line| line.to_string())
                         .collect(),
@@ -6720,18 +6970,20 @@ impl ErasureSite {
                     "if [ -d {p} ]; then cd {p} && find . -type f -print; fi",
                     p = shell_quote(&format!("{}/{relative}", path))
                 );
-                let mut command = self.remote_command(&script)?;
-                let output = command
-                    .output()
-                    .with_context(|| format!("launching listing on {}", self.describe()))?;
-                if !output.status.success() {
+                let reply = self.remote_reply_capped(&script, MAX_LISTING_REPLY_BYTES)?;
+                if reply.truncated || !reply.status.success() {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Transport,
                         &self.describe(),
                         format!(
-                            "listing {relative}: status {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr)
+                            "listing {relative}: status {}{}: {}",
+                            reply.status,
+                            if reply.truncated {
+                                " (reply truncated)"
+                            } else {
+                                ""
+                            },
+                            String::from_utf8_lossy(&reply.stderr)
                                 .trim()
                                 .chars()
                                 .take(400)
@@ -6740,7 +6992,7 @@ impl ErasureSite {
                     )
                     .into());
                 }
-                String::from_utf8_lossy(&output.stdout)
+                String::from_utf8_lossy(&reply.stdout)
                     .lines()
                     .filter(|line| !line.is_empty())
                     .map(|line| line.strip_prefix("./").unwrap_or(line).to_string())
@@ -6763,6 +7015,24 @@ impl ErasureSite {
 /// Coordination objects (leases, intents, manifests) are small JSON
 /// records; anything larger is corrupt or hostile — never slurp it.
 const MAX_COORD_OBJECT_BYTES: u64 = 16 << 20;
+
+/// Bound on any single remote directory-listing reply (site children,
+/// lease/intent names, object trees): ~500k ordinary object names.
+/// A listing that streams past the bound is a hostile endpoint, not a
+/// big site — it must error out (site unreachable), never silently
+/// truncate, because a partial listing can hide the manifests that
+/// raise the publish floor.
+const MAX_LISTING_REPLY_BYTES: u64 = 64 << 20;
+
+/// A remote command's reply: exit status plus the drained pipes.
+/// `truncated` means stdout exceeded the caller's cap — the child was
+/// killed once the bound was crossed.
+struct RemoteReply {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
 
 /// The encoder's GF(256) bound: `data + parity` must fit 255 evaluation
 /// points, so no legitimate manifest can exceed 255 total shards. Shard
@@ -7261,7 +7531,7 @@ fn erasure_holder_epoch(name: &str) -> Option<u64> {
 fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64, nonce: u64) {
     let holder_rel = erasure_holder_rel(epoch);
     for site in sites {
-        if let Ok(Some(bytes)) = site.read_object(&holder_rel) {
+        if let Ok(Some(bytes)) = site.read_object_bounded(&holder_rel, MAX_COORD_OBJECT_BYTES) {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if value.get("writer").and_then(|writer| writer.as_str())
                     == Some(opts.writer.as_str())
@@ -7274,7 +7544,9 @@ fn withdraw_claim(sites: &[ErasureSite], opts: &ErasureSpreadOptions, epoch: u64
         // Remove our own lease only when it still carries this
         // incarnation's nonce — a foreign incarnation that superseded
         // this name owns the object now and must not lose it.
-        if let Ok(Some(bytes)) = site.read_object(&erasure_lease_rel(&opts.writer)) {
+        if let Ok(Some(bytes)) =
+            site.read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
+        {
             match serde_json::from_slice::<ErasureLease>(&bytes) {
                 Ok(existing) if existing.nonce != nonce => continue,
                 _ => {
@@ -7596,7 +7868,7 @@ fn claim_lease_set(
                         Ok(true) => {}
                         Ok(false) => {
                             let mine = site
-                                .read_object(&holder_rel)
+                                .read_object_bounded(&holder_rel, MAX_COORD_OBJECT_BYTES)
                                 .ok()
                                 .flatten()
                                 .and_then(|bytes| {
@@ -7687,7 +7959,7 @@ fn claim_lease_set(
                     let own_visible = leases.iter().any(|other| {
                         other.writer == opts.writer && other.epoch == epoch && other.nonce == nonce
                     }) && site
-                        .read_object(&holder_rel)
+                        .read_object_bounded(&holder_rel, MAX_COORD_OBJECT_BYTES)
                         .ok()
                         .flatten()
                         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -7735,7 +8007,9 @@ fn claim_lease_set(
                             {
                                 continue;
                             }
-                            if let Ok(Some(bytes)) = site.read_object(&name) {
+                            if let Ok(Some(bytes)) =
+                                site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)
+                            {
                                 if let Ok(old) = serde_json::from_slice::<ErasureLease>(&bytes) {
                                     if tracker
                                         .observe(
@@ -7756,7 +8030,9 @@ fn claim_lease_set(
                     }
                     if let Ok(names) = site.list_intent_names() {
                         for name in names {
-                            if let Ok(Some(bytes)) = site.read_object(&name) {
+                            if let Ok(Some(bytes)) =
+                                site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES)
+                            {
                                 if let Ok(old) = serde_json::from_slice::<ErasureIntent>(&bytes) {
                                     if tracker
                                         .observe(
@@ -7849,7 +8125,9 @@ fn extend_lease_deadline(
         // process), overwriting it would plant OUR stale nonce where
         // the survivor's own-evidence check expects its own — a
         // denial-of-service by name collision. Refuse instead.
-        if let Ok(Some(existing)) = site.read_object(&erasure_lease_rel(&opts.writer)) {
+        if let Ok(Some(existing)) =
+            site.read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
+        {
             if let Ok(existing) = serde_json::from_slice::<ErasureLease>(&existing) {
                 if existing.nonce != lease.nonce {
                     return Err(ErasureSiteError::new(
@@ -7927,7 +8205,7 @@ fn release_coordination(
         // dead-looking to another process) the survivor's object is
         // not ours to remove.
         let ours = site
-            .read_object(&erasure_lease_rel(&opts.writer))
+            .read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<ErasureLease>(&bytes).ok())
@@ -8135,7 +8413,10 @@ fn erasure_seniority_scan(
                 let key = match &entry.manifest {
                     Some(parsed) => Some(erasure_manifest_key(parsed)),
                     None => site
-                        .read_object(&format!("manifest/{}", entry.name))
+                        .read_object_bounded(
+                            &format!("manifest/{}", entry.name),
+                            MAX_COORD_OBJECT_BYTES,
+                        )
                         .ok()
                         .flatten()
                         .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok())
@@ -8168,7 +8449,10 @@ fn erasure_seniority_scan(
                         let key = match &entry.manifest {
                             Some(parsed) => Some(erasure_manifest_key(parsed)),
                             None => site
-                                .read_object(&format!("manifest/{}", entry.name))
+                                .read_object_bounded(
+                                    &format!("manifest/{}", entry.name),
+                                    MAX_COORD_OBJECT_BYTES,
+                                )
                                 .ok()
                                 .flatten()
                                 .and_then(|bytes| {
@@ -8201,7 +8485,7 @@ fn erasure_seniority_scan(
                 "{site_name} (epoch holder)"
             )));
         } else {
-            match site.read_object(&holder_rel) {
+            match site.read_object_bounded(&holder_rel, MAX_COORD_OBJECT_BYTES) {
                 Ok(Some(bytes)) => {
                     let holder_writer = serde_json::from_slice::<serde_json::Value>(&bytes)
                         .ok()
@@ -8241,7 +8525,7 @@ fn erasure_seniority_scan(
             let intent_rel = erasure_intent_rel(lease.epoch, &opts.writer);
             let intent_visible = intent_names.contains(&intent_rel)
                 && site
-                    .read_object(&intent_rel)
+                    .read_object_bounded(&intent_rel, MAX_COORD_OBJECT_BYTES)
                     .ok()
                     .flatten()
                     .and_then(|bytes| serde_json::from_slice::<ErasureIntent>(&bytes).ok())
@@ -8261,7 +8545,7 @@ fn erasure_seniority_scan(
             if writer == opts.writer || !erasure_senior(epoch, Some(&writer), lease, &opts.writer) {
                 continue;
             }
-            let Ok(Some(bytes)) = site.read_object(&name) else {
+            let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) else {
                 continue;
             };
             let Ok(peer_intent) = serde_json::from_slice::<ErasureIntent>(&bytes) else {
@@ -8595,7 +8879,10 @@ fn erasure_spread_inner(
                 let existing = match &entry.manifest {
                     Some(existing) => Some(existing.clone()),
                     None => site
-                        .read_object(&format!("manifest/{}", entry.name))
+                        .read_object_bounded(
+                            &format!("manifest/{}", entry.name),
+                            MAX_COORD_OBJECT_BYTES,
+                        )
                         .with_context(|| format!("probing {site_name}"))?
                         .and_then(|bytes| serde_json::from_slice::<ErasureManifest>(&bytes).ok()),
                 };
@@ -8639,7 +8926,7 @@ fn erasure_spread_inner(
                                     .map(|names| names.contains(&lease_rel))
                                     .unwrap_or(false)
                                     && site
-                                        .read_object(&lease_rel)
+                                        .read_object_bounded(&lease_rel, MAX_COORD_OBJECT_BYTES)
                                         .ok()
                                         .flatten()
                                         .and_then(|bytes| {
@@ -9453,7 +9740,9 @@ fn erasure_gather_sites(
                     Ok(None) => continue,
                     _ => {}
                 }
-                match site.read_object(&shard_rel) {
+                match site
+                    .read_object_stream(&shard_rel, (manifest.shard_len as u64).saturating_add(1))
+                {
                     Ok(Some(bytes)) => {
                         let corrupt = bytes.len() != manifest.shard_len
                             || (verify_shards
@@ -9525,9 +9814,10 @@ fn gather_arg_sites(
     // spread — fall back to argument position.
     const MAX_MARKER_INDEX: usize = MAX_SHARD_COUNT;
     let mut by_index: Vec<Option<(usize, ErasureSite)>> = Vec::new();
+    let mut identities = std::collections::HashSet::new();
     for (position, spec) in specs.iter().enumerate() {
         let site = ErasureSite::parse(spec, ssh_port, identity_file)?;
-        let index = match site.read_object(".site-index") {
+        let index = match site.read_object_bounded(".site-index", MAX_COORD_OBJECT_BYTES) {
             Ok(Some(bytes)) => String::from_utf8_lossy(&bytes)
                 .trim()
                 .parse::<usize>()
@@ -9544,12 +9834,10 @@ fn gather_arg_sites(
         // any slot placement, not the verbatim spec. Aliases that take
         // different paths (distinct markers, or markerless dirs falling
         // back to argument position) still resolve to one site.
+        // Identities are computed once per spec and cached: for remote
+        // sites each computation is an ssh round-trip.
         let identity = site.dedup_identity();
-        if by_index
-            .iter()
-            .flatten()
-            .any(|(_, existing)| existing.dedup_identity() == identity)
-        {
+        if !identities.insert(identity) {
             continue;
         }
         if by_index[index].is_none() {
@@ -10267,7 +10555,10 @@ mod tests {
         // Port 1 refuses instantly — a transport failure naming the site,
         // never a panic or a silent partial success.
         let site = ErasureSite::parse("127.0.0.1:/tmp/erasure-nowhere", Some(1), None).unwrap();
-        let error = site.read_object("manifest/a.json").err().unwrap();
+        let error = site
+            .read_object_bounded("manifest/a.json", super::MAX_COORD_OBJECT_BYTES)
+            .err()
+            .unwrap();
         let site_error = error.downcast_ref::<ErasureSiteError>().unwrap();
         assert_eq!(site_error.kind, ErasureSiteErrorKind::Transport);
         assert!(site_error.site.contains("127.0.0.1"));
@@ -19210,7 +19501,10 @@ mod tests {
                 .unwrap();
             // Claim the real shard digests but a different file digest.
             let real_manifest_bytes = sites[0]
-                .read_object("manifest/a.txt.e1.w-real.json")
+                .read_object_bounded(
+                    "manifest/a.txt.e1.w-real.json",
+                    super::MAX_COORD_OBJECT_BYTES,
+                )
                 .unwrap()
                 .unwrap();
             let mut forged: serde_json::Value =
@@ -19462,6 +19756,181 @@ mod tests {
                 "(h) post-prune gather must still serve sealed content"
             );
         }
+    }
+
+    /// A bind mount is the local alias canonicalize cannot see: two
+    /// distinct paths into one inode. `dedup_identity` keys local sites
+    /// by (dev, ino), so the bind counts as ONE site — under the old
+    /// canonical-path key each spelling still collapsed, but a bind
+    /// would have slipped through as a second vote. The bind mount
+    /// needs CAP_SYS_ADMIN, so the probe re-execs this test inside
+    /// `unshare -rm` (user+mount namespace); skipped when namespaces
+    /// are unavailable.
+    #[test]
+    fn erasure_dedup_bind_mount_alias_counts_one_site() {
+        if std::env::var("AGENTFS_BINDMOUNT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("AGENTFS_BINDMOUNT_ROOT").unwrap());
+            let status = std::process::Command::new("mount")
+                .args([
+                    "--bind",
+                    root.join("s0").to_str().unwrap(),
+                    root.join("b0").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "bind mount inside userns failed");
+            let specs: Vec<String> = ["s0", "b0"]
+                .iter()
+                .map(|spec| root.join(spec).display().to_string())
+                .collect();
+            let resolved = super::gather_arg_sites(&specs, None, None).unwrap();
+            let distinct = resolved.iter().flatten().count();
+            assert_eq!(
+                distinct, 1,
+                "bind-mounted alias of one site must count as one site (got {distinct})"
+            );
+            std::process::exit(0);
+        }
+        let probe = std::process::Command::new("unshare")
+            .args(["-rm", "true"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !probe {
+            eprintln!("skipping: user+mount namespaces unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("s0")).unwrap();
+        std::fs::create_dir_all(root.join("b0")).unwrap();
+        let self_exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new("unshare")
+            .args(["-rm"])
+            .arg(self_exe)
+            .args([
+                "tests::erasure_dedup_bind_mount_alias_counts_one_site",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("AGENTFS_BINDMOUNT_CHILD", "1")
+            .env("AGENTFS_BINDMOUNT_ROOT", root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "bind-mount dedup child failed: {status}");
+    }
+
+    /// The remote alias class: `host:/dir` and `host:/link-to-dir`
+    /// (plus `/dir/../dir` spellings) are one physical site. Remote
+    /// `dedup_identity` resolves machine-id + dev:ino over ssh, so all
+    /// spellings merge — before the inode key they stayed distinct and
+    /// each voted. Skipped when `ssh localhost` is unavailable, like
+    /// the other remote-transport tests.
+    #[test]
+    fn erasure_dedup_remote_alias_counts_one_site() {
+        let available = std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "localhost",
+                "true",
+            ])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !available {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let remote = root.join("rsite");
+        let link = root.join("rsite-link");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("ssh")
+                .args(["-o", "BatchMode=yes", "localhost"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "remote setup command failed: {args:?}");
+        };
+        run(&["mkdir", "-p", &format!("{}/sub", remote.display())]);
+        run(&[
+            "ln",
+            "-sfn",
+            &remote.display().to_string(),
+            &link.display().to_string(),
+        ]);
+        let specs: Vec<String> = [
+            format!("localhost:{}", remote.display()),
+            format!("localhost:{}", link.display()),
+            format!("localhost:{}/sub/..", remote.display()),
+        ]
+        .to_vec();
+        let resolved = super::gather_arg_sites(&specs, None, None).unwrap();
+        let distinct = resolved.iter().flatten().count();
+        assert_eq!(
+            distinct, 1,
+            "remote aliases of one site must count as one site (got {distinct})"
+        );
+    }
+
+    /// A planted fifo or device node in a site reports `len() == 0` to
+    /// every stat pre-check yet blocks (fifo with no writer) or streams
+    /// without end (device) on read — an unprivileged `mkfifo` in a
+    /// site's `manifest/` used to hang every gather, prune, and lease
+    /// scan that touched the object. Site reads open O_NONBLOCK and
+    /// fstat the descriptor, so only regular files are ever read.
+    #[test]
+    fn erasure_planted_nonregular_object_is_absent_not_a_hang() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let site = super::ErasureSite::Local(root.join("s0"));
+        std::fs::create_dir_all(root.join("s0/manifest")).unwrap();
+        let fifo = root.join("s0/manifest/evil.e9999.w-x.json");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            site.read_object_bounded(
+                "manifest/evil.e9999.w-x.json",
+                super::MAX_COORD_OBJECT_BYTES
+            )
+            .unwrap(),
+            None,
+            "a planted fifo manifest must read as absent, not block"
+        );
+        assert_eq!(
+            site.read_object_stream("manifest/evil.e9999.w-x.json", u64::MAX)
+                .unwrap(),
+            None,
+            "even the uncapped read must refuse a fifo"
+        );
+        // A character device is the same shape — len 0, infinite
+        // stream. /dev/zero stands in for a plantable device node.
+        let dev = super::ErasureSite::Local(std::path::PathBuf::from("/dev"));
+        assert_eq!(
+            dev.read_object_stream("zero", super::MAX_COORD_OBJECT_BYTES)
+                .unwrap(),
+            None,
+            "a device node must read as absent, not stream forever"
+        );
+        // The byte cap itself: a regular file longer than the bound
+        // reads as absent; the stream read returns exactly the cap.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("obj"), b"0123456789").unwrap();
+        let file_site = super::ErasureSite::Local(dir.path().to_path_buf());
+        assert_eq!(
+            file_site.read_object_bounded("obj", 4).unwrap(),
+            None,
+            "oversized regular object must read as absent"
+        );
+        assert_eq!(
+            file_site.read_object_stream("obj", 4).unwrap(),
+            Some(b"0123".to_vec()),
+            "stream read must truncate to exactly the cap"
+        );
     }
 
     /// Forged/corrupt coordination metadata under rotation and respread
