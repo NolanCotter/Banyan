@@ -9485,6 +9485,86 @@ fn erasure_prune_scan(
     Ok((live, unproven, unreachable, expired_coord, by_rel))
 }
 
+/// Would gather publish `relative` from `manifest`? Prune's
+/// reconstructability verdict must equal gather's acceptance
+/// end-to-end — manifest replication proves election, but only
+/// ≥`data` acceptable shards plus a BLAKE3-matching decode prove the
+/// bytes exist. A manifest that can win the election yet cannot name
+/// reconstructable shards is *blocking* evidence, never a reason to
+/// delete the generations that could still serve.
+///
+/// Returns the object names the acceptance walk consumed: gather
+/// verifies shard *bytes*, not filenames, so an accepted object can
+/// sit under a name no manifest declares — those exact names must be
+/// added to the keep set, or the deletion this verdict permits would
+/// orphan the evidence that produced it.
+fn erasure_prune_publishable(
+    sites: &[ErasureSite],
+    site_data: &[Vec<String>],
+    relative: &str,
+    manifest: &ErasureManifest,
+) -> Option<std::collections::BTreeSet<String>> {
+    if manifest.version != 1 {
+        return None;
+    }
+    let total = erasure_layout_total(manifest)?;
+    let verify_shards = manifest.shard_digests.len() == total;
+    let rel_prefix = format!("{relative}/");
+    let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+    let mut accepted_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    'scan: for (site_index, site) in sites.iter().enumerate() {
+        for name in &site_data[site_index] {
+            let Some(rest_rel) = name.strip_prefix(&rel_prefix) else {
+                continue;
+            };
+            let file = rest_rel
+                .trim_start_matches("./")
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            let Some(rest) = file.strip_prefix("shard-") else {
+                continue;
+            };
+            let Ok(index) = rest.split(['-', '.']).next().unwrap_or("").parse::<usize>() else {
+                continue;
+            };
+            if index >= total || shards[index].is_some() {
+                continue;
+            }
+            let shard_rel = format!("data/{name}");
+            match site.object_size(&shard_rel) {
+                Ok(Some(size)) if size != manifest.shard_len as u64 => continue,
+                Ok(None) => continue,
+                _ => {}
+            }
+            if let Ok(Some(bytes)) =
+                site.read_object_stream(&shard_rel, (manifest.shard_len as u64).saturating_add(1))
+            {
+                let corrupt = bytes.len() != manifest.shard_len
+                    || (verify_shards
+                        && blake3::hash(&bytes).to_hex().to_string()
+                            != manifest.shard_digests[index]);
+                if !corrupt {
+                    shards[index] = Some(bytes);
+                    accepted_names.insert(file.to_string());
+                }
+            }
+            if shards.iter().all(Option::is_some) {
+                break 'scan;
+            }
+        }
+    }
+    if shards.iter().filter(|shard| shard.is_some()).count() < manifest.data {
+        return None;
+    }
+    match agentfs::erasure_decode(&shards, manifest.data, manifest.original_len) {
+        Ok(bytes) if blake3::hash(&bytes).to_hex().to_string() == manifest.blake3 => {
+            Some(accepted_names)
+        }
+        _ => None,
+    }
+}
+
 fn erasure_prune_sites(
     sites: &[ErasureSite],
     apply: bool,
@@ -9568,6 +9648,24 @@ fn erasure_prune_sites(
             }
         }
     }
+    // Per-site `data/` object listings, collected once: the orphan
+    // scan and the reconstructability shard check both consume the
+    // same snapshot, so a deletion verdict can never rest on a listing
+    // the keep-set did not see.
+    let site_data: Vec<Vec<String>> = sites
+        .iter()
+        .map(|site| {
+            if unreachable.contains(&site.describe()) {
+                Vec::new()
+            } else {
+                site.list_objects("data").unwrap_or_default()
+            }
+        })
+        .collect();
+    // Shard object names the reconstructability walks accepted — they
+    // must join the keep set so a verdict cannot orphan its own proof.
+    let mut justified_shards: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     // Shadowed generations: per file, every manifest that is not the
     // winning (epoch, writer) pair — but only removable when the winner
     // is reconstructable without them.
@@ -9648,15 +9746,76 @@ fn erasure_prune_sites(
             .map(|sites| sites.len())
             .max()
             .unwrap_or(0);
-        let reconstructable = group
+        // The manifest gather would elect over the name's survivors:
+        // same (epoch, writer) keeps listing order, first distinct
+        // content key whose post-deletion replication clears its
+        // required floor.
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut elected: Option<&ErasureManifest> = None;
+        for (_, e) in group.iter() {
+            if e.epoch != winner_epoch || e.writer != winner_writer {
+                continue;
+            }
+            let Some(m) = &e.manifest else {
+                continue;
+            };
+            if erasure_layout_total(m).is_none() {
+                continue;
+            }
+            let key = erasure_manifest_key(m).to_string();
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            if winner_key_sites[&key].len() >= m.data.max(floor) {
+                elected = Some(m);
+                break;
+            }
+        }
+        // Election alone is not reconstructability: the elected
+        // manifest must also be able to *publish* — gather refuses
+        // bytes when too few acceptable shards survive or the decode
+        // fails the file BLAKE3, and a winner that can only block the
+        // gather must never arbitrate the deletion of generations that
+        // still serve. The names the walk accepted are kept below so
+        // the verdict cannot orphan its own proof — that matters even
+        // with no deletable manifests, when shard objects sit under
+        // names the winner never declared.
+        let has_losers = group.iter().any(|(_, e)| {
+            (e.epoch != winner_epoch || e.writer != winner_writer) && e.manifest.is_some()
+        });
+        let winner_declared: std::collections::BTreeSet<String> = group
             .iter()
             .filter(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer)
             .filter_map(|(_, e)| e.manifest.as_ref())
-            .filter(|m| erasure_layout_total(m).is_some())
-            .any(|m| {
-                let key_rep = winner_key_sites[&erasure_manifest_key(m).to_string()].len();
-                key_rep >= m.data.max(floor)
-            });
+            .flat_map(|m| {
+                m.shard_digests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| erasure_named_shard_file(i, d))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let rel_prefix = format!("{relative}/");
+        let has_unnamed_objects = site_data.iter().flatten().any(|name| {
+            if !name.starts_with(&rel_prefix) {
+                return false;
+            }
+            let file = name.rsplit('/').next().unwrap_or("");
+            file.starts_with("shard-") && !winner_declared.contains(file)
+        });
+        let reconstructable = match elected {
+            Some(m) if has_losers || has_unnamed_objects => {
+                match erasure_prune_publishable(sites, &site_data, relative, m) {
+                    Some(names) => {
+                        justified_shards.extend(names);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Some(_) => true,
+            None => false,
+        };
         for (index, entry) in group {
             if entry.epoch == winner_epoch && entry.writer == winner_writer {
                 continue;
@@ -9677,14 +9836,21 @@ fn erasure_prune_sites(
             if reconstructable {
                 shadowed.push(record);
             } else {
-                kept_shadowed.push(serde_json::json!({
-                    "rel": relative, "site": index, "name": entry.name,
-                    "epoch": entry.epoch, "writer": entry.writer,
-                    "reason": format!(
+                let reason = if elected.is_none() {
+                    format!(
                         "no content key under the winning name reaches its required \
                          replication (strongest key on {winner_replication} site(s), \
                          floor {floor})"
-                    ),
+                    )
+                } else {
+                    "the elected winning manifest cannot publish — too few acceptable \
+                     shards survive or its decode fails verification"
+                        .to_string()
+                };
+                kept_shadowed.push(serde_json::json!({
+                    "rel": relative, "site": index, "name": entry.name,
+                    "epoch": entry.epoch, "writer": entry.writer,
+                    "reason": reason,
                 }));
             }
         }
@@ -9694,7 +9860,7 @@ fn erasure_prune_sites(
     // kept (unparseable or under-replicated-winner) shadowed manifests;
     // a shard a removable shadowed generation shares by digest with a
     // keeper stays.
-    let mut keep_shards: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut keep_shards: std::collections::BTreeSet<String> = justified_shards;
     let removable_names: std::collections::BTreeSet<String> = shadowed
         .iter()
         .filter_map(|record| record["name"].as_str().map(str::to_string))
@@ -9716,8 +9882,8 @@ fn erasure_prune_sites(
         if unreachable.contains(&site.describe()) {
             continue;
         }
-        for name in site.list_objects("data").unwrap_or_default() {
-            let file = name.rsplit('/').next().unwrap_or(&name);
+        for name in &site_data[index] {
+            let file = name.rsplit('/').next().unwrap_or(name.as_str());
             if !file.starts_with("shard-") || keep_shards.contains(file) {
                 continue;
             }
@@ -18248,6 +18414,142 @@ mod tests {
         );
     }
 
+    /// A winning manifest is only reconstructable if the shards it
+    /// declares actually survive — prune must measure shard evidence
+    /// with gather's own acceptance test, not manifest replication
+    /// alone. A consistent forged body replicated on three sites whose
+    /// `shard_digests` name objects that were never planted wins the
+    /// election, certifies a deletion gather can never serve, and — via
+    /// the keep-set computed from its forged digest names — orphans
+    /// every real shard: manifests AND shard bytes both deleted by
+    /// three small JSON writes.
+    #[test]
+    fn erasure_prune_forge_winner_without_shards_is_not_reconstructable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = erasure_fault_fixture(root);
+        let sites = erasure_fault_local_sites(root);
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real")).unwrap();
+
+        // One consistent body under the senior name `a.txt.e9.w-x`,
+        // replicated on three sites — arithmetic-valid, content-key
+        // replication 3 — but its declared shard_digests name objects
+        // that exist nowhere and no shard payloads are planted.
+        let forged = serde_json::json!({
+            "version":1,"data":3,"parity":2,"original_len":4,
+            "blake3":"ff".repeat(32),"shard_len":2,
+            "shard_digests":vec![blake3::hash(b"ghost").to_hex().to_string();5],
+            "path":"a.txt","writer":"w-x","epoch":9,
+        });
+        let body = serde_json::to_vec(&forged).unwrap();
+        for i in 0..3 {
+            std::fs::write(root.join(format!("s{i}/manifest/a.txt.e9.w-x.json")), &body).unwrap();
+        }
+
+        // The elected winner cannot name a single reconstructable
+        // shard, so prune MUST keep the e1 generation — manifests and
+        // shards alike. Gather still elects the senior forge and blocks
+        // the file (bounded refusal, not loss): removing the planted
+        // evidence is the documented heal, and the sealed bytes must
+        // then serve again.
+        let prune = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+        assert_eq!(
+            prune["objects_removed"], 0,
+            "a shard-less forge winner must not arbitrate any deletion: {prune}"
+        );
+        for i in 0..5 {
+            assert!(
+                root.join(format!("s{i}/manifest/a.txt.e1.w-real.json"))
+                    .exists(),
+                "sealed manifest must survive on s{i}: {prune}"
+            );
+        }
+        let output = root.join("restored");
+        let report =
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+        assert_eq!(
+            report["files_blocked"],
+            serde_json::json!(["a.txt"]),
+            "elected shard-less forge blocks loudly, not silently: {report}"
+        );
+        for i in 0..3 {
+            std::fs::remove_file(root.join(format!("s{i}/manifest/a.txt.e9.w-x.json"))).unwrap();
+        }
+        let output2 = root.join("restored-clean");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output2).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output2),
+            erasure_tree_map(&input),
+            "sealed bytes must serve once the forged evidence is removed"
+        );
+    }
+
+    /// Gather accepts shards by verified *bytes*, not filename: an
+    /// accepted object can sit under a `shard-*` name no manifest
+    /// declares. If a publishable winner's accepted objects are then
+    /// orphaned as unreferenced, the verdict that deleted the sealed
+    /// generation orphans its own proof — the rel flips from lawful
+    /// forged service to dead file after the deletion already ran.
+    /// The keep set must include the names the acceptance walk
+    /// consumed.
+    #[test]
+    fn erasure_prune_publishable_winner_keeps_its_misnamed_shards() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = erasure_fault_fixture(root);
+        let sites = erasure_fault_local_sites(root);
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real")).unwrap();
+
+        // A consistent forged winner (real shards, self-consistent
+        // BLAKE3) — but its shard objects are written under digest
+        // tags the manifest does NOT declare: `shard-000-deadbeef.bin`
+        // instead of `shard-000-<declared[0] tag>`. Gather accepts
+        // them by bytes; the manifest's declared names cover nothing.
+        let payload = b"forged-but-publishable".to_vec();
+        let coded = agentfs::erasure_encode(&payload, 3, 2).unwrap();
+        let digests: Vec<String> = coded
+            .shards
+            .iter()
+            .map(|shard| blake3::hash(shard).to_hex().to_string())
+            .collect();
+        let manifest = serde_json::json!({
+            "version":1,"data":3,"parity":2,"original_len":coded.original_len,
+            "blake3":blake3::hash(&payload).to_hex().to_string(),
+            "shard_len":coded.shards.first().map(Vec::len).unwrap_or(0),
+            "shard_digests":digests,
+            "path":"a.txt","writer":"w-x","epoch":9,
+        });
+        for i in 0..3 {
+            let dir = root.join(format!("s{i}"));
+            std::fs::write(
+                dir.join("manifest/a.txt.e9.w-x.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            for (shard_index, shard) in coded.shards.iter().enumerate() {
+                // Misnamed: correct bytes, wrong digest tag in the name.
+                let rel = format!("data/a.txt/shard-{shard_index:03}-deadbeefdeadbeef.bin");
+                std::fs::create_dir_all(dir.join("data/a.txt")).unwrap();
+                std::fs::write(dir.join(&rel), shard).unwrap();
+            }
+        }
+
+        // The winner is publishable pre-prune: lawful eviction of the
+        // sealed generation is allowed — but ONLY if the verdict also
+        // keeps the objects it relied on. Post-prune gather must still
+        // serve the forged bytes; deleting them with the manifests
+        // would strand the rel entirely.
+        let prune = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+        let output = root.join("restored");
+        let report =
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+        assert_eq!(
+            std::fs::read(output.join("a.txt")).ok().as_deref(),
+            Some(payload.as_slice()),
+            "publishable winner's misnamed shards must survive its own eviction verdict: {prune} then {report}"
+        );
+    }
+
     /// The generation seam: erasure paths are write-once — a sealed
     /// generation can never be silently superseded, only pruned. This
     /// battery proves the seam: different content over a sealed
@@ -20535,7 +20837,7 @@ mod tests {
             // Forgery injection: 1-3 shapes per seed, drawn
             // deterministically. Every injection is recorded so the
             // per-rel winner floor and lawful outcomes derive exactly.
-            #[derive(Debug)]
+            #[derive(Debug, Clone)]
             struct Forge {
                 rel: &'static str,
                 // The manifest NAME's seniority — divergent bodies can
@@ -20562,18 +20864,58 @@ mod tests {
                 // `erasure_layout_total` returns `Some` — an encoder-
                 // plausible layout (`data >= 1`, total <= 255).
                 arithmetic_ok: bool,
-                // Reaches the codec then fails typed — whole-gather Err
-                // evidence for the candidate-2 contract.
-                decode_invalid: bool,
                 // Bytes a consistent forged spread publishes if it wins.
+                // `Some` also models the file-BLAKE3 check passing —
+                // publishable = serves.is_some() && enough accepted
+                // shards.
                 serves: Option<Vec<u8>>,
+                // Symbol ids for the declared `shard_digests` — identity
+                // only: two manifests sharing ids claim the same shard
+                // contents (mirage / real-digest borrowing), fresh ids
+                // are digest lies naming nothing planted.
+                digest_ids: Vec<u64>,
+                // Symbol id for the declared `shard_len`.
+                shard_len_id: u64,
+                // data + parity — `shard_digests.len() == total` decides
+                // whether gather verifies digests at all.
+                total: usize,
             }
+            /// A shard object in the union pool: gather examines any
+            /// `shard-{i}-*` name by *bytes*; prune's orphan pass keeps
+            /// or deletes by *name*. `len_id`/`digest_id` are symbol ids
+            /// for what the bytes measure to.
+            struct ShardObj {
+                rel: &'static str,
+                index: usize,
+                name: String,
+                len_id: u64,
+                digest_id: u64,
+            }
+            // Real-generation shard symbols: the sealed spreads plant
+            // shard i on site i with digest id REAL_D+i and length id 0.
+            const REAL_D: u64 = 1000;
+            // Fresh symbol space for forged digests/lengths.
+            let mut next_sym: u64 = 2000;
             let mut planted: Vec<(usize, String)> = Vec::new();
             // Last writer of each (manifest name, site) — same-name
             // draws can overwrite one another's entries.
             let mut manifest_owner: std::collections::HashMap<(String, usize), usize> =
                 std::collections::HashMap::new();
             let mut forges: Vec<Forge> = Vec::new();
+            // The union shard pool the model reasons over — the real
+            // generations' objects plus whatever each injection plants.
+            let mut shard_pool: Vec<ShardObj> = Vec::new();
+            for rel in ["a.txt", "sub/b.bin"] {
+                for i in 0..5usize {
+                    shard_pool.push(ShardObj {
+                        rel,
+                        index: i,
+                        name: format!("shard-{i:03}-d{}.bin", REAL_D + i as u64),
+                        len_id: 0,
+                        digest_id: REAL_D + i as u64,
+                    });
+                }
+            }
             // Content-key ids for forged bodies start at 1; 0 names the
             // sealed generation's real body.
             let mut next_key: u64 = 1;
@@ -20590,7 +20932,7 @@ mod tests {
                     _ => u64::MAX,
                 };
                 let writer = format!("w-evil-{}", next(&mut state) % 9);
-                let shape = next(&mut state) % 8;
+                let shape = next(&mut state) % 9;
                 let payload = payload_of(&mut state);
                 // Rep sites are drawn across all seven site dirs so
                 // injections land on sealed-only, shared, and
@@ -20651,6 +20993,20 @@ mod tests {
                                 planted.push((index, shard_rel));
                             }
                         }
+                        let sym = next_sym;
+                        next_sym += 100;
+                        for (shard_index, _) in coded.shards.iter().enumerate() {
+                            shard_pool.push(ShardObj {
+                                rel,
+                                index: shard_index,
+                                name: format!(
+                                    "shard-{shard_index:03}-d{}.bin",
+                                    sym + shard_index as u64
+                                ),
+                                len_id: sym + 90,
+                                digest_id: sym + shard_index as u64,
+                            });
+                        }
                         forges.push(Forge {
                             rel,
                             epoch,
@@ -20661,8 +21017,10 @@ mod tests {
                             data,
                             parsed: true,
                             arithmetic_ok: true,
-                            decode_invalid: false,
                             serves: Some(payload),
+                            digest_ids: (0..coded.shards.len() as u64).map(|i| sym + i).collect(),
+                            shard_len_id: sym + 90,
+                            total: data + parity,
                         });
                         *cover
                             .entry(format!("consistent_data{data}_rep{rep}"))
@@ -20714,10 +21072,13 @@ mod tests {
                             data,
                             parsed: true,
                             arithmetic_ok: false,
-                            decode_invalid: false,
                             serves: None,
+                            digest_ids: Vec::new(),
+                            shard_len_id: next_sym,
+                            total: data.saturating_add(parity),
                         });
                         next_key += 1;
+                        next_sym += 100;
                         *cover.entry("impossible_total".into()).or_insert(0) += 1;
                     }
                     // Oversized forged objects: a padded-but-valid JSON
@@ -20754,10 +21115,13 @@ mod tests {
                                 data: 1,
                                 parsed: false,
                                 arithmetic_ok: true,
-                                decode_invalid: false,
                                 serves: None,
+                                digest_ids: vec![next_sym],
+                                shard_len_id: next_sym + 90,
+                                total: 1,
                             });
                             next_key += 1;
+                            next_sym += 100;
                             *cover.entry("oversized_manifest".into()).or_insert(0) += 1;
                         } else {
                             // Oversized shard under a real rel: the size
@@ -20773,6 +21137,14 @@ mod tests {
                                     .unwrap();
                                 planted.push((index, shard_rel.clone()));
                             }
+                            shard_pool.push(ShardObj {
+                                rel,
+                                index: 0,
+                                name: "shard-000-0000000000000000.bin".to_string(),
+                                len_id: next_sym + 95,
+                                digest_id: next_sym + 96,
+                            });
+                            next_sym += 100;
                             *cover.entry("oversized_shard".into()).or_insert(0) += 1;
                         }
                     }
@@ -20818,6 +21190,20 @@ mod tests {
                                 planted.push((index, shard_rel));
                             }
                         }
+                        let sym = next_sym;
+                        next_sym += 100;
+                        for (shard_index, _) in coded.shards.iter().enumerate() {
+                            shard_pool.push(ShardObj {
+                                rel,
+                                index: shard_index,
+                                name: format!(
+                                    "shard-{shard_index:03}-d{}.bin",
+                                    sym + shard_index as u64
+                                ),
+                                len_id: sym + 90,
+                                digest_id: sym + shard_index as u64,
+                            });
+                        }
                         forges.push(Forge {
                             rel,
                             epoch,
@@ -20828,8 +21214,10 @@ mod tests {
                             data: 3,
                             parsed: true,
                             arithmetic_ok: true,
-                            decode_invalid: true,
                             serves: None,
+                            digest_ids: (0..3u64).map(|i| sym + i).collect(),
+                            shard_len_id: sym + 90,
+                            total: 3,
                         });
                         next_key += 1;
                         *cover.entry("decode_invalid".into()).or_insert(0) += 1;
@@ -20876,100 +21264,150 @@ mod tests {
                                 continue;
                             }
                             let variant = next(&mut state) % 3;
-                            let (body, key, data, decode_invalid, serves) = if variant == 0
-                                && sealed.contains_key(rel)
-                            {
-                                // Adoption mirage: the real
-                                // generation's manifest body under
-                                // the forged name — shares the
-                                // real content key.
-                                let real_rel = super::erasure_site_manifest_rel(rel, 1, "w-real");
-                                let body =
-                                    std::fs::read(root.join(format!("s0/{real_rel}"))).unwrap();
-                                (body, 0u64, 3usize, false, sealed.get(rel).cloned())
-                            } else if variant <= 1 {
-                                // Consistent encode of a fresh
-                                // forged payload — the slice's own
-                                // key.
-                                let slice_payload = payload_of(&mut state);
-                                let data = match next(&mut state) % 4 {
-                                    0 => 1usize,
-                                    1 => 2,
-                                    _ => 3,
+                            let (body, key, data, serves, digest_ids, shard_len_id, total) =
+                                if variant == 0 && sealed.contains_key(rel) {
+                                    // Adoption mirage: the real
+                                    // generation's manifest body under
+                                    // the forged name — shares the
+                                    // real content key AND its shard
+                                    // claims, so the real objects answer
+                                    // its shard checks.
+                                    let real_rel =
+                                        super::erasure_site_manifest_rel(rel, 1, "w-real");
+                                    let body =
+                                        std::fs::read(root.join(format!("s0/{real_rel}"))).unwrap();
+                                    (
+                                        body,
+                                        0u64,
+                                        3usize,
+                                        sealed.get(rel).cloned(),
+                                        (0..5u64).map(|i| REAL_D + i).collect(),
+                                        0u64,
+                                        5usize,
+                                    )
+                                } else if variant <= 1 {
+                                    // Consistent encode of a fresh
+                                    // forged payload — the slice's own
+                                    // key.
+                                    let slice_payload = payload_of(&mut state);
+                                    let data = match next(&mut state) % 4 {
+                                        0 => 1usize,
+                                        1 => 2,
+                                        _ => 3,
+                                    };
+                                    let parity = (next(&mut state) % 3) as usize;
+                                    let coded =
+                                        agentfs::erasure_encode(&slice_payload, data, parity)
+                                            .unwrap();
+                                    let digests: Vec<String> = coded
+                                        .shards
+                                        .iter()
+                                        .map(|shard| blake3::hash(shard).to_hex().to_string())
+                                        .collect();
+                                    let manifest = serde_json::json!({
+                                        "version": 1, "data": data, "parity": parity,
+                                        "original_len": coded.original_len,
+                                        "blake3": blake3::hash(&slice_payload).to_hex().to_string(),
+                                        "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
+                                        "shard_digests": digests,
+                                        "path": rel, "writer": writer_ref, "epoch": epoch,
+                                    });
+                                    let sym = next_sym;
+                                    next_sym += 100;
+                                    for &index in slice {
+                                        for (shard_index, (shard, digest)) in
+                                            coded.shards.iter().zip(digests.iter()).enumerate()
+                                        {
+                                            let shard_rel = super::erasure_site_shard_rel(
+                                                rel,
+                                                shard_index,
+                                                digest,
+                                            );
+                                            all_sites[index]
+                                                .write_object_atomic(writer_ref, &shard_rel, shard)
+                                                .unwrap();
+                                            planted.push((index, shard_rel));
+                                        }
+                                    }
+                                    for (shard_index, _) in coded.shards.iter().enumerate() {
+                                        shard_pool.push(ShardObj {
+                                            rel,
+                                            index: shard_index,
+                                            name: format!(
+                                                "shard-{shard_index:03}-d{}.bin",
+                                                sym + shard_index as u64
+                                            ),
+                                            len_id: sym + 90,
+                                            digest_id: sym + shard_index as u64,
+                                        });
+                                    }
+                                    (
+                                        serde_json::to_vec(&manifest).unwrap(),
+                                        next_key,
+                                        data,
+                                        Some(slice_payload),
+                                        (0..coded.shards.len() as u64).map(|i| sym + i).collect(),
+                                        sym + 90,
+                                        data + parity,
+                                    )
+                                } else {
+                                    // Quorum-but-unverifiable slice:
+                                    // real shards, wrong file BLAKE3.
+                                    let slice_payload = payload_of(&mut state);
+                                    let coded =
+                                        agentfs::erasure_encode(&slice_payload, 3, 0).unwrap();
+                                    let digests: Vec<String> = coded
+                                        .shards
+                                        .iter()
+                                        .map(|shard| blake3::hash(shard).to_hex().to_string())
+                                        .collect();
+                                    let manifest = serde_json::json!({
+                                        "version": 1, "data": 3, "parity": 0,
+                                        "original_len": coded.original_len,
+                                        "blake3": "ff".repeat(32),
+                                        "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
+                                        "shard_digests": digests,
+                                        "path": rel, "writer": writer_ref, "epoch": epoch,
+                                    });
+                                    let sym = next_sym;
+                                    next_sym += 100;
+                                    for &index in slice {
+                                        for (shard_index, (shard, digest)) in
+                                            coded.shards.iter().zip(digests.iter()).enumerate()
+                                        {
+                                            let shard_rel = super::erasure_site_shard_rel(
+                                                rel,
+                                                shard_index,
+                                                digest,
+                                            );
+                                            all_sites[index]
+                                                .write_object_atomic(writer_ref, &shard_rel, shard)
+                                                .unwrap();
+                                            planted.push((index, shard_rel));
+                                        }
+                                    }
+                                    for (shard_index, _) in coded.shards.iter().enumerate() {
+                                        shard_pool.push(ShardObj {
+                                            rel,
+                                            index: shard_index,
+                                            name: format!(
+                                                "shard-{shard_index:03}-d{}.bin",
+                                                sym + shard_index as u64
+                                            ),
+                                            len_id: sym + 90,
+                                            digest_id: sym + shard_index as u64,
+                                        });
+                                    }
+                                    (
+                                        serde_json::to_vec(&manifest).unwrap(),
+                                        next_key,
+                                        3usize,
+                                        None,
+                                        (0..3u64).map(|i| sym + i).collect(),
+                                        sym + 90,
+                                        3usize,
+                                    )
                                 };
-                                let parity = (next(&mut state) % 3) as usize;
-                                let coded =
-                                    agentfs::erasure_encode(&slice_payload, data, parity).unwrap();
-                                let digests: Vec<String> = coded
-                                    .shards
-                                    .iter()
-                                    .map(|shard| blake3::hash(shard).to_hex().to_string())
-                                    .collect();
-                                let manifest = serde_json::json!({
-                                    "version": 1, "data": data, "parity": parity,
-                                    "original_len": coded.original_len,
-                                    "blake3": blake3::hash(&slice_payload).to_hex().to_string(),
-                                    "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
-                                    "shard_digests": digests,
-                                    "path": rel, "writer": writer_ref, "epoch": epoch,
-                                });
-                                for &index in slice {
-                                    for (shard_index, (shard, digest)) in
-                                        coded.shards.iter().zip(digests.iter()).enumerate()
-                                    {
-                                        let shard_rel =
-                                            super::erasure_site_shard_rel(rel, shard_index, digest);
-                                        all_sites[index]
-                                            .write_object_atomic(writer_ref, &shard_rel, shard)
-                                            .unwrap();
-                                        planted.push((index, shard_rel));
-                                    }
-                                }
-                                (
-                                    serde_json::to_vec(&manifest).unwrap(),
-                                    next_key,
-                                    data,
-                                    false,
-                                    Some(slice_payload),
-                                )
-                            } else {
-                                // Quorum-but-unverifiable slice:
-                                // real shards, wrong file BLAKE3.
-                                let slice_payload = payload_of(&mut state);
-                                let coded = agentfs::erasure_encode(&slice_payload, 3, 0).unwrap();
-                                let digests: Vec<String> = coded
-                                    .shards
-                                    .iter()
-                                    .map(|shard| blake3::hash(shard).to_hex().to_string())
-                                    .collect();
-                                let manifest = serde_json::json!({
-                                    "version": 1, "data": 3, "parity": 0,
-                                    "original_len": coded.original_len,
-                                    "blake3": "ff".repeat(32),
-                                    "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
-                                    "shard_digests": digests,
-                                    "path": rel, "writer": writer_ref, "epoch": epoch,
-                                });
-                                for &index in slice {
-                                    for (shard_index, (shard, digest)) in
-                                        coded.shards.iter().zip(digests.iter()).enumerate()
-                                    {
-                                        let shard_rel =
-                                            super::erasure_site_shard_rel(rel, shard_index, digest);
-                                        all_sites[index]
-                                            .write_object_atomic(writer_ref, &shard_rel, shard)
-                                            .unwrap();
-                                        planted.push((index, shard_rel));
-                                    }
-                                }
-                                (
-                                    serde_json::to_vec(&manifest).unwrap(),
-                                    next_key,
-                                    3usize,
-                                    true,
-                                    None,
-                                )
-                            };
                             if key != 0 {
                                 next_key += 1;
                             }
@@ -20990,11 +21428,291 @@ mod tests {
                                 data,
                                 parsed: true,
                                 arithmetic_ok: true,
-                                decode_invalid,
                                 serves,
+                                digest_ids,
+                                shard_len_id,
+                                total,
                             });
                         }
                         *cover.entry("divergent_same_name".into()).or_insert(0) += 1;
+                    }
+                    // Checksum-vs-payload disagreement: ONE senior
+                    // manifest whose declared shard checksums disagree
+                    // with the payloads that exist — the class that
+                    // found prune's manifest-only reconstructability
+                    // (manifest JSON alone evaporated a sealed
+                    // generation, shards included). Variants: ghost
+                    // claims (no objects), right-size wrong bytes under
+                    // declared names, right bytes under names nothing
+                    // declares, wrong-size objects, a truncated digest
+                    // list (verification off) over right-size bytes, and
+                    // — on sealed rels — digests borrowed from the real
+                    // generation. On sealed rels the name is forced to
+                    // quorum so every draw distinguishes election from
+                    // reconstructability.
+                    7 => {
+                        let manifest_rel = super::erasure_site_manifest_rel(rel, epoch, writer_ref);
+                        let rep_sites: Vec<usize> = if sealed.contains_key(rel) {
+                            let mut picks: Vec<usize> = (0..7).collect();
+                            for i in (1..picks.len()).rev() {
+                                let j = (next(&mut state) % (i as u64 + 1)) as usize;
+                                picks.swap(i, j);
+                            }
+                            picks
+                                .into_iter()
+                                .take(3 + (next(&mut state) % 2) as usize)
+                                .collect()
+                        } else {
+                            rep_sites.clone()
+                        };
+                        let key = next_key;
+                        next_key += 1;
+                        let sym = next_sym;
+                        next_sym += 100;
+                        let data = match next(&mut state) % 3 {
+                            0 => 1usize,
+                            1 => 2,
+                            _ => 3,
+                        };
+                        let parity = (next(&mut state) % 3) as usize;
+                        let total = data + parity;
+                        let coded = agentfs::erasure_encode(&payload, data, parity).unwrap();
+                        let coded_digests: Vec<String> = coded
+                            .shards
+                            .iter()
+                            .map(|shard| blake3::hash(shard).to_hex().to_string())
+                            .collect();
+                        let coded_len = coded.shards.first().map(Vec::len).unwrap_or(0);
+                        let borrow_ok = sealed.contains_key(rel);
+                        let sub = next(&mut state) % (if borrow_ok { 6 } else { 5 });
+                        // (declared digests in the JSON, declared
+                        // shard_len, blake3 field, digest model ids,
+                        // shard-len model id, serves)
+                        let (declared, shard_len, blake3_hex, digest_ids, len_id, serves) =
+                            match sub {
+                                // Borrow the real generation's shard claims:
+                                // real objects answer the checks but the
+                                // decode then fails the forged file BLAKE3.
+                                5 => {
+                                    let real_manifest: serde_json::Value = serde_json::from_slice(
+                                        &std::fs::read(root.join(format!(
+                                            "s0/{}",
+                                            super::erasure_site_manifest_rel(rel, 1, "w-real")
+                                        )))
+                                        .unwrap(),
+                                    )
+                                    .unwrap();
+                                    (
+                                        real_manifest["shard_digests"]
+                                            .as_array()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|v| v.as_str().unwrap().to_string())
+                                            .collect(),
+                                        real_manifest["shard_len"].as_u64().unwrap(),
+                                        "ff".repeat(32),
+                                        (0..5u64).map(|i| REAL_D + i).collect(),
+                                        0,
+                                        None,
+                                    )
+                                }
+                                // Truncated digest list: digest
+                                // verification is OFF, so right-size
+                                // objects pass — then the drawn file
+                                // BLAKE3 decides publishability.
+                                4 => {
+                                    let consistent = next(&mut state) % 2 == 0;
+                                    (
+                                        vec![coded_digests[0].clone()],
+                                        coded_len as u64,
+                                        if consistent {
+                                            blake3::hash(&payload).to_hex().to_string()
+                                        } else {
+                                            "ff".repeat(32)
+                                        },
+                                        vec![sym],
+                                        sym + 90,
+                                        if consistent {
+                                            Some(payload.clone())
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                }
+                                _ => {
+                                    // Ghost / wrong-bytes / misnamed /
+                                    // wrong-size all declare the coded
+                                    // shards' real digests; only the
+                                    // misnamed variant is self-consistent
+                                    // enough to publish.
+                                    (
+                                        coded_digests.clone(),
+                                        coded_len as u64,
+                                        if sub == 2 {
+                                            blake3::hash(&payload).to_hex().to_string()
+                                        } else {
+                                            "ff".repeat(32)
+                                        },
+                                        (0..total as u64).map(|i| sym + i).collect(),
+                                        sym + 90,
+                                        if sub == 2 {
+                                            Some(payload.clone())
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                }
+                            };
+                        let manifest = serde_json::json!({
+                            "version": 1, "data": data, "parity": parity,
+                            "original_len": coded.original_len,
+                            "blake3": blake3_hex,
+                            "shard_len": shard_len,
+                            "shard_digests": declared,
+                            "path": rel, "writer": writer_ref, "epoch": epoch,
+                        });
+                        let body = serde_json::to_vec(&manifest).unwrap();
+                        for &index in &rep_sites {
+                            all_sites[index]
+                                .write_object_atomic(writer_ref, &manifest_rel, &body)
+                                .unwrap();
+                            planted.push((index, manifest_rel.clone()));
+                            manifest_owner.insert((manifest_rel.clone(), index), forges.len());
+                        }
+                        // Plant the shard objects each variant implies —
+                        // and mirror them into the model pool.
+                        match sub {
+                            0 => {} // ghost claims: nothing exists
+                            1 => {
+                                // Right size, wrong bytes, declared name.
+                                for &index in &rep_sites {
+                                    for (i, digest) in coded_digests.iter().enumerate() {
+                                        let shard_rel =
+                                            super::erasure_site_shard_rel(rel, i, digest);
+                                        all_sites[index]
+                                            .write_object_atomic(
+                                                writer_ref,
+                                                &shard_rel,
+                                                &vec![0xABu8; coded_len],
+                                            )
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                for i in 0..total {
+                                    shard_pool.push(ShardObj {
+                                        rel,
+                                        index: i,
+                                        name: format!("shard-{i:03}-d{}.bin", sym + i as u64),
+                                        len_id: sym + 90,
+                                        digest_id: sym + 50 + i as u64,
+                                    });
+                                }
+                            }
+                            2 => {
+                                // Right bytes, name no manifest
+                                // declares.
+                                for &index in &rep_sites {
+                                    for (i, shard) in coded.shards.iter().enumerate() {
+                                        let shard_rel = super::erasure_site_shard_rel(
+                                            rel,
+                                            i,
+                                            "deadbeefdeadbeef",
+                                        );
+                                        all_sites[index]
+                                            .write_object_atomic(writer_ref, &shard_rel, shard)
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                for i in 0..total {
+                                    shard_pool.push(ShardObj {
+                                        rel,
+                                        index: i,
+                                        name: format!("shard-{i:03}-deadbeefdeadbeef.bin"),
+                                        len_id: sym + 90,
+                                        digest_id: sym + i as u64,
+                                    });
+                                }
+                            }
+                            3 => {
+                                // Wrong size under declared names.
+                                for &index in &rep_sites {
+                                    for (i, digest) in coded_digests.iter().enumerate() {
+                                        let shard_rel =
+                                            super::erasure_site_shard_rel(rel, i, digest);
+                                        all_sites[index]
+                                            .write_object_atomic(
+                                                writer_ref,
+                                                &shard_rel,
+                                                &vec![0xCDu8; coded_len + 1],
+                                            )
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                for i in 0..total {
+                                    shard_pool.push(ShardObj {
+                                        rel,
+                                        index: i,
+                                        name: format!("shard-{i:03}-d{}.bin", sym + i as u64),
+                                        len_id: sym + 95,
+                                        digest_id: sym + i as u64,
+                                    });
+                                }
+                            }
+                            4 => {
+                                // Verify-off acceptance: right-size
+                                // objects under arbitrary names.
+                                for &index in &rep_sites {
+                                    for (i, shard) in coded.shards.iter().enumerate() {
+                                        let shard_rel = super::erasure_site_shard_rel(
+                                            rel,
+                                            i,
+                                            &format!("s{sym}x{i}"),
+                                        );
+                                        all_sites[index]
+                                            .write_object_atomic(writer_ref, &shard_rel, shard)
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                for i in 0..total {
+                                    shard_pool.push(ShardObj {
+                                        rel,
+                                        index: i,
+                                        name: format!(
+                                            "shard-{i:03}-{}.bin",
+                                            format!("s{sym}x{i}")
+                                                .chars()
+                                                .take(16)
+                                                .collect::<String>()
+                                        ),
+                                        len_id: sym + 90,
+                                        digest_id: sym + 60 + i as u64,
+                                    });
+                                }
+                            }
+                            _ => {} // real_borrow: the sealed objects answer
+                        }
+                        forges.push(Forge {
+                            rel,
+                            epoch,
+                            writer: writer.clone(),
+                            name_rel: manifest_rel.clone(),
+                            key,
+                            sites: rep_sites.iter().copied().collect(),
+                            data,
+                            parsed: true,
+                            arithmetic_ok: true,
+                            serves,
+                            digest_ids,
+                            shard_len_id: len_id,
+                            total,
+                        });
+                        *cover
+                            .entry(format!("checksum_disagree_sub{sub}"))
+                            .or_insert(0) += 1;
                     }
                     // Oversized coordination objects beyond manifests:
                     // leases and intents above the bound read as absent.
@@ -21040,24 +21758,72 @@ mod tests {
             };
             let real_epoch: u64 = if rotate > 0 { 2 } else { 1 };
             let real_writer: &'static str = if rotate > 0 { "w-real2" } else { "w-real" };
+            // Gather's shard acceptance, simulated over the union
+            // pool: an object at index i passes for manifest m iff its
+            // measured length equals the declared `shard_len` and —
+            // only when the manifest declares a digest for every
+            // index — its digest equals `shard_digests[i]`. Returns
+            // the accepted index count and the object names consumed
+            // (prune keeps exactly those names so a verdict cannot
+            // orphan its own evidence).
+            let gather_accept = |digest_ids: &Vec<u64>,
+                                 len_id: u64,
+                                 total: usize,
+                                 pool: &Vec<&ShardObj>|
+             -> (usize, std::collections::BTreeSet<String>) {
+                let verify = digest_ids.len() == total;
+                let mut got = std::collections::BTreeSet::new();
+                let mut names = std::collections::BTreeSet::new();
+                for o in pool {
+                    if o.index >= total || got.contains(&o.index) {
+                        continue;
+                    }
+                    if o.len_id != len_id {
+                        continue;
+                    }
+                    if verify && digest_ids.get(o.index) != Some(&o.digest_id) {
+                        continue;
+                    }
+                    got.insert(o.index);
+                    names.insert(o.name.clone());
+                }
+                (got.len(), names)
+            };
+            let publishable = |f: &Forge, pool: &Vec<&ShardObj>| -> bool {
+                f.serves.is_some()
+                    && gather_accept(&f.digest_ids, f.shard_len_id, f.total, pool).0 >= f.data
+            };
             let mut may_win: std::collections::BTreeMap<&'static str, bool> =
                 std::collections::BTreeMap::new();
             let mut serving: std::collections::BTreeMap<&'static str, Vec<Vec<u8>>> =
                 std::collections::BTreeMap::new();
-            // Per-file refusal contract: a quorum-replicated but
-            // unverifiable winner blocks only its own rel — the rel is
-            // reported in files_incomplete/files_blocked, never serves,
-            // and never aborts the gather. The elected candidate is
-            // modeled exactly, so a decode-invalid winner is
-            // deterministically blocked.
+            // Per-file refusal contract: an elected winner that cannot
+            // publish blocks only its own rel — the rel is reported in
+            // files_incomplete/files_blocked, never serves, and never
+            // aborts the gather.
             let mut det_blocked: std::collections::BTreeSet<&'static str> =
                 std::collections::BTreeSet::new();
             // Prune's reconstructability: only lawful when the winning
-            // (epoch, writer) NAME carries a content key whose
-            // name-local replication reaches max(its data, floor) —
-            // divergent bodies under that name count separately.
+            // (epoch, writer) NAME elects a manifest gather could
+            // publish post-deletion — enough accepted shards AND a
+            // matching file BLAKE3 — not mere manifest replication.
             let mut prune_evicts: std::collections::BTreeMap<&'static str, bool> =
                 std::collections::BTreeMap::new();
+            // Per-rel election results kept for the post-prune pass;
+            // usize::MAX marks election of the sealed generation's own
+            // (real) body, which lives outside `forges`.
+            let mut rel_elected: std::collections::BTreeMap<&'static str, Option<usize>> =
+                std::collections::BTreeMap::new();
+            let mut rel_winner_name: std::collections::BTreeMap<
+                &'static str,
+                Option<(u64, String)>,
+            > = std::collections::BTreeMap::new();
+            let mut rel_floor: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
+            let mut rel_real: std::collections::BTreeMap<&'static str, Forge> =
+                std::collections::BTreeMap::new();
+            let mut rel_justified: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             // Post-prune outcomes per rel: sealed bytes must come back,
             // a forged payload may lawfully be served, or the rel is
             // deterministically blocked.
@@ -21077,6 +21843,7 @@ mod tests {
                 let group: Vec<&Forge> =
                     forges.iter().filter(|f| f.rel == rel && f.parsed).collect();
                 let any_manifest_object = !group.is_empty();
+                let rel_pool: Vec<&ShardObj> = shard_pool.iter().filter(|o| o.rel == rel).collect();
                 // Total per-key replication across all names, plus the
                 // sealed sites for the real key.
                 let rep_of = |f: &&Forge| -> usize {
@@ -21099,6 +21866,7 @@ mod tests {
                         .max()
                         .unwrap_or(0),
                 );
+                rel_floor.insert(rel, floor_rel);
                 // Gather's election: candidates in (epoch, writer)
                 // descending order — within one name, first-occurrence
                 // site order — each content key tried once; the first
@@ -21115,9 +21883,12 @@ mod tests {
                     data: 3,
                     parsed: true,
                     arithmetic_ok: true,
-                    decode_invalid: false,
                     serves: sealed.get(rel).cloned(),
+                    digest_ids: (0..5u64).map(|i| REAL_D + i).collect(),
+                    shard_len_id: 0,
+                    total: 5,
                 };
+                rel_real.insert(rel, real_forge.clone());
                 let mut ordered: Vec<(u64, &str, usize, &Forge)> = group
                     .iter()
                     .map(|f| {
@@ -21149,15 +21920,35 @@ mod tests {
                 }
                 // `may_win` means "a forged body can displace the sealed
                 // bytes" — an elected real key serves sealed bytes
-                // under any name.
-                may_win.insert(rel, elected.map(|f| f.key != 0).unwrap_or(false));
-                if let Some(winner) = elected {
-                    if winner.decode_invalid {
+                // under any name; an elected forge only displaces when
+                // it can actually publish.
+                may_win.insert(
+                    rel,
+                    elected
+                        .map(|f| f.key != 0 && publishable(f, &rel_pool))
+                        .unwrap_or(false),
+                );
+                rel_elected.insert(
+                    rel,
+                    elected.map(|f| {
+                        forges
+                            .iter()
+                            .position(|g| std::ptr::eq(g, f))
+                            .unwrap_or(usize::MAX)
+                    }),
+                );
+                match elected {
+                    Some(w) if publishable(w, &rel_pool) => {
+                        serving
+                            .entry(rel)
+                            .or_default()
+                            .push(w.serves.clone().unwrap());
+                    }
+                    Some(_) => {
                         det_blocked.insert(rel);
                         expected_incomplete += 1;
-                    } else if let Some(payload) = &winner.serves {
-                        serving.entry(rel).or_default().push(payload.clone());
                     }
+                    None => {}
                 }
                 // A forged-only rel (no sealed generation) reports
                 // incomplete whenever a manifest object exists for it
@@ -21169,9 +21960,7 @@ mod tests {
                 // Prune's winner name: the most senior (epoch, writer)
                 // among name-eligible entries (unparseable bodies and
                 // arithmetic-ok ones count; arithmetically impossible
-                // bodies do not). Real names compete too — a rel with
-                // no name-eligible forgery is won by the real
-                // generation and nothing real is deleted.
+                // bodies do not). Real names compete too.
                 let mut name_pool: Vec<(u64, &str)> = forges
                     .iter()
                     .filter(|f| f.rel == rel)
@@ -21184,37 +21973,123 @@ mod tests {
                         name_pool.push((2, "w-real2"));
                     }
                 }
-                let winner_name = name_pool.into_iter().max();
-                let evicts = match winner_name {
-                    Some((we, ww)) => forges
+                let winner_name = name_pool.into_iter().max().map(|(e, w)| (e, w.to_string()));
+                rel_winner_name.insert(rel, winner_name.clone());
+                // The manifest prune's election mirrors: the first
+                // electable content key among the winner name's own
+                // bodies (name-local replication, per-key dedup).
+                let local_rep = |f: &&Forge, we: u64, ww: &str| -> usize {
+                    forges
                         .iter()
-                        .filter(|f| f.rel == rel && f.epoch == we && f.writer == ww)
-                        .filter(|f| f.parsed && f.arithmetic_ok)
-                        .any(|f| {
-                            let local: std::collections::BTreeSet<usize> = forges
-                                .iter()
-                                .filter(|g| {
-                                    g.rel == rel
-                                        && g.epoch == we
-                                        && g.writer == ww
-                                        && g.key == f.key
-                                })
-                                .flat_map(|g| g.sites.iter().copied())
-                                .collect();
-                            local.len() >= f.data.max(floor_rel)
-                        }),
-                    None => false,
+                        .filter(|g| {
+                            g.rel == rel
+                                && g.parsed
+                                && g.key == f.key
+                                && g.epoch == we
+                                && g.writer == ww
+                        })
+                        .flat_map(|g| g.sites.iter().copied())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
                 };
+                let winner_is_real = winner_name == Some((real_epoch, real_writer.to_string()));
+                let winner_elected: Option<&Forge> = match &winner_name {
+                    Some((we, ww)) => {
+                        let mut cands: Vec<&Forge> = forges
+                            .iter()
+                            .filter(|f| {
+                                f.rel == rel
+                                    && f.parsed
+                                    && f.arithmetic_ok
+                                    && f.epoch == *we
+                                    && f.writer == *ww
+                            })
+                            .collect();
+                        // A sealed rel's own generation is the real
+                        // body's candidate under its own name.
+                        if winner_is_real {
+                            cands.push(&real_forge);
+                        }
+                        cands.sort_by_key(|f| *f.sites.iter().min().unwrap_or(&usize::MAX));
+                        let mut seen = std::collections::BTreeSet::new();
+                        let mut out = None;
+                        for f in cands {
+                            if !seen.insert(f.key) {
+                                continue;
+                            }
+                            if local_rep(&f, *we, ww) >= f.data.max(floor_rel) {
+                                out = Some(f);
+                                break;
+                            }
+                        }
+                        out
+                    }
+                    None => None,
+                };
+                let evicts = winner_elected
+                    .map(|f| publishable(f, &rel_pool))
+                    .unwrap_or(false);
                 prune_evicts.insert(rel, evicts);
-                // Post-prune election for this rel: when the winning
-                // name lawfully reconstructs, juniors (including the
-                // real generations) are deleted — surviving candidates
-                // are that name's own bodies and replication collapses
-                // to name-local counts, with the floor recomputed over
-                // what survives. When nothing is evicted the pre-prune
-                // election stands.
-                let post_elected: Option<&Forge> = if evicts {
-                    let (we, ww) = winner_name.unwrap();
+                if evicts {
+                    let (_, names) = gather_accept(
+                        &winner_elected.unwrap().digest_ids,
+                        winner_elected.unwrap().shard_len_id,
+                        winner_elected.unwrap().total,
+                        &rel_pool,
+                    );
+                    rel_justified.extend(names);
+                }
+            }
+            // The keep set is GLOBAL across rels — shard basenames do
+            // not encode their rel — and equals the declared names of
+            // every surviving manifest plus the names a verdict
+            // accepted.
+            let mut keep_names: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            keep_names.extend(rel_justified.iter().cloned());
+            for rel in rels {
+                let real_epoch: u64 = if rotate > 0 { 2 } else { 1 };
+                let real_writer: &'static str = if rotate > 0 { "w-real2" } else { "w-real" };
+                let winner_is_real =
+                    rel_winner_name[rel] == Some((real_epoch, real_writer.to_string()));
+                let surviving: Vec<&Forge> = if prune_evicts[rel] {
+                    let (we, ww) = rel_winner_name[rel].clone().unwrap();
+                    forges
+                        .iter()
+                        .filter(|f| f.rel == rel && f.parsed && f.epoch == we && f.writer == ww)
+                        .collect()
+                } else {
+                    forges.iter().filter(|f| f.rel == rel && f.parsed).collect()
+                };
+                for f in &surviving {
+                    for (i, d) in f.digest_ids.iter().enumerate() {
+                        keep_names.insert(format!("shard-{i:03}-d{d}.bin"));
+                    }
+                }
+                // Real declared names survive whenever the real
+                // manifests do — all manifests on a non-evicting rel,
+                // or the real winner's own name.
+                if sealed.contains_key(rel) && (!prune_evicts[rel] || winner_is_real) {
+                    for i in 0..5usize {
+                        keep_names.insert(format!("shard-{i:03}-d{}.bin", REAL_D + i as u64));
+                    }
+                }
+            }
+            // Post-prune outcomes: survivors re-elect over the pool
+            // the keep set leaves.
+            for rel in rels {
+                let pool_post: Vec<&ShardObj> = shard_pool
+                    .iter()
+                    .filter(|o| o.rel == rel && keep_names.contains(&o.name))
+                    .collect();
+                let real_epoch: u64 = if rotate > 0 { 2 } else { 1 };
+                let real_writer: &'static str = if rotate > 0 { "w-real2" } else { "w-real" };
+                let winner_is_real =
+                    rel_winner_name[rel] == Some((real_epoch, real_writer.to_string()));
+                let post_elected: Option<&Forge> = if prune_evicts[rel] && winner_is_real {
+                    rel_real.get(rel)
+                } else if prune_evicts[rel] {
+                    let (we, ww) = rel_winner_name[rel].clone().unwrap();
                     let mut survivors: Vec<&Forge> = forges
                         .iter()
                         .filter(|f| f.rel == rel && f.parsed && f.epoch == we && f.writer == ww)
@@ -21259,31 +22134,37 @@ mod tests {
                     }
                     w
                 } else {
-                    elected
+                    match rel_elected[rel] {
+                        Some(usize::MAX) => rel_real.get(rel),
+                        Some(i) => Some(&forges[i]),
+                        None => None,
+                    }
                 };
                 match post_elected {
-                    Some(w) if w.decode_invalid => {
-                        post_det_blocked.insert(rel);
-                    }
-                    Some(w) if w.key == 0 => {
-                        post_must_sealed.insert(rel);
-                    }
-                    Some(w) => {
-                        if let Some(payload) = &w.serves {
-                            post_serving.entry(rel).or_default().push(payload.clone());
+                    Some(w) if publishable(w, &pool_post) => {
+                        if w.key == 0 {
+                            post_must_sealed.insert(rel);
+                        } else {
+                            post_serving
+                                .entry(rel)
+                                .or_default()
+                                .push(w.serves.clone().unwrap());
                         }
+                    }
+                    Some(_) => {
+                        post_det_blocked.insert(rel);
                     }
                     None => {
                         // Only reported blocked when the rel actually
                         // has manifest objects for gather to inspect —
                         // an unsealed rel with none is simply absent.
-                        if !sealed.contains_key(rel) && any_manifest_object {
+                        let any_object = forges.iter().any(|f| f.rel == rel && f.parsed);
+                        if !sealed.contains_key(rel) && any_object {
                             post_det_blocked.insert(rel);
                         }
                     }
                 }
             }
-
             // Gather over the union of all sites: every injected object
             // is visible to this gather.
             let mapped: Vec<Option<(usize, super::ErasureSite)>> =
