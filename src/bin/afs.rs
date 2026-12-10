@@ -7524,6 +7524,47 @@ fn erasure_holder_epoch(name: &str) -> Option<u64> {
     }
 }
 
+/// Corroborated-epoch admission: a coordination object's epoch may
+/// ratchet the fence or count as seniority only when identical
+/// (epoch, writer) evidence appears on at least `quorum` distinct
+/// sites — the same replication bar a manifest needs to be a committed
+/// generation. Sub-quorum evidence is an in-flight or torn claim at
+/// best and a planted forgery at worst; neither can certify history, so
+/// a lone planted `intent-e<u64::MAX>` object ratchets nothing.
+/// Epoch-holder names corroborate with writer `None` (they are
+/// per-epoch, not per-writer). Liveness decisions never go through
+/// this table — a single live lease is still a real contender.
+#[derive(Default)]
+struct EpochCorroboration {
+    seen: std::collections::BTreeMap<(u64, Option<String>), std::collections::BTreeSet<usize>>,
+}
+
+impl EpochCorroboration {
+    fn observe(&mut self, site_index: usize, epoch: u64, writer: Option<&str>) {
+        self.seen
+            .entry((epoch, writer.map(str::to_string)))
+            .or_default()
+            .insert(site_index);
+    }
+
+    /// The highest epoch established by ANY corroborated evidence.
+    fn floor(&self, quorum: usize) -> u64 {
+        self.seen
+            .iter()
+            .rev()
+            .find(|(_, sites)| sites.len() >= quorum)
+            .map(|((epoch, _), _)| *epoch)
+            .unwrap_or(0)
+    }
+
+    /// Whether this exact (epoch, writer) claim is corroborated.
+    fn admitted(&self, quorum: usize, epoch: u64, writer: Option<&str>) -> bool {
+        self.seen
+            .get(&(epoch, writer.map(str::to_string)))
+            .is_some_and(|sites| sites.len() >= quorum)
+    }
+}
+
 /// A writer that lost epoch arbitration or discovered a higher live
 /// epoch withdraws its own claim: removes its lease file and its
 /// holder-e<epoch> copies (only where the content still names it —
@@ -7716,9 +7757,15 @@ fn list_site_leases(site: &ErasureSite) -> Result<Vec<ErasureLease>> {
 /// is behind ours — blocking on it is the skew-safe direction; a dead
 /// writer whose clock was ahead freezes out within one TTL regardless of
 /// how far its deadline reached.
+///
+/// The floor ratchets only on *corroborated* epochs — evidence the same
+/// (epoch, writer) claim on at least `quorum` distinct sites. A lone
+/// planted `intent-e<u64::MAX>` or holder name can no longer exhaust
+/// the fencing sequence from a single site.
 fn claim_lease_set(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
+    quorum: usize,
     tracker: &mut DeadlineTracker,
     floors: &mut Vec<u64>,
 ) -> Result<ErasureLease> {
@@ -7750,29 +7797,37 @@ fn claim_lease_set(
     // past our clock yet kept ratcheting, report the observed offset
     // instead of a generic contention error.
     let mut observed_skew_ms = 0u64;
+    // Occupied-epoch memory: losing a holder create-if-absent is atomic
+    // proof some writer durably holds that epoch — unlike a name-scan it
+    // cannot be forged by a planted object, so the next attempt may skip
+    // it without quorum. This keeps the corroborated floor live over a
+    // majority-rewound site set: sub-quorum residue cannot ratchet the
+    // floor, but it must not wedge the claim on an epoch it vetoes.
+    let mut contested = 0u64;
     loop {
         let now = erasure_now_unix_ms();
         let mut floor = 0u64;
         let mut contender: Option<(String, ErasureLease)> = None;
         if !floor_blind {
+            let mut corroboration = EpochCorroboration::default();
             for (site_index, site) in sites.iter().enumerate() {
                 let mut persistent = 0u64;
                 for name in site.list_lease_names()? {
                     if let Some(epoch) = erasure_holder_epoch(&name) {
-                        floor = floor.max(epoch);
+                        corroboration.observe(site_index, epoch, None);
                         persistent = persistent.max(epoch);
                     }
                 }
                 // Stranded intents ratchet the epoch floor too: their
                 // writer claimed that epoch even if its lease vanished.
                 for name in site.list_intent_names()? {
-                    if let Some((epoch, _)) = erasure_intent_name(&name) {
-                        floor = floor.max(epoch);
+                    if let Some((epoch, writer)) = erasure_intent_name(&name) {
+                        corroboration.observe(site_index, epoch, Some(&writer));
                     }
                 }
                 let leases = list_site_leases(site)?;
                 for other in &leases {
-                    floor = floor.max(other.epoch);
+                    corroboration.observe(site_index, other.epoch, Some(&other.writer));
                 }
                 for other in leases {
                     if other.writer == opts.writer && other.nonce == incarnation {
@@ -7804,6 +7859,7 @@ fn claim_lease_set(
                 }
                 let _ = persistent;
             }
+            floor = corroboration.floor(quorum);
         }
         // The persistent-epoch floor (holders + committed manifests —
         // state a later scan must never regress below) is recorded only
@@ -7828,7 +7884,7 @@ fn claim_lease_set(
                 // A forged object can claim epoch u64::MAX: floor + 1
                 // must refuse typed, never panic (debug) or wrap to
                 // epoch 0 and regress the fencing sequence (release).
-                let Some(epoch) = floor.checked_add(1) else {
+                let Some(epoch) = floor.max(contested).checked_add(1) else {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Fenced,
                         "(site set)",
@@ -7894,6 +7950,10 @@ fn claim_lease_set(
                     // The epoch is taken by a peer — withdraw our claim
                     // and loop; their live lease is now visible, so the
                     // next iteration waits on it like any contender.
+                    // The observed conflict is proof the epoch is
+                    // durably occupied: never attempt it again, even if
+                    // name-scan floors keep pointing below it.
+                    contested = contested.max(epoch);
                     withdraw_claim(sites, opts, epoch, nonce);
                     // A peer whose lease evidence is hidden can keep the
                     // epoch occupied without ever becoming a visible
@@ -8328,6 +8388,17 @@ enum ArbBlock {
     PeerClockBehind(u64),
 }
 
+/// One site's coordination view, collected once per arbitration pass:
+/// describe string, manifest entries, lease/holder names, intent names,
+/// and parsed lease bodies.
+type SiteScanView = (
+    String,
+    Vec<SiteManifestEntry>,
+    Vec<String>,
+    Vec<String>,
+    Vec<ErasureLease>,
+);
+
 /// One arbitration pass over the site set: scan manifests, intents, and
 /// leases for senior evidence, plus the read-after-write self-check on
 /// our own published coordination state. Returns Ok(Clean) when no
@@ -8339,6 +8410,7 @@ enum ArbBlock {
 fn erasure_seniority_scan(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
+    quorum: usize,
     lease: &ErasureLease,
     intent: Option<&ErasureIntent>,
     planned: &[(String, serde_json::Value)],
@@ -8377,18 +8449,46 @@ fn erasure_seniority_scan(
             blocked = Some(candidate);
         }
     };
+    // Pass 1: every site's coordination view, collected once — the
+    // listings feed both the corroboration table and the per-site
+    // checks below, so corroboration costs no extra round-trips.
+    // Corroboration keys every epoch-bearing object by (epoch, writer):
+    // committed manifests, stranded intents, lease bodies, and
+    // epoch-holder names (writer `None` — holders are per-epoch).
+    let mut corroboration = EpochCorroboration::default();
+    let mut views: Vec<SiteScanView> = Vec::with_capacity(sites.len());
     for (site_index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
         let entries = list_site_manifests(site)
             .with_context(|| format!("arbitration scan on {site_name}"))?;
-        // Monotone-visibility floor: persistent evidence (holders and
-        // committed manifests) may only grow — a site showing less than
-        // it already showed is replaying a stale snapshot, and nothing
-        // it reports from here on can be trusted.
         let lease_names = site.list_lease_names()?;
         let intent_names = site.list_intent_names()?;
-        let mut persistent = entries.iter().map(|entry| entry.epoch).max().unwrap_or(0);
+        let leases = list_site_leases(site)?;
+        for entry in &entries {
+            corroboration.observe(site_index, entry.epoch, entry.writer.as_deref());
+        }
+        for name in &intent_names {
+            if let Some((epoch, writer)) = erasure_intent_name(name) {
+                corroboration.observe(site_index, epoch, Some(&writer));
+            }
+        }
+        for other in &leases {
+            corroboration.observe(site_index, other.epoch, Some(&other.writer));
+        }
         for name in &lease_names {
+            if let Some(epoch) = erasure_holder_epoch(name) {
+                corroboration.observe(site_index, epoch, None);
+            }
+        }
+        views.push((site_name, entries, lease_names, intent_names, leases));
+    }
+    // Pass 2: the per-site checks, in the same order as the listings.
+    for (site_index, (site_name, entries, lease_names, intent_names, leases)) in
+        views.iter().enumerate()
+    {
+        let site = &sites[site_index];
+        let mut persistent = entries.iter().map(|entry| entry.epoch).max().unwrap_or(0);
+        for name in lease_names {
             if let Some(epoch) = erasure_holder_epoch(name) {
                 persistent = persistent.max(epoch);
             }
@@ -8396,7 +8496,7 @@ fn erasure_seniority_scan(
         if persistent < floors[site_index] {
             return Err(ErasureSiteError::new(
                 ErasureSiteErrorKind::Visibility,
-                &site_name,
+                site_name,
                 format!(
                     "site scan regressed: persistent epoch evidence fell from {} to {persistent} — the scan path is replaying a stale snapshot",
                     floors[site_index]
@@ -8407,7 +8507,12 @@ fn erasure_seniority_scan(
         floors[site_index] = floors[site_index].max(persistent);
         for (relative, our_key) in planned {
             for entry in entries.iter().filter(|entry| entry.relative == *relative) {
-                if !erasure_senior(entry.epoch, entry.writer.as_deref(), lease, &opts.writer) {
+                // Seniority counts only when the claim is corroborated
+                // on >= quorum sites — a lone planted manifest name at
+                // a huge epoch cannot fence a real writer.
+                if !erasure_senior(entry.epoch, entry.writer.as_deref(), lease, &opts.writer)
+                    || !corroboration.admitted(quorum, entry.epoch, entry.writer.as_deref())
+                {
                     continue;
                 }
                 let key = match &entry.manifest {
@@ -8426,7 +8531,7 @@ fn erasure_seniority_scan(
                     if key != *our_key {
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Divergent,
-                            &site_name,
+                            site_name,
                             format!(
                                 "a concurrent spread committed a different manifest for {relative} at epoch {} (writer {:?}); this spread's generation is shadowed — refusing to report a false success",
                                 entry.epoch, entry.writer
@@ -8472,7 +8577,6 @@ fn erasure_seniority_scan(
         // Own lease + holder + intent must be visible in the *listings*
         // with this claim's nonce — the read-after-write proof that this
         // site's scan path surfaces fresh writes at all.
-        let leases = list_site_leases(site)?;
         let own_lease_visible = leases.iter().any(|other| {
             other.writer == opts.writer && other.epoch == lease.epoch && other.nonce == lease.nonce
         });
@@ -8503,7 +8607,7 @@ fn erasure_seniority_scan(
                         Some(other) => {
                             return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Visibility,
-                            &site_name,
+                            site_name,
                             format!(
                                 "epoch holder for epoch {} names {other:?} though this claim won the create-if-absent; the store's exclusivity guarantee is broken",
                                 lease.epoch
@@ -8539,13 +8643,16 @@ fn erasure_seniority_scan(
         // Pending evidence blocks; Dead is ignored — its committed
         // manifests, if any, are the durable evidence.
         for name in intent_names {
-            let Some((epoch, writer)) = erasure_intent_name(&name) else {
+            let Some((epoch, writer)) = erasure_intent_name(name) else {
                 continue;
             };
-            if writer == opts.writer || !erasure_senior(epoch, Some(&writer), lease, &opts.writer) {
+            if writer == opts.writer
+                || !erasure_senior(epoch, Some(&writer), lease, &opts.writer)
+                || !corroboration.admitted(quorum, epoch, Some(&writer))
+            {
                 continue;
             }
-            let Ok(Some(bytes)) = site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) else {
+            let Ok(Some(bytes)) = site.read_object_bounded(name, MAX_COORD_OBJECT_BYTES) else {
                 continue;
             };
             let Ok(peer_intent) = serde_json::from_slice::<ErasureIntent>(&bytes) else {
@@ -8553,7 +8660,7 @@ fn erasure_seniority_scan(
             };
             let obs = tracker.observe(
                 site_index,
-                &name,
+                name,
                 peer_intent.deadline_unix_ms,
                 peer_intent.nonce,
                 now,
@@ -8570,7 +8677,7 @@ fn erasure_seniority_scan(
                         if key != our_key {
                             return Err(ErasureSiteError::new(
                                 ErasureSiteErrorKind::Divergent,
-                                &site_name,
+                                site_name,
                                 format!(
                                     "a concurrent spread announced a different generation for {relative} at epoch {} (writer {:?}) before committing; refusing rather than writing shadowed manifests",
                                     epoch, writer
@@ -8592,7 +8699,10 @@ fn erasure_seniority_scan(
             }
         }
         for other in leases {
-            if other.writer == opts.writer || other.epoch <= lease.epoch {
+            if other.writer == opts.writer
+                || other.epoch <= lease.epoch
+                || !corroboration.admitted(quorum, other.epoch, Some(&other.writer))
+            {
                 continue;
             }
             match tracker
@@ -8629,6 +8739,7 @@ fn erasure_seniority_scan(
 fn erasure_arbitrate(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
+    quorum: usize,
     lease: &mut ErasureLease,
     intent: Option<&mut ErasureIntent>,
     planned: &[(String, serde_json::Value)],
@@ -8661,6 +8772,7 @@ fn erasure_arbitrate(
         match erasure_seniority_scan(
             sites,
             opts,
+            quorum,
             lease,
             intent.as_deref(),
             planned,
@@ -8726,6 +8838,7 @@ fn erasure_arbitrate(
 fn erasure_confirm_commit(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
+    quorum: usize,
     lease: &mut ErasureLease,
     intent: Option<&mut ErasureIntent>,
     planned: &[(String, serde_json::Value)],
@@ -8734,7 +8847,7 @@ fn erasure_confirm_commit(
 ) -> Result<()> {
     erasure_fault("confirm-pre");
     erasure_arbitrate(
-        sites, opts, lease, intent, planned, true, 2, tracker, floors,
+        sites, opts, quorum, lease, intent, planned, true, 2, tracker, floors,
     )
 }
 
@@ -8774,7 +8887,7 @@ fn erasure_spread_opts(
     // whole spread — their observations accumulate across every phase.
     let mut tracker = DeadlineTracker::new(opts.lease_ttl_ms);
     let mut floors = vec![0u64; sites.len()];
-    let mut lease = claim_lease_set(sites, opts, &mut tracker, &mut floors)?;
+    let mut lease = claim_lease_set(sites, opts, data, &mut tracker, &mut floors)?;
     let result = erasure_spread_inner(
         input,
         sites,
@@ -9011,6 +9124,7 @@ fn erasure_spread_inner(
     erasure_arbitrate(
         sites,
         opts,
+        data,
         lease,
         Some(&mut intent),
         &planned_keys,
@@ -9101,6 +9215,7 @@ fn erasure_spread_inner(
     erasure_confirm_commit(
         sites,
         opts,
+        data,
         lease,
         Some(&mut intent),
         &planned_keys,
@@ -13589,6 +13704,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13608,6 +13724,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13635,6 +13752,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13662,6 +13780,7 @@ mod tests {
         super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13678,6 +13797,7 @@ mod tests {
         super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13728,6 +13848,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -13772,7 +13893,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         let sites = erasure_fault_local_sites(temp.path());
-        erasure_craft_manifest_object(&sites[0], "w-senior", "a.txt", 9, b"injected");
+        // Corroborated senior evidence: a sub-quorum manifest plant is
+        // inert by design — the injection needs a quorum of sites to
+        // certify history.
+        for site in &sites[..3] {
+            erasure_craft_manifest_object(site, "w-senior", "a.txt", 9, b"injected");
+        }
         let output = child.wait_with_output().unwrap();
         assert!(!output.status.success(), "child must not report success");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -14133,6 +14259,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -14155,6 +14282,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -14170,6 +14298,7 @@ mod tests {
         super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -17627,14 +17756,18 @@ mod tests {
             Ok(_) => panic!("(a) spread committed over u64::MAX evidence"),
         }
 
-        // ---- (b) forged holder at u64::MAX-1 on one site: the claim
-        // can still land at exactly MAX — checked_add must succeed for
-        // the boundary value, not just refuse blindly.
+        // ---- (b) forged holder at u64::MAX-1 on a quorum of sites:
+        // the claim can still land at exactly MAX — checked_add must
+        // succeed for the boundary value, not just refuse blindly.
+        // (Sub-quorum, the lone plant would not even ratchet the floor —
+        // corroboration keeps it from certifying history.)
         let root = temp.path().join("b-maxminus");
         std::fs::create_dir_all(&root).unwrap();
         erasure_fault_fixture(&root);
         let sites = erasure_fault_local_sites(&root);
-        write_site_file(&root, 2, "lease-holder-e18446744073709551614.json", b"{}");
+        for i in 0..3 {
+            write_site_file(&root, i, "lease-holder-e18446744073709551614.json", b"{}");
+        }
         let res = super::erasure_spread_opts(
             &root.join("tree"),
             &sites,
@@ -17850,6 +17983,94 @@ mod tests {
                 "(f) forged intent claim must be Ok or typed, got {err:#}"
             ),
         }
+    }
+
+    /// Corroborated-epoch admission: coordination objects planted on a
+    /// single site ratchet nothing — the floor, seniority, and the
+    /// fencing sequence all demand the same quorum a committed
+    /// generation needs. A lone planted `intent-e<u64::MAX>` used to
+    /// permanently exhaust the fence (typed `Fenced` on every spread
+    /// until manual deletion); now it is inert residue.
+    #[test]
+    fn erasure_corroborated_epoch_floor_ignores_lone_plants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = erasure_fault_fixture(root);
+        let sites = erasure_fault_local_sites(root);
+        let site_dir = |i: usize| root.join(format!("s{i}"));
+
+        // Seed a real e1 generation.
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real")).unwrap();
+
+        // Lone-site forgery barrage on s2: a holder name, an intent
+        // name, and a senior forged manifest for a rel the tree does
+        // not contain — every name-only ratchet surface at once, all
+        // at epoch 9999. (A forged manifest for a *written* rel is a
+        // different story: the per-site write-once seal refuses to
+        // shadow possibly-real evidence regardless of corroboration,
+        // which is the designed Divergent contract.)
+        let s2 = site_dir(2);
+        std::fs::write(s2.join("lease-holder-e9999.json"), b"{}").unwrap();
+        std::fs::write(s2.join("intent-e9999.w-evil.json"), b"{}").unwrap();
+        std::fs::create_dir_all(s2.join("manifest")).unwrap();
+        let forged = serde_json::json!({
+            "version":1,"data":3,"parity":2,"original_len":4,
+            "blake3":"ff".repeat(32),"shard_len":2,"shard_digests":[],
+            "path":"ghost.txt","writer":"w-evil","epoch":9999,
+        });
+        std::fs::write(
+            s2.join("manifest/ghost.txt.e9999.w-evil.json"),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+
+        // The spread commits normally at the NEXT honest epoch — the
+        // lone plants did not ratchet the floor to 9999. (Identical
+        // content means the e1 manifests are adopted, so the claimed
+        // epoch — not manifest names — is the observable.)
+        let report =
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-next"))
+                .expect("lone-site forged coordination objects must not block the claim");
+        assert_eq!(
+            report["epoch"], 2,
+            "claim must land at e2 — a lone planted epoch cannot skip the fencing sequence"
+        );
+
+        // Gather still serves the sealed bytes — the sub-quorum forged
+        // manifest never certified history.
+        let output = root.join("gathered");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+        assert_eq!(erasure_tree_map(&output), erasure_tree_map(&input));
+
+        // Escalate the same plant to a quorum of sites: corroborated
+        // evidence is admitted — the floor honestly ratchets to 9999
+        // and the next claim lands at 10000 (quorum-write already owns
+        // manifest arbitration, so this grants no new power).
+        for i in [0, 1, 3] {
+            std::fs::write(site_dir(i).join("lease-holder-e9999.json"), b"{}").unwrap();
+        }
+        let report =
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-third"))
+                .expect("corroborated epochs ratchet the floor legitimately");
+        assert_eq!(
+            report["epoch"], 10000,
+            "corroborated holder evidence must ratchet the floor"
+        );
+
+        // The u64::MAX exhaustion shape now needs a quorum too: a lone
+        // max-epoch intent is residue, not a permanent fence.
+        std::fs::write(
+            site_dir(4).join("intent-e18446744073709551615.w-evil.json"),
+            b"{}",
+        )
+        .unwrap();
+        let report =
+            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-fourth"))
+                .expect("a lone u64::MAX intent must not exhaust the fence");
+        assert_eq!(
+            report["epoch"], 10001,
+            "claim must land at e10001 — lone max-epoch plants cannot exhaust the sequence"
+        );
     }
 
     /// The generation seam: erasure paths are write-once — a sealed
@@ -21666,6 +21887,7 @@ mod tests {
         let err = super::erasure_confirm_commit(
             &sites,
             &opts,
+            1,
             &mut lease,
             None,
             &planned,
@@ -21792,7 +22014,8 @@ mod tests {
         let opts = erasure_coord_opts("w-old");
         let mut tracker = super::DeadlineTracker::new(opts.lease_ttl_ms);
         let mut floors = vec![0u64; sites.len()];
-        let mut lease = super::claim_lease_set(&sites, &opts, &mut tracker, &mut floors).unwrap();
+        let mut lease =
+            super::claim_lease_set(&sites, &opts, 1, &mut tracker, &mut floors).unwrap();
         // A higher-epoch live lease appears (takeover while we were
         // paused past our deadline — simulated directly).
         let usurper = super::ErasureLease {
@@ -21843,7 +22066,7 @@ mod tests {
         };
         let mut tracker = super::DeadlineTracker::new(contender.lease_ttl_ms);
         let mut floors = vec![0u64; sites.len()];
-        let error = super::claim_lease_set(&sites, &contender, &mut tracker, &mut floors)
+        let error = super::claim_lease_set(&sites, &contender, 1, &mut tracker, &mut floors)
             .err()
             .unwrap();
         let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
@@ -21873,7 +22096,7 @@ mod tests {
             lease_wait_ms: 10_000,
             ..contender
         };
-        let lease = super::claim_lease_set(&sites, &patient, &mut tracker, &mut floors).unwrap();
+        let lease = super::claim_lease_set(&sites, &patient, 1, &mut tracker, &mut floors).unwrap();
         assert!(lease.epoch > 8, "epoch must advance past the stale floor");
     }
 
