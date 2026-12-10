@@ -9598,10 +9598,6 @@ fn erasure_prune_sites(
         // by its content's actual site count, so a lone forged
         // low-`data` object cannot certify itself and order real
         // sealed manifests to their deletion.
-        let winner_entry = group
-            .iter()
-            .find(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer);
-        let winner_data = winner_entry.and_then(|(_, e)| e.manifest.as_ref().map(|m| m.data));
         let mut key_sites: BTreeMap<String, std::collections::BTreeSet<usize>> = BTreeMap::new();
         for (index, e) in group {
             if let Some(manifest) = &e.manifest {
@@ -9621,25 +9617,46 @@ fn erasure_prune_sites(
             })
             .max()
             .unwrap_or(0);
-        let data_needed = winner_data
-            .map(|data| data.max(floor))
-            .unwrap_or(usize::MAX);
         // Reconstructability must be measured against what survives the
-        // deletion: only manifests of the winning (epoch, writer) pair
-        // are kept. Same-key evidence from shadowed generations cannot
+        // deletion AND against what gather can elect: only manifests of
+        // the winning (epoch, writer) name are kept, so a content key's
+        // post-deletion replication is its count among that name's own
+        // entries. Same-key evidence from shadowed generations cannot
         // justify its own removal — after a rotated respread the
         // winner's own manifests may live on newcomers only, and
         // deleting the older same-key copies would drop the surviving
         // manifest quorum below `data_needed` and orphan the file.
-        let winner_replication = group
+        // Within one name the bodies can still disagree — three copies
+        // can be 1+2 divergent keys — so replication is counted per
+        // content key exactly like gather's election, never per name:
+        // name-presence counting would certify a deletion gather could
+        // never serve.
+        let mut winner_key_sites: BTreeMap<String, std::collections::BTreeSet<usize>> =
+            BTreeMap::new();
+        for (index, e) in group.iter() {
+            if e.epoch == winner_epoch && e.writer == winner_writer {
+                if let Some(manifest) = &e.manifest {
+                    winner_key_sites
+                        .entry(erasure_manifest_key(manifest).to_string())
+                        .or_default()
+                        .insert(*index);
+                }
+            }
+        }
+        let winner_replication = winner_key_sites
+            .values()
+            .map(|sites| sites.len())
+            .max()
+            .unwrap_or(0);
+        let reconstructable = group
             .iter()
-            .filter(|(_, e)| {
-                e.epoch == winner_epoch && e.writer == winner_writer && e.manifest.is_some()
-            })
-            .map(|(index, _)| *index)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let reconstructable = winner_replication >= data_needed;
+            .filter(|(_, e)| e.epoch == winner_epoch && e.writer == winner_writer)
+            .filter_map(|(_, e)| e.manifest.as_ref())
+            .filter(|m| erasure_layout_total(m).is_some())
+            .any(|m| {
+                let key_rep = winner_key_sites[&erasure_manifest_key(m).to_string()].len();
+                key_rep >= m.data.max(floor)
+            });
         for (index, entry) in group {
             if entry.epoch == winner_epoch && entry.writer == winner_writer {
                 continue;
@@ -9664,7 +9681,9 @@ fn erasure_prune_sites(
                     "rel": relative, "site": index, "name": entry.name,
                     "epoch": entry.epoch, "writer": entry.writer,
                     "reason": format!(
-                        "winner replicated on {winner_replication} of {data_needed} required sites"
+                        "no content key under the winning name reaches its required \
+                         replication (strongest key on {winner_replication} site(s), \
+                         floor {floor})"
                     ),
                 }));
             }
@@ -18179,6 +18198,56 @@ mod tests {
         );
     }
 
+    /// Divergent bodies under ONE manifest name: prune's
+    /// reconstructability proof must measure content agreement exactly
+    /// like gather's content-key quorum does. A winning (epoch, writer)
+    /// name whose per-site bodies disagree is NOT a committed
+    /// generation — counting name presence instead of key replication
+    /// would let three divergent copies arbitrate the deletion of a
+    /// real sealed generation that gather could then never elect.
+    #[test]
+    fn erasure_prune_divergent_same_name_bodies_do_not_count_replicated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let input = erasure_fault_fixture(root);
+        let sites = erasure_fault_local_sites(root);
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real")).unwrap();
+
+        // Forge the senior manifest name `a.txt.e9.w-x` on three sites
+        // with DIVERGENT bodies: s0 holds a byte-copy of the real e1
+        // manifest (the real content key, rep 1), s1/s2 hold a forged
+        // body (the forged key, rep 2). Name-level replication is 3 —
+        // content-level is 1+2, and no key reaches the floor.
+        let real_manifest = std::fs::read(root.join("s0/manifest/a.txt.e1.w-real.json")).unwrap();
+        let forged = serde_json::json!({
+            "version":1,"data":3,"parity":2,"original_len":4,
+            "blake3":"ff".repeat(32),"shard_len":2,
+            "shard_digests":vec![blake3::hash(b"junk").to_hex().to_string();5],
+            "path":"a.txt","writer":"w-x","epoch":9,
+        });
+        for i in 0..3 {
+            let body = if i == 0 {
+                real_manifest.clone()
+            } else {
+                serde_json::to_vec(&forged).unwrap()
+            };
+            std::fs::write(root.join(format!("s{i}/manifest/a.txt.e9.w-x.json")), body).unwrap();
+        }
+
+        // No content key under the winning name reaches quorum, so the
+        // prune MUST keep the e1 generation — and gather must still
+        // serve the sealed bytes.
+        let prune = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+        let output = root.join("restored");
+        let report =
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
+        assert_eq!(
+            erasure_tree_map(&output),
+            erasure_tree_map(&input),
+            "sealed generation must survive a divergent-name prune: {prune} then {report}"
+        );
+    }
+
     /// The generation seam: erasure paths are write-once — a sealed
     /// generation can never be silently superseded, only pruned. This
     /// battery proves the seam: different content over a sealed
@@ -20469,7 +20538,23 @@ mod tests {
             #[derive(Debug)]
             struct Forge {
                 rel: &'static str,
-                rep: usize,
+                // The manifest NAME's seniority — divergent bodies can
+                // share one name, so candidacy orders by (epoch, writer)
+                // and dedups by content key.
+                epoch: u64,
+                writer: String,
+                // The manifest object's own relative name — used to
+                // resolve same-name overwrites.
+                name_rel: String,
+                // Content-key identity: bodies with equal manifest-
+                // relevant fields share a key; `0` is reserved for the
+                // sealed generation's real body.
+                key: u64,
+                // Sites where THIS body exists under THIS name. Total
+                // key replication is the union over entries sharing
+                // `key`; name-local replication (what survives a prune)
+                // is the union over entries sharing `key` AND name.
+                sites: std::collections::BTreeSet<usize>,
                 data: usize,
                 // Manifest entries exist by name; `parsed=false` marks
                 // oversized objects the bounded read never parses.
@@ -20484,7 +20569,14 @@ mod tests {
                 serves: Option<Vec<u8>>,
             }
             let mut planted: Vec<(usize, String)> = Vec::new();
+            // Last writer of each (manifest name, site) — same-name
+            // draws can overwrite one another's entries.
+            let mut manifest_owner: std::collections::HashMap<(String, usize), usize> =
+                std::collections::HashMap::new();
             let mut forges: Vec<Forge> = Vec::new();
+            // Content-key ids for forged bodies start at 1; 0 names the
+            // sealed generation's real body.
+            let mut next_key: u64 = 1;
             let rels = ["a.txt", "c.txt", "sub/b.bin", "evil.txt"];
             let injections = 1 + (next(&mut state) % 3) as usize;
             for _shot in 0..injections {
@@ -20498,7 +20590,7 @@ mod tests {
                     _ => u64::MAX,
                 };
                 let writer = format!("w-evil-{}", next(&mut state) % 9);
-                let shape = next(&mut state) % 6;
+                let shape = next(&mut state) % 8;
                 let payload = payload_of(&mut state);
                 // Rep sites are drawn across all seven site dirs so
                 // injections land on sealed-only, shared, and
@@ -20536,6 +20628,8 @@ mod tests {
                             "path": rel, "writer": writer_ref, "epoch": epoch,
                         });
                         let manifest_rel = super::erasure_site_manifest_rel(rel, epoch, writer_ref);
+                        let key = next_key;
+                        next_key += 1;
                         for &index in &rep_sites {
                             all_sites[index]
                                 .write_object_atomic(
@@ -20545,6 +20639,7 @@ mod tests {
                                 )
                                 .unwrap();
                             planted.push((index, manifest_rel.clone()));
+                            manifest_owner.insert((manifest_rel.clone(), index), forges.len());
                             for (shard_index, (shard, digest)) in
                                 coded.shards.iter().zip(digests.iter()).enumerate()
                             {
@@ -20558,7 +20653,11 @@ mod tests {
                         }
                         forges.push(Forge {
                             rel,
-                            rep,
+                            epoch,
+                            writer: writer.clone(),
+                            name_rel: manifest_rel.clone(),
+                            key,
+                            sites: rep_sites.iter().copied().collect(),
                             data,
                             parsed: true,
                             arithmetic_ok: true,
@@ -20603,16 +20702,22 @@ mod tests {
                                 )
                                 .unwrap();
                             planted.push((index, manifest_rel.clone()));
+                            manifest_owner.insert((manifest_rel.clone(), index), forges.len());
                         }
                         forges.push(Forge {
                             rel,
-                            rep,
+                            epoch,
+                            writer: writer.clone(),
+                            name_rel: manifest_rel.clone(),
+                            key: next_key,
+                            sites: rep_sites.iter().copied().collect(),
                             data,
                             parsed: true,
                             arithmetic_ok: false,
                             decode_invalid: false,
                             serves: None,
                         });
+                        next_key += 1;
                         *cover.entry("impossible_total".into()).or_insert(0) += 1;
                     }
                     // Oversized forged objects: a padded-but-valid JSON
@@ -20637,16 +20742,22 @@ mod tests {
                                     .write_object_atomic(writer_ref, &manifest_rel, &bytes)
                                     .unwrap();
                                 planted.push((index, manifest_rel.clone()));
+                                manifest_owner.insert((manifest_rel.clone(), index), forges.len());
                             }
                             forges.push(Forge {
                                 rel,
-                                rep,
+                                epoch,
+                                writer: writer.clone(),
+                                name_rel: manifest_rel.clone(),
+                                key: next_key,
+                                sites: rep_sites.iter().copied().collect(),
                                 data: 1,
                                 parsed: false,
                                 arithmetic_ok: true,
                                 decode_invalid: false,
                                 serves: None,
                             });
+                            next_key += 1;
                             *cover.entry("oversized_manifest".into()).or_insert(0) += 1;
                         } else {
                             // Oversized shard under a real rel: the size
@@ -20695,6 +20806,7 @@ mod tests {
                                 )
                                 .unwrap();
                             planted.push((index, manifest_rel.clone()));
+                            manifest_owner.insert((manifest_rel.clone(), index), forges.len());
                             for (shard_index, (shard, digest)) in
                                 coded.shards.iter().zip(digests.iter()).enumerate()
                             {
@@ -20708,14 +20820,181 @@ mod tests {
                         }
                         forges.push(Forge {
                             rel,
-                            rep,
+                            epoch,
+                            writer: writer.clone(),
+                            name_rel: manifest_rel.clone(),
+                            key: next_key,
+                            sites: rep_sites.iter().copied().collect(),
                             data: 3,
                             parsed: true,
                             arithmetic_ok: true,
                             decode_invalid: true,
                             serves: None,
                         });
+                        next_key += 1;
                         *cover.entry("decode_invalid".into()).or_insert(0) += 1;
+                    }
+                    // Divergent bodies under ONE manifest name — the
+                    // class that found the prune name-vs-key hole: one
+                    // <rel>.e<E>.<W>.json object carries several
+                    // distinct bodies on disjoint site slices, so name-
+                    // level replication is the union while content-key
+                    // replication is per-slice. Bodies are drawn from
+                    // the lawful families: consistent encodes, quorum-
+                    // but-unverifiable BLAKE3, and — on sealed rels —
+                    // a byte-copy of the real manifest (the real
+                    // content key under a forged name).
+                    5 | 6 => {
+                        let manifest_rel = super::erasure_site_manifest_rel(rel, epoch, writer_ref);
+                        // On sealed rels force the biting shape: the
+                        // name is replicated to quorum (union >= the
+                        // publish floor) while every slice sits below
+                        // it — under name-presence counting prune
+                        // would evict the real generation; under
+                        // content-key counting it cannot. rep 3 or 4
+                        // split across 2+ slices caps each at 2 sites.
+                        let rep_sites: Vec<usize> = if sealed.contains_key(rel) {
+                            let mut picks: Vec<usize> = (0..7).collect();
+                            for i in (1..picks.len()).rev() {
+                                let j = (next(&mut state) % (i as u64 + 1)) as usize;
+                                picks.swap(i, j);
+                            }
+                            picks
+                                .into_iter()
+                                .take(3 + (next(&mut state) % 2) as usize)
+                                .collect()
+                        } else {
+                            rep_sites.clone()
+                        };
+                        let slices = (2 + next(&mut state) % 2) as usize;
+                        let mut slice_sites: Vec<Vec<usize>> = vec![Vec::new(); slices];
+                        for (pos, &index) in rep_sites.iter().enumerate() {
+                            slice_sites[pos % slices].push(index);
+                        }
+                        for slice in &slice_sites {
+                            if slice.is_empty() {
+                                continue;
+                            }
+                            let variant = next(&mut state) % 3;
+                            let (body, key, data, decode_invalid, serves) = if variant == 0
+                                && sealed.contains_key(rel)
+                            {
+                                // Adoption mirage: the real
+                                // generation's manifest body under
+                                // the forged name — shares the
+                                // real content key.
+                                let real_rel = super::erasure_site_manifest_rel(rel, 1, "w-real");
+                                let body =
+                                    std::fs::read(root.join(format!("s0/{real_rel}"))).unwrap();
+                                (body, 0u64, 3usize, false, sealed.get(rel).cloned())
+                            } else if variant <= 1 {
+                                // Consistent encode of a fresh
+                                // forged payload — the slice's own
+                                // key.
+                                let slice_payload = payload_of(&mut state);
+                                let data = match next(&mut state) % 4 {
+                                    0 => 1usize,
+                                    1 => 2,
+                                    _ => 3,
+                                };
+                                let parity = (next(&mut state) % 3) as usize;
+                                let coded =
+                                    agentfs::erasure_encode(&slice_payload, data, parity).unwrap();
+                                let digests: Vec<String> = coded
+                                    .shards
+                                    .iter()
+                                    .map(|shard| blake3::hash(shard).to_hex().to_string())
+                                    .collect();
+                                let manifest = serde_json::json!({
+                                    "version": 1, "data": data, "parity": parity,
+                                    "original_len": coded.original_len,
+                                    "blake3": blake3::hash(&slice_payload).to_hex().to_string(),
+                                    "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
+                                    "shard_digests": digests,
+                                    "path": rel, "writer": writer_ref, "epoch": epoch,
+                                });
+                                for &index in slice {
+                                    for (shard_index, (shard, digest)) in
+                                        coded.shards.iter().zip(digests.iter()).enumerate()
+                                    {
+                                        let shard_rel =
+                                            super::erasure_site_shard_rel(rel, shard_index, digest);
+                                        all_sites[index]
+                                            .write_object_atomic(writer_ref, &shard_rel, shard)
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                (
+                                    serde_json::to_vec(&manifest).unwrap(),
+                                    next_key,
+                                    data,
+                                    false,
+                                    Some(slice_payload),
+                                )
+                            } else {
+                                // Quorum-but-unverifiable slice:
+                                // real shards, wrong file BLAKE3.
+                                let slice_payload = payload_of(&mut state);
+                                let coded = agentfs::erasure_encode(&slice_payload, 3, 0).unwrap();
+                                let digests: Vec<String> = coded
+                                    .shards
+                                    .iter()
+                                    .map(|shard| blake3::hash(shard).to_hex().to_string())
+                                    .collect();
+                                let manifest = serde_json::json!({
+                                    "version": 1, "data": 3, "parity": 0,
+                                    "original_len": coded.original_len,
+                                    "blake3": "ff".repeat(32),
+                                    "shard_len": coded.shards.first().map(Vec::len).unwrap_or(0),
+                                    "shard_digests": digests,
+                                    "path": rel, "writer": writer_ref, "epoch": epoch,
+                                });
+                                for &index in slice {
+                                    for (shard_index, (shard, digest)) in
+                                        coded.shards.iter().zip(digests.iter()).enumerate()
+                                    {
+                                        let shard_rel =
+                                            super::erasure_site_shard_rel(rel, shard_index, digest);
+                                        all_sites[index]
+                                            .write_object_atomic(writer_ref, &shard_rel, shard)
+                                            .unwrap();
+                                        planted.push((index, shard_rel));
+                                    }
+                                }
+                                (
+                                    serde_json::to_vec(&manifest).unwrap(),
+                                    next_key,
+                                    3usize,
+                                    true,
+                                    None,
+                                )
+                            };
+                            if key != 0 {
+                                next_key += 1;
+                            }
+                            for &index in slice {
+                                all_sites[index]
+                                    .write_object_atomic(writer_ref, &manifest_rel, &body)
+                                    .unwrap();
+                                planted.push((index, manifest_rel.clone()));
+                                manifest_owner.insert((manifest_rel.clone(), index), forges.len());
+                            }
+                            forges.push(Forge {
+                                rel,
+                                epoch,
+                                writer: writer.clone(),
+                                name_rel: manifest_rel.clone(),
+                                key,
+                                sites: slice.iter().copied().collect(),
+                                data,
+                                parsed: true,
+                                arithmetic_ok: true,
+                                decode_invalid,
+                                serves,
+                            });
+                        }
+                        *cover.entry("divergent_same_name".into()).or_insert(0) += 1;
                     }
                     // Oversized coordination objects beyond manifests:
                     // leases and intents above the bound read as absent.
@@ -20737,11 +21016,30 @@ mod tests {
                 }
             }
 
-            // Derive per-rel outcomes exactly: each group's floor is the
-            // strongest replicated *decodable* claim (real manifests
-            // contribute 3 on sealed rels; impossible shard counts are
-            // candidacy- and floor-excluded), and a forged candidate
-            // passes when its replication reaches max(data, floor).
+            // Resolve same-name overwrites: the LAST write to a
+            // (name, site) pair survives — earlier bodies under the
+            // same name keep only the sites they still hold.
+            for (fi, f) in forges.iter_mut().enumerate() {
+                let name_rel = f.name_rel.clone();
+                f.sites
+                    .retain(|index| manifest_owner.get(&(name_rel.clone(), *index)) == Some(&fi));
+            }
+
+            // Derive per-rel outcomes exactly. Replication is per
+            // *content key*: gather counts a body's sites across ALL
+            // names (union over forges sharing `key`); prune counts it
+            // among the surviving name's own entries only. The real
+            // generations are key 0 — their body exists at the real
+            // manifest names on the sealed sites (e1.w-real on the
+            // base five; plus e2.w-real2 on the rotated set when the
+            // dim rotated).
+            let real_sites: std::collections::BTreeSet<usize> = if rotate > 0 {
+                (0..5).chain(rotated_set.iter().copied()).collect()
+            } else {
+                (0..5).collect()
+            };
+            let real_epoch: u64 = if rotate > 0 { 2 } else { 1 };
+            let real_writer: &'static str = if rotate > 0 { "w-real2" } else { "w-real" };
             let mut may_win: std::collections::BTreeMap<&'static str, bool> =
                 std::collections::BTreeMap::new();
             let mut serving: std::collections::BTreeMap<&'static str, Vec<Vec<u8>>> =
@@ -20749,49 +21047,240 @@ mod tests {
             // Per-file refusal contract: a quorum-replicated but
             // unverifiable winner blocks only its own rel — the rel is
             // reported in files_incomplete/files_blocked, never serves,
-            // and never aborts the gather. A rel whose passing
-            // candidates are ALL decode-invalid is deterministically
-            // blocked; a mix of invalid and serving candidates resolves
-            // by manifest order, so it sits in the ambiguous band.
+            // and never aborts the gather. The elected candidate is
+            // modeled exactly, so a decode-invalid winner is
+            // deterministically blocked.
             let mut det_blocked: std::collections::BTreeSet<&'static str> =
                 std::collections::BTreeSet::new();
+            // Prune's reconstructability: only lawful when the winning
+            // (epoch, writer) NAME carries a content key whose
+            // name-local replication reaches max(its data, floor) —
+            // divergent bodies under that name count separately.
+            let mut prune_evicts: std::collections::BTreeMap<&'static str, bool> =
+                std::collections::BTreeMap::new();
+            // Post-prune outcomes per rel: sealed bytes must come back,
+            // a forged payload may lawfully be served, or the rel is
+            // deterministically blocked.
+            let mut post_must_sealed: std::collections::BTreeSet<&'static str> =
+                std::collections::BTreeSet::new();
+            let mut post_det_blocked: std::collections::BTreeSet<&'static str> =
+                std::collections::BTreeSet::new();
+            let mut post_serving: std::collections::BTreeMap<&'static str, Vec<Vec<u8>>> =
+                std::collections::BTreeMap::new();
             let mut expected_incomplete = 0u64;
-            let mut ambiguous_incomplete = 0u64;
+            let ambiguous_incomplete = 0u64;
             for rel in rels {
-                let any_manifest_object = forges.iter().any(|f| f.rel == rel);
+                // Oversized/unparseable manifest objects are skipped at
+                // LISTING time — they are invisible to both gather's
+                // election and prune's name seniority, so "visible"
+                // means a parseable body.
                 let group: Vec<&Forge> =
                     forges.iter().filter(|f| f.rel == rel && f.parsed).collect();
-                let real_floor = if sealed.contains_key(rel) { 3 } else { 0 };
-                let floor_rel = real_floor.max(
+                let any_manifest_object = !group.is_empty();
+                // Total per-key replication across all names, plus the
+                // sealed sites for the real key.
+                let rep_of = |f: &&Forge| -> usize {
+                    let mut union = f.sites.clone();
+                    for other in &group {
+                        if other.key == f.key {
+                            union.extend(other.sites.iter().copied());
+                        }
+                    }
+                    if f.key == 0 {
+                        union.extend(real_sites.iter().copied());
+                    }
+                    union.len()
+                };
+                let floor_rel = (if sealed.contains_key(rel) { 3 } else { 0 }).max(
                     group
                         .iter()
                         .filter(|f| f.arithmetic_ok)
-                        .map(|f| f.data.min(f.rep))
+                        .map(|f| f.data.min(rep_of(f)))
                         .max()
                         .unwrap_or(0),
                 );
-                let passing: Vec<&&Forge> = group
+                // Gather's election: candidates in (epoch, writer)
+                // descending order — within one name, first-occurrence
+                // site order — each content key tried once; the first
+                // reaching max(its data, floor) is elected. The real
+                // generation stands as the lowest-seniority candidate
+                // on sealed rels.
+                let real_forge = Forge {
+                    rel,
+                    epoch: real_epoch,
+                    writer: real_writer.to_string(),
+                    name_rel: super::erasure_site_manifest_rel(rel, real_epoch, real_writer),
+                    key: 0,
+                    sites: real_sites.clone(),
+                    data: 3,
+                    parsed: true,
+                    arithmetic_ok: true,
+                    decode_invalid: false,
+                    serves: sealed.get(rel).cloned(),
+                };
+                let mut ordered: Vec<(u64, &str, usize, &Forge)> = group
                     .iter()
-                    .filter(|f| f.arithmetic_ok && f.rep >= f.data.max(floor_rel))
+                    .map(|f| {
+                        (
+                            f.epoch,
+                            f.writer.as_str(),
+                            *f.sites.iter().min().unwrap_or(&usize::MAX),
+                            *f,
+                        )
+                    })
                     .collect();
-                may_win.insert(rel, !passing.is_empty());
-                for f in &passing {
-                    if let Some(payload) = &f.serves {
+                if sealed.contains_key(rel) {
+                    ordered.push((real_epoch, real_writer, 0, &real_forge));
+                }
+                ordered.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then(a.2.cmp(&b.2)));
+                let mut seen_keys = std::collections::BTreeSet::new();
+                let mut elected: Option<&Forge> = None;
+                for (_, _, _, f) in &ordered {
+                    if !f.arithmetic_ok {
+                        continue;
+                    }
+                    if !seen_keys.insert(f.key) {
+                        continue;
+                    }
+                    if rep_of(f) >= f.data.max(floor_rel) {
+                        elected = Some(*f);
+                        break;
+                    }
+                }
+                // `may_win` means "a forged body can displace the sealed
+                // bytes" — an elected real key serves sealed bytes
+                // under any name.
+                may_win.insert(rel, elected.map(|f| f.key != 0).unwrap_or(false));
+                if let Some(winner) = elected {
+                    if winner.decode_invalid {
+                        det_blocked.insert(rel);
+                        expected_incomplete += 1;
+                    } else if let Some(payload) = &winner.serves {
                         serving.entry(rel).or_default().push(payload.clone());
                     }
                 }
-                let invalid_passing = passing.iter().filter(|f| f.decode_invalid).count();
-                if !passing.is_empty() && invalid_passing == passing.len() {
-                    det_blocked.insert(rel);
-                    expected_incomplete += 1;
-                } else if invalid_passing > 0 {
-                    ambiguous_incomplete += 1;
-                }
                 // A forged-only rel (no sealed generation) reports
                 // incomplete whenever a manifest object exists for it
-                // — parseable or not — but no candidate can lawfully win.
-                if !sealed.contains_key(rel) && passing.is_empty() && any_manifest_object {
+                // — parseable or not — but no candidate can lawfully
+                // win.
+                if !sealed.contains_key(rel) && elected.is_none() && any_manifest_object {
                     expected_incomplete += 1;
+                }
+                // Prune's winner name: the most senior (epoch, writer)
+                // among name-eligible entries (unparseable bodies and
+                // arithmetic-ok ones count; arithmetically impossible
+                // bodies do not). Real names compete too — a rel with
+                // no name-eligible forgery is won by the real
+                // generation and nothing real is deleted.
+                let mut name_pool: Vec<(u64, &str)> = forges
+                    .iter()
+                    .filter(|f| f.rel == rel)
+                    .filter(|f| f.parsed && f.arithmetic_ok)
+                    .map(|f| (f.epoch, f.writer.as_str()))
+                    .collect();
+                if sealed.contains_key(rel) {
+                    name_pool.push((1, "w-real"));
+                    if rotate > 0 {
+                        name_pool.push((2, "w-real2"));
+                    }
+                }
+                let winner_name = name_pool.into_iter().max();
+                let evicts = match winner_name {
+                    Some((we, ww)) => forges
+                        .iter()
+                        .filter(|f| f.rel == rel && f.epoch == we && f.writer == ww)
+                        .filter(|f| f.parsed && f.arithmetic_ok)
+                        .any(|f| {
+                            let local: std::collections::BTreeSet<usize> = forges
+                                .iter()
+                                .filter(|g| {
+                                    g.rel == rel
+                                        && g.epoch == we
+                                        && g.writer == ww
+                                        && g.key == f.key
+                                })
+                                .flat_map(|g| g.sites.iter().copied())
+                                .collect();
+                            local.len() >= f.data.max(floor_rel)
+                        }),
+                    None => false,
+                };
+                prune_evicts.insert(rel, evicts);
+                // Post-prune election for this rel: when the winning
+                // name lawfully reconstructs, juniors (including the
+                // real generations) are deleted — surviving candidates
+                // are that name's own bodies and replication collapses
+                // to name-local counts, with the floor recomputed over
+                // what survives. When nothing is evicted the pre-prune
+                // election stands.
+                let post_elected: Option<&Forge> = if evicts {
+                    let (we, ww) = winner_name.unwrap();
+                    let mut survivors: Vec<&Forge> = forges
+                        .iter()
+                        .filter(|f| f.rel == rel && f.parsed && f.epoch == we && f.writer == ww)
+                        .collect();
+                    let local_rep = |f: &&Forge| -> usize {
+                        forges
+                            .iter()
+                            .filter(|g| {
+                                g.rel == rel
+                                    && g.parsed
+                                    && g.key == f.key
+                                    && g.epoch == we
+                                    && g.writer == ww
+                            })
+                            .flat_map(|g| g.sites.iter().copied())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                    };
+                    let floor_post = survivors
+                        .iter()
+                        .filter(|f| f.arithmetic_ok)
+                        .map(|f| f.data.min(local_rep(f)))
+                        .max()
+                        .unwrap_or(0);
+                    survivors.sort_by(|a, b| {
+                        a.sites
+                            .iter()
+                            .min()
+                            .unwrap_or(&usize::MAX)
+                            .cmp(b.sites.iter().min().unwrap_or(&usize::MAX))
+                    });
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut w = None;
+                    for f in &survivors {
+                        if !f.arithmetic_ok || !seen.insert(f.key) {
+                            continue;
+                        }
+                        if local_rep(f) >= f.data.max(floor_post) {
+                            w = Some(*f);
+                            break;
+                        }
+                    }
+                    w
+                } else {
+                    elected
+                };
+                match post_elected {
+                    Some(w) if w.decode_invalid => {
+                        post_det_blocked.insert(rel);
+                    }
+                    Some(w) if w.key == 0 => {
+                        post_must_sealed.insert(rel);
+                    }
+                    Some(w) => {
+                        if let Some(payload) = &w.serves {
+                            post_serving.entry(rel).or_default().push(payload.clone());
+                        }
+                    }
+                    None => {
+                        // Only reported blocked when the rel actually
+                        // has manifest objects for gather to inspect —
+                        // an unsealed rel with none is simply absent.
+                        if !sealed.contains_key(rel) && any_manifest_object {
+                            post_det_blocked.insert(rel);
+                        }
+                    }
                 }
             }
 
@@ -20802,7 +21291,8 @@ mod tests {
             let output = root.join("gathered");
             let gather = super::erasure_gather_sites(&mapped, &output);
             let check_tree = |dir: &std::path::Path,
-                              label: &str|
+                              label: &str,
+                              serving: &std::collections::BTreeMap<&'static str, Vec<Vec<u8>>>|
              -> (std::collections::BTreeMap<String, Vec<u8>>, usize) {
                 let gathered = erasure_tree_map(dir);
                 let mut lawful_forged = 0usize;
@@ -20834,7 +21324,7 @@ mod tests {
             };
             match &gather {
                 Ok(report) => {
-                    let (gathered, lawful_forged) = check_tree(&output, "gather");
+                    let (gathered, lawful_forged) = check_tree(&output, "gather", &serving);
                     *cover.entry("forged_won_lawful".into()).or_insert(0) += lawful_forged as u64;
                     for rel in sealed.keys() {
                         let present = gathered.get(rel.as_str());
@@ -20932,8 +21422,30 @@ mod tests {
                 }
             }
             let prune = prune.expect("seed: prune refused past the real lease TTL");
+            let pre_listed: Vec<String> = (0..7)
+                .flat_map(|index| {
+                    let mut names = Vec::new();
+                    let mut stack = vec![root.join(format!("s{index}/manifest"))];
+                    while let Some(dir) = stack.pop() {
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                if path.is_dir() {
+                                    stack.push(path);
+                                } else {
+                                    names.push(format!(
+                                        "s{index}/{}",
+                                        entry.file_name().to_string_lossy()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    names
+                })
+                .collect();
             for rel in sealed.keys() {
-                if may_win[rel.as_str()] {
+                if prune_evicts[rel.as_str()] {
                     continue;
                 }
                 let basename = rel.rsplit('/').next().unwrap();
@@ -20970,28 +21482,62 @@ mod tests {
             let post = super::erasure_gather_sites(&mapped, &post_output);
             match &post {
                 Ok(report) => {
-                    let (gathered, lawful_forged) = check_tree(&post_output, "post-prune");
+                    let (gathered, lawful_forged) =
+                        check_tree(&post_output, "post-prune", &post_serving);
                     *cover.entry("forged_won_lawful".into()).or_insert(0) += lawful_forged as u64;
                     for rel in sealed.keys() {
                         let present = gathered.get(rel.as_str());
-                        if !may_win[rel.as_str()] {
+                        if post_must_sealed.contains(rel.as_str()) {
                             assert_eq!(
                                 present,
                                 Some(&sealed[rel]),
                                 "seed {seed}: post-prune gather lost sealed {rel}"
                             );
+                        } else if post_det_blocked.contains(rel.as_str()) {
+                            assert!(
+                                present.is_none(),
+                                "seed {seed}: post-prune gather served blocked {rel}"
+                            );
+                        } else {
+                            assert!(
+                                present.is_some(),
+                                "seed {seed}: post-prune gather lost {rel} entirely"
+                            );
                         }
                     }
-                    for rel in &det_blocked {
+                    for rel in &post_det_blocked {
                         assert!(
                             !gathered.contains_key(*rel),
                             "seed {seed}: post-prune gather served blocked {rel}"
                         );
+                        let listed: Vec<String> = (0..7)
+                            .flat_map(|index| {
+                                let mut names = Vec::new();
+                                let mut stack = vec![root.join(format!("s{index}/manifest"))];
+                                while let Some(dir) = stack.pop() {
+                                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                                        for entry in entries.flatten() {
+                                            let path = entry.path();
+                                            if path.is_dir() {
+                                                stack.push(path);
+                                            } else {
+                                                names.push(format!(
+                                                    "s{index}/{}",
+                                                    entry.file_name().to_string_lossy()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                names
+                            })
+                            .collect();
                         assert!(
                             report["files_blocked"]
                                 .as_array()
                                 .is_some_and(|b| b.iter().any(|v| v.as_str() == Some(*rel))),
-                            "seed {seed}: post-prune gather did not report blocked {rel}: {report}"
+                            "seed {seed}: post-prune gather did not report blocked {rel}: {report} \
+                             forges={forges:?} manifests={listed:?} pre={pre_listed:?} prune={prune}"
                         );
                     }
                 }
