@@ -1,5 +1,12 @@
 # AgentFS
 
+> **Experimental:** Every future release must read v1 volumes. Rollback to an
+> older binary uses a verified pre-upgrade backup, restored to a fresh path.
+> The workload support envelope and storage-failure qualification are still
+> open. Do not use AgentFS as the only copy of valuable data. See the
+> [format contract](docs/FORMAT.md), [operations runbook](docs/OPERATIONS.md),
+> and [readiness audit](docs/PRODUCTION_READINESS.md).
+
 AgentFS is a from-scratch, Linux-first implementation of an **agent-native filesystem core**. It is not a POSIX clone; its kernel-compatibility path is a writable Linux FUSE projection over the atomic object core. At its center is a working storage engine plus CLI built around a different claim:
 
 > The truth should not be a mutable tree of files. The truth should be immutable content, an append-only transaction log, and cheap temporal namespaces projected over that content.
@@ -210,6 +217,13 @@ printf 'secret\n' | ./target/release/afs --key-file "$KEY" put "$VOL_EXT" secret
 
 Run `./target/release/afs --help` or a subcommand with `--help` for exact flags.
 
+Operational backup, restore, upgrade, rollback, and incident-recovery
+procedures are in [docs/OPERATIONS.md](docs/OPERATIONS.md). The v1
+backward-readability contract is in [docs/FORMAT.md](docs/FORMAT.md), with an
+immutable reader fixture at `tests/fixtures/volume-v1`. See the
+[production-readiness audit](docs/PRODUCTION_READINESS.md) for the remaining
+release blockers.
+
 
 ## Operation DAGs
 
@@ -257,15 +271,28 @@ The output report lists executed operations and the worldline transactions creat
 
 ## Benchmark evidence
 
-Benchmarks were run on `nolan@10.0.0.9` (8 QEMU vCPUs, ext4, shared host with variable load) using the release binary. Workload: 10,000 unique synthetic files of 4 KiB each, 39.06 MiB total. AgentFS ingest used `Durability::Relaxed`; the host baseline wrote the same files sequentially with normal host filesystem calls on the same disk. Reads were warm-cache parallel reads. The synthetic payload is deliberately high-entropy, so the content query exercises the bounded-index exact-scan fallback. These are microbenchmarks, not a universal throughput guarantee.
+Single-run relaxed-mode benchmarks on `nolan@10.0.0.9` (Ubuntu 24.04,
+Linux 6.8, 4 vCPUs, 48 GiB RAM, ext4 on LVM-backed virtual storage) used
+unique synthetic 4 KiB files. Reads were warm-cache parallel reads. These
+aggregate throughput samples are not latency percentiles, repeated-run
+variance, or durable-write results, and do not define a general support
+envelope.
 
-| operation | AgentFS observed | host-file baseline | approximate result |
+| Dataset | Ingest | Parallel reads | Content query |
 |---|---:|---:|---:|
-| batch ingest | 67,295 files/s, 262.9 MiB/s | 5,844 files/s, 22.8 MiB/s | ~11.5x files/s |
-| parallel readback | 273,413 files/s, 1.04 GiB/s | 41,240 files/s, 161 MiB/s | ~6.6x files/s |
-| exact content query | 103,393 files/s, 39 MiB in 96.7 ms | not measured | parallel exact verification |
+| 10,000 files (39.1 MiB) | 5,921 files/s (23.1 MiB/s) | 4,138 files/s (16.2 MiB/s) | 4,937 files/s |
+| 100,000 files (390.6 MiB) | 4,234 files/s (16.5 MiB/s) | 5,785 files/s (22.6 MiB/s) | 4,364 files/s |
 
-The important part is not the exact number. It is the shape of the design: bulk ingestion avoids per-file namespace commits and per-file write syscalls, while reads and search are naturally parallel because chunks are immutable.
+These were one relaxed-mode run per size. A separate four-run durable test
+used one writer and four concurrent readers over 10,000 high-entropy 4 KiB
+files: durable writes measured 42.1–44.8 transactions/s, write p95 latency
+90.5–91.3 ms and p99 97.5–99.0 ms. All runs passed full verification and
+`doctor`. Reproduce this workload with
+[`examples/qualify_durable_load.rs`](examples/qualify_durable_load.rs). The
+`bench` command itself always uses `Durability::Relaxed`; neither sample
+defines a general service guarantee. See
+[docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for per-run results
+and remaining load qualification.
 
 ## Library sketch
 
@@ -396,14 +423,18 @@ The useful kind of delusion is the one with an implementation path.
 
 ## Verification
 
-On the remote build host, the final validation was:
+The fixture-inclusive release gate passed on `nolan@10.0.0.9` at
+`/tmp/agentfs-release-gate-v1-final-20261211`: formatting, Clippy
+(`-D warnings`), focused backup-alias and provenance regressions, full serial
+tests, release build, version output, and binary hash. Results: 29 library
+passed; 131 CLI passed/1 ignored; 160 core passed/1 ignored; 9 FUSE passed;
+0 doc tests. The long fault soak is intentionally ignored by default.
 
-```sh
-cd ~/work/agentfs
-~/.forge/bin/forge test
-~/.forge/bin/forge clippy --all-targets -- -D warnings
-~/.forge/bin/forge build --release
-./target/release/afs bench /tmp/<fresh-volume> --files 10000 --size 4096 --baseline
-```
-
-Final validation completed on `nolan@10.0.0.9`: formatting passed, Clippy passed with warnings denied, **303 tests passed** (29 library unit tests, 109 CLI tests with 1 ignored erasure fault soak, 156 core integration tests with 1 ignored long-running soak, and 9 FUSE-mount tests), and the release build completed. Integration coverage now includes writable FUSE mounts, mmap writeback, xattrs, chmod persistence, recursive rename, open-unlinked-file semantics, mount-process kill recovery after fsync, a SIGKILL soak that kills a writer mid-batch at varied delays and always reopens to one complete atomic generation with zero bad chunks, incremental backup/restore verification, live backup/replication against an open writer with concurrent commits, SSH replication generation ordering/publication shell tests, lineage identity creation/adoption/propagation and cross-lineage refusal, appendable-hardlink separation, and retention-selection safety refusals, crash/corruption recovery including fail-closed journal transaction continuity (a missing segment or dropped transaction can never silently yield a wrong state at a plausible head), streaming IO, DAG execution, capability revocation, external key creation/migration/rotation/resume, ciphertext-only backup replication, fail-closed wrong-key behavior, GC, doctor health checks, and index behavior. Release validation additionally ran real SSH same-transaction/incremental/external-key/metachar-path/space-path/interrupted-transfer/writable-failover/concurrent-publisher smoke coverage against `10.0.0.9`; lineage-specific SSH smokes proved first-publication identity binding, same-lineage repeat replication, pre-allocation refusal for conflicting/malformed/symlinked remote identities, explicit one-time legacy remote adoption, subsequent enforcement without the migration flag, CLI adoption of a legacy source, and ciphertext-only external-key lineage replication. Restore-specific SSH smokes proved internal-key content/identity restore, external-key ciphertext-only restore, space-containing remote/local paths, existing-destination refusal, and malformed-remote-generation refusal without creating the local destination. Watch-mode smokes proved verified unchanged rounds skip without generation churn, changed rounds stage a new generation, and `--watch` repeats continuously. Status smokes proved zero-lag and one-transaction-lag reporting against a live SSH replica. Logical replication frame tests proved exact-state reproduction, idempotent retry, base-digest refusal, divergence refusal, pre-write chunk authentication, two-phase prepare/commit visibility, duplicate prepare retry, and conflicting-prepare rejection. Synchronous-coordinator tests proved pre-commit prepare failure, ambiguous remote-commit failure state handling, and exact local replica visibility before write acknowledgement; real SSH writable-mount smokes replicated writes to a direct replica with matching final state digests and no pending prepare record, then proved that claiming a newer replica epoch makes stale-mount writes fail before either side advances. Two-phase recovery tests prove abort removes an uncommitted prepared transaction and permits exact retry. State-digest SSH smokes proved exact-replica equality, same-height split-brain detection, refusal to overwrite a mutated published generation without creating a replacement generation, and digest-checked restore. Erasure-coordination tests additionally inject clock *rate* skew (fast and slow clocks, at and beyond the documented ~3x ratchet bound) and mid-phase visibility hiding (`hide-after`), proving a single winner with typed refusals and deterministic convergence in every case. The benchmark output above came from the release binary.
+The frozen v1 volume fixture is included in the core suite. The final release
+binary and its matching provenance manifest are recorded under
+`/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build VM.
+See [docs/READINESS-CHECKPOINT.md](docs/READINESS-CHECKPOINT.md) for the gate
+results. The v1 compatibility and backup-based rollback promise is adopted.
+Physical power-loss testing, deployment-specific restore,
+signed/reproducible artifacts, and workload qualification remain open; see the
+[production-readiness audit](docs/PRODUCTION_READINESS.md).

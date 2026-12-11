@@ -1,0 +1,235 @@
+# AgentFS backup, restore, upgrade, and recovery runbook
+
+This runbook covers AgentFS volume format v1 and its backup-based rollback
+policy. Every future release must read v1 volumes; the immutable fixture test
+is part of the release gate. Keep an independent verified backup. This
+compatibility promise does not establish suitability for a particular
+workload or storage failure domain. Do not use AgentFS as the only copy of
+valuable data.
+
+## Before first use
+
+Record the exact AgentFS binary version and SHA-256, the volume path, whether
+the volume uses an internal or external encryption key, the key's independent
+recovery location, and the filesystem/device hosting each copy. Keep at least
+one backup outside the failure domain of the primary volume. A second path on
+the same disk is not an independent backup.
+
+Use `DataAndJournal` durability for persistent data. `Relaxed` is for
+disposable workspaces and benchmarks. Do not assume a successful command
+protects against a controller that lies about flushes, media loss, filesystem
+bugs, or a whole-host failure.
+
+For a volume created before `volume.id` existed, reconcile its lineage first
+and run `afs adopt-volume-id VOLUME` before relying on lineage checks for
+backups or replicas. Never adopt two ambiguous copies independently.
+
+## Create and verify a local backup
+
+Set paths explicitly and use a destination separate from the source:
+
+```sh
+AFS=/opt/agentfs/releases/v0.1.138/afs
+VOLUME=/srv/agentfs/work
+BACKUP=/mnt/backup-disk/agentfs/work
+KEY=/secure-keys/agentfs-work.key # omit for internal-key volumes
+
+"$AFS" --version
+"$AFS" doctor "$VOLUME"
+"$AFS" verify "$VOLUME"
+"$AFS" backup "$VOLUME" "$BACKUP"
+"$AFS" doctor "$BACKUP"
+"$AFS" verify "$BACKUP"
+"$AFS" inspect "$VOLUME"
+"$AFS" inspect "$BACKUP"
+```
+
+For external-key volumes, pass the same key to every command that opens the
+volume, and store the key separately from the backup:
+
+```sh
+"$AFS" --key-file "$KEY" doctor "$VOLUME"
+"$AFS" --key-file "$KEY" backup "$VOLUME" "$BACKUP"
+"$AFS" --key-file "$KEY" doctor "$BACKUP"
+"$AFS" --key-file "$KEY" verify "$BACKUP"
+```
+
+The backup command coordinates with AgentFS writers. It refuses to back up
+the source itself or a parent/child path that could overlap it. For an
+unmounted volume, use the ordinary command above. For a mounted volume, use
+`backup VOLUME DESTINATION --live`; this uses the snapshot lock so each
+mutation is wholly before or after the captured snapshot. Do not use ordinary
+file-by-file `cp` or `rsync` on a live volume.
+
+Treat `doctor` or `verify` errors and nonzero bad-chunk counts as a failed
+backup. Preserve the previous known-good backup and investigate; do not run
+`repair` as a generic recovery step. `repair` is only for the rebuildable
+derived-state findings it documents and does not reconstruct missing user
+data.
+
+## Restore a local backup
+
+Restore into a new, empty path. Keep the source backup untouched until the
+restored copy has passed verification and application-level checks:
+
+```sh
+set -euo pipefail
+AFS=/opt/agentfs/releases/v0.1.138/afs
+BACKUP=/mnt/backup-disk/agentfs/work
+RESTORE=/srv/agentfs/recovered-work
+if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
+  echo "restore destination already exists: $RESTORE" >&2
+  exit 1
+fi
+mkdir -p -- "$(dirname -- "$RESTORE")"
+STAGING=$(mktemp -d "${RESTORE}.staging.XXXXXX")
+trap 'rm -rf -- "$STAGING"' EXIT
+cp -a -- "$BACKUP"/. "$STAGING"/
+sync -f "$STAGING"
+"$AFS" doctor "$STAGING"
+"$AFS" verify "$STAGING"
+"$AFS" inspect "$STAGING"
+# Run application-level checks against STAGING before publication.
+if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
+  echo "restore destination appeared during recovery: $RESTORE" >&2
+  exit 1
+fi
+mv -T -- "$STAGING" "$RESTORE"
+sync -f "$(dirname -- "$RESTORE")"
+```
+
+For external-key volumes, use `--key-file "$KEY"` on all three AgentFS
+commands. The secret key is not copied into an external-key backup. Losing the
+key makes its encrypted chunks unreadable. Internal-key backups include
+`capability.key`; protect them with the same access controls as the source.
+
+Compare `head_tx`, `state_digest`, and `volume_id` from `inspect` against the
+backup's recorded pre-incident output when available. Then exercise
+application-specific reads on the restored volume before directing writers
+to it. Do not point a production writer at it until the failed primary is
+fenced off; this project does not automatically elect a replacement writer.
+
+## SSH disaster-recovery replica
+
+Asynchronous `replicate-ssh` publishes verified immutable generations; it is
+not synchronous write acknowledgement. Check the replica before an incident:
+
+```sh
+"$AFS" status-ssh "$VOLUME" user@backup-host:/srv/agentfs/work
+```
+
+Restore the currently published generation to a fresh local path:
+
+```sh
+set -euo pipefail
+AFS=/opt/agentfs/releases/v0.1.138/afs
+RESTORE=/srv/agentfs/recovered-work
+if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
+  echo "restore destination already exists: $RESTORE" >&2
+  exit 1
+fi
+"$AFS" restore-ssh user@backup-host:/srv/agentfs/work "$RESTORE"
+"$AFS" doctor "$RESTORE"
+"$AFS" verify "$RESTORE"
+```
+
+For external-key volumes, provide both the local and remote key paths:
+
+```sh
+"$AFS" --key-file "$KEY" restore-ssh \
+  user@backup-host:/srv/agentfs/work "$RESTORE" \
+  --remote-key-file /secure-keys/agentfs-work.key
+```
+
+Restore refuses an existing destination and
+publishes only after transfer, lineage, state, and chunk verification.
+Keep the old primary fenced off before promoting or writing to a restored
+copy. An asynchronous replica can be behind; record and accept its reported
+recovery point before promotion.
+
+## Upgrade and rollback
+
+All future releases must be able to read v1 volumes. Rollback to an older
+binary is supported by restoring the verified pre-upgrade backup and opening
+that restored copy with the old binary. The old binary is not promised to read
+the newer binary's modified volume. Follow this sequence for every upgrade:
+
+1. Record the old binary's version and SHA-256; retain that exact executable.
+2. Quiesce writers, or use `backup --live` for the pre-upgrade backup. Run
+   `doctor`, `verify`, and `inspect` on source and backup, and preserve their
+   output with the change record.
+3. Copy the backup to a separate test path. Run the candidate binary's
+   `doctor`, `verify`, and representative workload against that copy. The
+   candidate release must pass the frozen v1 compatibility fixture included
+   in the full release gate. Never qualify an upgrade by opening the only
+   production volume first.
+4. Schedule a maintenance window, fence all writers, take a final backup,
+   then switch the executable using your platform's atomic deployment method.
+   Keep the old binary and pre-upgrade backup unchanged.
+5. Start one writer, check `doctor`/`inspect`, then run application-level
+   read/write checks. Monitor errors and backup health before returning to
+   normal use.
+6. To roll back, stop and fence every new-version writer. Restore the
+   pre-upgrade backup into a *new* path and open that copy with the retained
+   old binary. Never point the old binary at the volume modified by the newer
+   release; compatibility is guaranteed in the forward direction (future
+   readers read v1), not for a newer on-disk state read by an older binary.
+
+Keep the failed upgraded volume for diagnosis. Never overwrite the only
+pre-upgrade backup during rollback.
+
+## Incident triage
+
+1. Stop new writes and fence the affected volume from other writers.
+2. Preserve a byte-for-byte incident copy before repair attempts. Keep logs,
+   binary version/hash, key-custody state, and `inspect`/`doctor` output.
+3. Run `doctor` and `verify` against a copy first. `doctor` can report damaged
+   volumes without mutating them; `repair` writes derived state and should
+   only be run after reviewing its report and on a preserved copy.
+4. Restore a verified backup to a fresh path. Keep the damaged original and
+   backup until the restored data is accepted.
+5. If the key is missing/wrong, manifests disagree, the journal is damaged,
+   or replica states diverge, stop and preserve evidence. Do not delete
+   coordination files, rewrite journal/slab files, or force failover based
+   only on a timeout.
+
+## Recovery drill record
+
+Run the synthetic CLI backup/restore drill against the exact release binary
+before approving an upgrade or release:
+
+```sh
+scripts/backup_restore_smoke.sh /absolute/path/to/afs
+```
+
+It tests internal-key and external-key local backup, restore to a fresh path,
+doctor/verify, payload equality, and that external backups omit the operator
+key. It uses temporary synthetic data; it is not a substitute for restoring
+an actual deployment backup on the deployment's storage and key-custody path.
+
+For each drill, record the date, AgentFS version/hash, source and backup
+storage failure domains, key-recovery result, backup head transaction and
+state digest, restore duration, verification output, application-level checks,
+and observed recovery point. A backup that has never been restored is not a
+demonstrated recovery path.
+
+## Release-readiness boundary
+
+Run the repository's repeatable local release gate on the intended build host
+with the pinned Forge installation:
+
+```sh
+scripts/release_gate.sh
+```
+
+It runs format check, Clippy with warnings denied, the default full test suite,
+and a release build in sequence; logs and the binary SHA-256 are kept under
+`/tmp`. The long adversarial fault/fuzz soak is a separate extended gate and
+is not implied by this script.
+
+The v1 backward-readability and backup-based rollback policy is declared in
+[FORMAT.md](FORMAT.md) and enforced by the immutable fixture test. A
+workload-specific support envelope remains open. Production approval also
+requires qualification of the intended workload and recovery objectives, plus
+power-loss and deployment-specific restore drills under the target storage and
+key-custody conditions.

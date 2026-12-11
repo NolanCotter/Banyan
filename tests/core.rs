@@ -25,6 +25,27 @@ fn copy_dir_recursive(source: &Path, destination: &Path) {
     }
 }
 
+#[test]
+fn immutable_v1_volume_fixture_remains_readable() {
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume-v1");
+    copy_dir_recursive(&fixture, &root);
+
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n"
+    );
+    let volume = Volume::open(&root).expect("open v1 compatibility fixture");
+    assert_eq!(volume.head_tx(), 1);
+    assert_eq!(volume.get("main", "compatibility/v1.txt").unwrap(), PAYLOAD);
+    let report = volume.verify().expect("verify v1 fixture chunks");
+    assert_eq!(report.files_checked, 1);
+    assert_eq!(report.bytes_checked, PAYLOAD.len() as u64);
+    assert_eq!(report.bad_chunks, 0);
+}
+
 fn cloned_empty_volumes(temp: &TempDir) -> (Volume, Volume) {
     let source_root = temp.path().join("source");
     let replica_root = temp.path().join("replica");
@@ -116,6 +137,48 @@ fn backup_propagates_identity_and_refuses_cross_lineage_destination() {
     let other = Volume::create(&other_root).unwrap();
     assert_ne!(other.volume_identity().as_deref(), Some(identity.as_str()));
     assert!(volume.backup_to(&other_root).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_rejects_symlink_aliases_of_source_volume() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("volume");
+    let alias = temp.path().join("volume-alias");
+    let volume = Volume::create(&source).unwrap();
+    volume.put("main", "data", b"fixture".to_vec()).unwrap();
+    symlink(&source, &alias).unwrap();
+
+    assert!(volume.backup_to(&alias).is_err());
+    assert!(volume.backup_to(alias.join("nested-backup")).is_err());
+    assert!(!source.join("nested-backup").exists());
+    drop(volume);
+
+    // Opening through the alias must not make the real source path appear to
+    // be an independent backup destination either.
+    let aliased_volume = Volume::open(&alias).unwrap();
+    assert!(aliased_volume.backup_to(&source).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_rejects_symlink_parent_aliases_with_dotdot() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("real/volume");
+    let volume = Volume::create(&source).unwrap();
+    std::fs::create_dir_all(source.join("subdir")).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(source.join("subdir"), &alias).unwrap();
+
+    // The kernel resolves alias first, then applies `..`, so this path points
+    // back into the source volume. Lexically removing `alias/..` would miss it.
+    let destination = alias.join("../nested-backup");
+    assert!(volume.backup_to(&destination).is_err());
+    assert!(!source.join("nested-backup").exists());
 }
 
 #[test]
