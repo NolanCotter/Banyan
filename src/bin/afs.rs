@@ -18,7 +18,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Parser)]
 #[command(
     name = "afs",
-    version,
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (build=",
+        env!("AGENTFS_BUILD_ID"),
+        "; source=",
+        env!("AGENTFS_SOURCE_REV"),
+        "; tree=",
+        env!("AGENTFS_SOURCE_TREE_SHA256"),
+        ")"
+    ),
     about = "agent-native copy-on-write filesystem prototype"
 )]
 struct Cli {
@@ -848,8 +857,8 @@ fn main() -> Result<()> {
                         }
                         if renewal_coordinator.renew().is_err() {
                             eprintln!(
-                                "agentfs: synchronous replication lease renewal failed; further writes will be refused"
-                            );
+                                    "agentfs: synchronous replication lease renewal failed; further writes will be refused"
+                                );
                         }
                     }));
                     // Reintegrate degraded replicas in the background for
@@ -2315,7 +2324,7 @@ fn ssh_command_inner(
     script: &str,
     control_path: Option<&Path>,
 ) -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = Command::new(ssh_program());
     command
         .arg("-o")
         .arg("BatchMode=yes")
@@ -2342,6 +2351,12 @@ fn ssh_command_inner(
     }
     command.arg(target).arg(script);
     command
+}
+
+/// Select the SSH client executable. This lets the integration harness inject
+/// an isolated loopback client when a hermetic runner replaces PATH.
+fn ssh_program() -> std::ffi::OsString {
+    std::env::var_os("AGENTFS_SSH_BINARY").unwrap_or_else(|| "ssh".into())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3418,7 +3433,7 @@ impl SshReplicationEndpoint {
 
 impl Drop for SshReplicationEndpoint {
     fn drop(&mut self) {
-        let mut exit = Command::new("ssh");
+        let mut exit = Command::new(ssh_program());
         exit.arg("-o")
             .arg(format!("ControlPath={}", self.control_path.display()))
             .arg("-O")
@@ -3621,7 +3636,10 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             }
             return Err(agentfs::Error::InvalidInput(format!(
                 "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {}",
-                self.slots.lock().expect("replication slots lock poisoned").len(),
+                self.slots
+                    .lock()
+                    .expect("replication slots lock poisoned")
+                    .len(),
                 self.quorum,
                 first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
@@ -3638,7 +3656,10 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         if committed < self.quorum {
             return Err(agentfs::Error::InvalidInput(format!(
                 "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {}",
-                self.slots.lock().expect("replication slots lock poisoned").len(),
+                self.slots
+                    .lock()
+                    .expect("replication slots lock poisoned")
+                    .len(),
                 self.quorum,
                 first_error.unwrap_or_else(|| "quorum unreachable".to_string())
             )));
@@ -4750,7 +4771,7 @@ fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
             return Err(anyhow!(
                 "restore destination `{}` already exists",
                 destination.display()
-            ))
+            ));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -6624,7 +6645,7 @@ impl ErasureSite {
                             &self.describe(),
                             format!("reading {relative}: {error}"),
                         )
-                        .into())
+                        .into());
                     }
                 };
                 match file.metadata() {
@@ -6636,7 +6657,7 @@ impl ErasureSite {
                             &self.describe(),
                             format!("reading {relative}: {error}"),
                         )
-                        .into())
+                        .into());
                     }
                 }
                 let mut bytes = Vec::new();
@@ -7017,7 +7038,7 @@ impl ErasureSite {
                             &self.describe(),
                             format!("listing leases: {error}"),
                         )
-                        .into())
+                        .into());
                     }
                 }
                 Ok(erasure_scan_fault_filter(&self.describe(), names))
@@ -7091,7 +7112,7 @@ impl ErasureSite {
                             &self.describe(),
                             format!("listing intents: {error}"),
                         )
-                        .into())
+                        .into());
                     }
                 }
                 Ok(erasure_scan_fault_filter(&self.describe(), names))
@@ -7168,7 +7189,7 @@ impl ErasureSite {
                             &self.describe(),
                             format!("listing {relative}: {error}"),
                         )
-                        .into())
+                        .into());
                     }
                 }
                 names
@@ -9318,6 +9339,7 @@ fn erasure_spread_opts(
     let mut tracker = DeadlineTracker::new(opts.lease_ttl_ms);
     let mut floors = vec![0u64; sites.len()];
     let mut lease = claim_lease_set(sites, opts, data, &mut tracker, &mut floors)?;
+    let mut coordination_published = false;
     let result = erasure_spread_inner(
         input,
         sites,
@@ -9327,11 +9349,16 @@ fn erasure_spread_opts(
         &mut lease,
         &mut tracker,
         &mut floors,
+        &mut coordination_published,
     );
-    // Release on every exit — success, refusal, or error: a cleanly
-    // exiting process must not leave a live lease or intent behind for
-    // its TTL.
-    release_coordination(sites, opts, lease.epoch, lease.nonce);
+    // A clean success can withdraw its coordination. Before intent
+    // publication, failures have made no generation-visible changes and
+    // can also withdraw. Once intent publication begins, preserve the
+    // lease and intent on error: they prove a partial generation is
+    // incomplete until expiry/takeover resolves it.
+    if result.is_ok() || !coordination_published {
+        release_coordination(sites, opts, lease.epoch, lease.nonce);
+    }
     result
 }
 
@@ -9345,6 +9372,7 @@ fn erasure_spread_inner(
     lease: &mut ErasureLease,
     tracker: &mut DeadlineTracker,
     floors: &mut [u64],
+    coordination_published: &mut bool,
 ) -> Result<serde_json::Value> {
     let mut next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
     // Per-site manifest listing, fetched once while the lease makes it
@@ -9545,6 +9573,9 @@ fn erasure_spread_inner(
         files: planned_keys.iter().cloned().collect(),
     };
     for site in sites {
+        // Mark before the first write: even an ambiguous transport error
+        // may have persisted the intent remotely.
+        *coordination_published = true;
         site.write_object_atomic(
             &opts.writer,
             &erasure_intent_rel(lease.epoch, &opts.writer),
@@ -11216,7 +11247,16 @@ mod tests {
         ReplicationLease, ReplicationMembership, SshRestoreConfig,
     };
     use agentfs::{Volume, VolumeOpenOptions};
-    use clap::Parser as _;
+    use clap::{CommandFactory as _, Parser as _};
+
+    #[test]
+    fn version_reports_build_and_source_provenance() {
+        let version = Cli::command().get_version().unwrap().to_string();
+        assert!(version.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(version.contains(&format!("build={}", env!("AGENTFS_BUILD_ID"))));
+        assert!(version.contains(&format!("source={}", env!("AGENTFS_SOURCE_REV"))));
+        assert!(version.contains(&format!("tree={}", env!("AGENTFS_SOURCE_TREE_SHA256"))));
+    }
 
     #[test]
     fn bounded_read_accepts_within_limit() {
@@ -13561,7 +13601,7 @@ mod tests {
     }
 
     fn erasure_fault_remote_sites(root: &std::path::Path) -> Option<Vec<super::ErasureSite>> {
-        let available = std::process::Command::new("ssh")
+        let available = std::process::Command::new(super::ssh_program())
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -13755,7 +13795,7 @@ mod tests {
         root: &std::path::Path,
         fault: &str,
     ) -> std::process::ExitStatus {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 format!("tests::{test_name}"),
                 "--exact".to_string(),
@@ -13765,10 +13805,15 @@ mod tests {
             .env("AGENTFS_FAULT_CHILD", "1")
             .env("AGENTFS_FAULT_ROOT", root)
             .env("AGENTFS_ERASURE_FAULT", fault)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
+            .output()
+            .unwrap();
+        eprintln!(
+            "fault child {test_name} exited {}: {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.status
     }
 
     /// Short lease TTL in fault tests: a crashed child holds its lease
@@ -13777,6 +13822,16 @@ mod tests {
         super::ErasureSpreadOptions {
             writer: writer.to_string(),
             lease_ttl_ms: 2_000,
+            lease_wait_ms: 30_000,
+        }
+    }
+
+    /// Headroom for ordinary multi-phase battery spreads. Fault writers
+    /// keep their explicitly short leases so takeover timing stays tested.
+    fn erasure_fault_opts_with_headroom(writer: &str) -> super::ErasureSpreadOptions {
+        super::ErasureSpreadOptions {
+            writer: writer.to_string(),
+            lease_ttl_ms: 10_000,
             lease_wait_ms: 30_000,
         }
     }
@@ -13803,7 +13858,9 @@ mod tests {
                 erasure_fault_opts("w-child"),
             )
         };
-        let _ = super::erasure_spread_opts(&input, &sites, 3, 2, &opts);
+        if let Err(error) = super::erasure_spread_opts(&input, &sites, 3, 2, &opts) {
+            eprintln!("faulted spread returned before reaching its fault point: {error:#}");
+        }
         std::process::exit(42); // reaching here means the fault never fired
     }
 
@@ -16070,7 +16127,9 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-beta"),
                 ("AGENTFS_CHILD_INPUT", "c"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                // This is the takeover writer; give its full spread enough
+                // time after the zombie's intentionally short lease expires.
+                ("AGENTFS_CHILD_TTL_MS", "20_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "60_000"),
             ],
         );
@@ -16081,9 +16140,13 @@ mod tests {
             .filter(|ok| **ok)
             .count();
         assert_eq!(
-            oks, 1,
-            "zombie takeover: exactly one winner, zombie={:?} beta={:?}",
-            out_zombie.status, out_beta.status
+            oks,
+            1,
+            "zombie takeover: exactly one winner, zombie={:?} stderr={:?}; beta={:?} stderr={:?}",
+            out_zombie.status,
+            String::from_utf8_lossy(&out_zombie.stderr),
+            out_beta.status,
+            String::from_utf8_lossy(&out_beta.stderr)
         );
         for out in [&out_zombie, &out_beta] {
             if !out.status.success() {
@@ -16811,7 +16874,8 @@ mod tests {
             assert!(
                 oks <= 1,
                 "seed {seed}: at most one winner (both-refused is legal liveness                  loss), got first={:?} second={:?}",
-                out_first.status, out_second.status
+                out_first.status,
+                out_second.status
             );
             for out in [&out_first, &out_second] {
                 if !out.status.success() {
@@ -19351,7 +19415,14 @@ mod tests {
         let root = temp.path();
         let input = erasure_fault_fixture(root);
         let sites = erasure_fault_local_sites(root);
-        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-real")).unwrap();
+        super::erasure_spread_opts(
+            &input,
+            &sites,
+            3,
+            2,
+            &erasure_fault_opts_with_headroom("w-real"),
+        )
+        .unwrap();
 
         // Forge the senior manifest name `a.txt.e9.w-x` on three sites
         // with DIVERGENT bodies: s0 holds a byte-copy of the real e1
@@ -19578,13 +19649,24 @@ mod tests {
             let input = erasure_fault_fixture(root);
             let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             std::fs::write(input.join("a.txt"), b"superseding-content".repeat(300)).unwrap();
             for writer in ["w-gen1", "w-usurper"] {
-                let err =
-                    super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts(writer))
-                        .unwrap_err();
+                let err = super::erasure_spread_opts(
+                    &input,
+                    &sites,
+                    3,
+                    2,
+                    &erasure_fault_opts_with_headroom(writer),
+                )
+                .unwrap_err();
                 assert!(
                     format!("{err:#}").contains("(Divergent)"),
                     "(a) sealed generation must fence {writer}'s new content: {err:#}"
@@ -19607,11 +19689,23 @@ mod tests {
             let root = temp.path();
             let input = erasure_fault_fixture(root);
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             for writer in ["w-gen1", "w-recommit"] {
-                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts(writer))
-                    .unwrap_or_else(|err| panic!("(b) identical respread must adopt: {err:#}"));
+                super::erasure_spread_opts(
+                    &input,
+                    &sites,
+                    3,
+                    2,
+                    &erasure_fault_opts_with_headroom(writer),
+                )
+                .unwrap_or_else(|err| panic!("(b) identical respread must adopt: {err:#}"));
             }
             let output = root.join("restored");
             super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
@@ -19633,15 +19727,27 @@ mod tests {
             let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
             let gen1_b = std::fs::read(input.join("sub/b.bin")).unwrap();
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             // v2: a.txt removed (sealed gen-1 stays), b.bin adopted,
             // c.txt commits new at epoch 2.
             std::fs::remove_file(input.join("a.txt")).unwrap();
             std::fs::write(input.join("c.txt"), b"added-generation".repeat(250)).unwrap();
             let gen2_c = std::fs::read(input.join("c.txt")).unwrap();
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
-                .unwrap_or_else(|err| panic!("(c) add-file respread must commit: {err:#}"));
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen2"),
+            )
+            .unwrap_or_else(|err| panic!("(c) add-file respread must commit: {err:#}"));
             assert_eq!(
                 manifest_epochs(&root.join("s0"), "a.txt"),
                 vec![1],
@@ -19672,8 +19778,14 @@ mod tests {
             let input = erasure_fault_fixture(root);
             let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             let straggler = root.join("s4");
             use std::os::unix::fs::PermissionsExt;
             let mut perms = std::fs::metadata(&straggler).unwrap().permissions();
@@ -19692,15 +19804,26 @@ mod tests {
             }
             // Identical content converges regardless — adoption is
             // content-keyed, not generation-keyed.
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
-                .unwrap_or_else(|err| {
-                    panic!("(d) identical respread must adopt over straggler evidence: {err:#}")
-                });
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen2"),
+            )
+            .unwrap_or_else(|err| {
+                panic!("(d) identical respread must adopt over straggler evidence: {err:#}")
+            });
             // Divergent content still meets the sealed manifest.
             std::fs::write(input.join("a.txt"), b"post-straggler".repeat(300)).unwrap();
-            let err =
-                super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen3"))
-                    .unwrap_err();
+            let err = super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen3"),
+            )
+            .unwrap_err();
             assert!(
                 format!("{err:#}").contains("(Divergent)"),
                 "(d) divergent content must meet the straggler's sealed generation: {err:#}"
@@ -19720,8 +19843,14 @@ mod tests {
             let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
             let gen1_b = std::fs::read(input.join("sub/b.bin")).unwrap();
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             // Shadowed loser residue gives the pruner a deletion window.
             sites[0]
                 .write_object_atomic(
@@ -19765,8 +19894,14 @@ mod tests {
             let input = erasure_fault_fixture(root);
             let gen1_a = std::fs::read(input.join("a.txt")).unwrap();
             let sites = erasure_fault_local_sites(root);
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             let past = super::erasure_now_unix_ms().saturating_sub(60_000);
             let ghost_lease = super::ErasureLease {
                 writer: "w-ghost".to_string(),
@@ -19806,10 +19941,16 @@ mod tests {
                 "(f) prune removes residue, never the sealed generation"
             );
             std::fs::write(input.join("c.txt"), b"post-ghost".repeat(200)).unwrap();
-            super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-gen2"))
-                .unwrap_or_else(|err| {
-                    panic!("(f) new-file spread over ghost residue must commit: {err:#}")
-                });
+            super::erasure_spread_opts(
+                &input,
+                &sites,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen2"),
+            )
+            .unwrap_or_else(|err| {
+                panic!("(f) new-file spread over ghost residue must commit: {err:#}")
+            });
             let output = root.join("restored");
             super::erasure_gather_sites(&erasure_fault_mapped_sites(root), &output).unwrap();
             assert_eq!(std::fs::read(output.join("a.txt")).unwrap(), gen1_a);
@@ -20531,7 +20672,7 @@ mod tests {
                 &[
                     ("AGENTFS_CHILD_WRITER", "w-live"),
                     ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_CHILD_TTL_MS", "20_000"),
                     ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
                     ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "1_500"),
                 ],
@@ -20628,7 +20769,7 @@ mod tests {
                 &[
                     ("AGENTFS_CHILD_WRITER", "w-live"),
                     ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                    ("AGENTFS_CHILD_TTL_MS", "20_000"),
                     ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
                     ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "800"),
                 ],
@@ -20784,12 +20925,24 @@ mod tests {
             let root = temp.path();
             let input = erasure_fault_fixture(root);
             let original = site_set(root, &[0, 1, 2, 3, 4]);
-            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &original,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             std::fs::write(input.join("c.txt"), b"rotated-wave".repeat(300)).unwrap();
             let rotated = site_set(root, &[2, 3, 4, 5, 6]);
-            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-gen2"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &rotated,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen2"),
+            )
+            .unwrap();
             let out_rot = root.join("g-rotated");
             super::erasure_gather_sites(&mapped(root, &[2, 3, 4, 5, 6]), &out_rot).unwrap();
             assert_eq!(
@@ -20828,10 +20981,16 @@ mod tests {
                 )
                 .unwrap();
             let rotated = site_set(root, &[2, 3, 4, 5, 6]);
-            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-live"))
-                .unwrap_or_else(|error| {
-                    panic!("(b) retired-site lease must not block the rotated set: {error:#}")
-                });
+            super::erasure_spread_opts(
+                &input,
+                &rotated,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-live"),
+            )
+            .unwrap_or_else(|error| {
+                panic!("(b) retired-site lease must not block the rotated set: {error:#}")
+            });
             let output = root.join("gathered");
             super::erasure_gather_sites(&mapped(root, &[2, 3, 4, 5, 6]), &output).unwrap();
             assert_eq!(
@@ -20852,11 +21011,23 @@ mod tests {
             let input_a = erasure_fault_fixture(root);
             let input_b = erasure_divergent_input(root, "other");
             let set_a = site_set(root, &[0, 1, 2, 3, 4]);
-            super::erasure_spread_opts(&input_a, &set_a, 3, 2, &erasure_fault_opts("w-alpha"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input_a,
+                &set_a,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-alpha"),
+            )
+            .unwrap();
             let set_b = site_set(root, &[5, 6, 7, 8, 9]);
-            super::erasure_spread_opts(&input_b, &set_b, 3, 2, &erasure_fault_opts("w-beta"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input_b,
+                &set_b,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-beta"),
+            )
+            .unwrap();
             let union: Vec<Option<(usize, super::ErasureSite)>> = (0..10)
                 .map(|index| {
                     Some((
@@ -20889,8 +21060,14 @@ mod tests {
             let root = temp.path();
             let input = erasure_fault_fixture(root);
             let original = site_set(root, &[0, 1, 2, 3, 4]);
-            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &original,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             let almost_disjoint = site_set(root, &[4, 5, 6, 7, 8]);
             let divergent = erasure_divergent_input(root, "other");
             let refusal = super::erasure_spread_opts(
@@ -20898,7 +21075,7 @@ mod tests {
                 &almost_disjoint,
                 3,
                 2,
-                &erasure_fault_opts("w-div"),
+                &erasure_fault_opts_with_headroom("w-div"),
             );
             assert!(
                 erasure_is_typed_refusal(&format!("{:#}", refusal.unwrap_err())),
@@ -20931,12 +21108,24 @@ mod tests {
             let root = temp.path();
             let input = erasure_fault_fixture(root);
             let original = site_set(root, &[0, 1, 2, 3, 4]);
-            super::erasure_spread_opts(&input, &original, 3, 2, &erasure_fault_opts("w-gen1"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &original,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen1"),
+            )
+            .unwrap();
             std::fs::write(input.join("c.txt"), b"rotated-wave".repeat(300)).unwrap();
             let rotated = site_set(root, &[2, 3, 4, 5, 6]);
-            super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-gen2"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &rotated,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-gen2"),
+            )
+            .unwrap();
             let stomped = std::fs::read_to_string(root.join("s2/.site-index")).unwrap();
             assert_eq!(
                 stomped.trim(),
@@ -21568,7 +21757,7 @@ mod tests {
     /// the other remote-transport tests.
     #[test]
     fn erasure_dedup_remote_alias_counts_one_site() {
-        let available = std::process::Command::new("ssh")
+        let available = std::process::Command::new(super::ssh_program())
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -21589,12 +21778,19 @@ mod tests {
         let remote = root.join("rsite");
         let link = root.join("rsite-link");
         let run = |args: &[&str]| {
-            let status = std::process::Command::new("ssh")
+            let output = std::process::Command::new(super::ssh_program())
                 .args(["-o", "BatchMode=yes", "localhost"])
                 .args(args)
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success(), "remote setup command failed: {args:?}");
+            assert!(
+                output.status.success(),
+                "remote setup command failed: {args:?}; ssh: {:?}, test port: {:?}, status: {}; stderr: {}",
+                super::ssh_program(),
+                std::env::var_os("AGENTFS_TEST_SSH_PORT"),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         run(&["mkdir", "-p", &format!("{}/sub", remote.display())]);
         run(&[
@@ -21789,8 +21985,14 @@ mod tests {
             let all_sites: Vec<_> = (0..7).map(site_at).collect();
             let base_set: Vec<_> = (0..5).map(site_at).collect();
             // Gen-1 sealed: data=3 parity=2 across the base five sites.
-            super::erasure_spread_opts(&input, &base_set, 3, 2, &erasure_fault_opts("w-real"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &base_set,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-real"),
+            )
+            .unwrap();
 
             // Churn dim: rotate the live set and respread the same
             // sealed bytes under a second writer — gen-2 same-key
@@ -21804,8 +22006,14 @@ mod tests {
             };
             if rotate > 0 {
                 let rotated: Vec<_> = rotated_set.iter().map(|i| site_at(*i)).collect();
-                super::erasure_spread_opts(&input, &rotated, 3, 2, &erasure_fault_opts("w-real2"))
-                    .unwrap();
+                super::erasure_spread_opts(
+                    &input,
+                    &rotated,
+                    3,
+                    2,
+                    &erasure_fault_opts_with_headroom("w-real2"),
+                )
+                .unwrap();
             }
 
             // Forgery injection: 1-3 shapes per seed, drawn
@@ -23418,8 +23626,13 @@ mod tests {
             // typed refusal — a forged name ratcheting the epoch floor
             // to u64::MAX exhausts the fencing sequence, which must
             // refuse typed (never panic, never wrap to epoch 0).
-            let spread_during =
-                super::erasure_spread_opts(&input, &base_set, 3, 2, &erasure_fault_opts("w-live"));
+            let spread_during = super::erasure_spread_opts(
+                &input,
+                &base_set,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-live"),
+            );
             if let Err(error) = &spread_during {
                 let text = format!("{error:#}");
                 let reason = if text.contains("epoch") {
@@ -23445,8 +23658,14 @@ mod tests {
             for (index, rel) in planted.drain(..) {
                 let _ = all_sites[index].remove_object(&rel);
             }
-            super::erasure_spread_opts(&input, &base_set, 3, 2, &erasure_fault_opts("w-clean"))
-                .unwrap();
+            super::erasure_spread_opts(
+                &input,
+                &base_set,
+                3,
+                2,
+                &erasure_fault_opts_with_headroom("w-clean"),
+            )
+            .unwrap();
             let clean_output = root.join("clean");
             super::erasure_gather_sites(&mapped, &clean_output).unwrap();
             for rel in sealed.keys() {
@@ -24042,12 +24261,15 @@ mod tests {
                     }
                 }
             }
+            // The crashed writer intentionally used a 2s lease. Let it
+            // expire before asking takeover to judge the now-torn evidence.
+            std::thread::sleep(std::time::Duration::from_millis(11_500));
             super::erasure_spread_opts(
                 &root4.join("tree"),
                 &sites4,
                 3,
                 2,
-                &erasure_fault_opts("w-resume"),
+                &erasure_fault_opts_with_headroom("w-resume"),
             )
             .unwrap();
             let output = root4.join("g");
@@ -24148,6 +24370,9 @@ mod tests {
         let output = root6.join("g");
         super::erasure_gather_sites(&erasure_fault_mapped_sites(&root6), &output).unwrap();
         assert_eq!(erasure_tree_map(&output), erasure_tree_map(&other6));
+        // A successful beta6 spread may still hold its intentionally short
+        // lease; prune must wait until that live coordination expires.
+        std::thread::sleep(std::time::Duration::from_millis(2_500));
         super::erasure_prune_sites(&sites6, true, 1_500).unwrap();
         let output = root6.join("g2");
         super::erasure_gather_sites(&erasure_fault_mapped_sites(&root6), &output).unwrap();

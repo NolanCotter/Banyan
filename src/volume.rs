@@ -3906,12 +3906,12 @@ impl Volume {
         let destination = destination.as_ref();
         let source_display = self.root.display().to_string();
         let dest_display = destination.display().to_string();
-        if self.root == destination {
-            return Err(Error::InvalidInput(
-                "backup destination cannot be the source volume".into(),
-            ));
-        }
-        if destination.starts_with(&self.root) || self.root.starts_with(destination) {
+        let source_path = std::fs::canonicalize(&self.root)?;
+        let destination_path = canonicalize_with_missing_tail(destination)?;
+        if destination_path == source_path
+            || destination_path.starts_with(&source_path)
+            || source_path.starts_with(&destination_path)
+        {
             return Err(Error::InvalidInput(
                 "backup destination cannot contain or be contained by the source volume".into(),
             ));
@@ -6438,6 +6438,82 @@ fn path_present(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Canonicalize a path whose final one or more components may not exist.
+/// Existing parents are resolved through symlinks, and `.`/`..` are folded
+/// before the missing suffix is appended. Backup overlap checks use this so
+/// path aliases cannot make a source volume appear to be a separate target.
+fn canonicalize_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    canonicalize_with_missing_tail_depth(&absolute, 0)
+}
+
+fn canonicalize_with_missing_tail_depth(
+    absolute: &Path,
+    symlink_depth: usize,
+) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(absolute) {
+        Ok(path) => return Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if symlink_depth >= 40 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many symlink expansions while resolving backup path",
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    let components: Vec<_> = absolute.components().collect();
+    let mut missing = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if missing.pop().is_none() {
+                    normalized = std::fs::canonicalize(normalized.join(".."))?;
+                }
+            }
+            std::path::Component::Normal(name) => {
+                if !missing.is_empty() {
+                    missing.push(name.to_os_string());
+                    continue;
+                }
+                let candidate = normalized.join(name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&candidate)?;
+                        let mut expanded = if target.is_absolute() {
+                            target
+                        } else {
+                            normalized.join(target)
+                        };
+                        for rest in components.iter().skip(index + 1) {
+                            expanded.push(rest.as_os_str());
+                        }
+                        return canonicalize_with_missing_tail_depth(&expanded, symlink_depth + 1);
+                    }
+                    Ok(_) => normalized = std::fs::canonicalize(candidate)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push(name.to_os_string());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    for component in missing {
+        normalized.push(component);
+    }
+    Ok(normalized)
 }
 
 fn manifest_path(dir: &Path, tx: u64) -> PathBuf {
