@@ -111,4 +111,22 @@ manifest = {
 Path(output).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 PY
 
+# Optional release signing: set AGENTFS_RELEASE_KEY to a maintainer-held
+# OpenSSH signing key to sign the manifest, and
+# AGENTFS_RELEASE_ALLOWED_SIGNERS + AGENTFS_RELEASE_IDENTITY to verify the
+# signature and binary hash as part of the gate.
+if [[ -n ${AGENTFS_RELEASE_KEY:-} ]]; then
+  run_step sign-manifest "$repo/scripts/sign_release.sh" \
+    "$AGENTFS_RELEASE_KEY" "$log_root/agentfs-build-manifest.json"
+fi
+if [[ -n ${AGENTFS_RELEASE_ALLOWED_SIGNERS:-} || -n ${AGENTFS_RELEASE_IDENTITY:-} ]]; then
+  : "${AGENTFS_RELEASE_ALLOWED_SIGNERS:?AGENTFS_RELEASE_IDENTITY set without allowed signers}"
+  : "${AGENTFS_RELEASE_IDENTITY:?AGENTFS_RELEASE_ALLOWED_SIGNERS set without identity}"
+  run_step verify-manifest "$repo/scripts/verify_release.sh" \
+    "$log_root/agentfs-build-manifest.json" \
+    --allowed-signers "$AGENTFS_RELEASE_ALLOWED_SIGNERS" \
+    --identity "$AGENTFS_RELEASE_IDENTITY" \
+    --binary "$repo/target/release/afs"
+fi
+
 echo "Release gate passed. Build manifest: $log_root/agentfs-build-manifest.json"
