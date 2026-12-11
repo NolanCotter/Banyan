@@ -207,6 +207,19 @@ doctor/verify, payload equality, and that external backups omit the operator
 key. It uses temporary synthetic data; it is not a substitute for restoring
 an actual deployment backup on the deployment's storage and key-custody path.
 
+The key-custody and rollback drill exercises both binaries under a scrubbed
+environment (no inherited AgentFS state):
+
+```sh
+scripts/key_rollback_drill.sh /path/to/new/afs /path/to/retained-old/afs
+```
+
+It checks that missing, wrong, and retired keys fail closed for internal-key
+and external-key custody, that `rotate-key` and `migrate-key` preserve data,
+and the full rollback sequence above: old-binary pre-upgrade backup, new
+binary reads and writes the v1 volume, restored backup opens under the old
+binary with payload equality.
+
 For each drill, record the date, AgentFS version/hash, source and backup
 storage failure domains, key-recovery result, backup head transaction and
 state digest, restore duration, verification output, application-level checks,
