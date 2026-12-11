@@ -5,7 +5,8 @@ use crate::index::{
     content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
 };
 use crate::journal::{
-    for_each_journal_event, journal_path, journal_segment_tx_range, journal_segments, JournalWriter,
+    adopt_journal_anchor, for_each_journal_event, journal_path, journal_segment_tx_range,
+    journal_segments, verify_journal_anchor, write_journal_anchor, JournalWriter,
 };
 
 mod replication;
@@ -22,6 +23,33 @@ fn journal_segment_max_bytes() -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value >= 1024)
         .unwrap_or(DEFAULT_JOURNAL_SEGMENT_BYTES)
+}
+
+/// Crash-point injection (env-gated, test-only): when `AGENTFS_VOLUME_FAULT`
+/// equals `point` the process exits 137 as if kill -9 landed at that exact
+/// durable boundary, leaving whatever partial on-disk state a real crash
+/// would leave. Off by default and unreachable in normal operation — the
+/// variable must be set explicitly, and only tests set it.
+fn volume_fault(point: &str) {
+    if std::env::var("AGENTFS_VOLUME_FAULT").ok().as_deref() == Some(point) {
+        std::process::exit(137);
+    }
+}
+
+/// Counted variant for loops: dies on the `count`-th invocation when armed,
+/// so a crash can land at an exact position inside a replay scan.
+/// `AGENTFS_VOLUME_FAULT_N` selects the invocation; default never fires.
+fn volume_fault_after(point: &str, count: u64) {
+    if std::env::var("AGENTFS_VOLUME_FAULT").ok().as_deref() != Some(point) {
+        return;
+    }
+    let target = std::env::var("AGENTFS_VOLUME_FAULT_N")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    if count >= target {
+        std::process::exit(137);
+    }
 }
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
@@ -761,11 +789,21 @@ impl Volume {
             )));
         }
         let mut segments = journal_segments(&journal_dir)?;
+        // Check the durable anchor BEFORE creating any segment: if an
+        // anchored segment vanished, recreating an empty segment with the
+        // same id would mask the loss and silently rewind head.
+        verify_journal_anchor(&journal_dir, &segments)?;
         if segments.is_empty() && !read_only {
             let path = journal_path(&journal_dir, 1);
             OpenOptions::new().create(true).append(true).open(&path)?;
+            // Anchor the first segment in the same dir-sync window so a
+            // lost power can only drop both dentries together.
+            write_journal_anchor(&journal_dir, 1)?;
             sync_directory(&journal_dir)?;
             segments = journal_segments(&journal_dir)?;
+        }
+        if !read_only {
+            adopt_journal_anchor(&journal_dir, &segments)?;
         }
 
         let mut active_journal_tail = None;
@@ -791,6 +829,7 @@ impl Volume {
                 }
             }
             let mut apply_error: Option<Error> = None;
+            let mut applied_events = 0u64;
             let end_offset = for_each_journal_event(path, &mut |event| {
                 if apply_error.is_some() {
                     return;
@@ -810,6 +849,9 @@ impl Volume {
                     }
                     if let Err(error) = apply_event(&mut state, &event) {
                         apply_error = Some(error);
+                    } else {
+                        applied_events += 1;
+                        volume_fault_after("replay-apply", applied_events);
                     }
                 }
             })?;
@@ -845,6 +887,7 @@ impl Volume {
             let (_, active_journal_path) = segments.last().expect("journal segment exists").clone();
             let journal = JournalWriter::open(active_journal_id, active_journal_path)?;
             if let Some(end) = active_journal_tail {
+                volume_fault("replay-tail-truncate");
                 journal.truncate(end)?;
             }
             journal
@@ -2332,11 +2375,13 @@ impl Volume {
             }
             drafts.push((worldline, files, deletes));
         }
+        volume_fault("commit-slab-written");
         if options.durability == Durability::DataAndJournal {
             for file in touched_slabs.values() {
                 file.sync_data()?;
             }
         }
+        volume_fault("commit-slab-synced");
         let ingest_elapsed = ingest_start.elapsed();
         self.journal_commit_group(drafts, options, std::time::Duration::ZERO, ingest_elapsed)
     }
@@ -3289,6 +3334,7 @@ impl Volume {
         // New slab names must be durable before old names are removed. A crash after
         // this point may leave both old and new slabs (duplicates), but must not leave
         // a state where old data is gone and replacement names never reached storage.
+        volume_fault("gc-new-slabs-pre-dirsync");
         File::open(&slab_dir)?.sync_all()?;
 
         {
@@ -3324,13 +3370,18 @@ impl Volume {
             active.len = current_len;
         }
 
+        let mut removed = 0u64;
         for id in old_ids {
+            volume_fault_after("gc-mid-delete", removed + 1);
             match std::fs::remove_file(slab_path(&slab_dir, id)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    removed += 1;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
+        volume_fault("gc-deletes-pre-dirsync");
         File::open(&slab_dir)?.sync_all()?;
         let slabs_after = self.slabs.read().expect("slab lock poisoned").len();
 
@@ -4448,6 +4499,7 @@ impl Volume {
             file.sync_data()?;
         }
         std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
+        volume_fault("prune-watermark-renamed");
         sync_directory(&self.root)?;
 
         // 2. Remove covered segments (never the active writer segment).
@@ -4462,6 +4514,7 @@ impl Volume {
                 None => std::fs::metadata(&path)?.len() == 0,
             };
             if covered {
+                volume_fault_after("prune-mid-delete", removed as u64 + 1);
                 std::fs::remove_file(&path)?;
                 removed += 1;
             }
@@ -4594,7 +4647,13 @@ impl Volume {
         let next_id = journal.id + 1;
         let journal_dir = self.root.join("journal");
         let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+        // Record the new highest segment id in the durable anchor; the
+        // dir sync below commits this rename and the segment create in
+        // one indivisible window.
+        write_journal_anchor(&journal_dir, next_id)?;
+        volume_fault("journal-rotate-pre-dirsync");
         File::open(&journal_dir)?.sync_all()?;
+        volume_fault("journal-rotate-dir-synced");
         *journal = next;
         Ok(last_tx)
     }
@@ -5128,6 +5187,7 @@ impl Volume {
             .write()
             .expect("capability key lock poisoned");
         std::fs::rename(&next_path, &key_path)?;
+        volume_fault("key-activate-pre-dirsync");
         sync_directory(root)?;
         *master_guard = Some(next_bytes);
         drop(master_guard);
@@ -5692,6 +5752,8 @@ impl Volume {
             start = end;
         }
 
+        volume_fault("commit-slab-written");
+
         // One sync per touched slab after all groups are appended (still
         // strictly before any journal commit referencing these chunks).
         if sync_data {
@@ -5713,6 +5775,8 @@ impl Volume {
                 file.sync_data()?;
             }
         }
+
+        volume_fault("commit-slab-synced");
 
         let mut index = self.chunks.write().expect("chunk lock poisoned");
         for (hash, chunk_ref) in placements {
@@ -5874,9 +5938,11 @@ impl Volume {
     fn append_journal(&self, event: &Event, durability: Durability) -> Result<()> {
         let mut journal = self.journal.lock().expect("journal lock poisoned");
         journal.append(event)?;
+        volume_fault("commit-journal-written");
         if durability != Durability::Relaxed {
             journal.sync()?;
         }
+        volume_fault("commit-journal-synced");
         if journal.len > journal_segment_max_bytes() {
             // Rotate: the new segment's directory entry is synced before the
             // writer switches, mirroring checkpoint rotation. A crash here
@@ -5884,7 +5950,13 @@ impl Volume {
             let next_id = journal.id + 1;
             let journal_dir = self.root.join("journal");
             let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+            // Record the new highest segment id in the durable anchor;
+            // the dir sync below commits this rename and the segment
+            // create in one indivisible window.
+            write_journal_anchor(&journal_dir, next_id)?;
+            volume_fault("journal-rotate-pre-dirsync");
             File::open(&journal_dir)?.sync_all()?;
+            volume_fault("journal-rotate-dir-synced");
             *journal = next;
         }
         Ok(())
@@ -6564,7 +6636,9 @@ fn write_manifest(root: &Path, tx: u64, manifest: &Manifest) -> Result<()> {
         file.write_all(&payload)?;
         file.sync_data()?;
     }
+    volume_fault("manifest-tmp-synced");
     std::fs::rename(tmp_path, final_path)?;
+    volume_fault("manifest-renamed");
     File::open(&dir)?.sync_all()?;
     Ok(())
 }
@@ -6607,7 +6681,9 @@ fn write_capability_key_overwrite(path: &Path, key: &[u8; 32]) -> Result<()> {
         file.write_all(&crate::capability::serialize_capability_key(key))?;
         file.sync_data()?;
     }
+    volume_fault("key-overwrite-pre-rename");
     std::fs::rename(&tmp_path, path)?;
+    volume_fault("key-overwrite-pre-dirsync");
     sync_key_parent(path)?;
     Ok(())
 }

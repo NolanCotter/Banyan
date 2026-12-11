@@ -2,7 +2,9 @@ use agentfs::{
     volume_identity_at, Capability, Error, MergePreference, QueryFilter, ReplicationCoordinator,
     Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
 };
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn new_volume() -> (TempDir, Volume) {
@@ -2555,6 +2557,1386 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
     );
 }
 
+// ---- named durable-boundary crash matrix (AGENTFS_VOLUME_FAULT) ----
+//
+// A plain SIGKILL only models the power-cut outcome where every buffered
+// write survives (the page cache lives on). This matrix adds the missing
+// half: after a faulted child dies at a named durable boundary, the parent
+// applies the legal power-cut transform for that boundary — truncating
+// un-synced file tails back to their pre-commit length, undoing un-synced
+// renames, or dropping un-synced directory entries — then reopens the
+// volume and checks the crash-consistency invariants:
+//
+//   * every acknowledged commit's data is byte-identical;
+//   * an in-flight commit is either fully present or fully absent —
+//     never torn, never size-correct/wrong-bytes;
+//   * verify() reports zero bad chunks;
+//   * recovery is idempotent (a second open converges identically) and a
+//     fresh commit lands cleanly afterwards.
+//
+// Boundary coverage: slab append, slab sync, journal frame write, journal
+// sync (the durable acknowledgement point), journal-segment rotation dir
+// sync, checkpoint manifest tmp/rename/dir-sync, key-rotation sidecar and
+// activation renames, and crash-during-recovery (mid-replay, pre-tail-
+// truncate).
+
+fn crash_inflight_payload() -> Vec<u8> {
+    // High-entropy-ish 64 KiB so the appended slab entry and journal frame
+    // are comfortably larger than the tear offsets used below.
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    for i in 0..64 * 1024u64 {
+        bytes.push((i.wrapping_mul(2654435761) >> 13) as u8 ^ (i % 251) as u8);
+    }
+    bytes
+}
+
+fn crash_committed_payload() -> Vec<u8> {
+    b"acknowledged-content-v1".to_vec()
+}
+
+fn crash_newest_file(dir: &Path, extension: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .map(|ext| ext == extension)
+                .unwrap_or(false)
+        })
+        .max()
+}
+
+fn crash_lengths(root: &Path, dir: &str, extension: &str) -> BTreeMap<PathBuf, u64> {
+    let mut lengths = BTreeMap::new();
+    let dir = root.join(dir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .map(|ext| ext == extension)
+                .unwrap_or(false)
+            {
+                if let Ok(meta) = path.metadata() {
+                    lengths.insert(path, meta.len());
+                }
+            }
+        }
+    }
+    lengths
+}
+
+fn crash_truncate(path: &Path, len: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {} for crash transform: {e}", path.display()))
+        .set_len(len)
+        .unwrap_or_else(|e| panic!("truncate {}: {e}", path.display()));
+}
+
+/// The legal power-cut transforms a parent can apply after the faulted
+/// child dies at a boundary. Each only removes what the killed writer had
+/// not yet synced at that point.
+#[derive(Clone, Copy, Debug)]
+enum CrashTransform {
+    /// Everything written survives (the process-kill baseline).
+    None,
+    /// Truncate the active slab to its pre-append length — the appended
+    /// chunk bytes were never synced.
+    LoseSlabTail,
+    /// Truncate mid-entry inside the appended region — a torn slab tail.
+    TearSlabMidEntry,
+    /// Truncate the active journal segment to its pre-append length.
+    LoseJournalFrame,
+    /// Truncate inside the appended frame — header survives, payload torn.
+    TearJournalFrame,
+    /// Remove the newest journal segment while the durable anchor still
+    /// records it — outside the power-cut model, so open must refuse.
+    DropNewestJournalSegment,
+    /// Remove the newest journal segment and revert the anchor rename —
+    /// both dentries lived in the same un-synced dir window, so power
+    /// loss drops them together. The early-synced `journal.anchor.tmp`
+    /// inode resurfaces as residue.
+    DropNewestSegmentAndAnchor,
+    /// Remove the checkpoint `.manifest.tmp` — its dir entry was never
+    /// synced and the rename never happened.
+    DropManifestTmp,
+    /// Undo the manifest rename (`X.manifest` back to `X.manifest.tmp`) —
+    /// the new dir entry was never synced.
+    ManifestRenameBack,
+    /// Remove `capability.key.next` — its dir entry was never synced.
+    DropKeyNext,
+    /// Undo the activation rename: canonical key back to the `.prev`
+    /// contents, with the staged `.next` reappearing.
+    KeyActivateUndo,
+    /// Undo the prune watermark rename (`prune.watermark` back to
+    /// `prune.watermark.tmp`) — the new dir entry was never synced.
+    PruneWatermarkUndo,
+    /// Undo the replication-prepare rename (`replication.prepare` back to
+    /// `replication.prepare.tmp`) — the new dir entry was never synced.
+    PrepareRenameBack,
+    /// Remove the newest checkpoint manifest — recovery must fall back to
+    /// journal replay.
+    DropNewestManifest,
+    /// Remove a middle journal segment and every manifest — replay must
+    /// observe the transaction gap and refuse loudly.
+    DropMiddleSegmentAndManifests,
+    /// Remove every slab file absent from the pre-kill snapshot — the
+    /// un-synced replacement slabs GC created.
+    DropNewSlabs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashInflight {
+    /// The in-flight commit must be fully absent after recovery.
+    Absent,
+    /// The in-flight commit must be fully present and byte-identical.
+    Present,
+}
+
+struct CrashCase {
+    name: &'static str,
+    point: &'static str,
+    op: &'static str,
+    transform: CrashTransform,
+    inflight: CrashInflight,
+    rotate_journal: bool,
+    fault_n: u64,
+    /// Acknowledged transactions the child itself commits before reaching
+    /// the faulted operation (GC's dead-chunk setup puts).
+    child_setup_txs: u64,
+    /// Extra acknowledged commits the parent makes before spawning the
+    /// child (for crash-during-recovery cases needing several events).
+    setup_commits: u64,
+    /// Checkpoint after every setup commit (multi-segment journal with
+    /// manifest bases — for prune and middle-segment cases).
+    checkpoint_setup: bool,
+    /// Append a torn journal tail before spawning (crash-during-truncate).
+    pre_torn_journal: bool,
+    /// No child is spawned (empty point): the transform is applied directly
+    /// to the parent-built state — for pure-corruption cases.
+    direct: bool,
+    /// Recovery must fail loudly instead of converging.
+    /// `Some(needle)`: recovery open must fail with an error containing
+    /// `needle` (e.g. "gap", "anchor"); `None`: open must succeed.
+    expect_open_error: Option<&'static str>,
+}
+
+const CRASH_CASES: &[CrashCase] = &[
+    CrashCase {
+        name: "slab-written/page-cache",
+        point: "commit-slab-written",
+        op: "commit",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "slab-written/tail-lost",
+        point: "commit-slab-written",
+        op: "commit",
+        transform: CrashTransform::LoseSlabTail,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "slab-written/mid-entry-tear",
+        point: "commit-slab-written",
+        op: "commit",
+        transform: CrashTransform::TearSlabMidEntry,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "slab-synced",
+        point: "commit-slab-synced",
+        op: "commit",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "stream/slab-written-tail-lost",
+        point: "commit-slab-written",
+        op: "commit-stream",
+        transform: CrashTransform::LoseSlabTail,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "stream/slab-written-mid-entry",
+        point: "commit-slab-written",
+        op: "commit-stream",
+        transform: CrashTransform::TearSlabMidEntry,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "stream/journal-written-frame-lost",
+        point: "commit-journal-written",
+        op: "commit-stream",
+        transform: CrashTransform::LoseJournalFrame,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "stream/journal-synced-durable-ack",
+        point: "commit-journal-synced",
+        op: "commit-stream",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Present,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "journal-written/page-cache",
+        point: "commit-journal-written",
+        op: "commit",
+        transform: CrashTransform::None,
+        // The frame landed in the page cache and survives the kill; replay
+        // sees a whole frame and commits it. Presence is the legal branch.
+        inflight: CrashInflight::Present,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "journal-written/frame-lost",
+        point: "commit-journal-written",
+        op: "commit",
+        transform: CrashTransform::LoseJournalFrame,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "journal-written/mid-frame-tear",
+        point: "commit-journal-written",
+        op: "commit",
+        transform: CrashTransform::TearJournalFrame,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "journal-synced/durable-ack",
+        point: "commit-journal-synced",
+        op: "commit",
+        transform: CrashTransform::None,
+        // The journal frame is on stable storage: a power cut cannot lose
+        // it. Presence is required, not merely allowed.
+        inflight: CrashInflight::Present,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "rotate/pre-dirsync",
+        point: "journal-rotate-pre-dirsync",
+        op: "commit",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Present,
+        rotate_journal: true,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "rotate/segment-entry-lost",
+        point: "journal-rotate-pre-dirsync",
+        op: "commit",
+        transform: CrashTransform::DropNewestSegmentAndAnchor,
+        inflight: CrashInflight::Present,
+        rotate_journal: true,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "manifest/tmp-synced",
+        point: "manifest-tmp-synced",
+        op: "checkpoint",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "manifest/tmp-lost",
+        point: "manifest-tmp-synced",
+        op: "checkpoint",
+        transform: CrashTransform::DropManifestTmp,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "manifest/renamed",
+        point: "manifest-renamed",
+        op: "checkpoint",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "manifest/name-lost",
+        point: "manifest-renamed",
+        op: "checkpoint",
+        transform: CrashTransform::ManifestRenameBack,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "key-stage/pre-dirsync",
+        point: "key-overwrite-pre-dirsync",
+        op: "rotate-key",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "key-stage/next-entry-lost",
+        point: "key-overwrite-pre-dirsync",
+        op: "rotate-key",
+        transform: CrashTransform::DropKeyNext,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "key-activate/pre-dirsync",
+        point: "key-activate-pre-dirsync",
+        op: "rotate-key",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "key-activate/rename-lost",
+        point: "key-activate-pre-dirsync",
+        op: "rotate-key",
+        transform: CrashTransform::KeyActivateUndo,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "recovery/mid-replay",
+        point: "replay-apply",
+        op: "open",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 3,
+        child_setup_txs: 0,
+        setup_commits: 5,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "recovery/pre-tail-truncate",
+        point: "replay-tail-truncate",
+        op: "open",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: true,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "prune/watermark-name-lost",
+        point: "prune-watermark-renamed",
+        op: "prune",
+        transform: CrashTransform::PruneWatermarkUndo,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "prune/watermark-persisted",
+        point: "prune-watermark-renamed",
+        op: "prune",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "prune/mid-delete",
+        point: "prune-mid-delete",
+        op: "prune",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 2,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "journal/middle-segment-gap-is-loud",
+        point: "",
+        op: "open",
+        transform: CrashTransform::DropMiddleSegmentAndManifests,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: true,
+        expect_open_error: Some("gap"),
+    },
+    CrashCase {
+        // Dentry loss is outside the power-cut model: the durable anchor
+        // still records the dropped segment, so open must refuse loudly
+        // rather than silently rewind head.
+        name: "journal/newest-segment-loss-is-loud",
+        point: "",
+        op: "open",
+        transform: CrashTransform::DropNewestJournalSegment,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: true,
+        expect_open_error: Some("anchor"),
+    },
+    CrashCase {
+        name: "manifest/newest-dropped-falls-back",
+        point: "",
+        op: "open",
+        transform: CrashTransform::DropNewestManifest,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 2,
+        checkpoint_setup: true,
+        pre_torn_journal: false,
+        direct: true,
+        expect_open_error: None,
+    },
+    // Replication two-phase commit: the prepare record, chunk ingest, and
+    // journal commit are separate durable steps with their own recovery
+    // contract (stale prepare → idempotent commit or abort).
+    CrashCase {
+        name: "repl-prepare/slab-tail-lost",
+        point: "commit-slab-written",
+        op: "repl-prepare",
+        transform: CrashTransform::LoseSlabTail,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-prepare/slab-tear",
+        point: "commit-slab-written",
+        op: "repl-prepare",
+        transform: CrashTransform::TearSlabMidEntry,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-prepare/tmp-residue",
+        point: "repl-prepare-tmp-synced",
+        op: "repl-prepare",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-prepare/rename-lost",
+        point: "repl-prepare-renamed",
+        op: "repl-prepare",
+        transform: CrashTransform::PrepareRenameBack,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // The durable prepare record survives but commits nothing — it may
+        // later be completed or aborted, never silently applied.
+        name: "repl-prepare/record-durable",
+        point: "repl-prepare-renamed",
+        op: "repl-prepare",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-commit/slab-tail-lost",
+        point: "commit-slab-written",
+        op: "repl-commit",
+        transform: CrashTransform::LoseSlabTail,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-commit/journal-frame-lost",
+        point: "commit-journal-written",
+        op: "repl-commit",
+        transform: CrashTransform::LoseJournalFrame,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        name: "repl-commit/journal-tear",
+        point: "commit-journal-written",
+        op: "repl-commit",
+        transform: CrashTransform::TearJournalFrame,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // Journal commit landed but the prepare record was never removed:
+        // the stale record must resolve through the duplicate-tx path.
+        name: "repl-commit/pre-removal",
+        point: "repl-commit-pre-prepare-removal",
+        op: "repl-commit",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Present,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // The prepare-record removal was not dir-synced: the record
+        // resurfaces and must resolve the same idempotent way.
+        name: "repl-commit/pre-dirsync",
+        point: "repl-commit-pre-dirsync",
+        op: "repl-commit",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Present,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // Abort's record removal may resurface; a second abort must be
+        // idempotent.
+        name: "repl-abort/remove-uncommitted",
+        point: "repl-abort-pre-dirsync",
+        op: "repl-abort",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 0,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    // GC copy-forward: replacement slabs must be durable before victims
+    // are deleted, and partial victim deletion may only leave duplicates.
+    CrashCase {
+        // All replacement slab dentries vanish: victims survive intact and
+        // a later GC simply retries the same ids.
+        name: "gc/new-slabs-pre-dirsync",
+        point: "gc-new-slabs-pre-dirsync",
+        op: "gc",
+        transform: CrashTransform::DropNewSlabs,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 2,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // Die between victim deletes: old and replacement slabs coexist as
+        // duplicate chunks — converged and retryable.
+        name: "gc/mid-delete",
+        point: "gc-mid-delete",
+        op: "gc",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 1,
+        child_setup_txs: 2,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+    CrashCase {
+        // All removes issued but the dir sync never landed: deletes may
+        // partially revert, again only producing duplicates.
+        name: "gc/deletes-pre-dirsync",
+        point: "gc-deletes-pre-dirsync",
+        op: "gc",
+        transform: CrashTransform::None,
+        inflight: CrashInflight::Absent,
+        rotate_journal: false,
+        fault_n: 0,
+        child_setup_txs: 2,
+        setup_commits: 0,
+        checkpoint_setup: false,
+        pre_torn_journal: false,
+        direct: false,
+        expect_open_error: None,
+    },
+];
+
+fn crash_apply_transform(root: &Path, case: &CrashCase, pre: &BTreeMap<PathBuf, u64>) {
+    match case.transform {
+        CrashTransform::None => {}
+        CrashTransform::LoseSlabTail | CrashTransform::LoseJournalFrame => {
+            let (dir, ext) = if matches!(case.transform, CrashTransform::LoseSlabTail) {
+                ("slabs", "slab")
+            } else {
+                ("journal", "journal")
+            };
+            for (path, len) in pre {
+                if path.starts_with(root.join(dir)) && path.extension().is_some_and(|e| e == ext) {
+                    crash_truncate(path, *len);
+                }
+            }
+        }
+        CrashTransform::TearSlabMidEntry => {
+            // Tear inside the first appended entry's payload (header is 48
+            // bytes; +64 lands past it inside the encoded chunk).
+            for (path, len) in pre {
+                if path.starts_with(root.join("slabs")) {
+                    crash_truncate(path, *len + 64);
+                }
+            }
+        }
+        CrashTransform::TearJournalFrame => {
+            // Keep the 8-byte frame header, drop most of the payload.
+            for (path, len) in pre {
+                if path.starts_with(root.join("journal")) {
+                    crash_truncate(path, *len + 40);
+                }
+            }
+        }
+        CrashTransform::DropNewestJournalSegment => {
+            let path = crash_newest_file(&root.join("journal"), "journal")
+                .expect("rotated journal segment exists");
+            std::fs::remove_file(path).expect("drop newest journal segment");
+        }
+        CrashTransform::DropNewestSegmentAndAnchor => {
+            let dir = root.join("journal");
+            let path = crash_newest_file(&dir, "journal").expect("rotated journal segment exists");
+            std::fs::remove_file(path).expect("drop un-synced journal segment");
+            // The anchor rename shared the segment's un-synced dir window
+            // and reverts to the newest surviving segment id; the tmp
+            // inode, synced before the rename, resurfaces.
+            let surviving = crash_newest_file(&dir, "journal")
+                .and_then(|p| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                })
+                .expect("surviving journal segment");
+            let anchor = |id: u64| {
+                let digits = id.to_string();
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(digits.as_bytes());
+                format!("{digits}\n{:08x}\n", hasher.finalize())
+            };
+            std::fs::write(dir.join("journal.anchor"), anchor(surviving))
+                .expect("revert anchor rename");
+            std::fs::write(dir.join("journal.anchor.tmp"), anchor(surviving + 1))
+                .expect("resurface anchor tmp");
+        }
+        CrashTransform::DropManifestTmp => {
+            let tmp = root.join("manifests").join("0000000000000001.manifest.tmp");
+            if tmp.exists() {
+                std::fs::remove_file(tmp).expect("drop un-synced manifest tmp");
+            }
+        }
+        CrashTransform::ManifestRenameBack => {
+            let dir = root.join("manifests");
+            let final_path = crash_newest_file(&dir, "manifest").expect("renamed manifest exists");
+            std::fs::rename(&final_path, final_path.with_extension("manifest.tmp"))
+                .expect("undo un-synced manifest rename");
+        }
+        CrashTransform::DropKeyNext => {
+            let next = root.join("capability.key.next");
+            if next.exists() {
+                std::fs::remove_file(next).expect("drop un-synced .next entry");
+            }
+        }
+        CrashTransform::KeyActivateUndo => {
+            // Restore the pre-activation layout: the canonical file reverts
+            // to the `.prev` contents and `.next` reappears.
+            let key = root.join("capability.key");
+            let prev = root.join("capability.key.prev");
+            let next = root.join("capability.key.next");
+            let new_bytes = std::fs::read(&key).expect("read activated key");
+            let old_bytes = std::fs::read(&prev).expect("read preserved .prev key");
+            std::fs::write(&next, new_bytes).expect("restore staged .next");
+            std::fs::write(&key, old_bytes).expect("restore canonical key");
+        }
+        CrashTransform::PruneWatermarkUndo => {
+            let dir = root.to_path_buf();
+            let watermark = dir.join("prune.watermark");
+            if watermark.exists() {
+                std::fs::rename(&watermark, dir.join("prune.watermark.tmp"))
+                    .expect("undo un-synced watermark rename");
+            }
+        }
+        CrashTransform::PrepareRenameBack => {
+            let dir = root.to_path_buf();
+            let record = dir.join("replication.prepare");
+            if record.exists() {
+                std::fs::rename(&record, dir.join("replication.prepare.tmp"))
+                    .expect("undo un-synced prepare rename");
+            }
+        }
+        CrashTransform::DropNewestManifest => {
+            let dir = root.join("manifests");
+            let path = crash_newest_file(&dir, "manifest").expect("checkpoint manifest exists");
+            std::fs::remove_file(path).expect("drop newest manifest");
+        }
+        CrashTransform::DropMiddleSegmentAndManifests => {
+            let dir = root.join("journal");
+            let mut segments: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .expect("journal dir")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .map(|ext| ext == "journal")
+                        .unwrap_or(false)
+                })
+                .collect();
+            segments.sort();
+            assert!(
+                segments.len() >= 3,
+                "middle-segment case needs at least 3 journal segments"
+            );
+            // `segments[1]` is a genuinely interior segment (a trailing
+            // segment drop is head rewind, a different corruption class).
+            std::fs::remove_file(&segments[1]).expect("drop middle journal segment");
+            for entry in std::fs::read_dir(root.join("manifests"))
+                .expect("manifests dir")
+                .flatten()
+            {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .map(|ext| ext == "manifest")
+                    .unwrap_or(false)
+                {
+                    std::fs::remove_file(&path).expect("drop manifest");
+                }
+            }
+        }
+        CrashTransform::DropNewSlabs => {
+            for entry in std::fs::read_dir(root.join("slabs"))
+                .expect("slabs dir")
+                .flatten()
+            {
+                let path = entry.path();
+                if path.extension().map(|ext| ext == "slab").unwrap_or(false)
+                    && !pre.contains_key(&path)
+                {
+                    std::fs::remove_file(&path).expect("drop un-synced gc slab");
+                }
+            }
+        }
+    }
+}
+
+fn volume_fault_child_body() -> ! {
+    let root = PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").expect("fault root"));
+    let op = std::env::var("AGENTFS_FAULT_OP").expect("fault op");
+    let volume = Volume::open(&root).expect("child open");
+    match op.as_str() {
+        "commit" => {
+            // `inflight.bin` carries the verdict; the extra files only
+            // inflate the journal frame so rotation cases cross the small
+            // AGENTFS_JOURNAL_SEGMENT_BYTES floor.
+            let mut writes = vec![WriteFile::new("inflight.bin", crash_inflight_payload())];
+            for index in 0..40 {
+                writes.push(WriteFile::new(
+                    format!("inflight-extra-{index}.bin"),
+                    format!("extra-{index}").into_bytes(),
+                ));
+            }
+            volume.put_batch("main", writes).expect("child commit");
+        }
+        "commit-stream" => {
+            let mut payload = std::io::Cursor::new(crash_inflight_payload());
+            let writes = vec![agentfs::StreamingWrite::new("inflight.bin", &mut payload)];
+            volume
+                .commit_streaming_group_with_options(
+                    vec![agentfs::StreamingWorldlineBatch::new(
+                        "main",
+                        writes,
+                        Vec::new(),
+                    )],
+                    WriteOptions::default(),
+                )
+                .expect("child streaming commit");
+        }
+        "checkpoint" => {
+            volume.checkpoint().expect("child checkpoint");
+        }
+        "rotate-key" => {
+            volume.rotate_encryption_key().expect("child key rotation");
+        }
+        "prune" => {
+            volume
+                .prune_journal_before(volume.head_tx())
+                .expect("child prune");
+        }
+        "open" => {}
+        "gc" => {
+            // Two acknowledged puts: the v1 payload becomes dead chunks for
+            // GC to reclaim; v2 stays live and must remain readable.
+            volume
+                .put("main", "garbage.bin", b"gc-dead-v1-payload".to_vec())
+                .expect("gc v1 put");
+            volume
+                .put("main", "garbage.bin", b"gc-live-v2-payload".to_vec())
+                .expect("gc v2 put");
+            volume
+                .collect_garbage_with_options(agentfs::GcOptions {
+                    force: true,
+                    reclaim_history: true,
+                    ..agentfs::GcOptions::default()
+                })
+                .expect("child gc");
+        }
+        op if op.starts_with("repl-") => {
+            // A replica is a byte copy of its source: clone the replica
+            // root to reconstruct the source's shared history (same key,
+            // lineage, and state digest), add the unseen next tx, then
+            // export its frame back to the replica under test.
+            let src_root = root.parent().expect("fault root parent").join("repl-src");
+            copy_dir_recursive(&root, &src_root);
+            let source = Volume::open(&src_root).expect("open replication source");
+            source
+                .put("main", "inflight.bin", crash_inflight_payload())
+                .expect("source tx");
+            let head = volume.head_tx();
+            let frame = source
+                .replication_frames_since(head, 1)
+                .expect("export frame")
+                .into_iter()
+                .next()
+                .expect("frame for next tx");
+            volume
+                .prepare_replication_frame(&frame)
+                .expect("prepare replication frame");
+            match op {
+                "repl-commit" => {
+                    volume
+                        .commit_prepared_replication_frame()
+                        .expect("commit prepared frame");
+                }
+                "repl-abort" => {
+                    volume
+                        .abort_prepared_replication_frame()
+                        .expect("abort prepared frame");
+                }
+                _ => {}
+            }
+        }
+        other => panic!("unknown fault op {other}"),
+    }
+    std::process::exit(42); // the armed fault point never fired
+}
+
+fn run_crash_case(case: &CrashCase) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume");
+    let committed = crash_committed_payload();
+    {
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put("main", "committed.bin", committed.clone())
+            .expect("acknowledged commit");
+        if case.checkpoint_setup {
+            // Every commit gets its own journal segment + manifest so
+            // interior segment drops produce a real transaction gap.
+            volume.checkpoint().expect("setup checkpoint");
+        }
+        for index in 0..case.setup_commits {
+            volume
+                .put(
+                    "main",
+                    &format!("replay-{index}.bin"),
+                    format!("replay-payload-{index}").into_bytes(),
+                )
+                .expect("setup commit");
+            if case.checkpoint_setup {
+                // Checkpoint after every commit so pruning has covered
+                // manifest bases and rotated segments to delete.
+                volume.checkpoint().expect("setup checkpoint");
+            }
+        }
+        if case.checkpoint_setup {
+            volume.checkpoint().expect("setup checkpoint");
+        }
+    }
+
+    if case.pre_torn_journal {
+        // Append a frame header + partial payload to the active segment so
+        // the next open must truncate the tail — the child then dies
+        // exactly before that truncate.
+        let journal = crash_newest_file(&root.join("journal"), "journal").expect("journal segment");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .expect("open journal for tear");
+        file.write_all(&(4096u32).to_le_bytes()).unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+        file.write_all(&[0xABu8; 100]).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let pre_slab = crash_lengths(&root, "slabs", "slab");
+    let pre_journal = crash_lengths(&root, "journal", "journal");
+    let mut pre = pre_slab;
+    pre.extend(pre_journal);
+
+    if !case.direct {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("current exe"));
+        command
+            .args(["volume_crash_boundary_matrix", "--exact", "--nocapture"])
+            .env("AGENTFS_FAULT_CHILD", "1")
+            .env("AGENTFS_FAULT_ROOT", &root)
+            .env("AGENTFS_FAULT_OP", case.op)
+            .env("AGENTFS_VOLUME_FAULT", case.point)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if case.rotate_journal {
+            command.env("AGENTFS_JOURNAL_SEGMENT_BYTES", "1024");
+        }
+        if case.fault_n > 0 {
+            command.env("AGENTFS_VOLUME_FAULT_N", case.fault_n.to_string());
+        }
+        let output = command.output().expect("spawn faulted child");
+        assert_eq!(
+            output.status.code(),
+            Some(137),
+            "case {}: child must die at fault point {} (got {:?})",
+            case.name,
+            case.point,
+            output.status
+        );
+    }
+
+    crash_apply_transform(&root, case, &pre);
+
+    let expected_head = 1
+        + case.setup_commits
+        + case.child_setup_txs
+        + match case.inflight {
+            CrashInflight::Present => 1,
+            CrashInflight::Absent => 0,
+        };
+
+    let assert_recovered = |round: &str| {
+        let opened = Volume::open(&root);
+        if let Some(needle) = case.expect_open_error {
+            let error = match opened {
+                Ok(_) => panic!(
+                    "case {}: open must refuse recovery containing '{needle}'{round}",
+                    case.name
+                ),
+                Err(error) => error,
+            };
+            assert!(
+                format!("{error}").contains(needle),
+                "case {}: open must fail with '{needle}' specifically: {error}",
+                case.name
+            );
+            return;
+        }
+        let volume = opened
+            .unwrap_or_else(|e| panic!("case {}: reopen{round} must succeed: {e}", case.name));
+        assert_eq!(
+            volume.get("main", "committed.bin").expect("read committed"),
+            committed,
+            "case {}: acknowledged write damaged{round}",
+            case.name
+        );
+        let inflight = volume.get("main", "inflight.bin");
+        match case.inflight {
+            CrashInflight::Absent => {
+                assert!(
+                    inflight.is_err(),
+                    "case {}: uncommitted write must not resurrect{round}",
+                    case.name
+                );
+                assert!(
+                    volume.get("main", "inflight-extra-0.bin").is_err()
+                        && volume.get("main", "inflight-extra-39.bin").is_err(),
+                    "case {}: batch must be all-or-nothing{round}",
+                    case.name
+                );
+            }
+            CrashInflight::Present => {
+                assert_eq!(
+                    inflight.expect("inflight must be present"),
+                    crash_inflight_payload(),
+                    "case {}: in-flight commit torn{round}",
+                    case.name
+                );
+                if case.op == "commit" {
+                    for index in [0u64, 39] {
+                        assert_eq!(
+                            volume
+                                .get("main", &format!("inflight-extra-{index}.bin"))
+                                .expect("batch member must be present"),
+                            format!("extra-{index}").into_bytes(),
+                            "case {}: batch member {index} torn{round}",
+                            case.name
+                        );
+                    }
+                }
+            }
+        }
+        for index in 0..case.setup_commits {
+            assert_eq!(
+                volume
+                    .get("main", &format!("replay-{index}.bin"))
+                    .expect("read setup commit"),
+                format!("replay-payload-{index}").into_bytes(),
+                "case {}: setup commit {index} damaged{round}",
+                case.name
+            );
+        }
+        assert_eq!(
+            volume.head_tx(),
+            expected_head,
+            "case {}: recovered head tx{round}",
+            case.name
+        );
+        if case.op == "gc" {
+            // The acknowledged live version survives every GC crash; the
+            // dead v1 payload may be reclaimed or duplicated, never the
+            // other way around.
+            assert_eq!(
+                volume.get("main", "garbage.bin").expect("live gc payload"),
+                b"gc-live-v2-payload",
+                "case {}: GC must never lose live data{round}",
+                case.name
+            );
+        }
+        if case.op.starts_with("repl-") {
+            // A stale `replication.prepare` record is never silently
+            // applied: it resolves by idempotent duplicate-commit when
+            // the transaction is already journaled, or by explicit abort
+            // when it is not.
+            if let Some(_frame) = volume
+                .prepared_replication_frame()
+                .expect("read prepare record")
+            {
+                match case.inflight {
+                    CrashInflight::Present => {
+                        let report = volume
+                            .commit_prepared_replication_frame()
+                            .expect("idempotent commit of journaled tx");
+                        assert!(
+                            report.duplicate_transaction,
+                            "case {}: stale prepare of a journaled tx must report duplicate{round}",
+                            case.name
+                        );
+                        assert!(
+                            volume
+                                .prepared_replication_frame()
+                                .expect("read prepare record")
+                                .is_none(),
+                            "case {}: resolved prepare record must be removed{round}",
+                            case.name
+                        );
+                    }
+                    CrashInflight::Absent => {
+                        volume
+                            .abort_prepared_replication_frame()
+                            .expect("abort surviving prepare record");
+                    }
+                }
+            }
+        }
+        let report = volume.verify().expect("verify after crash");
+        assert_eq!(
+            report.bad_chunks, 0,
+            "case {}: bad chunks after crash{round}",
+            case.name
+        );
+    };
+
+    assert_recovered("");
+    // Idempotent: a second open replays the same recovered state.
+    assert_recovered(" (second open)");
+    if case.expect_open_error.is_some() {
+        return;
+    }
+
+    // Post-recovery commits keep working and never resurrect the dropped
+    // transaction's allocation.
+    {
+        let volume = Volume::open(&root).expect("post-recovery open");
+        let tx = volume
+            .put("main", "after-recovery.bin", b"post".to_vec())
+            .expect("post-recovery commit");
+        assert_eq!(
+            tx,
+            expected_head + 1,
+            "case {}: head must advance",
+            case.name
+        );
+        assert_eq!(
+            volume.get("main", "after-recovery.bin").unwrap(),
+            b"post",
+            "case {}: post-recovery write",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn volume_crash_boundary_matrix() {
+    if std::env::var_os("AGENTFS_FAULT_CHILD").is_some() {
+        volume_fault_child_body();
+    }
+    for case in CRASH_CASES {
+        run_crash_case(case);
+    }
+}
+
 #[test]
 fn exchange_prefixes_swaps_subtrees_atomically_and_replays() {
     let (_temp, volume) = new_volume();
@@ -3668,8 +5050,19 @@ fn prune_journal_before_discards_covered_segments_safely() {
     volume.put("main", "a", b"4".to_vec()).unwrap();
     let root = _temp.path().join("volume");
     let journal_dir = root.join("journal");
-    let segment_count =
-        |root: &std::path::Path| std::fs::read_dir(root.join("journal")).unwrap().count();
+    let segment_count = |root: &std::path::Path| {
+        std::fs::read_dir(root.join("journal"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "journal")
+            })
+            .count()
+    };
     assert!(segment_count(&root) >= 2);
 
     // Pruning beyond the newest checkpoint is refused.
@@ -3734,6 +5127,7 @@ fn journal_gap_inner() -> Result<(), Box<dyn std::error::Error>> {
     // silently fabricate a wrong state at a plausible head.
     let mut segments: Vec<_> = std::fs::read_dir(root.join("journal"))?
         .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
         .collect();
     segments.sort();
     assert!(segments.len() >= 2, "need multiple segments for a gap");
@@ -3772,7 +5166,16 @@ fn journal_rotation_inner() -> Result<(), Box<dyn std::error::Error>> {
         volume.put_batch("main", writes)?;
     }
     let root = _temp.path().join("volume");
-    let segments = std::fs::read_dir(root.join("journal"))?.count();
+    let segments = std::fs::read_dir(root.join("journal"))?
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "journal")
+        })
+        .count();
     assert!(
         segments >= 3,
         "expected rotation into >=3 segments, got {segments}"

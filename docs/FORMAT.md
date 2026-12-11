@@ -37,6 +37,7 @@ transaction or segment IDs followed by `.journal` or `.slab`.
 | `key.meta` | UTF-8 text with `agentfs-key-binding-v1`, custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. | Key-binding and rotation state. |
 | `writer.lock`, `snapshot.lock` | Advisory lock files. | Coordination only; not committed data. |
 | `indexes/trigram.bin` | Rebuildable trigram index, magic `AFSTRI\0\0`, version 3, bincode value, CRC32 trailer. A legacy plain-bincode form is also read. | Derived; journal replay is authoritative. |
+| `journal/journal.anchor` | Decimal highest-created segment id plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file. |
 
 ## Slabs
 
@@ -79,6 +80,17 @@ The enum discriminants, field order, bincode configuration, and Rust type
 representations are implementation-coupled. They are not stable schema
 identifiers. Adding or reordering an event or field can affect readability of
 existing journals.
+
+`journal/journal.anchor` records the highest segment id the volume has
+created and synced. It is rewritten at every segment rotation inside the
+same un-synced directory window as the new segment's dentry, so a power
+cut can only lose the segment and its anchor together. On open, a newest
+segment id below the anchored id means a synced directory entry vanished
+— outside the power-cut model — so open fails loudly instead of silently
+rewinding head and dropping acknowledged transactions. Volumes created
+before the anchor existed adopt it on the next writable open; readers
+that predate the anchor ignore the file, and its absence is never
+treated as an error.
 
 ## Checkpoint manifests
 

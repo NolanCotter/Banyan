@@ -1808,12 +1808,13 @@ fn probe_writer_lock(path: &Path) -> Option<bool> {
     }
 }
 
-const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 10] = [
+const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 11] = [
     "--include=/VOLUME",
     "--include=/volume.id",
     "--include=/key.meta",
     "--include=/prune.watermark",
     "--include=/journal/",
+    "--include=/journal/journal.anchor",
     "--include=/journal/????????????????.journal",
     "--include=/manifests/",
     "--include=/manifests/????????????????.manifest",

@@ -73,6 +73,98 @@ pub(crate) fn journal_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.journal"))
 }
 
+/// Durable record of the highest journal segment id this volume has ever
+/// created and synced. Journal-only history has no manifest anchor, so
+/// without this marker a missing trailing segment would silently rewind
+/// head. The anchor is rewritten inside the same un-synced directory
+/// window as the segment it records — one `sync_all` on `journal_dir`
+/// commits both dentries atomically, so power loss can only lose them
+/// together and never leaves the anchor ahead of the on-disk segments.
+pub(crate) const JOURNAL_ANCHOR_FILE: &str = "journal.anchor";
+
+/// Rewrite the anchor to `id` via tmp + `sync_data` + rename. The caller
+/// MUST dir-sync `dir` in the same window that makes the corresponding
+/// segment dentry durable — that shared sync is what keeps the two
+/// outcomes inseparable under power loss.
+pub(crate) fn write_journal_anchor(dir: &Path, id: u64) -> Result<()> {
+    let tmp_path = dir.join(format!("{JOURNAL_ANCHOR_FILE}.tmp"));
+    {
+        let mut file = File::create(&tmp_path)?;
+        let digits = id.to_string();
+        let mut hasher = CrcHasher::new();
+        hasher.update(digits.as_bytes());
+        file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
+        file.sync_data()?;
+    }
+    std::fs::rename(&tmp_path, dir.join(JOURNAL_ANCHOR_FILE))?;
+    Ok(())
+}
+
+/// Highest created segment id recorded by the durable anchor, or `None`
+/// when it is absent (pre-anchor volumes and fresh volumes). A corrupt
+/// anchor fails loudly rather than being treated as absent.
+pub(crate) fn read_journal_anchor(dir: &Path) -> Result<Option<u64>> {
+    let path = dir.join(JOURNAL_ANCHOR_FILE);
+    let corrupt =
+        || Error::CorruptJournal(format!("unreadable journal anchor at {}", path.display()));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut lines = text.lines();
+            let digits = lines.next().ok_or_else(corrupt)?;
+            let id: u64 = digits.trim().parse().map_err(|_| corrupt())?;
+            // The anchor is new in this release — the CRC line is
+            // mandatory so a flipped digit can never relax the check.
+            let crc_line = lines.next().ok_or_else(corrupt)?;
+            let mut hasher = CrcHasher::new();
+            hasher.update(digits.trim().as_bytes());
+            if crc_line.trim() != format!("{:08x}", hasher.finalize()) {
+                return Err(corrupt());
+            }
+            Ok(Some(id))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse to open when the durable anchor records a segment that no
+/// longer exists. A synced directory entry cannot be lost to power
+/// failure, so a recorded-but-missing segment means the filesystem or an
+/// operator deleted durable state; replaying past it would silently
+/// rewind head and drop acknowledged transactions.
+pub(crate) fn verify_journal_anchor(dir: &Path, segments: &[(u64, PathBuf)]) -> Result<()> {
+    let Some(anchor) = read_journal_anchor(dir)? else {
+        return Ok(());
+    };
+    let newest = segments.last().map(|(id, _)| *id).unwrap_or(0);
+    if newest < anchor {
+        return Err(Error::CorruptJournal(format!(
+            "journal segment {anchor} recorded by the anchor is missing (newest present: {newest}); refusing silent replay"
+        )));
+    }
+    Ok(())
+}
+
+/// Writable opens adopt the anchor for volumes created before it existed
+/// (recording the newest segment then present) and clear `.tmp` residue
+/// left behind when a lost dir sync reverted the rename but kept the
+/// early-synced tmp inode. Must run after `verify_journal_anchor`.
+pub(crate) fn adopt_journal_anchor(dir: &Path, segments: &[(u64, PathBuf)]) -> Result<()> {
+    let tmp = dir.join(format!("{JOURNAL_ANCHOR_FILE}.tmp"));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if read_journal_anchor(dir)?.is_none() {
+        if let Some((id, _)) = segments.last() {
+            write_journal_anchor(dir, *id)?;
+            File::open(dir)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn journal_id_from_path(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     let stem = name.strip_suffix(".journal")?;
