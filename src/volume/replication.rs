@@ -232,6 +232,7 @@ impl Volume {
             )));
         }
         std::fs::remove_file(&prepare_path)?;
+        volume_fault("repl-abort-pre-dirsync");
         sync_directory(&self.root)?;
         Ok(frame)
     }
@@ -251,7 +252,9 @@ impl Volume {
         }
         let frame = read_prepared_frame(&prepare_path)?;
         let report = self.apply_replication_frame(&frame)?;
+        volume_fault("repl-commit-pre-prepare-removal");
         std::fs::remove_file(&prepare_path)?;
+        volume_fault("repl-commit-pre-dirsync");
         sync_directory(&self.root)?;
         Ok(report)
     }
@@ -468,6 +471,7 @@ impl Volume {
             let mut touched: Vec<u64> = placements.iter().map(|(_, r)| r.slab_id).collect();
             touched.sort_unstable();
             touched.dedup();
+            volume_fault("commit-slab-written");
             for slab_id in touched {
                 let file = self
                     .slabs
@@ -482,6 +486,7 @@ impl Volume {
                     })?;
                 file.sync_data()?;
             }
+            volume_fault("commit-slab-synced");
             let mut index = self.chunks.write().expect("chunk lock poisoned");
             for (hash, chunk_ref) in placements {
                 index.insert(hash, chunk_ref);
@@ -545,7 +550,9 @@ fn write_prepared_frame(root: &Path, frame: &ReplicationFrame) -> Result<()> {
     file.write_all(&payload)?;
     file.sync_all()?;
     drop(file);
+    volume_fault("repl-prepare-tmp-synced");
     std::fs::rename(&tmp, root.join(PREPARE_FILE))?;
+    volume_fault("repl-prepare-renamed");
     sync_directory(root)
 }
 

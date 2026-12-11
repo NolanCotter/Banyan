@@ -48,6 +48,9 @@ volume/
     repeated entries: entry header + content bytes
   journal/0000000000000001.journal
     repeated frames: length + crc32c + bincode event
+  journal/journal.anchor
+    highest created segment id + crc32; a recorded-but-missing segment
+    fails open loudly instead of silently rewinding head
   manifests/00000000000000xx.manifest
     optional namespace checkpoints
   indexes/trigram.bin, indexes/compute.bin
