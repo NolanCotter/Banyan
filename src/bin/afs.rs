@@ -6905,19 +6905,14 @@ impl ErasureSite {
     fn read_object_bounded(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
         match self.read_object_stream(relative, max_bytes.saturating_add(1))? {
             Some(bytes) if bytes.len() as u64 <= max_bytes => Ok(Some(bytes)),
-            // Oversized is corrupt evidence, not absence: a listed
-            // coordination object padded past the bound must surface as
-            // unreadable (scans block/fence on it) instead of vanishing
-            // from seniority, election, and prune keep-sets.
-            Some(bytes) => Err(ErasureSiteError::new(
-                ErasureSiteErrorKind::Transport,
-                &self.describe(),
-                format!(
-                    "oversized object {relative}: {} bytes read past the {max_bytes}-byte bound; refusing to treat corrupt evidence as absent",
-                    bytes.len()
-                ),
-            )
-            .into()),
+            // Oversized reads as absent, by the same planted-nonregular
+            // rule: honest coordination objects are bounded JSON far
+            // below the cap and partial writes are prefixes of them
+            // (parse-failing, hence unreadable), so a body past the cap
+            // is planted evidence — ignoring it keeps a forged manifest
+            // from blocking gather of a sealed generation (G5), at the
+            // price of a hostile site's word (A1/A3).
+            Some(_) => Ok(None),
             None => Ok(None),
         }
     }
@@ -9667,7 +9662,7 @@ fn erasure_spread_inner(
             // Only the top-ordered manifest for this path carries a
             // divergence verdict — entries below it are residue gather
             // already shadows and ignores, whatever they contain.
-            let mut top: Option<(u64, Option<String>, serde_json::Value)> = None;
+            let mut top: Option<(u64, Option<String>, ErasureManifest)> = None;
             for entry in site_manifests[index]
                 .entries
                 .iter()
@@ -9697,52 +9692,50 @@ fn erasure_spread_inner(
                 let Some(existing) = existing else {
                     continue;
                 };
-                let key = erasure_manifest_key(&existing);
                 let better = top.as_ref().is_none_or(|(epoch, writer, _)| {
                     entry.epoch > *epoch
                         || (entry.epoch == *epoch && entry.writer.as_deref() > writer.as_deref())
                 });
                 if better {
-                    top = Some((entry.epoch, entry.writer.clone(), key));
+                    top = Some((entry.epoch, entry.writer.clone(), existing));
                 }
             }
-            if let Some((top_epoch, top_writer, top_key)) = top {
-                if top_key == manifest_key {
+            if let Some((top_epoch, top_writer, top_manifest)) = top {
+                if erasure_manifest_key(&top_manifest) == manifest_key {
                     adopted[index] = true;
                 } else {
                     // Same-or-senior generation with different content
                     // must not be disturbed. A *junior* top manifest is
-                    // shadowable only when its generation provably died
-                    // incomplete — residual coordination evidence for
-                    // (epoch, writer) still on the site (a clean release
-                    // removes both). A lone junior manifest is a sealed
-                    // generation: the writer confirmed and exited, and
-                    // erasure paths are write-once — refuse rather than
-                    // overwrite it.
+                    // shadowable only when its generation provably never
+                    // completed — and the only evidence that can prove
+                    // that is a residual intent *planning this manifest's
+                    // own key*: the intent names (epoch, writer) AND
+                    // declares the exact body it intends to commit. A
+                    // bare (epoch, writer) residue match is unsound —
+                    // two same-named incarnations racing into one epoch
+                    // share it, so a dead sibling's intent or lease can
+                    // "unseal" the winner's committed generation (a
+                    // 40-seed fuzz run caught that silent overwrite).
+                    // A lease cannot arbitrate at all — it declares no
+                    // planned keys.
                     let divergent = top_epoch >= lease.epoch || {
                         let sealed = match top_writer.as_deref() {
                             None => true,
                             Some(junior) => {
                                 let intent_rel = erasure_intent_rel(top_epoch, junior);
                                 let intent_left = site
-                                    .list_intent_names()
-                                    .map(|names| names.contains(&intent_rel))
+                                    .read_object_bounded(&intent_rel, MAX_COORD_OBJECT_BYTES)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|bytes| {
+                                        serde_json::from_slice::<ErasureIntent>(&bytes).ok()
+                                    })
+                                    .and_then(|intent| intent.files.get(relative).cloned())
+                                    .map(|planned| {
+                                        planned == erasure_manifest_key(&top_manifest)
+                                    })
                                     .unwrap_or(false);
-                                let lease_rel = erasure_lease_rel(junior);
-                                let lease_left = site
-                                    .list_lease_names()
-                                    .map(|names| names.contains(&lease_rel))
-                                    .unwrap_or(false)
-                                    && site
-                                        .read_object_bounded(&lease_rel, MAX_COORD_OBJECT_BYTES)
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|bytes| {
-                                            serde_json::from_slice::<ErasureLease>(&bytes).ok()
-                                        })
-                                        .map(|seen| seen.epoch == top_epoch)
-                                        .unwrap_or(false);
-                                !(intent_left || lease_left)
+                                !intent_left
                             }
                         };
                         sealed
@@ -16735,14 +16728,24 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
+        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
         // Branch-coverage tallies: printed at the end so a soak run
         // reports how often each fault dim actually fired, not just
         // pass/fail.
         let mut cover = std::collections::BTreeMap::<&'static str, u64>::new();
-        for seed in 1..=seeds {
+        for seed in seed_start..=seeds {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(7) | 1;
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().to_path_buf();
+            if std::env::var("AGENTFS_FUZZ_KEEP").is_ok() {
+                // Debug aid: leak the tempdir so a failing seed's site
+                // state can be inspected afterwards.
+                eprintln!("containment fuzz seed {seed}: keeping {}", root.display());
+                std::mem::forget(temp);
+            }
             erasure_fault_fixture(&root);
             let other = erasure_divergent_input(&root, "other");
             let third = erasure_divergent_input(&root, "third");
@@ -17118,8 +17121,21 @@ mod tests {
                             "seed {seed}: takeover refusal must be typed, got {err:#}"
                         ),
                         Ok(_) => {
+                            // A sealed generation exists only if some
+                            // child actually reported Ok. When every
+                            // child died or refused typed, no generation
+                            // was ever sealed and the takeover is the
+                            // legitimate first completion — shadowing
+                            // their incomplete residue is the designed
+                            // path, not an overwrite. (Seed 6 at 40-seed
+                            // scale: both writers refused under combined
+                            // tears; the takeover correctly became the
+                            // first generation.)
+                            let any_sealed = out_a.status.success()
+                                || out_b.status.success()
+                                || out_c.as_ref().map(|o| o.status.success()).unwrap_or(false);
                             assert!(
-                                sealed_same,
+                                sealed_same || !any_sealed,
                                 "seed {seed}: takeover Ok over a sealed divergent generation — silent overwrite"
                             );
                             let (_, map4) = gather("g4").unwrap();
@@ -17175,7 +17191,11 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
-        for seed in 1..=seeds {
+        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        for seed in seed_start..=seeds {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let rate = ["1/2", "2/1", "1/4", "1/1"][(next(&mut state) % 4) as usize];
             let hide = match next(&mut state) % 4 {
@@ -22206,16 +22226,16 @@ mod tests {
             None,
             "a device node must read as absent, not stream forever"
         );
-        // The byte cap itself: a regular file longer than the bound is
-        // corrupt evidence, not absence — bounded reads refuse typed;
-        // the stream read returns exactly the cap.
+        // The byte cap itself: a regular file longer than the bound
+        // reads as absent (planted evidence must not block sealed
+        // generations); the stream read returns exactly the cap.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("obj"), b"0123456789").unwrap();
         let file_site = super::ErasureSite::Local(dir.path().to_path_buf());
-        let error = file_site.read_object_bounded("obj", 4).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("oversized object"),
-            "oversized regular object must refuse, got: {error:#}"
+        assert_eq!(
+            file_site.read_object_bounded("obj", 4).unwrap(),
+            None,
+            "oversized regular object must read as absent"
         );
         assert_eq!(
             file_site.read_object_stream("obj", 4).unwrap(),
@@ -22325,12 +22345,16 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
+        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
         let mut cover = std::collections::BTreeMap::<String, u64>::new();
         let payload_of = |state: &mut u64| -> Vec<u8> {
             let n = next(state);
             format!("FORGED-{:016x}", n).into_bytes()
         };
-        for seed in 1..=seeds {
+        for seed in seed_start..=seeds {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x51) | 1;
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
@@ -23376,10 +23400,10 @@ mod tests {
                 // Oversized/unparseable manifest objects are skipped at
                 // LISTING time — they are invisible to both gather's
                 // election and prune's name seniority, so "visible"
-                // means a parseable body.
+                // means a parseable body on a surviving site.
                 let group: Vec<&Forge> =
                     forges.iter().filter(|f| f.rel == rel && f.parsed).collect();
-                let any_manifest_object = !group.is_empty();
+                let any_manifest_object = group.iter().any(|f| !f.sites.is_empty());
                 let rel_pool: Vec<&ShardObj> = shard_pool.iter().filter(|o| o.rel == rel).collect();
                 // Total per-key replication across all names, plus the
                 // sealed sites for the real key.
@@ -23489,8 +23513,7 @@ mod tests {
                 }
                 // A forged-only rel (no sealed generation) reports
                 // incomplete whenever a manifest object exists for it
-                // — parseable or not — but no candidate can lawfully
-                // win.
+                // but no candidate can lawfully win.
                 if !sealed.contains_key(rel) && elected.is_none() && any_manifest_object {
                     expected_incomplete += 1;
                 }
@@ -23694,9 +23717,11 @@ mod tests {
                     None => {
                         // Only reported blocked when the rel actually
                         // has manifest objects for gather to inspect —
-                        // an unsealed rel with none is simply absent.
-                        let any_object = forges.iter().any(|f| f.rel == rel && f.parsed);
-                        if !sealed.contains_key(rel) && any_object {
+                        // a rel with none is simply absent.
+                        let any_object = forges
+                            .iter()
+                            .any(|f| f.rel == rel && f.parsed && !f.sites.is_empty());
+                        if any_object {
                             post_det_blocked.insert(rel);
                         }
                     }
