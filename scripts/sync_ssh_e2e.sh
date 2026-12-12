@@ -155,7 +155,7 @@ ok "restore-ssh round trip reproduces the source state digest"
 
 slab=$(rsh find -L "$rwork/replica" -type f -name '*.slab' | head -1)
 [[ -n $slab ]] || fail "no slab found inside published generation"
-rsh bash -c "printf 'XX' | dd of='$slab' bs=1 seek=64 conv=notrunc 2>/dev/null"
+printf 'XX' | rsh dd "of=$slab" bs=1 seek=64 conv=notrunc 2>/dev/null
 expect_fail "bad chunks|unhealthy" "$AFS" status-ssh "$src" "$DEST:$rwork/replica" --remote-afs "$REMOTE_AFS"
 ok "tampered published generation is detected by status-ssh"
 
