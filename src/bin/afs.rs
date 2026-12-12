@@ -11485,8 +11485,9 @@ mod tests {
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
         ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
         synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
-        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, JointPhase,
-        ReplicationLease, ReplicationMembership, SshRestoreConfig,
+        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, EndpointOp,
+        JointPhase, ReplicationLease, ReplicationMembership, SshReplicationEndpoint,
+        SshRestoreConfig, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::{CommandFactory as _, Parser as _};
@@ -12458,6 +12459,71 @@ mod tests {
         };
         assert_eq!(sync_ssh.len(), 3);
         assert_eq!(sync_ssh_quorum, Some(2));
+    }
+
+    #[test]
+    fn replication_endpoint_byte_budget_bounds_queue_memory() {
+        // A lagging replica must not grow its queue unboundedly: once
+        // in-flight frame bytes reach ENDPOINT_QUEUE_MAX_BYTES the write
+        // path refuses the op (quorum continues on the healthy members)
+        // and — critically — hands no half-reservation back.
+        let make_endpoint =
+            |in_flight: usize, hold: &mut Option<std::sync::mpsc::Receiver<EndpointOp>>| {
+                let (sender, receiver) =
+                    std::sync::mpsc::sync_channel::<EndpointOp>(ENDPOINT_QUEUE_DEPTH);
+                *hold = Some(receiver);
+                let worker = std::sync::OnceLock::new();
+                worker.set(sender).expect("worker unset");
+                SshReplicationEndpoint {
+                    epoch: 0,
+                    recorded_membership: None,
+                    control_path: std::path::PathBuf::from("/tmp/unused"),
+                    target: "unused".to_string(),
+                    path: "/tmp/unused".to_string(),
+                    remote_afs: "afs".to_string(),
+                    remote_key_file: None,
+                    ssh_port: None,
+                    identity_file: None,
+                    worker,
+                    poisoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    in_flight_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                        in_flight,
+                    )),
+                }
+            };
+        let mut hold = None;
+        let endpoint = make_endpoint(ENDPOINT_QUEUE_MAX_BYTES - 128, &mut hold);
+        let in_flight = endpoint.in_flight_bytes.clone();
+        let (reply, _wait) = std::sync::mpsc::channel();
+        let err = endpoint
+            .enqueue(EndpointOp::Commit { tx: 7, reply })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("byte budget"),
+            "expected byte-budget refusal, got: {err}"
+        );
+        assert_eq!(
+            in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            ENDPOINT_QUEUE_MAX_BYTES - 128,
+            "a refused enqueue must not leave a byte reservation behind"
+        );
+
+        // With headroom the same op enqueues and the reservation is tracked.
+        let endpoint2 = make_endpoint(0, &mut hold);
+        let (reply2, _wait2) = std::sync::mpsc::channel();
+        endpoint2
+            .enqueue(EndpointOp::Commit {
+                tx: 8,
+                reply: reply2,
+            })
+            .expect("under-budget enqueue");
+        assert_eq!(
+            endpoint2
+                .in_flight_bytes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            256,
+            "accepted enqueue must charge its queued bytes"
+        );
     }
 
     #[test]
