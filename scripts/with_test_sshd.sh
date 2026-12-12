@@ -108,6 +108,14 @@ if [[ "$has_port" == false ]]; then
 fi
 if [[ -n "${AGENTFS_TEST_SSH_PROXY_COMMAND:-}" ]]; then
   args+=(-o "ProxyCommand=${AGENTFS_TEST_SSH_PROXY_COMMAND} %h %p")
+else
+  # Reuse one connection per host:port:user when no fault-relay proxy is
+  # armed — per-op session setup on this harness costs ~3-4s, which is what
+  # lets erasure coordination phases outrun their lease TTL under suite
+  # load (the severed-upload resume flake class). Relay drills keep
+  # per-op connections because the proxy delay/cut model needs them.
+  args+=(-o ControlMaster=auto -o ControlPersist=60
+         -o "ControlPath=${AGENTFS_TEST_SSH_WORK:?}/ctl-%h-%p-%r")
 fi
 exec "$real_ssh" "${args[@]}" "${original[@]}"
 EOF
@@ -115,6 +123,7 @@ chmod 700 "$work/bin/ssh"
 
 export AGENTFS_TEST_SSH_PORT="$port"
 export AGENTFS_TEST_SSH_KEY="$work/client_key"
+export AGENTFS_TEST_SSH_WORK="$work"
 export AGENTFS_REAL_SSH="$real_ssh"
 export AGENTFS_SSH_BINARY="$work/bin/ssh"
 export PATH="$work/bin:$PATH"

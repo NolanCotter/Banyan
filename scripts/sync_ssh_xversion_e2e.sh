@@ -69,6 +69,18 @@ wait_converged() {
   done
   return 1
 }
+# refused mounts leave their epoch claim held (~60s TTL): wait for lapse.
+wait_unleased() {
+  for _ in $(seq 1 90); do
+    local busy=false v
+    for v in "$@"; do
+      "$AFS_NEW" inspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true' && { busy=true; break; }
+    done
+    [[ $busy == false ]] && return 0
+    sleep 1
+  done
+  return 1
+}
 
 # per-member transport fault helper: delay the target's transport, stream a
 # commit, poll its inspect until the prepare is durably persisted, then cut
@@ -91,12 +103,28 @@ stage_residue() { # <ctl-name> <target-dir>
 }
 
 DISPATCH="$work/afs-xver-dispatch.sh"
+STUB999="$work/afs-v999-stub.sh"
+cat >"$STUB999" <<EOF
+#!/usr/bin/env bash
+# Emulates a member served by a FUTURE afs build: execs the real binary
+# everywhere except \`inspect\`, whose agentfs_build field is rewritten to
+# agentfs-v9.9.9 so the mount sees a strictly newer peer.
+is_inspect=
+for arg in "\$@"; do [[ \$arg == inspect ]] && is_inspect=1; done
+if [[ -n \$is_inspect ]]; then
+  "$AFS_NEW" "\$@" | sed 's/"agentfs_build": "[^"]*"/"agentfs_build": "agentfs-v9.9.9"/'
+else
+  exec "$AFS_NEW" "\$@"
+fi
+EOF
+chmod +x "$STUB999"
 cat >"$DISPATCH" <<EOF
 #!/usr/bin/env bash
 for arg in "\$@"; do
   case "\$arg" in
     *rep146*) exec "$AFS_OLD" "\$@" ;;
     *rep148*) exec "$AFS_NEW" "\$@" ;;
+    *rep999*) [[ -f "$work/upg999" ]] && exec "$STUB999" "\$@" || exec "$AFS_NEW" "\$@" ;;
   esac
 done
 exec "$AFS_NEW" "\$@"
@@ -240,6 +268,67 @@ for mix in A B; do
   fusermount -u "$work/mnt" 2>/dev/null; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; done; mnt_pids=()
   sleep 3
 done
+
+# ---------- phase E: fail-fast adoption of newer-managed members ----------
+# rep999 is served by the dispatch shim's stub: while $work/upg999 exists
+# its inspect reports agentfs_build=agentfs-v9.9.9 — a strictly newer peer.
+say "phase E: newer-managed member refused fast (upgrade-order rule)"
+repE="$work/rep999e"; repA="$work/rep148m"; repB="$work/rep148n"
+for r in "$repE" "$repA" "$repB"; do rm -rf "$r"; cp -a "$src" "$r"; done
+touch "$work/upg999"
+"$AFS_NEW" mount "$src" "$work/mnt" \
+  --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
+  --sync-ssh "$USER@127.0.0.1:$repE" \
+  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountE1.log" 2>&1 &
+epid=$!; mnt_pids+=($epid)
+for _ in $(seq 1 45); do mountpoint -q "$work/mnt" && break; kill -0 "$epid" 2>/dev/null || break; sleep 1; done
+if mountpoint -q "$work/mnt"; then
+  fail "mount adopted a member served by a newer afs build at startup"
+else
+  grep -q 'agentfs-v9.9.9 (newer than local' "$work/mountE1.log" \
+    && grep -q 'upgrade the local afs' "$work/mountE1.log" \
+    && ok "startup refused newer-managed member fast: $(grep 'newer than local' "$work/mountE1.log" | head -1 | head -c 150)" \
+    || fail "startup refusal lacks version+upgrade-order message: $(tail -5 "$work/mountE1.log")"
+fi
+kill -9 "$epid" 2>/dev/null; wait "$epid" 2>/dev/null || true
+wait_unleased "$repA" "$repB" "$repE" || fail "phase E replica lease never expired"
+# mid-mount: same member goes "newer" while carrying residue after a cut.
+rm -f "$work/upg999"
+"$AFS_NEW" mount "$src" "$work/mnt" \
+  --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
+  --sync-ssh "$USER@127.0.0.1:$repE" \
+  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountE2.log" 2>&1 &
+mnt_pids+=($!)
+wait_mounted 90 || { cat "$work/mountE2.log" >&2; fail "phase E mount did not come up"; }
+printf 'e-warm\n' >"$work/mnt/ew.txt"; sync
+stage_residue "127.0.0.1" "$repE" || fail "phase E prepare never observed"
+ptx=$(prepared "$repE")
+[[ $ptx != None && $ptx != "None" ]] && ok "phase E residue staged: rep999e prepared=$ptx" \
+  || fail "phase E residue did not persist"
+touch "$work/upg999"; ctl "clear" "127.0.0.1"
+saw_vrefusal=
+for _ in $(seq 1 130); do
+  grep -q 'agentfs-v9.9.9 (newer than local' "$work/mountE2.log" && { saw_vrefusal=1; break; }
+  sleep 1
+done
+[[ -n $saw_vrefusal ]] \
+  && ok "mid-mount reintegration refused newer-managed member fast: $(grep 'newer than local' "$work/mountE2.log" | tail -1 | head -c 150)" \
+  || fail "no version refusal in 130s: $(grep -iE 'reintegrat|claim|refus' "$work/mountE2.log" | tail -4)"
+# residue must NOT have been reconciled while refused (member still holds it)
+[[ $(prepared "$repE") == "$ptx" ]] \
+  && ok "refused member's residue untouched while excluded (prepared=$ptx)" \
+  || fail "member state changed while refused (prepared=$(prepared "$repE"))"
+# operator fix: re-point the member back to a compatible agent → rejoins.
+rm -f "$work/upg999"
+rejoined=false
+for _ in $(seq 1 150); do
+  [[ $(last_tx "$repE" 2>/dev/null) == "$(last_tx "$src")" && $(prepared "$repE") == "None" ]] && { rejoined=true; break; }
+  sleep 1
+done
+$rejoined || fail "member never rejoined after re-pointing to compatible agent"
+ok "member rejoined after re-pointing to a compatible agent: rep999e tx=$(last_tx "$repE") == src $(last_tx "$src")"
+wait_converged 60 "$src" "$repA" "$repB" "$repE" || fail "phase E digests diverged"
+fusermount -u "$work/mnt"; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; done; mnt_pids=()
 
 # ---------- phase D: lease claim/expiry across versions -------------------
 say "phase D: lease honored and refused across versions both directions"

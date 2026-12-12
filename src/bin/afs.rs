@@ -1210,6 +1210,7 @@ fn main() -> Result<()> {
                     read_replication_membership(&path)?.as_ref(),
                 )
                 .into(),
+                agentfs_build: Some(env!("AGENTFS_BUILD_ID").to_owned()),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1811,6 +1812,11 @@ struct VolumeInspection {
     /// transition behind its effective (new) set.
     #[serde(default)]
     replication_membership_recorded: Option<serde_json::Value>,
+    /// afs build id of the binary that answered this inspection
+    /// (`agentfs-vX.Y.Z` on gated builds, `unreleased` in dev). Older
+    /// binaries do not emit it — `None` means "pre-negotiation peer".
+    #[serde(default)]
+    agentfs_build: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4236,6 +4242,67 @@ fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>)
     Ok(())
 }
 
+/// Parse `(major, minor, patch)` out of an afs build id of the form
+/// `agentfs-vX.Y.Z` (anything before/after the `vX.Y.Z` core is ignored).
+/// Non-release ids ("unreleased", custom tags) return `None` — an
+/// incomparable build never constrains adoption, so dev workflows are
+/// not fenced by the upgrade-order check.
+fn parse_agentfs_build_version(build: &str) -> Option<(u64, u64, u64)> {
+    let start = build.find("agentfs-v")? + "agentfs-v".len();
+    let mut nums = build[start..]
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    Some((
+        nums.next()?.parse().ok()?,
+        nums.next()?.parse().ok()?,
+        nums.next()?.parse().ok()?,
+    ))
+}
+
+/// Upgrade-order rule, enforced: a member served by a strictly newer afs
+/// build may carry protocol or reconcile semantics this binary cannot
+/// assume — adopting it under an older coordinator is exactly the
+/// inverted order the v0.1.146 lagging+residue drill documented. Refuse
+/// fast, naming both builds, the member's replication state, and the
+/// order that resolves it. Older, equal, or pre-negotiation peers
+/// (no `agentfs_build`) keep today's adoption behaviour — every
+/// v0.1.148↔v0.1.146 pair already proven keeps working.
+fn refuse_newer_sync_peer(
+    inspection: &VolumeInspection,
+    member: &str,
+    source_head_tx: Option<u64>,
+) -> Result<()> {
+    refuse_newer_sync_peer_with_local(inspection, member, source_head_tx, env!("AGENTFS_BUILD_ID"))
+}
+
+fn refuse_newer_sync_peer_with_local(
+    inspection: &VolumeInspection,
+    member: &str,
+    source_head_tx: Option<u64>,
+    local_build: &str,
+) -> Result<()> {
+    let Some(peer_build) = inspection.agentfs_build.as_deref() else {
+        return Ok(());
+    };
+    let (Some(peer), Some(local)) = (
+        parse_agentfs_build_version(peer_build),
+        parse_agentfs_build_version(local_build),
+    ) else {
+        return Ok(());
+    };
+    if peer > local {
+        let head = source_head_tx
+            .map(|tx| format!(" vs source head {tx}"))
+            .unwrap_or_default();
+        return Err(anyhow!(
+            "synchronous replica {member} is served by afs build {peer_build} (newer than local {local_build}); adopting a member managed by a newer build is refused — upgrade the local afs to at least {peer_build} first, or re-point the member at a <= local agent (member state: last_tx {} prepared {:?}{head})",
+            inspection.last_tx,
+            inspection.prepared_replication_tx,
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a direct-volume synchronous replica before a writable mount begins
 /// committing through it. Unlike asynchronous managed generations, this path
 /// must be a dedicated writable replica directory; mixing synchronous writes
@@ -4291,6 +4358,7 @@ fn validate_direct_sync_replica(
             "synchronous replica writer lock is held or unknown; refusing to coordinate writes"
         ));
     }
+    refuse_newer_sync_peer(&inspection, &remote.path, Some(volume.head_tx()))?;
     let replica_self_consistent = health.destination_last_tx == inspection.last_tx
         && health.state_digest == inspection.state_digest;
     let exact_source_match = replica_self_consistent
@@ -5052,6 +5120,7 @@ fn observe_failover_replica(
             "replica writer lock is held or unknown; refuse to fail over through it"
         ));
     }
+    refuse_newer_sync_peer(&inspection, &remote.path, None)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         return Err(anyhow!(
             "replica has an ambiguous prepared transaction {prepared_tx}; resolve it before failover"
@@ -5107,6 +5176,7 @@ struct SyncReplicaStatus {
     ahead_transactions: Option<u64>,
     same_height_divergent: Option<bool>,
     verified_chunks: Option<usize>,
+    agentfs_build: Option<String>,
     error: Option<String>,
 }
 
@@ -5183,6 +5253,7 @@ fn sync_replica_status(
                 inspection.last_tx == source_tx && inspection.state_digest != source_digest,
             ),
             verified_chunks: Some(health.verified_chunks),
+            agentfs_build: inspection.agentfs_build.clone(),
             error: None,
         },
         Err(error) => SyncReplicaStatus {
@@ -5200,6 +5271,7 @@ fn sync_replica_status(
             ahead_transactions: None,
             same_height_divergent: None,
             verified_chunks: None,
+            agentfs_build: None,
             error: Some(format!("{error:#}")),
         },
     }
@@ -11486,9 +11558,10 @@ mod tests {
         claim_replication_epoch, claim_replication_epoch_with_joint, generation_link,
         managed_generation_leaf, newest_appendable_replication_files, newest_hex_managed_file,
         now_unix_ms, open_read_volume, open_reconciled_sync_replica, open_volume,
-        parse_pruned_generation_output, parse_remote_doctor_verification, parse_ssh_destination,
-        parse_volume_inspection, read_bounded, read_replication_epoch, read_replication_lease,
-        read_replication_membership, release_replication_lease, remote_doctor_identity,
+        parse_agentfs_build_version, parse_pruned_generation_output,
+        parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
+        read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
+        refuse_newer_sync_peer_with_local, release_replication_lease, remote_doctor_identity,
         remote_parent, remote_volume_inspection, rename_noreplace, renew_replication_lease,
         shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
@@ -11496,7 +11569,7 @@ mod tests {
         synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
         validate_sync_quorum, write_replication_lease_locked, Cli, Commands, EndpointOp,
         JointPhase, ReplicationLease, ReplicationMembership, SshReplicationEndpoint,
-        SshRestoreConfig, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
+        SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::{CommandFactory as _, Parser as _};
@@ -13196,6 +13269,138 @@ mod tests {
     }
 
     #[test]
+    fn volume_inspection_ignores_unknown_fields_and_defaults_build() {
+        // Backward compatibility both ways: an older binary's output
+        // (no agentfs_build) parses to None, and output carrying the new
+        // field (or any other unknown field) still parses on an older
+        // parser — serde ignores unknown keys by default.
+        let newer = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false,"agentfs_build":"agentfs-v9.9.9","some_future_field":42}"#;
+        let parsed = parse_volume_inspection(newer, "/replica").unwrap();
+        assert_eq!(parsed.agentfs_build.as_deref(), Some("agentfs-v9.9.9"));
+        let older = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false}"#;
+        assert_eq!(
+            parse_volume_inspection(older, "/replica")
+                .unwrap()
+                .agentfs_build,
+            None
+        );
+    }
+
+    #[test]
+    fn agentfs_build_version_parses_release_ids_only() {
+        assert_eq!(
+            parse_agentfs_build_version("agentfs-v0.1.149"),
+            Some((0, 1, 149))
+        );
+        assert_eq!(
+            parse_agentfs_build_version("agentfs-v0.1.148"),
+            Some((0, 1, 148))
+        );
+        assert_eq!(
+            parse_agentfs_build_version("agentfs-v9.9.9"),
+            Some((9, 9, 9))
+        );
+        assert_eq!(
+            parse_agentfs_build_version("agentfs-v1.2.3-rc4"),
+            Some((1, 2, 3))
+        );
+        assert_eq!(parse_agentfs_build_version("unreleased"), None);
+        assert_eq!(parse_agentfs_build_version("main-deadbeef"), None);
+        assert_eq!(parse_agentfs_build_version(""), None);
+        assert!(
+            parse_agentfs_build_version("agentfs-v0.1.149")
+                > parse_agentfs_build_version("agentfs-v0.1.148")
+        );
+    }
+
+    fn matrix_inspection(agentfs_build: Option<&str>, prepared: Option<u64>) -> VolumeInspection {
+        VolumeInspection {
+            last_tx: 17,
+            state_digest: "0".repeat(64),
+            volume_identity: None,
+            writer_locked: Some(false),
+            prepared_replication_tx: prepared,
+            prepared_replication_state_digest: None,
+            replication_lease_epoch: None,
+            replication_lease_expires_unix_ms: None,
+            replication_lease_active: None,
+            replication_membership: Vec::new(),
+            replication_membership_recorded: None,
+            agentfs_build: agentfs_build.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn newer_peer_refusal_covers_the_version_state_matrix() {
+        let local = "agentfs-v0.1.149";
+        // Newer peer + lagging+residue (the v0.1.146 Phase-B shape):
+        // refused fast, naming both builds, member state, head, and the
+        // upgrade order that resolves it.
+        for prepared in [None, Some(18)] {
+            let err = refuse_newer_sync_peer_with_local(
+                &matrix_inspection(Some("agentfs-v0.1.150"), prepared),
+                "/repX",
+                Some(29),
+                local,
+            )
+            .expect_err("newer peer must refuse");
+            let msg = format!("{err:#}");
+            for needle in [
+                "agentfs-v0.1.150",
+                "newer than local agentfs-v0.1.149",
+                "upgrade the local afs",
+                "last_tx 17",
+                "source head 29",
+            ] {
+                assert!(msg.contains(needle), "message missing {needle:?}: {msg}");
+            }
+            assert!(msg.contains(&format!("prepared {prepared:?}")));
+        }
+        // Same member states on an older or equal peer: adoptable — every
+        // v0.1.148↔v0.1.146 pair already proven keeps working.
+        for peer in [
+            Some("agentfs-v0.1.146"),
+            Some("agentfs-v0.1.149"),
+            None,
+            Some("unreleased"),
+        ] {
+            for prepared in [None, Some(18)] {
+                refuse_newer_sync_peer_with_local(
+                    &matrix_inspection(peer, prepared),
+                    "/repX",
+                    Some(29),
+                    local,
+                )
+                .unwrap_or_else(|e| panic!("peer {peer:?} prepared {prepared:?} refused: {e:#}"));
+            }
+        }
+        // A non-release LOCAL build ("unreleased" dev binary) never
+        // fences: it is incomparable, so all peers stay adoptable.
+        for peer in [Some("agentfs-v9.9.9"), Some("agentfs-v0.1.150")] {
+            refuse_newer_sync_peer_with_local(
+                &matrix_inspection(peer, Some(18)),
+                "/repX",
+                Some(29),
+                "unreleased",
+            )
+            .unwrap();
+        }
+        // Newer-major/minor versions refuse too (not only patch).
+        for peer in ["agentfs-v0.2.0", "agentfs-v1.0.0"] {
+            assert!(
+                refuse_newer_sync_peer_with_local(
+                    &matrix_inspection(Some(peer), None),
+                    "/repX",
+                    None,
+                    local,
+                )
+                .is_err(),
+                "{peer} must refuse"
+            );
+        }
+    }
+
+    #[test]
     fn remote_doctor_verification_requires_clean_current_head() {
         let valid_value = serde_json::json!({
             "healthy": true,
@@ -14795,11 +15000,15 @@ mod tests {
     fn erasure_coord_opts(writer: &str) -> super::ErasureSpreadOptions {
         super::ErasureSpreadOptions {
             writer: writer.to_string(),
-            // 60s: nonce-guarded renewals cost a read+write per site, so a
-            // single arbitration pass on SSH sites can exceed 30s under
-            // load — a 30s TTL would lapse inside the pass that is trying
-            // to renew it.
-            lease_ttl_ms: 60_000,
+            // 120s (production default): nonce-guarded renewals cost a
+            // read+write per site, so a single arbitration scan pass on
+            // SSH sites can exceed 60s under full-suite load — a shorter
+            // TTL lapses inside the pass that is trying to renew it
+            // (observed: erasure_fault_severed_ssh_upload_resume_converges
+            // forfeits "lease at epoch 2 lapsed before renewal" under a
+            // loaded gate; 4th hit of that class). Takeover latency is
+            // unaffected — dead writers keep their explicitly short TTLs.
+            lease_ttl_ms: 120_000,
             lease_wait_ms: 180_000,
         }
     }
