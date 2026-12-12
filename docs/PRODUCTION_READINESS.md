@@ -63,6 +63,37 @@ selected VM. They do not cover sustained load, larger durable datasets,
 concurrent writers, latency targets, or failure injection during active
 durable writes. Treat the percentiles as observed results, not promised limits.
 
+The harness now supports duration-based soaks with per-window metrics
+(writes/s, write p99, RSS, slab bytes) and a threshold gate
+(`--seconds`, `--window`, `--min-writes-per-s`, `--max-write-p99-ms`,
+`--max-read-p99-ms`, `--max-rss-mib`, `--max-degradation`). A first 30-minute
+windowed run committed 38,102 files (`/tmp/afs-soak1.log`, host
+`user@192.0.2.9`) while the test suite ran concurrently: throughput opened at
+34.9 writes/s and degraded to 14.7–23.4 writes/s (write p99 102→198 ms) as
+host load rose, with RSS growing linearly to 82 MiB and zero corruption
+(38,102/38,102 chunks verified, doctor healthy). A second 30-minute run under
+light background load (39,013 files, `/tmp/afs-soak2.log`) reproduced the same
+degradation curve (38.5→16.6 writes/s, p99 99→203 ms), which ruled out suite
+contention and exposed a real defect: `apply_commit_parts` rescanned every
+file in the worldline on each commit to count object references for hard-link
+propagation, an O(files) cost per commit (O(files²) cumulative). `AFS_TIMING`
+profiling confirmed only the apply bucket grew (0.26→6.2 ms at ~4.3k files).
+The fix maintains a per-worldline `object_refs` index incrementally so commits
+that touch unshared objects skip the namespace scan entirely; a follow-on
+instrumented run shows apply flat at ~0.1–0.2 ms. Two post-fix soaks confirm
+it end-to-end: a contended 30-minute run (`/tmp/afs-soak3.log`, 41,880 files)
+whose window curve oscillated with host load instead of declining (final
+window the fastest at 62.5 writes/s), and a light-load 30-minute run
+(`/tmp/afs-soak4.log`, 85,066 files — 2.2× the pre-fix work in the same
+interval) holding 42.9–51.5 writes/s across all windows with write p99 flat
+at ~96–106 ms, passing every stated threshold (≥25 writes/s, p99 ≤250 ms,
+read p99 ≤250 ms, RSS ≤512 MiB, degradation ≤1.5×). 85,066/85,066 chunks
+verified, doctor healthy, zero corruption.
+The broader-workload harness `examples/qualify_mixed_workload.rs` passed its
+first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
+158 ops/s, 1,000 commits across 4 concurrent worldlines at 88 ops/s,
+256 MiB fill plus 800 occupancy churn cycles; verify clean, doctor healthy).
+
 ## Closed in this pass
 
 - Added backup, restore, upgrade, rollback, and incident-triage procedures in
@@ -113,16 +144,73 @@ durable writes. Treat the percentiles as observed results, not promised limits.
   manifest are recorded under
   `/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build
   VM; the manifest contains the source-tree and binary SHA-256 values.
+- Added a 44-case crash/power-loss fault-injection matrix
+  (`volume_crash_boundary_matrix` in `tests/core.rs`) that kills the writer
+  process at ~24 env-gated durable boundaries and models power-cut aftermath
+  (lost unflushed tails, mid-entry/frame tears, lost dentries and renames,
+  resurfaced tmp files). Boundaries cover the shared commit path (slab,
+  journal), segment rotation, checkpoint manifests, encryption-key rotation,
+  recovery replay, journal prune, streaming ingest, replication
+  prepare/commit/abort, and GC copy-forward. Every case asserts the stated
+  invariants: acknowledged writes are never lost or corrupt; unacknowledged
+  writes never resurrect, including no partial visibility; recovery is
+  idempotent under mid-replay kills; and loss outside the crash model fails
+  loud instead of silently rewinding state.
+- The matrix exposed one real defect, now fixed at root: losing the newest
+  journal segment with covering manifests previously rewound the head
+  silently. A durable `journal.anchor` marker (newest segment id + CRC32,
+  atomically renamed in the same directory-sync window as each rotation)
+  makes that loss a loud `CorruptJournal` error on open. Pre-anchor volumes
+  adopt a marker on writable open, preserving the v1 read promise and the
+  frozen fixture. The format table in [FORMAT.md](FORMAT.md), the README
+  layout, and the SSH replication include rules cover the new file.
+- Mutation-tested the matrix: reordering the journal commit before slab
+  append and disabling replay tx-contiguity were each caught by their
+  designed cases. Verified correct-by-construction boundaries (volume-create
+  entry sync, `volume.id` adoption, prune watermark-before-delete ordering)
+  needed no hooks.
+- Results on the remote build host: matrix 44/44; `forge fmt -- --check` and
+  `forge clippy --all-targets -- -D warnings` clean; full serialized suite
+  under `scripts/with_test_sshd.sh` green (lib 29; CLI 130+1 ignored with one
+  load-flake erasure test re-verified in isolation; core 161+1 ignored;
+  FUSE 9).
+- Fixed a real commit-path defect the load qualification exposed: two
+  identical-degradation soaks under different host load proved the slowdown
+  was not contention; `AFS_TIMING` profiling isolated it to
+  `apply_commit_parts` rescanning all files per commit to count object
+  references for hard-link propagation. A per-worldline `object_refs` index
+  now decides sharing per upsert so ordinary commits skip the namespace scan.
+  Post-fix: apply instrumentation flat ~0.1–0.2 ms; a 30-minute threshold
+  soak passed at 85,066 files / 47.3 writes/s with flat windows and p99
+  (2.2× the pre-fix work in the same interval); 22 focused
+  hard-link/exchange/merge/fork tests unchanged; full suite re-verified
+  green (6 load-flake erasure failures re-verified green in isolation).
+- Passed the first broadened-workload run of
+  `examples/qualify_mixed_workload.rs` (24k files total: small-file ingest,
+  rename/truncate/set-attr/delete churn, four concurrent writer worldlines,
+  and a near-capacity fill with occupancy churn), with full verification and
+  doctor checks clean.
+- Added `scripts/key_rollback_drill.sh`, a clean-environment (`env -i`)
+  key-custody and rollback drill run against the current release binary and a
+  retained binary built from tag `agentfs-v0.1.138`. All 19 checks passed:
+  missing, corrupt, and permissive-mode `capability.key` fail closed;
+  missing `--key-file`, wrong, and retired external keys are rejected by the
+  `key.meta` binding; `rotate-key` and `migrate-key` preserve data in both
+  custody modes; and the documented rollback sequence completes end-to-end —
+  pre-upgrade backup by the old binary, v1 read+write by the new binary, and
+  the restored backup opening under the old binary with payload equality. The
+  v0.1.138 binary also still reads the volume after the current binary added
+  `journal.anchor`, beyond what the contract promises.
 
 ## Open release blockers
 
 | Gap | Evidence | What closes it | Decision or evidence needed |
 | --- | --- | --- | --- |
 | New-format evolution | The v1 contract and rollback procedure are declared in [FORMAT.md](FORMAT.md) and [OPERATIONS.md](OPERATIONS.md); a frozen v1 fixture regression is implemented. | For each future on-disk version, add an explicit versioned encoding, immutable fixture, migration/reader tests, and preserve v1 reading. | This is a future release obligation, not a current qualification blocker. |
-| Workload support envelope | Relaxed 10k/100k-file samples and three 10k-file durable single-writer/four-reader runs are recorded above. | Add sustained durable soaks, larger durable datasets, and crash/failure injection during load; define and publish an explicit support envelope. | The measured profile covers only one writer and four readers at 10,000 4 KiB files. Availability, RPO/RTO, trust model, latency limits, and service shape still need maintainer targets. |
-| Real storage power-loss evidence | Existing crash tests inject process kills and object-layer torn writes/lost renames. They do not remove power from physical devices or validate controller flush behavior. | Repeat controlled power-cut testing on the supported storage stack and verify recovery/restore outcomes. | Requires the selected hardware/filesystem configuration and a safe test environment. |
-| Deployment artifact provenance | This pass records build ID, source revision, source-tree hash, lockfile hash, compiler version, and binary hash in a manifest. There is no CI/release workflow, signature, reproducibility proof, or staged rollout. Cargo package version remains `0.1.0` although the historical tag is `agentfs-v0.1.138`. | Automate reproducible signed artifacts and staged rollout/rollback. | Publishing credentials and the intended distribution/rollout target are not present in this repository and must be selected by the maintainer. |
-| Deployment-specific recovery proof | The synthetic drill passes, but no drill against an actual deployment backup, key store, or target storage is evidenced here. | Restore a representative real backup into an isolated environment and validate the consuming application. | Requires a representative deployment and approval to use its backup/key path. |
+| Workload support envelope | Relaxed 10k/100k-file samples and three 10k-file durable single-writer/four-reader runs are recorded above, plus a 30-minute windowed soak that found and fixed a real commit-path O(files²) defect (`object_refs` index; apply now flat ~0.1 ms at ~4k files), and a mixed-workload pass (24k files: small-file, metadata-churn, four concurrent worldlines, near-capacity occupancy). | Define and publish an explicit support envelope; add crash/failure injection during load and larger durable datasets. | The measured profile still covers one writer and four readers at small-file sizes. Availability, RPO/RTO, trust model, latency limits, and service shape still need maintainer targets. |
+| Real storage power-loss evidence | A 44-case matrix now injects process kills at every durable boundary and models power-cut aftermath (lost tails, tears, lost dentries/renames) on the selected VM's ext4; acknowledged-write durability, no uncommitted resurrection, idempotent replay, and loud out-of-model failure all verified. It still does not remove power from physical devices or validate controller flush behavior. | Repeat controlled power-cut testing on the supported storage stack and verify recovery/restore outcomes. | Requires the selected hardware/filesystem configuration and a safe test environment. |
+| Deployment artifact provenance | This pass records build ID, source revision, source-tree hash, lockfile hash, compiler version, and binary hash in a manifest. Detached signing and verification now exist (`scripts/sign_release.sh`, `scripts/verify_release.sh`, OpenSSH `ssh-keygen -Y` in the `agentfs-release` namespace) and the release gate runs them when `AGENTFS_RELEASE_KEY`/`AGENTFS_RELEASE_ALLOWED_SIGNERS`/`AGENTFS_RELEASE_IDENTITY` are set; `scripts/signing_smoke.sh` passes 5/5 tamper-detection checks (manifest edit, wrong identity, untrusted key, binary mismatch all rejected). There is no CI/release workflow, reproducibility proof, or staged rollout, and no maintainer-held release key exists yet. Cargo package version remains `0.1.0` although the historical tag is `agentfs-v0.1.138`. | Automate reproducible signed artifacts and staged rollout/rollback. | A maintainer-held release signing key must be generated and kept: `ssh-keygen -t ed25519 -f agentfs-release-key -C agentfs-release`, with `releases@agentfs <pubkey>` distributed as the allowed_signers entry. Publishing credentials and the intended distribution/rollout target are not present in this repository and must be selected by the maintainer. |
+| Deployment-specific recovery proof | The synthetic backup/restore drill and a 19-check clean-environment key/rollback drill (both custody modes, missing/wrong/retired keys, full rollback sequence with a real v0.1.138 binary) pass, but no drill against an actual deployment backup, key store, or target storage is evidenced here. | Restore a representative real backup into an isolated environment and validate the consuming application. | Requires a representative deployment and approval to use its backup/key path. |
 
 ### Persistent-format inventory
 
@@ -134,6 +222,7 @@ top-level marker. The detailed current inventory is in [FORMAT.md](FORMAT.md):
 | Volume marker | Exact byte string `agentfs-volume-v1\n`. |
 | Slabs | `AFSLAB01`, slab version 1; entry versions 1 (legacy raw bytes) and 2 (tagged compressed/encrypted payload). |
 | Journal | Length/CRC-framed bincode `Event` values; variants and field order are tied to Rust/Serde declarations. |
+| Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent anchors are adopted on writable open); a stale anchor below the newest surviving segment is a loud `CorruptJournal` error. |
 | Checkpoint manifests | `AFSMFST` magic, manifest version 2, bincode payload with CRC trailer; derived state, with journal replay as source of truth. |
 | Indexes/cache | Rebuildable derived encodings with CRC/version handling; not authoritative user data. |
 | Capability tokens and replication frames | Versioned payloads, separate from the volume marker, with bincode-based serialization. |
