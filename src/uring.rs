@@ -183,9 +183,14 @@ pub(crate) fn read_batch(
                 // stay alive until the kernel stops referencing them.
                 while let Some(completion) = ring.completion().next() {
                     let idx = completion.user_data() as usize;
-                    if idx < in_flight.len() {
-                        in_flight[idx] = false;
+                    if idx >= in_flight.len() {
+                        // A foreign completion (stale tag from an earlier
+                        // operation) must never be attributed to a request:
+                        // indexing `received`/`in_flight` with it would
+                        // panic, and counting it would corrupt accounting.
+                        continue;
                     }
+                    in_flight[idx] = false;
                     let result = completion.result();
                     if wave_error.is_some() {
                         continue;
@@ -228,6 +233,33 @@ pub(crate) fn read_batch(
     }
 }
 
+/// Wait for the completion tagged `user_data`, draining and discarding any
+/// foreign completions first. EINTR and transient wait errors retry rather
+/// than propagate: after the SQE is submitted, returning would free buffers
+/// the kernel may still write from. A ring that keeps erroring is
+/// unrecoverable here, so abort rather than unwind into that hazard.
+fn wait_for_tagged_completion(ring: &mut IoUring, user_data: u64) -> io::Result<i32> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match ring.submit_and_wait(1) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) if std::time::Instant::now() >= deadline => {
+                eprintln!(
+                    "agentfs: io_uring completion wait failed for 60s; aborting instead of freeing buffers the kernel may still reference"
+                );
+                std::process::abort();
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+        while let Some(completion) = ring.completion().next() {
+            if completion.user_data() == user_data {
+                return Ok(completion.result());
+            }
+        }
+    }
+}
+
 /// Submit a vectored write through io_uring and wait for completion.
 ///
 /// Returns Ok(false) when io_uring is unavailable so callers can use the portable
@@ -265,18 +297,12 @@ pub(crate) fn writev_at(file: &File, pieces: &[&[u8]], mut offset: u64) -> io::R
                     io::Error::new(io::ErrorKind::WouldBlock, "io_uring submission queue full")
                 })?;
             }
-            ring.submit_and_wait(1)?;
-            // Only accept our own completion; a stale entry from an earlier
-            // operation must never be mistaken for this write's completion.
-            let mut completion_result = None;
-            while let Some(completion) = ring.completion().next() {
-                if completion.user_data() == WRITE_USER_DATA {
-                    completion_result = Some(completion.result());
-                    break;
-                }
-            }
-            let result = completion_result
-                .ok_or_else(|| io::Error::other("missing io_uring write completion"))?;
+            // Wait until THIS write's completion is observed; never return
+            // while the kernel may still reference the piece buffers, which
+            // die with the caller's frame. `io_uring_enter` can return EINTR
+            // after submitting the SQE, and a stale foreign completion can
+            // satisfy `min_complete` before ours arrives; both must loop.
+            let result = wait_for_tagged_completion(ring, WRITE_USER_DATA)?;
             if result < 0 {
                 return Err(io::Error::from_raw_os_error(-result));
             }
@@ -320,6 +346,43 @@ mod tests {
             let mut out = [0u8; 9];
             file.read_exact_at(&mut out, 0).unwrap();
             assert_eq!(&out, b"abcdefghi");
+        }
+    }
+
+    #[test]
+    fn batch_read_ignores_foreign_completions() {
+        if !super::read_supported() {
+            return;
+        }
+        // Plant a stale completion whose tag is not a request index; the
+        // next batch read must drain it without panicking or misattributing
+        // it (regression: `received[idx]` indexed unguarded).
+        super::with_ring(|ring| {
+            let entry = super::opcode::Nop::new().build().user_data(12_345);
+            unsafe {
+                ring.submission().push(&entry).unwrap();
+            }
+            ring.submit_and_wait(1)
+        })
+        .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap(),
+        );
+        use std::io::Write as _;
+        let mut writer = &*file;
+        writer.write_all(b"0123456789abcdef").unwrap();
+        let requests = vec![(file.clone(), 0u64, 4usize)];
+        if let Some(buffers) = read_batch(&requests).unwrap() {
+            assert_eq!(buffers[0], b"0123");
         }
     }
 
