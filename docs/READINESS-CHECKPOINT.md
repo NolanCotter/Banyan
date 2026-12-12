@@ -180,8 +180,13 @@ takeover/zombie paths, guarantee-to-test inventory):
   mirroring the key-rotation guard.
 - **Erasure fixes:** arbitration requires *consecutive* clean passes
   (blocked pass resets; `arbitration_clean_passes_must_be_consecutive`);
-  listed-but-oversized coordination objects are unreadable evidence,
-  never absent (planted-object test, oversized assertion); prune
+  oversized/non-regular planted objects read as absent so forged
+  evidence cannot block a sealed generation's gather (planted-object
+  test — a 40-seed scaling run caught this boundary getting inverted,
+  and also exposed a fuzz-oracle false positive at seed 6: both
+  writers refused typed, so no generation was sealed and the
+  takeover was a legitimate first write; the oracle now encodes
+  exactly that); prune
   unions the freeze-rescan manifest groups so a generation completed
   and released during the freeze window is kept
   (`erasure_prune_keeps_generation_completed_during_freeze`); Phase 2
@@ -195,10 +200,11 @@ takeover/zombie paths, guarantee-to-test inventory):
   `missing_middle_journal_segment_fails_open_loudly`).
 - The theorem doc states assumptions A1-A7, guarantees G-* with named
   tests, and honest non-guarantees N1-N7 — notably that sync-SSH
-  transport behaviors (scatter early-return, degraded startup, queue
-  bounds, reintegration, renewal thread) remain implemented but not
-  multi-replica integration-test-backed (N3), and that a disjoint
-  fresh replica set is a separate deployment (A7).
+  transport is now exercised end-to-end over real loopback SSH by
+  `scripts/sync_ssh_e2e.sh` (N3, bounded to single-host scope:
+  multi-host partitions, >3 replicas, and long-horizon renewal remain
+  unit-backed only), and that a disjoint fresh replica set is a
+  separate deployment (A7).
 
 Previously completed supplemental checks:
 

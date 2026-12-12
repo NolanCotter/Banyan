@@ -219,8 +219,17 @@ its current test anchors (all in `src/bin/afs.rs` unless noted):
   `erasure_concurrent_reader_battery`,
   `erasure_quorum_boundary_battery`.
 - **G4 — Sealed generations are write-once:** a later divergent spread
-  refuses `Divergent`; same-content reruns converge. Tests:
-  `erasure_containment_battery_commit_paths`, `erasure_multigen_battery`.
+  refuses `Divergent`; same-content reruns converge. A junior manifest
+  is *incomplete* (shadowable) only when a residual intent plans that
+  manifest's own content key — the intent names (epoch, writer) and
+  declares the exact body it intends to commit. A bare
+  (epoch, writer) residue match is unsound: same-named incarnations
+  racing into one epoch share it, so a dead sibling's intent or lease
+  could "unseal" the winner's committed generation (a 40-seed fuzz
+  run caught that silent overwrite). A lease declares no planned keys
+  and cannot arbitrate. Tests:
+  `erasure_containment_battery_commit_paths`, `erasure_multigen_battery`,
+  `erasure_containment_seeded_fuzz`.
 - **G5 — Forgery and zombies cannot move the floor:** lone planted
   epochs are ignored by corroboration; a forged `u64::MAX` epoch
   refuses `Fenced`; fabricated winners without shards do not count.
@@ -261,14 +270,17 @@ its current test anchors (all in `src/bin/afs.rs` unless noted):
   replay/rollback. Tests: `erasure_powercut_recovery_battery`,
   `erasure_multi_fault_battery`, `erasure_triple_fault_battery`,
   `erasure_quad_fault_battery`, `erasure_rollback_battery`.
-- **G-ERASURE-11 — Listed-but-oversized coordination objects are
-  unreadable evidence, never absent.** A coordination object padded
-  past the 16 MiB bound refuses typed at the bounded read, so scans
-  block/fence on it instead of seniority/election/keep-sets silently
-  losing it. (Planted non-regular objects still read as absent — that
-  is omission-shaped and covered by A3/N1.) Test:
-  `erasure_planted_nonregular_object_is_absent_not_a_hang`
-  (oversized assertion).
+- **G-ERASURE-11 — Planted oversized/non-regular objects cannot block
+  sealed generations.** Honest coordination objects are bounded JSON
+  far below the 16 MiB cap, and partial writes are prefixes of them
+  (parse-failing, hence unreadable evidence). A body past the cap, or
+  a non-regular object, is therefore planted evidence and reads as
+  absent (A1/A3): it casts no seniority vote and gather still serves
+  the sealed generation. Tests:
+  `erasure_planted_nonregular_object_is_absent_not_a_hang`,
+  `erasure_forged_metadata_seeded_fuzz` (a 40-seed scaling run caught
+  the opposite rule blocking a sealed file behind an oversized forged
+  manifest; the boundary above is the corrected one).
 - **G-ERASURE-12 — Confirm requires consecutive clean passes:** a
   blocked arbitration pass resets the streak; clean passes separated
   by a flicker never sum to success. Test:
@@ -312,15 +324,27 @@ by default and run explicitly per release.
   expired-but-epoch-current writer renews successfully; fencing
   begins at the next epoch bump. By design: renewal every ~20 s
   against a 60 s TTL tolerates missed rounds.
-- **N3 — Sync-SSH transport behaviors are implemented but not
-  end-to-end test-backed.** Scatter early-return, degraded-minority
-  startup, queue byte bounds, background reintegration, and the
-  renewal thread have no multi-replica SSH integration tests; their
-  invariants rest on the unit-tested claim/lease/membership logic,
-  the in-process coordinator tests, and code review. This theorem
-  claims only the unit/in-process-backed properties above. A
-  multi-replica hermetic-SSH integration harness is the known next
-  test investment.
+- **N3 — Sync-SSH transport behaviors now have a real-transport
+  end-to-end drill, bounded to loopback scope.** Run
+  `scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh <afs>` — it brings
+  up an isolated OpenSSH sshd on 127.0.0.1 and exercises the actual
+  SSH+rsync paths and real FUSE mounts (no mocks): `replicate-ssh`
+  publish + incremental generations + `status-ssh` + `restore-ssh`
+  round trip + slab-tamper detection; `mount --sync-ssh` per-commit
+  replication at full set and quorum; replica-set reconfiguration
+  refusal without `--adopt-sync-membership`; degraded-minority
+  startup; startup catch-up of a lagging replica from journal frames;
+  a mid-run replica transport failure absorbed by quorum;
+  SIGKILL-interrupted commits leaving prepared transactions that the
+  next mount reconciles (abort-or-commit, no residue);
+  `failover-ssh` fencing the old primary (`replication.fenced`) and
+  promoting a verified replica; and a second failover over the fenced
+  set being refused. Still unproven: genuinely remote hosts (real
+  network partitions, latency, and loss), cross-version/cross-OS
+  replica pairs, sets larger than three, the renewal thread over
+  hours-long mounts, and queue byte bounds under sustained lag —
+  those invariants continue to rest on the unit-tested
+  claim/lease/membership logic and code review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
@@ -344,8 +368,8 @@ by default and run explicitly per release.
 ## What "production-ready" still requires beyond this theorem
 
 Containment is necessary, not sufficient: hardware power-loss
-qualification (N4), sync-SSH transport integration tests (N3),
-workload-envelope qualification (N7), a maintainer-held release
-signing key with a distribution target, and deployment-specific
-restore drills on target storage remain open per
+qualification (N4), multi-host sync-SSH coverage beyond the loopback
+drill (N3), workload-envelope qualification (N7), a maintainer-held
+release signing key with a distribution target, and
+deployment-specific restore drills on target storage remain open per
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
