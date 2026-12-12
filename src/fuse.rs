@@ -696,6 +696,22 @@ impl AgentFuse {
         }
     }
 
+    /// Record a pending inode override for a rename/exchange that has not
+    /// been applied to the volume yet. The key is remembered so a failed
+    /// volume operation can roll it back: a stale override would be applied
+    /// by the next refresh to a node the operation never moved, aliasing two
+    /// nodes onto one inode (and dropping one from `ino_index`).
+    fn record_inode_override(&mut self, key: String, ino: u64, recorded: &mut Vec<String>) {
+        recorded.push(key.clone());
+        self.inode_overrides.insert(key, ino);
+    }
+
+    fn rollback_inode_overrides(&mut self, recorded: &[String]) {
+        for key in recorded {
+            self.inode_overrides.remove(key);
+        }
+    }
+
     fn apply_inode_overrides(&mut self) {
         if self.inode_overrides.is_empty() {
             return;
@@ -838,6 +854,7 @@ impl AgentFuse {
         // Inodes follow objects: record every subtree inode's new key before
         // the refresh rebuilds nodes from path order.
         let source_prefix = format!("{source_key}/");
+        let mut recorded_overrides: Vec<String> = Vec::new();
         for (old_key, ino) in self.subtree_key_inodes(source_ino) {
             let new_key = if old_key == source_key {
                 target_key.clone()
@@ -846,7 +863,7 @@ impl AgentFuse {
             } else {
                 continue;
             };
-            self.inode_overrides.insert(new_key, ino);
+            self.record_inode_override(new_key, ino, &mut recorded_overrides);
         }
         let target_prefix = format!("{target_key}/");
         for (old_key, ino) in self.subtree_key_inodes(target_ino) {
@@ -857,7 +874,7 @@ impl AgentFuse {
             } else {
                 continue;
             };
-            self.inode_overrides.insert(new_key, ino);
+            self.record_inode_override(new_key, ino, &mut recorded_overrides);
         }
         match self
             .volume
@@ -870,9 +887,14 @@ impl AgentFuse {
                     Err(_) => reply.error(libc::EIO),
                 }
             }
-            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
-            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => {
+                self.rollback_inode_overrides(&recorded_overrides);
+                match error {
+                    crate::Error::ReadOnly => reply.error(libc::EROFS),
+                    crate::Error::FileNotFound(_, _) => reply.error(libc::ENOENT),
+                    _ => reply.error(libc::EIO),
+                }
+            }
         }
     }
 
@@ -1576,6 +1598,7 @@ impl Filesystem for AgentFuse {
             None
         };
         let source_prefix = format!("{source_key}/");
+        let mut recorded_overrides: Vec<String> = Vec::new();
         for (old_key, ino) in self.subtree_key_inodes(source_ino) {
             let new_key = if old_key == source_key {
                 target_key.clone()
@@ -1584,7 +1607,7 @@ impl Filesystem for AgentFuse {
             } else {
                 continue;
             };
-            self.inode_overrides.insert(new_key, ino);
+            self.record_inode_override(new_key, ino, &mut recorded_overrides);
         }
         match self.volume.rename_prefix_with_target_orphan(
             &self.worldline,
@@ -1605,9 +1628,17 @@ impl Filesystem for AgentFuse {
                     Err(_) => reply.error(libc::EIO),
                 }
             }
-            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
-            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => {
+                // The rename never happened: the recorded overrides would
+                // otherwise be applied by the next refresh to nodes that
+                // still hold their old keys.
+                self.rollback_inode_overrides(&recorded_overrides);
+                match error {
+                    crate::Error::ReadOnly => reply.error(libc::EROFS),
+                    crate::Error::FileNotFound(_, _) => reply.error(libc::ENOENT),
+                    _ => reply.error(libc::EIO),
+                }
+            }
         }
     }
 
@@ -2392,6 +2423,46 @@ mod tests {
         assert!(src_node.children.contains_key("main.rs"));
         assert!(src_node.children.contains_key("lib.rs"));
         assert!(root.children.contains_key("README.md"));
+    }
+
+    #[test]
+    fn failed_operation_rollback_prevents_inode_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let files = vec![info("src/x"), info("dst/y")];
+        let mut fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
+        let dst_ino = *fs
+            .ino_index
+            .keys()
+            .find(|ino| {
+                fs.nodes
+                    .iter()
+                    .any(|node| node.ino == **ino && node.key == "dst")
+            })
+            .unwrap();
+        let src_ino = *fs
+            .ino_index
+            .keys()
+            .find(|ino| {
+                fs.nodes
+                    .iter()
+                    .any(|node| node.ino == **ino && node.key == "src")
+            })
+            .unwrap();
+        assert_ne!(src_ino, dst_ino);
+        // What the failed-rename path used to leave behind: an override for
+        // the untouched target, applied by the next refresh.
+        let mut recorded = Vec::new();
+        fs.record_inode_override("dst".to_string(), src_ino, &mut recorded);
+        fs.rollback_inode_overrides(&recorded);
+        fs.apply_inode_overrides();
+        let dst = fs.nodes.iter().find(|node| node.key == "dst").unwrap();
+        assert_eq!(dst.ino, dst_ino, "failed rename must not rebind dst inode");
+        // And the source keeps its own inode: nothing was moved.
+        let src = fs.nodes.iter().find(|node| node.key == "src").unwrap();
+        assert_eq!(src.ino, src_ino);
     }
 
     #[test]
