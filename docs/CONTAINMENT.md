@@ -325,26 +325,31 @@ by default and run explicitly per release.
   begins at the next epoch bump. By design: renewal every ~20 s
   against a 60 s TTL tolerates missed rounds.
 - **N3 — Sync-SSH transport behaviors verified end-to-end over real
-  SSH, bounded to loopback scope.** `sync_ssh_e2e.sh` ran **14/14
-  PASS** on deployed v0.1.142. Run
-  `scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh <afs>` — it brings
-  up an isolated OpenSSH sshd on 127.0.0.1 and exercises the actual
-  SSH+rsync paths and real FUSE mounts (no mocks): `replicate-ssh`
-  publish + incremental generations + `status-ssh` + `restore-ssh`
-  round trip + slab-tamper detection; `mount --sync-ssh` per-commit
-  replication at full set and quorum; replica-set reconfiguration
-  refusal without `--adopt-sync-membership`; degraded-minority
-  startup; startup catch-up of a lagging replica from journal frames;
-  a mid-run replica transport failure absorbed by quorum;
-  SIGKILL-interrupted commits leaving prepared transactions that the
-  next mount reconciles (abort-or-commit, no residue);
-  `failover-ssh` fencing the old primary (`replication.fenced`) and
-  promoting a verified replica; and a second failover over the fenced
-  set being refused. Still unproven: genuinely remote hosts (real
-  network partitions, latency, and loss), cross-version/cross-OS
-  replica pairs, sets larger than three, the renewal thread over
-  hours-long mounts, and queue byte bounds under sustained lag —
-  those invariants continue to rest on the unit-tested
+  SSH, on loopback AND cross-host.** `sync_ssh_e2e.sh` ran **14/14
+  PASS** on deployed v0.1.142 twice: (a) under an isolated loopback
+  OpenSSH sshd (`scripts/with_test_sshd.sh
+  scripts/sync_ssh_e2e.sh <afs>`), and (b) cross-host with replicas
+  living on a second machine over real LAN ssh+rsync
+  (`AFS_E2E_DEST=user@host AFS_E2E_REMOTE_AFS=/path/to/afs
+  scripts/sync_ssh_e2e.sh <afs>` — replica seeding, inspect, hide,
+  and verify all ran through real ssh). The drill exercises the
+  actual SSH+rsync paths and real FUSE mounts (no mocks):
+  `replicate-ssh` publish + incremental generations + `status-ssh` +
+  `restore-ssh` round trip + slab-tamper detection; `mount
+  --sync-ssh` per-commit replication at full set and quorum;
+  replica-set reconfiguration refusal without
+  `--adopt-sync-membership`; degraded-minority startup; startup
+  catch-up of a lagging replica from journal frames; a mid-run
+  replica transport failure absorbed by quorum; SIGKILL-interrupted
+  commits leaving prepared transactions that the next mount
+  reconciles (abort-or-commit, no residue); `failover-ssh` fencing
+  the old primary (`replication.fenced`) and promoting a verified
+  replica; and a second failover over the fenced set being refused.
+  Still unproven: induced network partitions/latency/loss
+  (cross-host run was a healthy LAN), cross-version/cross-OS replica
+  pairs, sets larger than three, the renewal thread over hours-long
+  mounts, and queue byte bounds under sustained lag — those
+  invariants continue to rest on the unit-tested
   claim/lease/membership logic and code review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
@@ -369,8 +374,9 @@ by default and run explicitly per release.
 ## What "production-ready" still requires beyond this theorem
 
 Containment is necessary, not sufficient: hardware power-loss
-qualification (N4), multi-host sync-SSH coverage beyond the loopback
-drill (N3), workload-envelope qualification (N7), a maintainer-held
+qualification (N4), induced-partition/cross-version sync-SSH
+coverage beyond the verified loopback+cross-host drills (N3),
+workload-envelope qualification (N7), a maintainer-held
 release signing key with a distribution target, and
 deployment-specific restore drills on target storage remain open per
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
