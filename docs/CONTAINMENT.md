@@ -368,12 +368,26 @@ by default and run explicitly per release.
   staging and catch-up replays the real frames
   (`sync_replica_lagging_with_stale_prepare_reconciles`, plus a live
   per-member cut drill converging the replica to the source head).
-  Still unproven: kernel-level packet loss/reorder (tc/netem — the
-  relay models delay/cut/blackhole at the ssh layer), cross-host
-  transport faults, cross-version/cross-OS replica pairs, and the
-  renewal thread over hours-long mounts — those invariants continue
-  to rest on the unit-tested claim/lease/membership logic and code
-  review.
+  Adjacent cross-version pairs are proven by
+  `sync_ssh_xversion_e2e.sh` (18/18 on deployed v0.1.148 vs the
+  retained v0.1.146 binary): a v146 member carrying stale prepared
+  residue rejoins a v148-primary quorum (residue aborted, catch-up
+  converges); mixed five-member quorums (2×v146+3×v148 and the
+  inverse) hold quorum-3 writes through a minority-group cut and
+  refuse writes through a majority cut — no split-brain, single head
+  after remount; and lease fencing is symmetric (each version honors
+  and refuses claims against the other's live lease until it
+  lapses). One upgrade-order constraint is documented, not fixed:
+  a v0.1.146 mount cannot adopt a lagging+residue member — its
+  head+1-only residue rule refuses mid-mount and refuses the remount
+  at startup; members in that state need the primary on ≥v0.1.148
+  or a resync. Still unproven: kernel-level packet loss/reorder
+  (tc/netem — the relay models delay/cut/blackhole at the ssh
+  layer), cross-host transport faults, cross-OS pairs, and the
+  renewal thread over hours-long mounts (a bounded 3 h hold with a
+  mid-hold member cut is in flight — `renewal_hold_e2e.sh`) — those
+  invariants continue to rest on the unit-tested
+  claim/lease/membership logic and code review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
