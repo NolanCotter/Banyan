@@ -153,6 +153,53 @@ unset them in service environments. Local gate: fmt/clippy clean, 332
 tests passed (lib 30, CLI 131/1 ignored, core 162/1 ignored, FUSE 9),
 both soaks green.
 
+The containment leg (`agentfs-v0.1.141`, theorem in
+[CONTAINMENT.md](CONTAINMENT.md)) closes the guarantee gaps found by
+three fresh recon passes (erasure coordination, replication
+takeover/zombie paths, guarantee-to-test inventory):
+
+- **Joint-reconfiguration disjoint-quorum hole (fixed).** A
+  joint-begin installed on a minority of the old set plus fresh
+  replicas could acknowledge writes disjointly from an old-set zombie.
+  Claims now report pre-claim recorded membership and mount startup
+  enforces a reconfiguration barrier — a majority of every recorded
+  old set must be epoch-fenced before writes ack
+  (`reconfiguration_startup_barrier_requires_old_majority`).
+- **Zombie fencing completed.** `failover-ssh` writes
+  `replication.fenced` into the old primary after its epoch majority;
+  writable opens refuse while it exists (read-only inspection stays)
+  (`failover_fence_marker_refuses_writable_open`). A commit-stage
+  failure after the local journal append now poisons the volume handle
+  and sticks the SSH coordinator's fenced flag, so later writes refuse
+  instead of building on a diverged head (extended
+  `synchronous_commit_failure_keeps_local_handle_at_committed_head`).
+  `inspect` reports the raw recorded membership (joint old+new never
+  hidden behind the effective set).
+- **Prune is replication-aware:** refused while a synchronous
+  coordinator is installed (`prune_refused_while_replication_coordinator_installed`),
+  mirroring the key-rotation guard.
+- **Erasure fixes:** arbitration requires *consecutive* clean passes
+  (blocked pass resets; `arbitration_clean_passes_must_be_consecutive`);
+  listed-but-oversized coordination objects are unreadable evidence,
+  never absent (planted-object test, oversized assertion); prune
+  unions the freeze-rescan manifest groups so a generation completed
+  and released during the freeze window is kept
+  (`erasure_prune_keeps_generation_completed_during_freeze`); Phase 2
+  refuses when recomputed shard digests differ from the planned
+  manifest, i.e. the input changed mid-spread
+  (`erasure_coded_matches_plan_detects_input_mutation`).
+- **Anchor coverage completed:** corrupt-anchor rejection and
+  writable-only adoption (`corrupt_journal_anchor_is_rejected_loudly`,
+  `journal_anchor_adopted_only_on_writable_open`); historical opens
+  apply the same segment-contiguity rule (extended
+  `missing_middle_journal_segment_fails_open_loudly`).
+- The theorem doc states assumptions A1-A7, guarantees G-* with named
+  tests, and honest non-guarantees N1-N7 — notably that sync-SSH
+  transport behaviors (scatter early-return, degraded startup, queue
+  bounds, reintegration, renewal thread) remain implemented but not
+  multi-replica integration-test-backed (N3), and that a disjoint
+  fresh replica set is a separate deployment (A7).
+
 Previously completed supplemental checks:
 
 - Synthetic backup/restore passed for internal-key and external-key modes.

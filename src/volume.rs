@@ -79,6 +79,13 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 const VOLUME_FILE: &str = "VOLUME";
+/// Failover fence marker written into a superseded primary's directory by
+/// `afs failover-ssh` after the replica set has been epoch-fenced. A
+/// writable open refuses while it exists, so the zombie copy cannot keep
+/// accepting local writes under the illusion that it still owns the set;
+/// read-only opens (inspect/recovery) remain available. Removing it is an
+/// explicit operator decision that the copy may serve again.
+pub const REPLICATION_FENCED_FILE: &str = "replication.fenced";
 pub const VOLUME_ID_FILE: &str = "volume.id";
 const VOLUME_ID_PREFIX: &str = "agentfs-volume-id-v1:";
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
@@ -245,6 +252,12 @@ pub struct Volume {
     /// merges on a long-lived volume do not rescan the whole journal.
     ancestry_cache: Mutex<Option<(u64, Arc<AncestryIndex>)>>,
     replication_coordinator: RwLock<Option<Arc<dyn ReplicationCoordinator>>>,
+    /// Sticky local fence set when a replicated commit failed after the
+    /// local journal append: this handle's head may diverge from the
+    /// quorum-acknowledged head, so it must refuse further replicated
+    /// writes instead of building on a diverged transaction. Cleared only
+    /// by installing a fresh coordinator (operator revalidation/rejoin).
+    replication_commit_poisoned: std::sync::atomic::AtomicBool,
     _process_lock: Option<File>,
 }
 
@@ -547,6 +560,14 @@ impl Volume {
         let volume_file = root.join(VOLUME_FILE);
         if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
             return Err(Error::NotVolume(root.display().to_string()));
+        }
+
+        if !read_only && root.join(REPLICATION_FENCED_FILE).exists() {
+            return Err(Error::InvalidInput(format!(
+                "volume at {} is fenced by a completed failover ({} present): writable open refused; inspect the copy read-only, reseed it from the promoted primary, or remove the marker only if this copy is deliberately being restored to service",
+                root.display(),
+                REPLICATION_FENCED_FILE
+            )));
         }
 
         let process_lock = if read_only {
@@ -926,6 +947,7 @@ impl Volume {
             enc_keys: RwLock::new(enc_keys),
             ancestry_cache: Mutex::new(None),
             replication_coordinator: RwLock::new(None),
+            replication_commit_poisoned: std::sync::atomic::AtomicBool::new(false),
             _process_lock: process_lock,
         })
     }
@@ -4482,6 +4504,17 @@ impl Volume {
     /// unaffected.
     pub fn prune_journal_before(&self, tx: u64) -> Result<usize> {
         self.ensure_writable()?;
+        if self
+            .replication_coordinator
+            .read()
+            .expect("replication coordinator lock poisoned")
+            .is_some()
+        {
+            return Err(Error::InvalidInput(
+                "journal pruning is unavailable while synchronous replication is installed; lagging replicas may still need the covered segments — prune from a plain writable open when no writer is replicating"
+                    .into(),
+            ));
+        }
         if tx <= prune_watermark(&self.root)? {
             return Ok(0);
         }
@@ -5899,6 +5932,8 @@ impl Volume {
             .replication_coordinator
             .write()
             .expect("replication coordinator lock poisoned") = coordinator;
+        self.replication_commit_poisoned
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Best-effort release of the coordinator's writer leases on clean
@@ -5930,10 +5965,21 @@ impl Volume {
             .expect("replication coordinator lock poisoned")
             .clone();
         if let Some(coordinator) = coordinator {
+            if self
+                .replication_commit_poisoned
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::InvalidInput(
+                    "synchronous replication commit previously failed after the local journal append; this handle is fenced and refuses further replicated writes — reopen and rejoin through the normal startup reconciliation"
+                        .into(),
+                ));
+            }
             let frame = self.frame_for_event_in_state(state, event)?;
             coordinator.prepare(&frame)?;
             self.append_journal(event, durability)?;
             if let Err(error) = coordinator.commit(event.tx()) {
+                self.replication_commit_poisoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 // The local journal may already be durable. Even though the
                 // caller will see a replication error, this handle must not
                 // continue with stale in-memory state and allocate the same

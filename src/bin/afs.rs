@@ -771,7 +771,9 @@ fn main() -> Result<()> {
                                         sync_ssh_ref,
                                         adopt_sync_membership,
                                     ) {
-                                        Ok(replica) => ReplicaStartup::Connected(replica),
+                                        Ok(replica) => {
+                                            ReplicaStartup::Connected(Box::new(replica))
+                                        }
                                         Err(error) => ReplicaStartup::Fatal(error.context(
                                             format!(
                                                 "reachable synchronous replica {destination} failed validation or reconciliation"
@@ -795,7 +797,7 @@ fn main() -> Result<()> {
                     for (destination, outcome) in sync_ssh.iter().zip(outcomes) {
                         match outcome {
                             ReplicaStartup::Connected(replica) => {
-                                let endpoint = std::sync::Arc::new(replica);
+                                let endpoint = std::sync::Arc::new(*replica);
                                 connected.push(endpoint.clone());
                                 slots.push((destination.clone(), ReplicaSlot::Live(endpoint)));
                             }
@@ -823,6 +825,27 @@ fn main() -> Result<()> {
                             quorum,
                             degraded.join("; ")
                         ));
+                    }
+                    // Reconfiguration barrier: if any claimed replica
+                    // carries evidence of a previous/joint set, this
+                    // writer must have epoch-fenced a majority of that
+                    // old set before it may acknowledge writes.
+                    let claimed_memberships: Vec<(String, Option<ReplicationMembership>)> = slots
+                        .iter()
+                        .filter_map(|(destination, slot)| match slot {
+                            ReplicaSlot::Live(endpoint) => {
+                                Some((destination.clone(), endpoint.recorded_membership.clone()))
+                            }
+                            ReplicaSlot::Degraded => None,
+                        })
+                        .collect();
+                    if let Err(error) =
+                        verify_reconfiguration_startup_barrier(&claimed_memberships, &sync_ssh)
+                    {
+                        for endpoint in &connected {
+                            endpoint.release_inner();
+                        }
+                        return Err(error);
                     }
                     for warning in &degraded {
                         eprintln!(
@@ -1183,6 +1206,10 @@ fn main() -> Result<()> {
                 replication_membership: read_replication_membership(&path)?
                     .map(|membership| membership.effective().to_vec())
                     .unwrap_or_default(),
+                replication_membership_recorded: recorded_membership_json(
+                    read_replication_membership(&path)?.as_ref(),
+                )
+                .into(),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1213,6 +1240,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            let recorded_before = read_replication_membership(&volume)?;
             let epoch = claim_replication_epoch_with_joint(
                 &volume,
                 break_lease,
@@ -1222,7 +1250,10 @@ fn main() -> Result<()> {
             )?;
             println!(
                 "{}",
-                serde_json::to_string(&serde_json::json!({ "epoch": epoch }))?
+                serde_json::to_string(&serde_json::json!({
+                    "epoch": epoch,
+                    "recorded_membership": recorded_membership_json(recorded_before.as_ref()),
+                }))?
             );
         }
         Commands::ReplicationRenew { volume } => {
@@ -1774,6 +1805,12 @@ struct VolumeInspection {
     /// Static replica set this replica is bound to, if recorded.
     #[serde(default)]
     replication_membership: Vec<String>,
+    /// Raw recorded membership (plain members, or a joint transition's
+    /// old+new sets); null when nothing is recorded. Unlike
+    /// `replication_membership` this never hides an in-progress joint
+    /// transition behind its effective (new) set.
+    #[serde(default)]
+    replication_membership_recorded: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -2800,6 +2837,113 @@ fn canonical_membership(membership: &[String]) -> Vec<String> {
     canonical
 }
 
+/// JSON form of a recorded membership for claim/inspect reports. Reports
+/// the raw record (including a joint transition's old set), never just
+/// the effective set, so operators can see a transition in progress.
+fn recorded_membership_json(recorded: Option<&ReplicationMembership>) -> serde_json::Value {
+    match recorded {
+        None => serde_json::Value::Null,
+        Some(ReplicationMembership::Plain(members)) => {
+            serde_json::json!({ "kind": "plain", "members": members })
+        }
+        Some(ReplicationMembership::Joint { old, new }) => {
+            serde_json::json!({ "kind": "joint", "old": old, "new": new })
+        }
+    }
+}
+
+fn parse_recorded_membership_json(
+    value: Option<&serde_json::Value>,
+) -> Option<ReplicationMembership> {
+    let value = value?;
+    match value.get("kind").and_then(serde_json::Value::as_str) {
+        Some("plain") => {
+            let members = value.get("members")?.as_array()?;
+            let mut out = Vec::new();
+            for member in members {
+                out.push(member.as_str()?.to_string());
+            }
+            Some(ReplicationMembership::Plain(canonical_membership(&out)))
+        }
+        Some("joint") => {
+            let parse_set = |key: &str| -> Option<Vec<String>> {
+                let array = value.get(key)?.as_array()?;
+                let mut out = Vec::new();
+                for member in array {
+                    out.push(member.as_str()?.to_string());
+                }
+                Some(canonical_membership(&out))
+            };
+            Some(ReplicationMembership::Joint {
+                old: parse_set("old")?,
+                new: parse_set("new")?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Startup barrier for replica-set reconfiguration: before a writer with
+/// the configured set may acknowledge writes, its epoch claims must have
+/// fenced a majority of every previous set recorded on the replicas it
+/// claimed. Claims bump epochs, so a majority-of-old claim guarantees no
+/// writer still current on a majority of the old set can also commit —
+/// the intersection replica rejects its stale epoch. Without this, a
+/// joint transition installed on a minority plus fresh replicas could
+/// acknowledge on a disjoint quorum from a zombie of the old set. A
+/// claimed replica with no recorded membership (fresh) contributes no
+/// previous set: disjoint fresh-set configuration is a separate
+/// deployment, not a transition this barrier can see.
+fn verify_reconfiguration_startup_barrier(
+    claimed: &[(String, Option<ReplicationMembership>)],
+    configured: &[String],
+) -> Result<()> {
+    let configured = canonical_membership(configured);
+    let claimed_dests: std::collections::HashSet<&str> = claimed
+        .iter()
+        .map(|(destination, _)| destination.as_str())
+        .collect();
+    let mut old_sets: Vec<Vec<String>> = Vec::new();
+    for (_, recorded) in claimed {
+        match recorded {
+            None => {}
+            Some(ReplicationMembership::Plain(members)) => {
+                let members = canonical_membership(members);
+                if members != configured && !old_sets.contains(&members) {
+                    old_sets.push(members);
+                }
+            }
+            Some(ReplicationMembership::Joint { old, new }) => {
+                if canonical_membership(new) != configured {
+                    return Err(anyhow!(
+                        "refusing synchronous replication startup: a claimed replica is in a joint transition to {:?}, but the configured replica set is {:?}; mount with the transition target set or finish/abandon the transition first",
+                        new,
+                        configured
+                    ));
+                }
+                let old = canonical_membership(old);
+                if old != configured && !old_sets.contains(&old) {
+                    old_sets.push(old);
+                }
+            }
+        }
+    }
+    for old in &old_sets {
+        let fenced = old
+            .iter()
+            .filter(|member| claimed_dests.contains(member.as_str()))
+            .count();
+        if fenced * 2 <= old.len() {
+            return Err(anyhow!(
+                "refusing synchronous replication startup during replica-set reconfiguration: claimed only {fenced} of {} members of the previous replica set {:?}; a majority of the old set must be epoch-fenced before this writer may acknowledge writes (complete the joint transition on a reachable majority of the old set first)",
+                old.len(),
+                old
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Explicit membership transition phase for a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JointPhase {
@@ -3043,6 +3187,9 @@ fn synchronous_control_path(
 
 struct SshReplicationEndpoint {
     epoch: u64,
+    /// Membership recorded on the replica before this endpoint's claim
+    /// (None = fresh or an older remote binary that does not report it).
+    recorded_membership: Option<ReplicationMembership>,
     control_path: PathBuf,
     target: String,
     path: String,
@@ -3085,6 +3232,7 @@ impl SshReplicationEndpoint {
         let control_path = synchronous_control_path(&remote, config)?;
         let mut coordinator = Self {
             epoch: 0,
+            recorded_membership: None,
             control_path,
             target: remote.target,
             path: remote.path,
@@ -3124,6 +3272,8 @@ impl SshReplicationEndpoint {
             .ok_or_else(|| {
                 anyhow!("synchronous replication epoch claim returned no positive epoch")
             })?;
+        coordinator.recorded_membership =
+            parse_recorded_membership_json(claim.get("recorded_membership"));
         Ok(coordinator)
     }
 
@@ -3655,6 +3805,12 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         let (committed, first_error) =
             self.scatter_quorum(|replica, reply| replica.enqueue(EndpointOp::Commit { tx, reply }));
         if committed < self.quorum {
+            // The primary already journaled this transaction locally, so
+            // its head may now diverge from the quorum-acknowledged head.
+            // Fence permanently (until restart/rejoin): continuing to
+            // build on the diverged head only deepens a split this writer
+            // can no longer reconcile.
+            self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(agentfs::Error::InvalidInput(format!(
                 "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {}",
                 self.slots
@@ -4042,7 +4198,7 @@ fn open_reconciled_sync_replica(
 
 /// Outcome of one parallel replica startup attempt.
 enum ReplicaStartup {
-    Connected(SshReplicationEndpoint),
+    Connected(Box<SshReplicationEndpoint>),
     /// Transport-unreachable: unknown state, degradable in quorum mode.
     Degraded(String),
     /// Reachable but inconsistent or unreconcilable: always fatal.
@@ -5249,6 +5405,29 @@ fn failover_ssh_command(
     }
     for state in &mut states {
         state.epoch = claimed.get(&state.destination).copied();
+    }
+    // Fence the old primary directory itself: after the epoch claims
+    // above, writable opens of this copy refuse while the marker exists,
+    // so a zombie mount/process on the old copy cannot keep accepting
+    // local writes that diverge from the promoted primary. Read-only
+    // inspection stays available. Written only after a fencing majority
+    // holds; a failed write aborts the failover before promotion (the
+    // epoch claims are safe-direction and a retry reclaims).
+    {
+        let marker = volume.join(agentfs::REPLICATION_FENCED_FILE);
+        let mut file = fs::File::create(&marker).with_context(|| {
+            format!(
+                "writing failover fence marker {} (failover aborted before promotion; rerun to retry)",
+                marker.display()
+            )
+        })?;
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "fenced by failover-ssh at {} ms after fencing epoch claims on {claimed_epochs} replicas",
+            now_unix_ms()
+        )?;
+        file.sync_all()?;
     }
 
     let source = observations
@@ -6724,9 +6903,23 @@ impl ErasureSite {
     /// fifo or device node reports length 0, a hostile endpoint answers
     /// whatever it likes.
     fn read_object_bounded(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .read_object_stream(relative, max_bytes.saturating_add(1))?
-            .filter(|bytes| bytes.len() as u64 <= max_bytes))
+        match self.read_object_stream(relative, max_bytes.saturating_add(1))? {
+            Some(bytes) if bytes.len() as u64 <= max_bytes => Ok(Some(bytes)),
+            // Oversized is corrupt evidence, not absence: a listed
+            // coordination object padded past the bound must surface as
+            // unreadable (scans block/fence on it) instead of vanishing
+            // from seniority, election, and prune keep-sets.
+            Some(bytes) => Err(ErasureSiteError::new(
+                ErasureSiteErrorKind::Transport,
+                &self.describe(),
+                format!(
+                    "oversized object {relative}: {} bytes read past the {max_bytes}-byte bound; refusing to treat corrupt evidence as absent",
+                    bytes.len()
+                ),
+            )
+            .into()),
+            None => Ok(None),
+        }
     }
 
     /// Size of the object at `relative`, or `Ok(None)` when absent.
@@ -9178,6 +9371,19 @@ fn erasure_seniority_scan(
     }
 }
 
+/// Advance the consecutive-clean-pass counter for one arbitration scan
+/// and report whether arbitration is satisfied. A blocked pass resets
+/// the streak to zero — passes separated by a block are not consecutive
+/// evidence that no senior writer exists.
+fn arbitration_pass_admitted(clean_passes: &mut u32, passes_needed: u32, clean: bool) -> bool {
+    if clean {
+        *clean_passes = clean_passes.saturating_add(1);
+    } else {
+        *clean_passes = 0;
+    }
+    *clean_passes >= passes_needed
+}
+
 /// Bounded arbitration: settle + scan until `passes_needed` consecutive
 /// clean passes or a typed refusal. Used once before the first manifest
 /// commit (the intent gate) and twice after the last (the confirm).
@@ -9227,7 +9433,9 @@ fn erasure_arbitrate(
             floors,
         )? {
             Ok(()) => {
-                clean_passes += 1;
+                if arbitration_pass_admitted(&mut clean_passes, passes_needed, true) {
+                    return Ok(());
+                }
                 // Between consecutive clean passes: the last place a
                 // crash can interrupt arbitration with all manifests
                 // already committed. Only the post-commit confirm runs
@@ -9235,12 +9443,16 @@ fn erasure_arbitrate(
                 if passes_needed > 1 && clean_passes == 1 {
                     erasure_fault("confirm-mid");
                 }
-                if clean_passes >= passes_needed {
-                    return Ok(());
-                }
                 continue;
             }
-            Err(block) => last_block = Some(block),
+            Err(block) => {
+                // A blocked pass breaks consecutiveness: clean passes
+                // must be back-to-back after the last flicker, or a
+                // peer commit trailing exactly one scan pass is still
+                // observed.
+                arbitration_pass_admitted(&mut clean_passes, passes_needed, false);
+                last_block = Some(block);
+            }
         }
         if erasure_now_unix_ms() >= deadline || Instant::now() >= real_deadline {
             return Err(match last_block {
@@ -9276,6 +9488,18 @@ fn erasure_arbitrate(
             });
         }
     }
+}
+
+/// Whether a recomputed encode still matches the digests a planned
+/// manifest declares (same shard count, every shard hashing to its
+/// planned digest).
+fn erasure_coded_matches_plan(coded: &agentfs::ErasureCoded, digests: &[String]) -> bool {
+    coded.shards.len() == digests.len()
+        && coded
+            .shards
+            .iter()
+            .zip(digests)
+            .all(|(shard, digest)| blake3::hash(shard).to_hex().to_string() == *digest)
 }
 
 /// Post-commit arbitration: before a spread reports success, re-scan
@@ -9619,6 +9843,16 @@ fn erasure_spread_inner(
         let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         let file_bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
         let coded = agentfs::erasure_encode(&file_bytes, data, parity)?;
+        // The encode is recomputed from a fresh read; if the input
+        // changed since preflight, the recomputed shards no longer match
+        // the planned manifest's digests. Refuse before any shard lands
+        // under a digest name the committed manifest would contradict.
+        if !erasure_coded_matches_plan(&coded, &plan.manifest.shard_digests) {
+            return Err(anyhow!(
+                "input {} changed during spread (recomputed shard digests differ from the planned manifest); refusing to commit shards the manifest does not describe — rerun the spread",
+                path.display()
+            ));
+        }
         let manifest_rel = erasure_site_manifest_rel(&plan.relative, lease.epoch, &opts.writer);
         for (index, site) in sites.iter().enumerate() {
             let site_name = site.describe();
@@ -10070,7 +10304,7 @@ fn erasure_prune_sites(
     // evidence outright, and any expired-but-unproven evidence triggers a
     // freeze-window observation before the final decision below.
     let mut tracker = DeadlineTracker::new(freeze_ms);
-    let (live, unproven, unreachable, expired_coord, by_rel) =
+    let (live, unproven, unreachable, expired_coord, mut by_rel) =
         erasure_prune_scan(sites, &mut tracker)?;
     if apply && (!live.is_empty() || !unreachable.is_empty()) {
         return Err(ErasureSiteError::new(
@@ -10090,7 +10324,7 @@ fn erasure_prune_sites(
         // window, rescan, and refuse if anything ratcheted (a live
         // skewed writer) or new coordination appeared.
         std::thread::sleep(std::time::Duration::from_millis(freeze_ms));
-        let (live2, unproven2, unreachable2, _, _) = erasure_prune_scan(sites, &mut tracker)?;
+        let (live2, unproven2, unreachable2, _, by_rel2) = erasure_prune_scan(sites, &mut tracker)?;
         if !live2.is_empty() {
             return Err(ErasureSiteError::new(
                 ErasureSiteErrorKind::Fenced,
@@ -10114,6 +10348,22 @@ fn erasure_prune_sites(
             .into());
         }
         unproven = Vec::new();
+        // Union the rescan's manifest groups into the keep-set basis: a
+        // writer that completed (and released) during the freeze window
+        // is invisible to scan 1, and its shards must never be orphaned
+        // just because scan 1 predates its manifests. Deduplicate by
+        // (site, name) so replica counting cannot double-count a site.
+        for (relative, entries2) in by_rel2 {
+            let group = by_rel.entry(relative).or_default();
+            for entry2 in entries2 {
+                if !group
+                    .iter()
+                    .any(|(index, entry)| *index == entry2.0 && entry.name == entry2.1.name)
+                {
+                    group.push(entry2);
+                }
+            }
+        }
     }
     // Per-file manifest groups across all sites. Entries with no parsed
     // body are exactly the scan's unreadable objects — unverifiable
@@ -12377,6 +12627,109 @@ mod tests {
             read_replication_membership(root).unwrap(),
             Some(ReplicationMembership::Plain(reduced))
         );
+    }
+
+    #[test]
+    fn reconfiguration_startup_barrier_requires_old_majority() {
+        let old: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut new = old.clone();
+        new.push("f".to_string());
+        new.push("g".to_string());
+        let joint = super::ReplicationMembership::Joint {
+            old: old.clone(),
+            new: new.clone(),
+        };
+        // G3 shape: joint-begin reached only d,e; fresh f,g claimed. Only
+        // 2 of 5 old members fenced — startup must refuse, or this writer
+        // could acknowledge disjointly from a zombie of the old set.
+        let claimed: Vec<(String, Option<super::ReplicationMembership>)> = vec![
+            ("d".to_string(), Some(joint.clone())),
+            ("e".to_string(), Some(joint.clone())),
+            ("f".to_string(), None),
+            ("g".to_string(), None),
+        ];
+        let error = super::verify_reconfiguration_startup_barrier(&claimed, &new).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("majority of the old set must be epoch-fenced"),
+            "{error:#}"
+        );
+        // A majority of the old set claimed: barrier satisfied.
+        let mut claimed = claimed;
+        claimed.push(("a".to_string(), Some(joint.clone())));
+        super::verify_reconfiguration_startup_barrier(&claimed, &new).unwrap();
+        // Plain recorded old set (adoption path) barriers identically.
+        let claimed: Vec<(String, Option<super::ReplicationMembership>)> = vec![
+            (
+                "a".to_string(),
+                Some(super::ReplicationMembership::Plain(old.clone())),
+            ),
+            (
+                "b".to_string(),
+                Some(super::ReplicationMembership::Plain(old.clone())),
+            ),
+            ("f".to_string(), None),
+        ];
+        let error = super::verify_reconfiguration_startup_barrier(&claimed, &new).unwrap_err();
+        assert!(format!("{error:#}").contains("majority of the old set must be epoch-fenced"));
+        // Steady state: every claimed replica already records the
+        // configured set — no barrier.
+        let claimed: Vec<(String, Option<super::ReplicationMembership>)> = vec![
+            (
+                "a".to_string(),
+                Some(super::ReplicationMembership::Plain(new.clone())),
+            ),
+            (
+                "f".to_string(),
+                Some(super::ReplicationMembership::Plain(new.clone())),
+            ),
+        ];
+        super::verify_reconfiguration_startup_barrier(&claimed, &new).unwrap();
+        // Joint target differs from the configured set: refuse outright.
+        let claimed: Vec<(String, Option<super::ReplicationMembership>)> = vec![(
+            "d".to_string(),
+            Some(super::ReplicationMembership::Joint {
+                old: old.clone(),
+                new: old.clone(),
+            }),
+        )];
+        let error = super::verify_reconfiguration_startup_barrier(&claimed, &new).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("joint transition to"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn arbitration_clean_passes_must_be_consecutive() {
+        let mut clean = 0u32;
+        assert!(!super::arbitration_pass_admitted(&mut clean, 2, true));
+        assert!(!super::arbitration_pass_admitted(&mut clean, 2, false));
+        assert_eq!(clean, 0, "a blocked pass resets the streak");
+        assert!(!super::arbitration_pass_admitted(&mut clean, 2, true));
+        assert!(super::arbitration_pass_admitted(&mut clean, 2, true));
+    }
+
+    #[test]
+    fn erasure_coded_matches_plan_detects_input_mutation() {
+        let coded = agentfs::erasure_encode(b"containment plan check", 2, 1).unwrap();
+        let digests: Vec<String> = coded
+            .shards
+            .iter()
+            .map(|shard| blake3::hash(shard).to_hex().to_string())
+            .collect();
+        assert!(super::erasure_coded_matches_plan(&coded, &digests));
+        let mut tampered = digests.clone();
+        let flipped = if tampered[0].starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        tampered[0].replace_range(..1, flipped);
+        assert!(!super::erasure_coded_matches_plan(&coded, &tampered));
+        assert!(!super::erasure_coded_matches_plan(&coded, &digests[..2]));
     }
 
     #[test]
@@ -21853,15 +22206,16 @@ mod tests {
             None,
             "a device node must read as absent, not stream forever"
         );
-        // The byte cap itself: a regular file longer than the bound
-        // reads as absent; the stream read returns exactly the cap.
+        // The byte cap itself: a regular file longer than the bound is
+        // corrupt evidence, not absence — bounded reads refuse typed;
+        // the stream read returns exactly the cap.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("obj"), b"0123456789").unwrap();
         let file_site = super::ErasureSite::Local(dir.path().to_path_buf());
-        assert_eq!(
-            file_site.read_object_bounded("obj", 4).unwrap(),
-            None,
-            "oversized regular object must read as absent"
+        let error = file_site.read_object_bounded("obj", 4).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("oversized object"),
+            "oversized regular object must refuse, got: {error:#}"
         );
         assert_eq!(
             file_site.read_object_stream("obj", 4).unwrap(),
@@ -24707,6 +25061,56 @@ mod tests {
     /// erasure-prune: dry-run lists residue; apply refuses while any
     /// live lease/intent exists; permitted cleanup removes shadowed
     /// generations + orphan shards without changing gather output.
+    #[test]
+    fn erasure_prune_keeps_generation_completed_during_freeze() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-first")).unwrap();
+        sites[1]
+            .write_object_atomic("w-loser", "data/a.txt/shard-1-deadbeefdeadbee", b"junk")
+            .unwrap();
+        erasure_seed_expired_lease(temp.path(), &sites, 4);
+
+        // A writer completes and releases during prune's freeze window:
+        // its manifests are invisible to scan 1, so without unioning the
+        // rescan its shards would be orphan-deleted as unkept objects.
+        // (A fresh relative path: sealed generations are write-once, so
+        // the during-freeze writer spreads a new file, not new bytes for
+        // a.txt.)
+        let during_input = temp.path().join("during");
+        std::fs::create_dir_all(&during_input).unwrap();
+        let new_content: Vec<u8> = b"completed-during-freeze".repeat(10);
+        std::fs::write(during_input.join("c.txt"), &new_content).unwrap();
+        let during_sites = sites.clone();
+        let expected = new_content.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            super::erasure_spread_opts(
+                &during_input,
+                &during_sites,
+                3,
+                2,
+                &erasure_fault_opts("w-during"),
+            )
+            .unwrap();
+        });
+
+        let report = super::erasure_prune_sites(&sites, true, 10_000).unwrap();
+        handle.join().unwrap();
+        assert!(report["safe_to_prune"].as_bool().unwrap(), "{report}");
+        assert!(
+            !temp
+                .path()
+                .join("s1/data/a.txt/shard-1-deadbeefdeadbee")
+                .exists(),
+            "orphan junk shard must be removed"
+        );
+        let output = temp.path().join("restored-during-freeze");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
+        assert_eq!(std::fs::read(output.join("c.txt")).unwrap(), expected);
+    }
+
     #[test]
     fn erasure_prune_shadowed_generation() {
         let temp = tempfile::tempdir().unwrap();

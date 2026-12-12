@@ -193,6 +193,32 @@ pre-upgrade backup during rollback.
    coordination files, rewrite journal/slab files, or force failover based
    only on a timeout.
 
+### Synchronous-replication incidents
+
+- **Zombie old primary.** After `failover-ssh`, the old primary directory
+  carries `replication.fenced`; writable opens refuse while it exists.
+  Do not delete the marker to "revive" the old copy in place: reseed it
+  from the promoted primary (verified generation copy) and remove the
+  marker only on the reseeded copy. Read-only `inspect`/`doctor` on the
+  fenced copy still works for evidence.
+- **Commit-failure fencing.** If a writer reports a replication commit
+  failure, its handle is fenced and refuses further replicated writes.
+  The locally journaled transaction is durable on that copy only; treat
+  the copy as diverged, preserve it for evidence, and reseed — do not
+  promote it over the quorum-acknowledged head.
+- **Replica-set reconfiguration.** Run `replication-claim --joint-begin`
+  (with the new `--member` set) on reachable old-set replicas first,
+  then mount the new primary with the new set. Startup refuses until a
+  majority of the old set is epoch-fenced; a refusal naming the previous
+  set means the transition is not yet installed on a reachable majority
+  — finish the begin (or heal the partition), do not work around it by
+  pointing the writer at fresh disjoint replicas. `--joint-finalize`
+  per replica only after the new primary is acknowledging writes.
+- **Pruning.** Journal pruning refuses while a synchronous coordinator
+  is installed on the handle. Prune only from a plain writable open
+  after lagging replicas have caught up or been reseeded; pruned
+  history cannot be frame-exported to a lagging replica afterwards.
+
 ## Recovery drill record
 
 Run the synthetic CLI backup/restore drill against the exact release binary
