@@ -5894,6 +5894,11 @@ fn missing_middle_journal_segment_fails_open_loudly() {
             .contains("is missing between present segments"),
         "{error}"
     );
+    // The historical/state_at_tx path applies the same contiguity rule.
+    let error = Volume::open_at(&root, 1)
+        .err()
+        .expect("segment hole must refuse historical opens");
+    assert!(error.to_string().contains("gap"), "{error}");
 }
 
 #[test]
@@ -6791,11 +6796,103 @@ fn synchronous_commit_failure_keeps_local_handle_at_committed_head() {
     );
     assert_eq!(volume.head_tx(), 1);
     assert_eq!(volume.get("main", "file").unwrap(), b"data");
+
+    // The handle's head may diverge from the quorum-acknowledged head, so
+    // it is fenced: further replicated writes refuse locally instead of
+    // building on the diverged transaction.
+    let error = volume.put("main", "file2", b"more".to_vec()).unwrap_err();
+    assert!(
+        error.to_string().contains("fenced"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(volume.head_tx(), 1);
     drop(volume);
 
     let reopened = Volume::open_read_only(temp.path().join("volume")).unwrap();
     assert_eq!(reopened.head_tx(), 1);
     assert_eq!(reopened.get("main", "file").unwrap(), b"data");
+}
+
+#[test]
+fn prune_refused_while_replication_coordinator_installed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source.set_replication_coordinator(Some(std::sync::Arc::new(LocalReplicaCoordinator {
+        replica: std::sync::Arc::new(replica),
+    })));
+    let error = source.prune_journal_before(1).unwrap_err();
+    assert!(
+        error.to_string().contains("pruning is unavailable"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn failover_fence_marker_refuses_writable_open() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "f", b"data".to_vec()).unwrap();
+    drop(volume);
+
+    std::fs::write(root.join("replication.fenced"), "fenced by failover-ssh\n").unwrap();
+    let error = Volume::open(&root)
+        .err()
+        .expect("fenced volume must refuse writable open");
+    assert!(
+        error.to_string().contains("fenced by a completed failover"),
+        "unexpected error: {error}"
+    );
+    // Read-only inspection of the superseded copy stays available.
+    let read_only = Volume::open_read_only(&root).unwrap();
+    assert_eq!(read_only.get("main", "f").unwrap(), b"data");
+    drop(read_only);
+
+    // Removing the marker is the explicit operator path back to service.
+    std::fs::remove_file(root.join("replication.fenced")).unwrap();
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(reopened.get("main", "f").unwrap(), b"data");
+}
+
+#[test]
+fn corrupt_journal_anchor_is_rejected_loudly() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "f", b"data".to_vec()).unwrap();
+    drop(volume);
+
+    std::fs::write(
+        root.join("journal").join("journal.anchor"),
+        "9999999999999999\n00000000\n",
+    )
+    .unwrap();
+    let error = Volume::open_read_only(&root)
+        .err()
+        .expect("corrupt anchor must refuse the open");
+    assert!(
+        error.to_string().contains("anchor"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn journal_anchor_adopted_only_on_writable_open() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "f", b"data".to_vec()).unwrap();
+    drop(volume);
+
+    let anchor = root.join("journal").join("journal.anchor");
+    std::fs::remove_file(&anchor).unwrap();
+    // Read-only opens never write the anchor.
+    let read_only = Volume::open_read_only(&root).unwrap();
+    assert_eq!(read_only.get("main", "f").unwrap(), b"data");
+    drop(read_only);
+    assert!(!anchor.exists(), "read-only open must not adopt the anchor");
+
+    let writable = Volume::open(&root).unwrap();
+    assert!(anchor.exists(), "writable open adopts the anchor");
+    writable.put("main", "g", b"more".to_vec()).unwrap();
+    assert_eq!(writable.get("main", "g").unwrap(), b"more");
 }
 
 #[test]

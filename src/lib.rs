@@ -28,4 +28,4 @@ pub use types::{
     StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile,
     WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
-pub use volume::{volume_identity_at, Volume, VOLUME_ID_FILE};
+pub use volume::{volume_identity_at, Volume, REPLICATION_FENCED_FILE, VOLUME_ID_FILE};
