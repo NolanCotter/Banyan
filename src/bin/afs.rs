@@ -10447,11 +10447,15 @@ fn erasure_prune_sites(
         .into());
     }
     let mut unproven = unproven;
-    if apply && !unproven.is_empty() {
-        // Prove the expired evidence is frozen: observe a full freeze
-        // window, rescan, and refuse if anything ratcheted (a live
-        // skewed writer) or new coordination appeared.
-        std::thread::sleep(std::time::Duration::from_millis(freeze_ms));
+    if apply {
+        // Re-observe before ANY deletion, even when the first scan looked
+        // clean: a writer that completed and released between the manifest
+        // scan and the `data/` listing below leaves no live evidence but
+        // its freshly committed shards would read as orphans. The freeze
+        // window is only needed to prove expired evidence frozen.
+        if !unproven.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(freeze_ms));
+        }
         let (live2, unproven2, unreachable2, _, by_rel2) = erasure_prune_scan(sites, &mut tracker)?;
         if !live2.is_empty() {
             return Err(ErasureSiteError::new(
@@ -10710,13 +10714,17 @@ fn erasure_prune_sites(
     // a shard a removable shadowed generation shares by digest with a
     // keeper stays.
     let mut keep_shards: std::collections::BTreeSet<String> = justified_shards;
-    let removable_names: std::collections::BTreeSet<String> = shadowed
-        .iter()
-        .filter_map(|record| record["name"].as_str().map(str::to_string))
-        .collect();
-    for group in by_rel.values() {
+    for (relative, group) in &by_rel {
+        // Removability is per (rel, name): the same object name can appear
+        // in two groups with divergent bodies, and a name removable in one
+        // must not suppress the keep of the other group's winner shards.
+        let removable_names: std::collections::BTreeSet<&str> = shadowed
+            .iter()
+            .filter(|record| record["rel"].as_str() == Some(relative.as_str()))
+            .filter_map(|record| record["name"].as_str())
+            .collect();
         for (_, entry) in group {
-            if removable_names.contains(&entry.name) {
+            if removable_names.contains(entry.name.as_str()) {
                 continue;
             }
             if let Some(manifest) = &entry.manifest {
@@ -10726,9 +10734,15 @@ fn erasure_prune_sites(
             }
         }
     }
+    // An unreadable manifest declares shards we cannot see: deleting any
+    // shard as an "orphan" while one exists could destroy a committed
+    // generation gather still refuses to arbitrate. Skip the orphan scan
+    // entirely (shadowed-manifest deletion above still requires its own
+    // byte-level reconstructability proof).
+    let unreadable_manifests = by_rel.values().flatten().any(|(_, entry)| entry.unreadable);
     let mut orphan_shards: Vec<serde_json::Value> = Vec::new();
     for (index, site) in sites.iter().enumerate() {
-        if unreachable.contains(&site.describe()) {
+        if unreadable_manifests || unreachable.contains(&site.describe()) {
             continue;
         }
         for name in &site_data[index] {
@@ -25466,6 +25480,30 @@ mod tests {
         let output = temp.path().join("restored-during-freeze");
         super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &output).unwrap();
         assert_eq!(std::fs::read(output.join("c.txt")).unwrap(), expected);
+    }
+
+    #[test]
+    fn erasure_prune_keeps_orphans_when_manifest_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        let sites = erasure_fault_local_sites(temp.path());
+        super::erasure_spread_opts(&input, &sites, 3, 2, &erasure_fault_opts("w-winner")).unwrap();
+        // Listed but unparseable manifest: the shards it declares are
+        // unknowable, so no shard may be judged an orphan while it exists.
+        sites[0]
+            .write_object_atomic("w-bad", "manifest/a.txt.e9.w-bad.json", b"not a manifest")
+            .unwrap();
+        sites[1]
+            .write_object_atomic("w-bad", "data/a.txt/shard-9-feedfacefeedface.bin", b"junk")
+            .unwrap();
+        let report = super::erasure_prune_sites(&sites, true, 1_500).unwrap();
+        assert!(report["safe_to_prune"].as_bool().unwrap(), "{report}");
+        assert!(
+            temp.path()
+                .join("s1/data/a.txt/shard-9-feedfacefeedface.bin")
+                .exists(),
+            "orphan shards must be kept while a manifest is unreadable: {report}"
+        );
     }
 
     #[test]
