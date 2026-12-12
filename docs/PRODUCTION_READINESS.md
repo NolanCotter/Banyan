@@ -222,7 +222,7 @@ top-level marker. The detailed current inventory is in [FORMAT.md](FORMAT.md):
 | Volume marker | Exact byte string `agentfs-volume-v1\n`. |
 | Slabs | `AFSLAB01`, slab version 1; entry versions 1 (legacy raw bytes) and 2 (tagged compressed/encrypted payload). |
 | Journal | Length/CRC-framed bincode `Event` values; variants and field order are tied to Rust/Serde declarations. |
-| Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent anchors are adopted on writable open); a stale anchor below the newest surviving segment is a loud `CorruptJournal` error. |
+| Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent or stale-low anchors are adopted/healed on the next successful writable open); a newest surviving segment below the anchored id, or any gap in segment ids, is a loud `CorruptJournal` error. |
 | Checkpoint manifests | `AFSMFST` magic, manifest version 2, bincode payload with CRC trailer; derived state, with journal replay as source of truth. |
 | Indexes/cache | Rebuildable derived encodings (`indexes/trigram.bin`, `indexes/compute.bin`) with CRC/version handling; not authoritative user data. |
 | Prune watermark | `prune.watermark`: decimal pruned-through transaction plus CRC32 line. | Durable history-pruning bound; opens below it fail loudly. |

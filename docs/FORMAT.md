@@ -40,7 +40,7 @@ transaction or segment IDs followed by `.journal` or `.slab`.
 | `prune.watermark` | Decimal pruned-through transaction plus a CRC32 line; rewritten atomically before covered journal segments are removed. | Durable history-pruning watermark; historical opens below it fail loudly instead of mis-replaying. |
 | `indexes/compute.bin` | Rebuildable deterministic-compute memo cache, magic/versioned bincode value with CRC32 trailer. | Derived; journal replay is authoritative. |
 | `replication.epoch`, `replication.lease`, `replication.membership`, `replication.prepare` | Replication fencing epoch, lease (epoch + expiry), static replica-set membership (plain or joint C_old,new), and the two-phase prepare record, each written atomically. | Synchronous-replication coordination state on replica volumes; not part of the v1 namespace format. |
-| `journal/journal.anchor` | Decimal highest-created segment id plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file. |
+| `journal/journal.anchor` | Decimal highest-created segment id plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment, or any gap in segment ids, fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file. |
 
 ## Slabs
 
@@ -90,8 +90,11 @@ same un-synced directory window as the new segment's dentry, so a power
 cut can only lose the segment and its anchor together. On open, a newest
 segment id below the anchored id means a synced directory entry vanished
 — outside the power-cut model — so open fails loudly instead of silently
-rewinding head and dropping acknowledged transactions. Volumes created
-before the anchor existed adopt it on the next writable open; readers
+rewinding head and dropping acknowledged transactions. Present segment
+ids must also form a contiguous suffix — pruning only ever removes a
+prefix, so a hole means a synced segment vanished and open fails loudly
+for the same reason. Volumes created before the anchor existed adopt it
+on the next writable open; readers
 that predate the anchor ignore the file, and its absence is never
 treated as an error.
 

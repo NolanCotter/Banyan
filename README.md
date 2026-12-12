@@ -50,7 +50,7 @@ volume/
     repeated frames: length + crc32c + bincode event
   journal/journal.anchor
     highest created segment id + crc32; a recorded-but-missing segment
-    fails open loudly instead of silently rewinding head
+    or any segment-id gap fails open loudly instead of silently rewinding head
   manifests/00000000000000xx.manifest
     optional namespace checkpoints
   indexes/trigram.bin, indexes/compute.bin
@@ -431,7 +431,9 @@ The fixture-inclusive release gate passed on `user@192.0.2.9` at
 (`-D warnings`), focused backup-alias and provenance regressions, full serial
 tests, release build, version output, and binary hash. Results: 29 library
 passed; 131 CLI passed/1 ignored; 161 core passed/1 ignored; 9 FUSE passed;
-0 doc tests. The long fault soak is intentionally ignored by default.
+0 doc tests. The long fault soak is intentionally ignored by default. At
+v0.1.140 the same gate measured 30 library passed; 131 CLI passed/1
+ignored; 162 core passed/1 ignored; 9 FUSE passed.
 
 The frozen v1 volume fixture is included in the core suite. The final release
 binary and its matching provenance manifest are recorded under

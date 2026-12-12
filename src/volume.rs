@@ -6,7 +6,8 @@ use crate::index::{
 };
 use crate::journal::{
     adopt_journal_anchor, for_each_journal_event, journal_path, journal_segment_tx_range,
-    journal_segments, verify_journal_anchor, write_journal_anchor, JournalWriter,
+    journal_segments, verify_journal_anchor, verify_segment_contiguity, write_journal_anchor,
+    JournalWriter,
 };
 
 mod replication;
@@ -798,6 +799,7 @@ impl Volume {
         // anchored segment vanished, recreating an empty segment with the
         // same id would mask the loss and silently rewind head.
         verify_journal_anchor(&journal_dir, &segments)?;
+        verify_segment_contiguity(&segments)?;
         if segments.is_empty() && !read_only {
             let path = journal_path(&journal_dir, 1);
             OpenOptions::new().create(true).append(true).open(&path)?;
@@ -807,10 +809,6 @@ impl Volume {
             sync_directory(&journal_dir)?;
             segments = journal_segments(&journal_dir)?;
         }
-        if !read_only {
-            adopt_journal_anchor(&journal_dir, &segments)?;
-        }
-
         let mut active_journal_tail = None;
         let active_journal_id = segments.last().map(|(id, _)| *id).unwrap_or(0);
         for (id, path) in &segments {
@@ -878,6 +876,13 @@ impl Volume {
                     state.last_tx
                 )));
             }
+        }
+
+        // Adopt/heal the anchor only now that replay has succeeded: an
+        // anchor written before replay would bless a truncated head even
+        // when this open then fails.
+        if !read_only {
+            adopt_journal_anchor(&journal_dir, &segments)?;
         }
 
         let journal = if read_only {
@@ -6144,7 +6149,7 @@ fn apply_commit_parts(
     let mut files = world.files.clone();
     for (path, meta) in upserts {
         state.next_object = state.next_object.max(meta.object + 1);
-        match world.files.get(path) {
+        match files.get(path) {
             // An upsert that rebinds a path to a different object (exchange,
             // merge) releases the old binding before taking the new one.
             Some(old) if old.object != meta.object => {
@@ -6157,9 +6162,13 @@ fn apply_commit_parts(
         files.insert(path.clone(), meta.clone());
     }
     for path in deletes {
+        // Capture the binding from the evolving map before removing it, so
+        // an upsert-then-delete (or duplicate delete) in one batch stays
+        // consistent with the final files map.
+        let old_object = files.get(path).map(|meta| meta.object);
         files.remove(path);
-        if let Some(old) = world.files.get(path) {
-            object_ref_dec(&mut world.object_refs, old.object);
+        if let Some(object) = old_object {
+            object_ref_dec(&mut world.object_refs, object);
         }
     }
 
@@ -6203,11 +6212,13 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
     }
     let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
     let base_tx = state.last_tx;
-    for (_, path) in journal_segments(&root.join("journal"))? {
+    let segments = journal_segments(&root.join("journal"))?;
+    verify_segment_contiguity(&segments)?;
+    for (_, path) in &segments {
         // Skip segments the base manifest already covers, and stop at the
         // first segment past the target (tx order increases with segment
         // id), mirroring historical-open replay.
-        if let Some((first_tx, last_tx)) = journal_segment_tx_range(&path)? {
+        if let Some((first_tx, last_tx)) = journal_segment_tx_range(path)? {
             if last_tx <= base_tx {
                 continue;
             }
@@ -6216,8 +6227,16 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
             }
         }
         let mut apply_error: Option<Error> = None;
-        for_each_journal_event(&path, &mut |event| {
+        for_each_journal_event(path, &mut |event| {
             if apply_error.is_some() {
+                return;
+            }
+            if event.tx() <= tx && event.tx() > state.last_tx + 1 {
+                apply_error = Some(Error::CorruptJournal(format!(
+                    "journal transaction gap at tx {}: expected tx {}",
+                    event.tx(),
+                    state.last_tx + 1
+                )));
                 return;
             }
             if event.tx() <= tx && event.tx() > state.last_tx {
@@ -6229,6 +6248,12 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
         if let Some(error) = apply_error {
             return Err(error);
         }
+    }
+    if state.last_tx != tx {
+        return Err(Error::InvalidInput(format!(
+            "transaction {tx} is not reconstructible (replayed head {})",
+            state.last_tx
+        )));
     }
     Ok(state)
 }
@@ -6902,6 +6927,70 @@ fn load_latest_manifest(root: &Path) -> Result<Option<State>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta_with_object(object: u64) -> FileMeta {
+        FileMeta {
+            object,
+            size: 1,
+            chunks: Vec::new(),
+            attrs: BTreeMap::new(),
+            provenance: Vec::new(),
+            created_tx: 1,
+            modified_tx: 1,
+        }
+    }
+
+    /// Regression: duplicate/conflicting paths within one replayed batch
+    /// must keep `object_refs` identical to a recount of the final files
+    /// map. Live commit constructors validate disjointness, but a crafted
+    /// journal/replication event must not be able to desync the index
+    /// (which would silently skip hard-link copy-on-write propagation).
+    #[test]
+    fn apply_commit_parts_object_refs_survive_duplicate_paths() {
+        fn seeded_state() -> State {
+            let mut state = fresh_state();
+            let world = state.worldlines.get_mut("main").unwrap();
+            world.files.insert("p".to_string(), meta_with_object(1));
+            world.object_refs.insert(1, 1);
+            state
+        }
+
+        // Duplicate upsert of one path, rebinding twice.
+        let mut state = seeded_state();
+        apply_commit_parts(
+            &mut state,
+            "main",
+            &[
+                ("p".to_string(), meta_with_object(2)),
+                ("p".to_string(), meta_with_object(3)),
+            ],
+            &[],
+        )
+        .unwrap();
+        let world = state.worldlines.get("main").unwrap();
+        assert_eq!(world.files.get("p").unwrap().object, 3);
+        assert_eq!(world.object_refs, object_refs_of(&world.files));
+
+        // Upsert then delete of the same path in one batch.
+        let mut state = seeded_state();
+        apply_commit_parts(
+            &mut state,
+            "main",
+            &[("p".to_string(), meta_with_object(2))],
+            &["p".to_string()],
+        )
+        .unwrap();
+        let world = state.worldlines.get("main").unwrap();
+        assert!(world.files.is_empty());
+        assert_eq!(world.object_refs, object_refs_of(&world.files));
+
+        // Duplicate delete of the same path.
+        let mut state = seeded_state();
+        apply_commit_parts(&mut state, "main", &[], &["p".to_string(), "p".to_string()]).unwrap();
+        let world = state.worldlines.get("main").unwrap();
+        assert!(world.files.is_empty());
+        assert_eq!(world.object_refs, object_refs_of(&world.files));
+    }
 
     fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
         let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
