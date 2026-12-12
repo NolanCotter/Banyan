@@ -9731,9 +9731,7 @@ fn erasure_spread_inner(
                                         serde_json::from_slice::<ErasureIntent>(&bytes).ok()
                                     })
                                     .and_then(|intent| intent.files.get(relative).cloned())
-                                    .map(|planned| {
-                                        planned == erasure_manifest_key(&top_manifest)
-                                    })
+                                    .map(|planned| planned == erasure_manifest_key(&top_manifest))
                                     .unwrap_or(false);
                                 !intent_left
                             }
