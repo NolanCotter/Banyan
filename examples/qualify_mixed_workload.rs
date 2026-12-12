@@ -46,7 +46,8 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
 
 fn percentile(values: &mut [u64], percentile: f64) -> u64 {
     values.sort_unstable();
-    values[((values.len() as f64 * percentile).ceil() as usize).saturating_sub(1)
+    values[((values.len() as f64 * percentile).ceil() as usize)
+        .saturating_sub(1)
         .min(values.len() - 1)]
 }
 
@@ -154,13 +155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0..=2 => {
                 let name = format!("small/f-{pick:06}.bin");
                 let renamed = format!("small/ren-{pick:06}-{seq}.bin");
-                timed(&mut lat, || {
-                    volume.rename_file("main", &name, &renamed)
-                });
+                timed(&mut lat, || volume.rename_file("main", &name, &renamed));
                 // Rename back so future ops keep working on the canonical name.
-                timed(&mut lat, || {
-                    volume.rename_file("main", &renamed, &name)
-                });
+                timed(&mut lat, || volume.rename_file("main", &renamed, &name));
             }
             3..=4 => {
                 let new_len = 256 + rng.below(16) * 256;
@@ -177,7 +174,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             5..=6 => {
                 let name = format!("small/f-{pick:06}.bin");
-                timed(&mut lat, || volume.delete_batch("main", &[name.clone()]));
+                timed(&mut lat, || {
+                    volume.delete_batch("main", std::slice::from_ref(&name))
+                });
                 timed(&mut lat, || {
                     volume.put_batch_with_options(
                         "main",
@@ -287,11 +286,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for round in 0..occupancy_rounds {
         let victim = rng.below(fill_index as u64) as usize;
         let name = format!("fill/f-{victim:06}.bin");
-        timed(&mut lat, || volume.delete_batch("main", &[name.clone()]));
+        timed(&mut lat, || {
+            volume.delete_batch("main", std::slice::from_ref(&name))
+        });
         timed(&mut lat, || {
             volume.put_batch_with_options(
                 "main",
-                vec![WriteFile::new(name.clone(), payload(victim as u64 + round as u64, fill_chunk))],
+                vec![WriteFile::new(
+                    name.clone(),
+                    payload(victim as u64 + round as u64, fill_chunk),
+                )],
                 DURABLE,
             )
         });
