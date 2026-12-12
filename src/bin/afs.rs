@@ -3691,14 +3691,35 @@ impl SshReplicationCoordinator {
         &self,
         destination: &str,
         endpoint: std::sync::Arc<SshReplicationEndpoint>,
-    ) {
+    ) -> Result<()> {
         let mut slots = self.slots.lock().expect("replication slots lock poisoned");
+        // The startup barrier runs once, against the members reachable
+        // then. A member that reintegrates later can carry evidence of a
+        // previous set that was hidden at startup (degraded then, live
+        // now), so the barrier is re-evaluated over every claimed member
+        // before this endpoint may serve writes.
+        let mut claimed: Vec<(String, Option<ReplicationMembership>)> = slots
+            .iter()
+            .filter_map(|(destination, slot)| match slot {
+                ReplicaSlot::Live(endpoint) => {
+                    Some((destination.clone(), endpoint.recorded_membership.clone()))
+                }
+                ReplicaSlot::Degraded => None,
+            })
+            .collect();
+        claimed.push((
+            destination.to_string(),
+            endpoint.recorded_membership.clone(),
+        ));
+        let configured: Vec<String> = slots.iter().map(|(member, _)| member.clone()).collect();
+        verify_reconfiguration_startup_barrier(&claimed, &configured)?;
         for (existing, slot) in slots.iter_mut() {
             if existing == destination {
                 *slot = ReplicaSlot::Live(endpoint);
-                return;
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Demote a live endpoint whose catch-up failed irrecoverably this
@@ -3927,7 +3948,11 @@ fn attempt_replica_reintegration(
     }
     replica.spawn_agent()?;
     let endpoint = std::sync::Arc::new(replica);
-    coordinator.install_live_endpoint(destination, endpoint.clone());
+    if let Err(error) = coordinator.install_live_endpoint(destination, endpoint.clone()) {
+        endpoint.release_inner();
+        coordinator.demote_endpoint(destination);
+        return Err(error);
+    }
     eprintln!(
         "agentfs: synchronous replica {destination} reintegrated; catching up from journal frames"
     );
@@ -4135,6 +4160,14 @@ fn open_reconciled_sync_replica(
         membership,
         adopt_membership,
     )?;
+    // The claim above holds a 60s epoch lease. Every refusal below must
+    // release it: a lease left behind by a failed adoption blocks the
+    // correctly upgraded writer, and the reintegration retry would keep
+    // re-claiming it round after round.
+    let mut lease_guard = ReleaseLeaseOnFailure {
+        endpoint: &replica,
+        armed: true,
+    };
     let mut inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
@@ -4202,7 +4235,24 @@ fn open_reconciled_sync_replica(
     // replicated transaction one round trip instead of a process spawn
     // plus full volume open and journal scan.
     replica.spawn_agent()?;
+    lease_guard.armed = false;
+    drop(lease_guard);
     Ok(replica)
+}
+
+/// Releases a just-claimed replication lease when adoption fails after the
+/// claim. Disarmed on success.
+struct ReleaseLeaseOnFailure<'a> {
+    endpoint: &'a SshReplicationEndpoint,
+    armed: bool,
+}
+
+impl Drop for ReleaseLeaseOnFailure<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.endpoint.release_inner();
+        }
+    }
 }
 
 /// Outcome of one parallel replica startup attempt.
@@ -4252,11 +4302,14 @@ fn parse_agentfs_build_version(build: &str) -> Option<(u64, u64, u64)> {
     let mut nums = build[start..]
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty());
-    Some((
-        nums.next()?.parse().ok()?,
-        nums.next()?.parse().ok()?,
-        nums.next()?.parse().ok()?,
-    ))
+    // Saturate rather than fail open: an overflowing component means a
+    // version too large to compare, which is newer than anything local,
+    // and returning None here would silently disable the adoption gate.
+    let mut component = || {
+        nums.next()
+            .map(|digits| digits.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    Some((component()?, component()?, component()?))
 }
 
 /// Upgrade-order rule, enforced: a member served by a strictly newer afs
@@ -5508,6 +5561,10 @@ fn failover_ssh_command(
             now_unix_ms()
         )?;
         file.sync_all()?;
+        // Durability of the dentry, not just the bytes: promotion below
+        // syncs the parent directory, so a power cut must not leave a
+        // promoted primary with the marker lost.
+        sync_local_directory(volume)?;
     }
 
     let source = observations
@@ -13304,6 +13361,16 @@ mod tests {
             parse_agentfs_build_version("agentfs-v1.2.3-rc4"),
             Some((1, 2, 3))
         );
+        // Overflow saturates to newer instead of failing open: a peer id
+        // too large for u64 must still refuse under an older local build.
+        assert_eq!(
+            parse_agentfs_build_version("agentfs-v0.1.99999999999999999999"),
+            Some((0, 1, u64::MAX))
+        );
+        assert!(
+            parse_agentfs_build_version("agentfs-v0.1.99999999999999999999")
+                > parse_agentfs_build_version("agentfs-v0.1.150")
+        );
         assert_eq!(parse_agentfs_build_version("unreleased"), None);
         assert_eq!(parse_agentfs_build_version("main-deadbeef"), None);
         assert_eq!(parse_agentfs_build_version(""), None);
@@ -14597,13 +14664,16 @@ mod tests {
                 opts,
             )
         } else {
-            // The crashed child keeps a deliberately short lease so the
-            // parent's resume takes over ~2s after the kill rather than
-            // idling on a dead writer's TTL — that takeover wait is the
-            // property under test.
+            // The child is a LIVE writer until the fault point kills it:
+            // a 2s TTL lapses between its own renewal points on a loaded
+            // host (observed: "lease at epoch 1 lapsed before renewal"
+            // at confirm-mid under gate load), so it gets the same 10s
+            // headroom as the resume writers. It stays short enough that
+            // the parent's post-kill takeover still waits on a real
+            // lease expiry (the property under test) within its 30s wait.
             let opts = super::ErasureSpreadOptions {
                 writer: "w-child".to_string(),
-                lease_ttl_ms: 2_000,
+                lease_ttl_ms: 10_000,
                 lease_wait_ms: 30_000,
             };
             (erasure_fault_local_sites(&root), opts)
@@ -18108,10 +18178,13 @@ mod tests {
                 ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "9_000"),
             ],
         );
+        // Loaded-host bound: the zombie child's confirm-mid-slow sleep is
+        // 9s, but a full spread of SSH-free local ops under heavy gate load
+        // can stretch minutes (observed: 120s bound exceeded at load ~9).
         assert!(erasure_wait_epoch_manifests(
             &root,
             5,
-            std::time::Duration::from_secs(120)
+            std::time::Duration::from_secs(300)
         ));
         // Dead writer: fully committed e6 residue (killed at confirm).
         let beta = erasure_spawn_child(

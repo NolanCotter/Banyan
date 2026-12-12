@@ -1242,6 +1242,51 @@ fn scoped_dag_defaults_to_capability_worldline_and_denies_escape() {
 }
 
 #[test]
+fn scoped_read_capability_cannot_write_through_dag_wasm_effects() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put(
+            "main",
+            "modules/writer.wat",
+            WRITE_FILE_WAT.as_bytes().to_vec(),
+        )
+        .unwrap();
+    let scoped = volume
+        .scope(agentfs::Capability::read_only("main"))
+        .expect("read-only scope");
+    let operations = vec![
+        agentfs::DagOp::Const {
+            id: "input".into(),
+            text: Some("go".into()),
+            hex: None,
+        },
+        agentfs::DagOp::Wasm {
+            id: "transform".into(),
+            input: "input".into(),
+            module: "modules/writer.wat".into(),
+            worldline: None,
+            fuel: Some(1_000_000),
+            max_memory: Some(1024 * 1024),
+            max_output: Some(1024 * 1024),
+            effects: vec![],
+            max_file_bytes: None,
+            write_effects: vec!["guest.txt".into()],
+            max_write_bytes: Some(4096),
+            tx: false,
+            depends_on: vec![],
+        },
+    ];
+    let error = scoped
+        .execute_dag(&operations, Default::default())
+        .expect_err("read authority must not stage wasm writes");
+    assert!(
+        error.to_string().contains("CapabilityDenied") || error.to_string().contains("denied"),
+        "unexpected error: {error}"
+    );
+    assert!(volume.get("main", "guest.txt").is_err());
+}
+
+#[test]
 fn trigram_index_is_persistent_and_correct_across_reopen() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");

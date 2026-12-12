@@ -219,9 +219,20 @@ impl<'v> ScopedVolume<'v> {
                     self.scope_worldline(worldline)?;
                     self.require(self.capability.query, "dag query")?;
                 }
-                DagOp::Wasm { worldline, .. } => {
+                DagOp::Wasm {
+                    worldline,
+                    write_effects,
+                    ..
+                } => {
                     self.scope_worldline(worldline)?;
                     self.require(self.capability.read, "dag wasm module read")?;
+                    // A wasm op that can write through the overlay is a
+                    // mutation: read authority alone must never create
+                    // files (the guest stages upserts exactly like write
+                    // ops once write effects are installed).
+                    if !write_effects.is_empty() {
+                        self.require(self.capability.write, "dag wasm write effect")?;
+                    }
                 }
                 DagOp::Write { worldline, .. } => {
                     self.scope_worldline(worldline)?;
