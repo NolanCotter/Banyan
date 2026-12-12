@@ -436,7 +436,14 @@ v0.1.140 the same gate measured 30 library passed; 131 CLI passed/1
 ignored; 162 core passed/1 ignored; 9 FUSE passed. At v0.1.141 (the
 containment release, see docs/CONTAINMENT.md) the same gate measured
 30 library passed; 135 CLI passed/1 ignored; 166 core passed/1 ignored;
-9 FUSE passed, with both ignored soaks green.
+9 FUSE passed, with both ignored soaks green. At v0.1.142 (intent-key
+containment + real-SSH e2e) the gate measured 30 library passed; 135
+CLI passed/1 ignored (2870.97s); 166 core passed/1 ignored; 9 FUSE
+passed, plus the ignored soaks run separately green (120.45s/105.45s)
+and the sync_ssh_e2e.sh real-transport drill at 14/14 on both loopback
+and cross-host. At v0.1.143 (load-under-fault driver; production code
+unchanged from v0.1.142) the gate measured 30/134(+1 load-induced
+lease-lapse flake, standalone-pass)/166+1/9.
 
 The frozen v1 volume fixture is included in the core suite. The final release
 binary and its matching provenance manifest are recorded under

@@ -106,6 +106,9 @@ args=(-F /dev/null -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes
 if [[ "$has_port" == false ]]; then
   args+=(-p "$port")
 fi
+if [[ -n "${AGENTFS_TEST_SSH_PROXY_COMMAND:-}" ]]; then
+  args+=(-o "ProxyCommand=${AGENTFS_TEST_SSH_PROXY_COMMAND} %h %p")
+fi
 exec "$real_ssh" "${args[@]}" "${original[@]}"
 EOF
 chmod 700 "$work/bin/ssh"

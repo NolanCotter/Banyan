@@ -112,10 +112,14 @@ wait_mounted() { # <mnt> <timeout-s>
 }
 
 wait_unleased() { # <replica-dirs...> — poll until no replica lease is active
-  for _ in $(seq 1 90); do
-    local busy=false
+  for _ in $(seq 1 120); do
+    local busy=false v
     for v in "$@"; do
-      if rinspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true'; then
+      # An inspect failure counts as busy: a replica we cannot read may
+      # still hold the lease (post-kill prepare residue, transient locks),
+      # and racing a remount inside the deadline is exactly what we avoid.
+      if ! rinspect "$v" >"$work/insp.json" 2>/dev/null; then busy=true; break; fi
+      if grep -q '"replication_lease_active": true' "$work/insp.json"; then
         busy=true; break
       fi
     done
