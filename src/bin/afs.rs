@@ -10085,11 +10085,12 @@ fn erasure_spread_inner(
 /// (epoch, writer, position in `sites`, listing entry) per discovered
 /// manifest.
 type GatherManifestEntry = (u64, Option<String>, usize, SiteManifestEntry);
+/// Per-file manifest groups plus the sites whose scan failed (unreachable).
+type GatherManifestScan = (BTreeMap<String, Vec<GatherManifestEntry>>, Vec<String>);
 
-fn gather_manifest_names(
-    sites: &[Option<(usize, ErasureSite)>],
-) -> Result<BTreeMap<String, Vec<GatherManifestEntry>>> {
+fn gather_manifest_names(sites: &[Option<(usize, ErasureSite)>]) -> Result<GatherManifestScan> {
     let mut found: BTreeMap<String, Vec<GatherManifestEntry>> = BTreeMap::new();
+    let mut unreachable: Vec<String> = Vec::new();
     for (position, slot) in sites.iter().enumerate() {
         let Some((index, site)) = slot else {
             continue;
@@ -10110,10 +10111,11 @@ fn gather_manifest_names(
                     "agentfs: WARNING: erasure site {} (shard index {index}) unreachable, treated as lost: {error:#}",
                     site.describe()
                 );
+                unreachable.push(site.describe());
             }
         }
     }
-    Ok(found)
+    Ok((found, unreachable))
 }
 
 /// Reconstruct every manifest entry across the reachable sites into
@@ -10811,8 +10813,14 @@ fn erasure_gather_sites(
             _ => None,
         })
         .collect();
+    // Slots that were `None` in the input are unconnected sites: their
+    // evidence is invisible exactly like a scan failure. Aliased slots
+    // the dedup blanks are NOT counted — their physical site's manifests
+    // are scanned through the first occurrence.
+    let unconnected = sites.iter().filter(|slot| slot.is_none()).count();
     let sites = &deduped[..];
-    let manifests = gather_manifest_names(sites)?;
+    let (manifests, scan_unreachable) = gather_manifest_names(sites)?;
+    let unreachable_count = unconnected + scan_unreachable.len();
     if manifests.is_empty() {
         return Err(anyhow!("no erasure manifests found on any reachable site"));
     }
@@ -10821,7 +10829,7 @@ fn erasure_gather_sites(
     let mut files_incomplete = 0usize;
     let mut files_blocked: Vec<String> = Vec::new();
     let mut bytes = 0u64;
-    for (relative, locations) in &manifests {
+    'file: for (relative, locations) in &manifests {
         validate_erasure_relative(relative)
             .map_err(|detail| anyhow!("manifest tree produced {detail}"))?;
         // Fencing resolution: the highest-epoch manifest wins; a stale
@@ -10911,6 +10919,22 @@ fn erasure_gather_sites(
                 winner = Some((locations[index].0, manifest, total));
                 winner_pos = pos;
                 break;
+            }
+            if unreachable_count > 0 {
+                // The replication count only covers reachable sites.
+                // Copies of this generation may sit on the unreachable
+                // ones — a committed senior cannot be distinguished from
+                // mid-flight residue, so falling through to an older
+                // generation could serve a generation that was already
+                // displaced. Refuse the file until the sites return or
+                // an operator prunes the residue.
+                eprintln!(
+                    "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) is visible on {replication} of the reachable sites with data={} but the strongest replicated claim requires {}, and {unreachable_count} site(s) are unreachable — cannot prove this generation never committed; refusing to fall through to an older one",
+                    locations[index].0, manifest.writer, manifest.data, required
+                );
+                files_incomplete += 1;
+                files_blocked.push(relative.clone());
+                continue 'file;
             }
             eprintln!(
                 "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) claims quorum on {replication} site(s) with data={} but the strongest replicated claim requires {}; ignoring it",
@@ -11826,6 +11850,102 @@ mod tests {
         );
         assert_eq!(report["files_incomplete"].as_u64().unwrap_or(0), 1);
         assert_eq!(report["files_blocked"], serde_json::json!(["a.txt"]));
+    }
+
+    #[test]
+    fn erasure_gather_unreachable_sites_block_subquorum_senior() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("tree");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.txt"), b"generation-one".repeat(100)).unwrap();
+        let sites = temp.path().join("sites");
+        let site_list = super::ErasureSite::Local(sites.clone()).children(5);
+        super::erasure_spread_opts(&input, &site_list, 3, 2, &erasure_fault_opts("w-one")).unwrap();
+        // A senior generation (epoch 2) with real shards, staged directly
+        // because spread is write-once per lineage: an ordinary second
+        // spread over a sealed generation refuses Divergent.
+        let content = b"generation-two".repeat(100);
+        let coded = agentfs::erasure_encode(&content, 3, 2).unwrap();
+        let digests: Vec<String> = coded
+            .shards
+            .iter()
+            .map(|shard| blake3::hash(shard).to_hex().to_string())
+            .collect();
+        let manifest = super::ErasureManifest {
+            version: 1,
+            data: 3,
+            parity: 2,
+            original_len: content.len() as u64,
+            blake3: blake3::hash(&content).to_hex().to_string(),
+            shard_len: coded.shards[0].len(),
+            shard_digests: digests.clone(),
+            path: Some("a.txt".into()),
+            writer: Some("w-two".into()),
+            epoch: Some(2),
+        };
+        for (index, site) in site_list.iter().enumerate() {
+            site.write_object_atomic(
+                "w-two",
+                &format!(
+                    "data/a.txt/{}",
+                    super::erasure_named_shard_file(index, &digests[index])
+                ),
+                &coded.shards[index],
+            )
+            .unwrap();
+            site.write_object_atomic(
+                "w-two",
+                "manifest/a.txt.e2.w-two.json",
+                &serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        // Its manifest copies on sites 0 and 1 are lost: one reachable
+        // copy (site 2) remains, exactly what quorum intersection
+        // guarantees for a committed generation.
+        for site in ["site-00", "site-01"] {
+            std::fs::remove_file(
+                sites
+                    .join(site)
+                    .join("manifest")
+                    .join("a.txt.e2.w-two.json"),
+            )
+            .unwrap();
+        }
+        let mut slots = super::ErasureSite::Local(sites.clone())
+            .list_site_children()
+            .unwrap();
+        // Slots 3 and 4 drop out: the senior is now visible on exactly
+        // one reachable site — sub-quorum by reachable counting, but
+        // possibly committed on the invisible ones. Falling through to
+        // generation one would serve displaced content.
+        slots[3] = None;
+        slots[4] = None;
+        let output = temp.path().join("restored");
+        let report = super::erasure_gather_sites(&slots, &output)
+            .expect("a blocked file must not abort the gather");
+        assert!(
+            !output.join("a.txt").exists(),
+            "junior generation must not publish while a visible senior is unproven: {report}"
+        );
+        assert_eq!(
+            report["files_blocked"],
+            serde_json::json!(["a.txt"]),
+            "{report}"
+        );
+        // Control: with every slot connected the senior meets its floor
+        // and the new content publishes — the block is specific to
+        // unreachable evidence, not the staging.
+        let full = super::ErasureSite::Local(sites.clone())
+            .list_site_children()
+            .unwrap();
+        let output_full = temp.path().join("restored-full");
+        let report_full = super::erasure_gather_sites(&full, &output_full).unwrap();
+        assert_eq!(
+            std::fs::read(output_full.join("a.txt")).unwrap(),
+            b"generation-two".repeat(100),
+            "{report_full}"
+        );
     }
 
     /// A committed shard corrupted IN PLACE (same size, wrong bytes —
