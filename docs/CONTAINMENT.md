@@ -350,11 +350,14 @@ by default and run explicitly per release.
   held), and the endpoint queue bound is pinned by
   `replication_endpoint_byte_budget_bounds_queue_memory`
   (64 MiB/256-op caps refuse without leaking a byte reservation).
+  Set size is proven to five (`AFS_E2E_REPLICAS=5` → 14/14:
+  quorum-3 degraded startup with two members unreachable, two-member
+  journal catch-up, minority mid-run loss, five-member failover).
   Still unproven: induced network partitions/latency/loss
   (cross-host run was a healthy LAN), cross-version/cross-OS replica
-  pairs, sets larger than three, and the renewal thread over
-  hours-long mounts — those invariants continue to rest on the
-  unit-tested claim/lease/membership logic and code review.
+  pairs, and the renewal thread over hours-long mounts — those
+  invariants continue to rest on the unit-tested
+  claim/lease/membership logic and code review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
