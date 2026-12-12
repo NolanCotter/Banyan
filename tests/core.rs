@@ -46,6 +46,19 @@ fn immutable_v1_volume_fixture_remains_readable() {
     assert_eq!(report.files_checked, 1);
     assert_eq!(report.bytes_checked, PAYLOAD.len() as u64);
     assert_eq!(report.bad_chunks, 0);
+
+    // The frozen journal itself must replay too: without manifests the
+    // open cannot shortcut through the checkpoint and must deserialize
+    // the v1 journal events.
+    let journal_only = temp.path().join("volume-v1-journal-only");
+    copy_dir_recursive(&fixture, &journal_only);
+    std::fs::remove_dir_all(journal_only.join("manifests")).unwrap();
+    let replayed = Volume::open_read_only(&journal_only).expect("open v1 fixture without manifest");
+    assert_eq!(replayed.head_tx(), 1);
+    assert_eq!(
+        replayed.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
 }
 
 fn cloned_empty_volumes(temp: &TempDir) -> (Volume, Volume) {
@@ -5849,6 +5862,38 @@ fn misnamed_manifest_is_ignored_for_replay_and_reported() {
     let at_one = Volume::open_at(&root, 1).unwrap();
     assert_eq!(at_one.get("main", "a").unwrap(), b"one");
     assert_eq!(at_one.head_tx(), 1);
+}
+
+/// Regression (independent review): losing the second-newest segment while
+/// the newest segment is the empty post-checkpoint segment must fail open
+/// loudly. The anchor alone cannot see it (the anchored segment exists),
+/// and no later event exists to reveal the tx gap — without the segment
+/// contiguity check, replay would silently rewind head past acknowledged
+/// writes and a later put would reuse their transaction ids.
+#[test]
+fn missing_middle_journal_segment_fails_open_loudly() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "f", b"one".to_vec()).unwrap(); // tx1, segment 1
+    volume.checkpoint().unwrap(); // rotates to empty segment 2, anchor=2
+    volume.put("main", "f", b"two".to_vec()).unwrap(); // tx2, segment 2
+    volume.checkpoint().unwrap(); // rotates to empty segment 3, anchor=3
+    drop(volume);
+
+    // Delete the tx-bearing middle segment and its covering manifest,
+    // keeping the empty newest segment and the anchor at 3.
+    std::fs::remove_file(root.join("journal").join("0000000000000002.journal")).unwrap();
+    std::fs::remove_file(root.join("manifests").join("0000000000000002.manifest")).unwrap();
+
+    let error = Volume::open_read_only(&root)
+        .err()
+        .expect("segment hole must refuse the open");
+    assert!(
+        error
+            .to_string()
+            .contains("is missing between present segments"),
+        "{error}"
+    );
 }
 
 #[test]

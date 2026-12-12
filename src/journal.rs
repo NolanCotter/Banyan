@@ -145,10 +145,31 @@ pub(crate) fn verify_journal_anchor(dir: &Path, segments: &[(u64, PathBuf)]) -> 
     Ok(())
 }
 
+/// Refuse when present segment ids have a hole. Pruning only ever removes
+/// a prefix of segments, so present ids must form a contiguous suffix;
+/// a hole means a synced segment vanished and replaying past it (notably
+/// when the newest segment is an empty post-checkpoint segment, where no
+/// later event can reveal the gap) would silently rewind head.
+pub(crate) fn verify_segment_contiguity(segments: &[(u64, PathBuf)]) -> Result<()> {
+    for pair in segments.windows(2) {
+        let (previous, next) = (pair[0].0, pair[1].0);
+        if next != previous + 1 {
+            return Err(Error::CorruptJournal(format!(
+                "journal segment gap: segment {} is missing between present segments {previous} and {next}; refusing silent replay",
+                previous + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Writable opens adopt the anchor for volumes created before it existed
-/// (recording the newest segment then present) and clear `.tmp` residue
-/// left behind when a lost dir sync reverted the rename but kept the
-/// early-synced tmp inode. Must run after `verify_journal_anchor`.
+/// (recording the newest segment then present), heal a stale-low anchor
+/// left by a crash between segment creation and anchor rename, and clear
+/// `.tmp` residue left behind when a lost dir sync reverted the rename
+/// but kept the early-synced tmp inode. Callers must run this only after
+/// `verify_journal_anchor`, `verify_segment_contiguity`, and successful
+/// replay — never before, or a failed open would bless a truncated head.
 pub(crate) fn adopt_journal_anchor(dir: &Path, segments: &[(u64, PathBuf)]) -> Result<()> {
     let tmp = dir.join(format!("{JOURNAL_ANCHOR_FILE}.tmp"));
     match std::fs::remove_file(&tmp) {
@@ -156,9 +177,9 @@ pub(crate) fn adopt_journal_anchor(dir: &Path, segments: &[(u64, PathBuf)]) -> R
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if read_journal_anchor(dir)?.is_none() {
-        if let Some((id, _)) = segments.last() {
-            write_journal_anchor(dir, *id)?;
+    if let Some(newest) = segments.last().map(|(id, _)| *id) {
+        if read_journal_anchor(dir)? != Some(newest) {
+            write_journal_anchor(dir, newest)?;
             File::open(dir)?.sync_all()?;
         }
     }

@@ -220,6 +220,12 @@ and the full rollback sequence above: old-binary pre-upgrade backup, new
 binary reads and writes the v1 volume, restored backup opens under the old
 binary with payload equality.
 
+**Service environments must not inherit fault-injection variables.**
+`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`, and `AGENTFS_SSH_BINARY`
+are test-only hooks. Unset them in any daemon or supervisor environment
+that launches `afs`: a stray export can kill writers mid-commit (exit
+137) or redirect SSH replication to an unintended binary.
+
 For each drill, record the date, AgentFS version/hash, source and backup
 storage failure domains, key-recovery result, backup head transaction and
 state digest, restore duration, verification output, application-level checks,

@@ -132,6 +132,27 @@ separate. The final-tree artifact and provenance manifest are recorded under
 `/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build VM;
 the manifest contains the exact tree and binary hashes.
 
+An independent fresh-eyes review of the v0.1.139 diff found and this
+release (`agentfs-v0.1.140`) fixes: (1) a silent-rewind hole — losing the
+second-newest journal segment while the newest is the empty
+post-checkpoint segment passed the one-sided anchor check and replay
+rewound head past acknowledged writes; segment-id contiguity is now
+verified on every open (and in `state_at_tx`, with per-event tx
+contiguity), anchor adoption/healing now runs only after successful
+replay, and a regression test (`missing_middle_journal_segment_fails_open_loudly`)
+locks it in; (2) `object_refs` desync on duplicate/conflicting paths in
+one replayed batch — `apply_commit_parts` now looks up bindings in the
+evolving files map (unit regression:
+`apply_commit_parts_object_refs_survive_duplicate_paths`); (3) the
+signing smoke's binary-tamper check was vacuous (its manifest was invalid
+JSON, so verification failed before the hash comparison) — the smoke now
+re-signs a pristine manifest before tampering the binary; (4) the v1
+fixture test now also replays the frozen journal with manifests removed.
+Fault-injection env hooks remain test-only; OPERATIONS.md now warns to
+unset them in service environments. Local gate: fmt/clippy clean, 332
+tests passed (lib 30, CLI 131/1 ignored, core 162/1 ignored, FUSE 9),
+both soaks green.
+
 Previously completed supplemental checks:
 
 - Synthetic backup/restore passed for internal-key and external-key modes.

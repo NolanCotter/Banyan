@@ -33,6 +33,7 @@ expect_fail() {
   --allowed-signers "$work/allowed_signers" --identity releases@agentfs \
   --binary "$work/afs" >/dev/null
 echo "PASS sign+verify round-trip"
+cp "$manifest" "$work/manifest.pristine.json"
 
 # Tamper: flip a byte inside the signed manifest.
 printf ' ' >>"$manifest"
@@ -40,14 +41,13 @@ expect_fail "$here/verify_release.sh" "$manifest" \
   --allowed-signers "$work/allowed_signers" --identity releases@agentfs
 echo "PASS manifest tamper rejected"
 
-# Wrong identity: same key, principal not listed for it.
-expect_fail "$here/verify_release.sh" "$manifest" \
+# Wrong identity: pristine manifest, signature valid, principal not listed.
+expect_fail "$here/verify_release.sh" "$work/manifest.pristine.json" \
   --allowed-signers "$work/allowed_signers" --identity intruder@agentfs
 echo "PASS wrong identity rejected"
 
-# Wrong key signs: signature made by a non-trusted key.
-cp "$manifest" "$work/manifest2.json"
-printf 'x' >>"$work/manifest2.json" # strip the tamper byte -> valid JSON again
+# Wrong key signs: pristine manifest content re-signed by an untrusted key.
+cp "$work/manifest.pristine.json" "$work/manifest2.json"
 ssh-keygen -Y sign -f "$work/other-key" -n agentfs-release "$work/manifest2.json" >/dev/null
 expect_fail "$here/verify_release.sh" "$work/manifest2.json" \
   --allowed-signers "$work/allowed_signers" --identity releases@agentfs
