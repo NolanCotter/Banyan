@@ -345,12 +345,16 @@ by default and run explicitly per release.
   reconciles (abort-or-commit, no residue); `failover-ssh` fencing
   the old primary (`replication.fenced`) and promoting a verified
   replica; and a second failover over the fenced set being refused.
+  The renewal thread is proven past one TTL (lease expiry held
+  ~49–54 s out across a 90 s mount — three renewal cycles, epoch
+  held), and the endpoint queue bound is pinned by
+  `replication_endpoint_byte_budget_bounds_queue_memory`
+  (64 MiB/256-op caps refuse without leaking a byte reservation).
   Still unproven: induced network partitions/latency/loss
   (cross-host run was a healthy LAN), cross-version/cross-OS replica
-  pairs, sets larger than three, the renewal thread over hours-long
-  mounts, and queue byte bounds under sustained lag — those
-  invariants continue to rest on the unit-tested
-  claim/lease/membership logic and code review.
+  pairs, sets larger than three, and the renewal thread over
+  hours-long mounts — those invariants continue to rest on the
+  unit-tested claim/lease/membership logic and code review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
