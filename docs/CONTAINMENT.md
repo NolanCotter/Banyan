@@ -324,8 +324,9 @@ by default and run explicitly per release.
   expired-but-epoch-current writer renews successfully; fencing
   begins at the next epoch bump. By design: renewal every ~20 s
   against a 60 s TTL tolerates missed rounds.
-- **N3 — Sync-SSH transport behaviors now have a real-transport
-  end-to-end drill, bounded to loopback scope.** Run
+- **N3 — Sync-SSH transport behaviors verified end-to-end over real
+  SSH, bounded to loopback scope.** `sync_ssh_e2e.sh` ran **14/14
+  PASS** on deployed v0.1.142. Run
   `scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh <afs>` — it brings
   up an isolated OpenSSH sshd on 127.0.0.1 and exercises the actual
   SSH+rsync paths and real FUSE mounts (no mocks): `replicate-ssh`
