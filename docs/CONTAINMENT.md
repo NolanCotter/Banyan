@@ -350,15 +350,30 @@ by default and run explicitly per release.
   held), and the endpoint queue bound is pinned by
   `replication_endpoint_byte_budget_bounds_queue_memory`
   (64 MiB/256-op caps refuse without leaking a byte reservation).
-  Set size is proven to five on deployed v0.1.143
+  Set size is proven to five on deployed v0.1.146
   (`AFS_E2E_REPLICAS=5` → 14/14 loopback and cross-host:
   quorum-3 degraded startup with two members unreachable, two-member
   journal catch-up, minority mid-run loss, five-member failover).
-  Still unproven: induced network partitions/latency/loss
-  (cross-host run was a healthy LAN), cross-version/cross-OS replica
-  pairs, and the renewal thread over hours-long mounts — those
-  invariants continue to rest on the unit-tested
-  claim/lease/membership logic and code review.
+  Transport faults are proven on the ssh_delay_relay drill
+  (`sync_ssh_relay_e2e.sh`, 10/10 on v0.1.146): a 350 ms latency
+  injection keeps commits correct, a total cut produces write EIO
+  without data loss, and a blackholed replica is bounded by the 120 s
+  stall timeout. The fencing semantics those drills pinned — write EIO
+  without a fence on prepare-quorum loss vs. a permanent fence on
+  commit/renewal-quorum loss, plus total-partition write outage until
+  remount — are asserted branches in the script. A defect the drill
+  exposed is fixed in v0.1.148: a replica holding a stale prepared
+  transaction while lagging (committed 6, prepared 7, head 15+) can
+  now reintegrate mid-mount — the residue is aborted as uncommitted
+  staging and catch-up replays the real frames
+  (`sync_replica_lagging_with_stale_prepare_reconciles`, plus a live
+  per-member cut drill converging the replica to the source head).
+  Still unproven: kernel-level packet loss/reorder (tc/netem — the
+  relay models delay/cut/blackhole at the ssh layer), cross-host
+  transport faults, cross-version/cross-OS replica pairs, and the
+  renewal thread over hours-long mounts — those invariants continue
+  to rest on the unit-tested claim/lease/membership logic and code
+  review.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
