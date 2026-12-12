@@ -350,7 +350,8 @@ by default and run explicitly per release.
   held), and the endpoint queue bound is pinned by
   `replication_endpoint_byte_budget_bounds_queue_memory`
   (64 MiB/256-op caps refuse without leaking a byte reservation).
-  Set size is proven to five (`AFS_E2E_REPLICAS=5` → 14/14:
+  Set size is proven to five on deployed v0.1.143
+  (`AFS_E2E_REPLICAS=5` → 14/14 loopback and cross-host:
   quorum-3 degraded startup with two members unreachable, two-member
   journal catch-up, minority mid-run loss, five-member failover).
   Still unproven: induced network partitions/latency/loss
