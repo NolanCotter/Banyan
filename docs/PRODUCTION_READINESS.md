@@ -1,13 +1,13 @@
 # Production-readiness audit
 
-Audit basis: repository state at v0.1.138 plus the operator documentation and
+Audit basis: repository state at v0.1.139 plus the operator documentation and
 smoke tooling added in this pass. This is an engineering gate, not a claim
 that any workload has been qualified.
 
 ## Qualification target selected for this pass
 
 - Proxmox host: `192.0.2.2`; the tested guest is VM 100 at `192.0.2.9`.
-- Guest: Ubuntu 24.04, Linux 6.8, x86_64, 4 vCPUs and 48 GiB RAM.
+- Guest: Ubuntu 24.04, Linux 6.8, x86_64, 8 vCPUs and 47 GiB RAM (observed live).
 - Root filesystem: ext4 on LVM-backed Proxmox storage. The guest also has
   passed-through raw disks; they were not used or modified by qualification.
 - Test and build commands ran inside that guest. Automated coverage includes
@@ -138,7 +138,7 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
   `/tmp/agentfs-release-gate-v1-final-20261211`. Formatting, Clippy with
   `-D warnings`, focused backup-alias and provenance regressions, the full
   serialized test suites, release build, version output, and binary hash all
-  passed. Results: library 29 passed; CLI 131 passed and 1 ignored; core 160
+  passed. Results: library 29 passed; CLI 131 passed and 1 ignored; core 161
   passed and 1 ignored; FUSE 9 passed; doc tests 0. The long fault soak is
   intentionally ignored by default. The final-tree release binary and
   manifest are recorded under
@@ -209,7 +209,7 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
 | New-format evolution | The v1 contract and rollback procedure are declared in [FORMAT.md](FORMAT.md) and [OPERATIONS.md](OPERATIONS.md); a frozen v1 fixture regression is implemented. | For each future on-disk version, add an explicit versioned encoding, immutable fixture, migration/reader tests, and preserve v1 reading. | This is a future release obligation, not a current qualification blocker. |
 | Workload support envelope | Relaxed 10k/100k-file samples and three 10k-file durable single-writer/four-reader runs are recorded above, plus a 30-minute windowed soak that found and fixed a real commit-path O(files²) defect (`object_refs` index; apply now flat ~0.1 ms at ~4k files), and a mixed-workload pass (24k files: small-file, metadata-churn, four concurrent worldlines, near-capacity occupancy). | Define and publish an explicit support envelope; add crash/failure injection during load and larger durable datasets. | The measured profile still covers one writer and four readers at small-file sizes. Availability, RPO/RTO, trust model, latency limits, and service shape still need maintainer targets. |
 | Real storage power-loss evidence | A 44-case matrix now injects process kills at every durable boundary and models power-cut aftermath (lost tails, tears, lost dentries/renames) on the selected VM's ext4; acknowledged-write durability, no uncommitted resurrection, idempotent replay, and loud out-of-model failure all verified. It still does not remove power from physical devices or validate controller flush behavior. | Repeat controlled power-cut testing on the supported storage stack and verify recovery/restore outcomes. | Requires the selected hardware/filesystem configuration and a safe test environment. |
-| Deployment artifact provenance | This pass records build ID, source revision, source-tree hash, lockfile hash, compiler version, and binary hash in a manifest. Detached signing and verification now exist (`scripts/sign_release.sh`, `scripts/verify_release.sh`, OpenSSH `ssh-keygen -Y` in the `agentfs-release` namespace) and the release gate runs them when `AGENTFS_RELEASE_KEY`/`AGENTFS_RELEASE_ALLOWED_SIGNERS`/`AGENTFS_RELEASE_IDENTITY` are set; `scripts/signing_smoke.sh` passes 5/5 tamper-detection checks (manifest edit, wrong identity, untrusted key, binary mismatch all rejected). There is no CI/release workflow, reproducibility proof, or staged rollout, and no maintainer-held release key exists yet. Cargo package version remains `0.1.0` although the historical tag is `agentfs-v0.1.138`. | Automate reproducible signed artifacts and staged rollout/rollback. | A maintainer-held release signing key must be generated and kept: `ssh-keygen -t ed25519 -f agentfs-release-key -C agentfs-release`, with `releases@agentfs <pubkey>` distributed as the allowed_signers entry. Publishing credentials and the intended distribution/rollout target are not present in this repository and must be selected by the maintainer. |
+| Deployment artifact provenance | This pass records build ID, source revision, source-tree hash, lockfile hash, compiler version, and binary hash in a manifest. Detached signing and verification now exist (`scripts/sign_release.sh`, `scripts/verify_release.sh`, OpenSSH `ssh-keygen -Y` in the `agentfs-release` namespace) and the release gate runs them when `AGENTFS_RELEASE_KEY`/`AGENTFS_RELEASE_ALLOWED_SIGNERS`/`AGENTFS_RELEASE_IDENTITY` are set; `scripts/signing_smoke.sh` passes 5/5 tamper-detection checks (manifest edit, wrong identity, untrusted key, binary mismatch all rejected). There is no CI/release workflow, reproducibility proof, or staged rollout, and no maintainer-held release key exists yet. Cargo package version remains `0.1.0` although the historical tag is `agentfs-v0.1.139`. | Automate reproducible signed artifacts and staged rollout/rollback. | A maintainer-held release signing key must be generated and kept: `ssh-keygen -t ed25519 -f agentfs-release-key -C agentfs-release`, with `releases@agentfs <pubkey>` distributed as the allowed_signers entry. Publishing credentials and the intended distribution/rollout target are not present in this repository and must be selected by the maintainer. |
 | Deployment-specific recovery proof | The synthetic backup/restore drill and a 19-check clean-environment key/rollback drill (both custody modes, missing/wrong/retired keys, full rollback sequence with a real v0.1.138 binary) pass, but no drill against an actual deployment backup, key store, or target storage is evidenced here. | Restore a representative real backup into an isolated environment and validate the consuming application. | Requires a representative deployment and approval to use its backup/key path. |
 
 ### Persistent-format inventory
@@ -224,7 +224,9 @@ top-level marker. The detailed current inventory is in [FORMAT.md](FORMAT.md):
 | Journal | Length/CRC-framed bincode `Event` values; variants and field order are tied to Rust/Serde declarations. |
 | Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent anchors are adopted on writable open); a stale anchor below the newest surviving segment is a loud `CorruptJournal` error. |
 | Checkpoint manifests | `AFSMFST` magic, manifest version 2, bincode payload with CRC trailer; derived state, with journal replay as source of truth. |
-| Indexes/cache | Rebuildable derived encodings with CRC/version handling; not authoritative user data. |
+| Indexes/cache | Rebuildable derived encodings (`indexes/trigram.bin`, `indexes/compute.bin`) with CRC/version handling; not authoritative user data. |
+| Prune watermark | `prune.watermark`: decimal pruned-through transaction plus CRC32 line. | Durable history-pruning bound; opens below it fail loudly. |
+| Replication coordination | `replication.epoch`, `replication.lease`, `replication.membership`, `replication.prepare` on replica volumes. | Fencing/lease/membership/prepare state for synchronous replication. |
 | Capability tokens and replication frames | Versioned payloads, separate from the volume marker, with bincode-based serialization. |
 
 The v1 read guarantee is defined by [FORMAT.md](FORMAT.md) and the frozen
