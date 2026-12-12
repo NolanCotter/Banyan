@@ -12,6 +12,11 @@
 //! per-window writes/s and write p99, process RSS (Linux /proc), and slab
 //! directory bytes. Comparing the first and last windows surfaces throughput
 //! and latency degradation across the soak.
+//!
+//! Resume mode (`--resume`, `--start-index N`) reopens an existing volume and
+//! continues file indices at N, so a driver can kill the process mid-run,
+//! verify the volume reopens cleanly, and resume the same load — the
+//! load-under-fault soak pattern.
 
 use agentfs::{Durability, Volume, WriteFile, WriteOptions};
 use std::path::Path;
@@ -93,13 +98,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut readers = 4usize;
     let mut seconds: Option<u64> = None;
     let mut window = 2000usize;
+    let mut resume = false;
+    let mut start_index = 0usize;
     let mut thresholds = Thresholds::default();
     while let Some(arg) = args.next() {
+        if arg == "--resume" {
+            resume = true;
+            continue;
+        }
         let value = args.next().ok_or("expected a value after option")?;
         match arg.as_str() {
             "--files" => files = value.parse()?,
             "--readers" => readers = value.parse()?,
             "--seconds" => seconds = Some(value.parse()?),
+            "--start-index" => start_index = value.parse()?,
             "--window" => window = value.parse()?,
             "--min-writes-per-s" => thresholds.min_writes_per_s = Some(value.parse()?),
             "--max-write-p99-ms" => thresholds.max_write_p99_ms = Some(value.parse()?),
@@ -109,17 +121,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown option: {arg}").into()),
         }
     }
-    if readers == 0 || window == 0 {
-        return Err("readers and window must be greater than zero".into());
+    if readers == 0 || window == 0 || (start_index > 0 && !resume) {
+        return Err(
+            "readers and window must be greater than zero, and --start-index requires --resume"
+                .into(),
+        );
     }
     let root = Path::new(&root);
-    if root.exists() {
-        return Err(format!("refusing to use existing path {}", root.display()).into());
+    if root.exists() != resume {
+        return Err(format!(
+            "path {} {} volume",
+            root.display(),
+            if resume {
+                "does not hold an existing"
+            } else {
+                "already exists; refusing to reuse"
+            }
+        )
+        .into());
     }
 
-    let volume = Arc::new(Volume::create(root)?);
+    let volume = Arc::new(if resume {
+        Volume::open(root)?
+    } else {
+        Volume::create(root)?
+    });
     let slab_dir = root.join("slabs");
-    let available = Arc::new(AtomicUsize::new(0));
+    let available = Arc::new(AtomicUsize::new(start_index));
     let finished = Arc::new(AtomicBool::new(false));
     let cursor = Arc::new(AtomicUsize::new(0));
     let read_latencies = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -163,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut windows: Vec<(f64, u64, u64, u64)> = Vec::new(); // (secs, p99_ns, rss_mib, slab_bytes)
     let mut window_start = Instant::now();
     let write_start = Instant::now();
-    let mut written = 0usize;
+    let mut written = start_index;
     loop {
         if let Some(limit) = seconds {
             if write_start.elapsed().as_secs() >= limit {
