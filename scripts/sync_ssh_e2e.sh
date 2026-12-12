@@ -22,6 +22,12 @@
 #   AFS_E2E_DEST=user@192.0.2.161 AFS_E2E_REMOTE_AFS=/home/user/.local/bin/afs \
 #     scripts/sync_ssh_e2e.sh /path/to/afs
 #
+# Replica-set size: AFS_E2E_REPLICAS=N (3..9, default 3). Phase B still
+# mounts the first two members all-required; phases C–F adopt all N at
+# quorum N/2+1, and the degraded/mid-run-loss phases drop exactly the
+# N-QUORUM hideable minority (for N=3 this is identical to the original
+# fixed repA/repB/repC drill).
+#
 # usage: sync_ssh_e2e.sh AFS
 set -euo pipefail
 
@@ -120,7 +126,23 @@ wait_unleased() { # <replica-dirs...> — poll until no replica lease is active
 }
 
 src="$work/src"
-repA="$rwork/repA"; repB="$rwork/repB"; repC="$rwork/repC"
+# Replica count is configurable: phases B–F exercise the full set with a
+# computed quorum. For N=3 the layout is identical to the original fixed
+# repA/repB/repC drill (quorum 2, one hideable member).
+N=${AFS_E2E_REPLICAS:-3}
+[[ $N =~ ^[0-9]+$ && $N -ge 3 && $N -le 9 ]] || { echo "AFS_E2E_REPLICAS must be 3..9" >&2; exit 2; }
+QUORUM=$((N / 2 + 1))
+replicas=()
+for i in $(seq 1 "$N"); do replicas+=("$rwork/rep$i"); done
+repA="${replicas[0]}"; repB="${replicas[1]}"; repC="${replicas[2]}"
+# Members hidden during the degraded-minority phase: exactly N-QUORUM,
+# leaving QUORUM reachable — the smallest set that may still serve.
+HIDDEN=("${replicas[@]:QUORUM}")
+ssh_args=(); failover_args=()
+for r in "${replicas[@]}"; do
+  ssh_args+=(--sync-ssh "$DEST:$r")
+  failover_args+=(--replica "$DEST:$r")
+done
 mkdir -p "$work/mnt"
 
 # ---------- phase A: async generation publish over SSH --------------------
@@ -189,13 +211,12 @@ for r in d["replicas"]:
 ok "status-sync-ssh: majority agrees with source, no divergence"
 
 # ---------- phase C: reconfiguration barrier + degraded minority ----------
-say "phase C: membership barrier, degraded-minority startup, catch-up"
-rep_seed "$repC"
+say "phase C: membership barrier, degraded-minority startup, catch-up (N=$N quorum=$QUORUM)"
+for i in $(seq 3 "$N"); do rep_seed "${replicas[$((i - 1))]}"; done
 # A different member set without --adopt-sync-membership must refuse before
 # FUSE attaches: run it in the background and require an early exit.
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountC-refuse.log" 2>&1 &
 mnt_pid=$!
 sleep 15
@@ -211,62 +232,61 @@ grep -qi "refusing reconfiguration" "$work/mountC-refuse.log" \
   || fail "refusal did not cite reconfiguration: $(cat "$work/mountC-refuse.log")"
 ok "replica-set change refused without --adopt-sync-membership"
 
-# Adopt the 3-member set while repC's destination does not exist: the probe
-# fails → degraded minority → mount still serves at quorum.
-rep_mv "$repC" "$rwork/repC.snapshot"
+# Adopt the N-member set while the hideable minority (N-QUORUM members) is
+# absent: the probes fail → degraded minority → mount still serves at quorum.
+for i in "${!HIDDEN[@]}"; do rep_mv "${HIDDEN[$i]}" "${HIDDEN[$i]}.held"; done
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --adopt-sync-membership --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --adopt-sync-membership --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountC.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 60 || { cat "$work/mountC.log" >&2; fail "degraded-minority mount refused"; }
-rep_exists "$repC" && fail "degraded replica destination unexpectedly exists"
+for v in "${HIDDEN[@]}"; do rep_exists "$v" && fail "degraded replica destination unexpectedly exists"; done
 printf 'degraded-write\n' >"$work/mnt/degraded.txt"; sync
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 [[ $(rinspect "$repA" | jget 'd["last_tx"]') == $("$AFS" inspect "$src" | jget 'd["last_tx"]') ]] \
   || fail "quorum replica did not track source during degraded-minority write"
-ok "degraded-minority startup: mount serves writes at quorum while repC is unreachable"
+ok "degraded-minority startup: mount serves writes at quorum while ${#HIDDEN[@]} replica(s) unreachable"
 
-# repC reappears stale (snapshotted before the degraded write) → next mount
-# must catch it up via journal frames
-rep_mv "$rwork/repC.snapshot" "$repC"
-wait_unleased "$repA" "$repB" || fail "phase C replica lease never expired"
+# The hidden members reappear stale (snapshotted before the degraded write)
+# → next mount must catch them up via journal frames
+for i in "${!HIDDEN[@]}"; do rep_mv "${HIDDEN[$i]}.held" "${HIDDEN[$i]}"; done
+wait_unleased "${replicas[@]:0:QUORUM}" || fail "phase C replica lease never expired"
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountC2.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountC2.log" >&2; fail "catch-up mount did not come up"; }
 printf 'post-catchup\n' >"$work/mnt/post-catchup.txt"; sync
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
-[[ $(rinspect "$repC" | jget 'd["state_digest"]') == $("$AFS" inspect "$src" | jget 'd["state_digest"]') ]] \
-  || fail "lagging replica did not catch up at startup"
-ok "lagging replica caught up from journal frames at mount startup"
+s_digest=$("$AFS" inspect "$src" | jget 'd["state_digest"]')
+for v in "${HIDDEN[@]}"; do
+  [[ $(rinspect "$v" | jget 'd["state_digest"]') == "$s_digest" ]] \
+    || fail "lagging replica $v did not catch up at startup"
+done
+ok "lagging replica(s) caught up from journal frames at mount startup"
 
 # ---------- phase D: mid-run replica loss tolerated by quorum -------------
 say "phase D: mid-run replica transport failure"
-wait_unleased "$repA" "$repB" "$repC" || fail "phase D replica lease never expired"
+wait_unleased "${replicas[@]}" || fail "phase D replica lease never expired"
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountD.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountD.log" >&2; fail "phase D mount did not come up"; }
-rep_chmod 000 "$repC"   # replica transport fails mid-run
+for v in "${HIDDEN[@]}"; do rep_chmod 000 "$v"; done   # minority transports fail mid-run
 printf 'mid-run-failure\n' >"$work/mnt/after-fail.txt"; sync
 src_tx=$("$AFS" inspect "$src" | jget 'd["last_tx"]')
 [[ $(rinspect "$repA" | jget 'd["last_tx"]') == "$src_tx" ]] \
   || fail "write not committed at quorum after mid-run replica loss"
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
-rep_chmod 755 "$repC"
+for v in "${HIDDEN[@]}"; do rep_chmod 755 "$v"; done
 ok "mid-run replica loss tolerated: writes still acknowledged at quorum"
 
 # ---------- phase E: SIGKILL interruption + prepared-tx reconcile ---------
 say "phase E: kill mid-commit, reconcile on remount"
-wait_unleased "$repA" "$repB" "$repC" || fail "phase E replica lease never expired"
+wait_unleased "${replicas[@]}" || fail "phase E replica lease never expired"
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountE.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountE.log" >&2; fail "phase E mount did not come up"; }
@@ -275,10 +295,9 @@ sleep 0.4; kill -9 "$mnt_pid"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 fusermount -u "$work/mnt" 2>/dev/null || true
 
 # Remounting inside the lease TTL must fence; succeed once leases clear.
-wait_unleased "$repA" "$repB" "$repC" || fail "replica lease never expired"
+wait_unleased "${replicas[@]}" || fail "replica lease never expired"
 "$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-ssh "$DEST:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$REMOTE_AFS" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
   >"$work/mountE2.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountE2.log" >&2; fail "post-kill remount did not come up"; }
@@ -287,7 +306,7 @@ fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 # prepared residue left behind.
 s_digest=$("$AFS" inspect "$src" | jget 'd["state_digest"]')
 s_tx=$("$AFS" inspect "$src" | jget 'd["last_tx"]')
-for v in "$repA" "$repB" "$repC"; do
+for v in "${replicas[@]}"; do
   rinspect "$v" >"$work/rep-inspect.json"
   python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
@@ -302,10 +321,9 @@ ok "SIGKILL mid-commit reconciled: all replicas converge, no prepared residue"
 
 # ---------- phase F: failover-ssh promotion -------------------------------
 say "phase F: failover-ssh promotion of the fenced set"
-wait_unleased "$repA" "$repB" "$repC" || fail "phase F replica lease never expired"
+wait_unleased "${replicas[@]}" || fail "phase F replica lease never expired"
 "$AFS" failover-ssh "$src" "$work/promoted" \
-  --replica "$DEST:$repA" --replica "$DEST:$repB" --replica "$DEST:$repC" \
-  --remote-afs "$REMOTE_AFS" >"$work/failover.json"
+  "${failover_args[@]}" --remote-afs "$REMOTE_AFS" >"$work/failover.json"
 python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
 assert d["claimed_epochs"]>=2 and d["bad_chunks"]==0,d' "$work/failover.json" \
@@ -318,8 +336,7 @@ ok "failover-ssh fenced the old primary and promoted a verified replica copy"
 
 expect_fail "fenc|epoch|majority" \
   "$AFS" failover-ssh "$src" "$work/promoted2" \
-  --replica "$DEST:$repA" --replica "$DEST:$repB" --replica "$DEST:$repC" \
-  --remote-afs "$REMOTE_AFS"
+  "${failover_args[@]}" --remote-afs "$REMOTE_AFS"
 ok "second failover over the fenced set refused"
 
 echo "SYNC_SSH_E2E: $pass checks passed"
