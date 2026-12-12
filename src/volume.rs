@@ -105,6 +105,11 @@ enum IndexCollection {
 #[derive(Clone)]
 struct Worldline {
     files: OrdMap<String, FileMeta>,
+    /// Live reference count for each object number across `files`, maintained
+    /// incrementally by `apply_commit_parts` so copy-on-write propagation to
+    /// hard-linked siblings consults this index instead of rescanning the
+    /// whole namespace on every commit.
+    object_refs: im::HashMap<u64, usize>,
     base: OrdMap<String, FileMeta>,
     forked_from: Option<ForkPoint>,
     generation: u64,
@@ -2249,6 +2254,7 @@ impl Volume {
         self.append_journal_replicated(&mut state, &event, options.durability)?;
         let journal_elapsed = journal_start.elapsed();
 
+        let apply_start = Instant::now();
         match event {
             Event::CommitBatch {
                 worldline,
@@ -2273,11 +2279,12 @@ impl Volume {
                 unreachable!("commit group never creates non-commit events")
             }
         }
+        let apply_elapsed = apply_start.elapsed();
         state.last_tx = tx;
         state.next_object = next_object;
         if timing {
             eprintln!(
-                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?}"
+                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} apply={apply_elapsed:?}"
             );
         }
         Ok(tx)
@@ -2479,6 +2486,7 @@ impl Volume {
             target.into(),
             Worldline {
                 files: files.clone(),
+                object_refs: source_world.object_refs.clone(),
                 base: files,
                 forked_from: Some(ForkPoint {
                     source: source.into(),
@@ -5993,6 +6001,7 @@ fn fresh_state() -> State {
         "main".to_string(),
         Worldline {
             files: OrdMap::new(),
+            object_refs: im::HashMap::new(),
             base: OrdMap::new(),
             forked_from: None,
             generation: 0,
@@ -6100,6 +6109,28 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn object_ref_inc(refs: &mut im::HashMap<u64, usize>, object: u64) {
+    let count = refs.get(&object).copied().unwrap_or(0) + 1;
+    refs.insert(object, count);
+}
+
+fn object_ref_dec(refs: &mut im::HashMap<u64, usize>, object: u64) {
+    let count = refs.get(&object).copied().unwrap_or(0);
+    if count <= 1 {
+        refs.remove(&object);
+    } else {
+        refs.insert(object, count - 1);
+    }
+}
+
+fn object_refs_of(files: &OrdMap<String, FileMeta>) -> im::HashMap<u64, usize> {
+    let mut refs = im::HashMap::new();
+    for meta in files.values() {
+        object_ref_inc(&mut refs, meta.object);
+    }
+    refs
+}
+
 fn apply_commit_parts(
     state: &mut State,
     worldline: &str,
@@ -6113,24 +6144,34 @@ fn apply_commit_parts(
     let mut files = world.files.clone();
     for (path, meta) in upserts {
         state.next_object = state.next_object.max(meta.object + 1);
+        match world.files.get(path) {
+            // An upsert that rebinds a path to a different object (exchange,
+            // merge) releases the old binding before taking the new one.
+            Some(old) if old.object != meta.object => {
+                object_ref_dec(&mut world.object_refs, old.object);
+                object_ref_inc(&mut world.object_refs, meta.object);
+            }
+            None => object_ref_inc(&mut world.object_refs, meta.object),
+            _ => {}
+        }
         files.insert(path.clone(), meta.clone());
     }
     for path in deletes {
         files.remove(path);
+        if let Some(old) = world.files.get(path) {
+            object_ref_dec(&mut world.object_refs, old.object);
+        }
     }
 
     // Paths sharing an object number are hard links to one logical inode. Chunks
     // themselves never mutate; instead, any copy-on-write update through one link
     // is propagated to every other link in the same worldline as part of the same
-    // atomic namespace transaction. Count objects first so ordinary large batches
-    // do not pay an O(files × upserts) hardlink scan.
-    let mut object_counts: HashMap<u64, usize> = HashMap::new();
-    for meta in files.values() {
-        *object_counts.entry(meta.object).or_insert(0) += 1;
-    }
+    // atomic namespace transaction. The maintained `object_refs` index decides
+    // sharing per upsert, so only commits that actually touch a shared object
+    // pay for the namespace scan that locates sibling links.
     let mut propagated = Vec::new();
     for (updated_path, meta) in upserts {
-        if object_counts.get(&meta.object).copied().unwrap_or(0) <= 1 {
+        if world.object_refs.get(&meta.object).copied().unwrap_or(0) <= 1 {
             continue;
         }
         for (linked_path, linked_meta) in files.iter() {
@@ -6346,6 +6387,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
                 target.clone(),
                 Worldline {
                     files: files.clone(),
+                    object_refs: source_world.object_refs.clone(),
                     base: files,
                     forked_from: Some(ForkPoint {
                         source: source.clone(),
@@ -6471,6 +6513,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
         for (path, meta) in world.files {
             files.insert(path, meta);
         }
+        let object_refs = object_refs_of(&files);
         let mut base = OrdMap::new();
         for (path, meta) in world.base {
             base.insert(path, meta);
@@ -6483,6 +6526,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
             world.name,
             Worldline {
                 files,
+                object_refs,
                 base,
                 forked_from: world.forked_from,
                 generation: world.generation,
