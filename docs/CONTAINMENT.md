@@ -377,11 +377,21 @@ by default and run explicitly per release.
   refuse writes through a majority cut — no split-brain, single head
   after remount; and lease fencing is symmetric (each version honors
   and refuses claims against the other's live lease until it
-  lapses). One upgrade-order constraint is documented, not fixed:
-  a v0.1.146 mount cannot adopt a lagging+residue member — its
-  head+1-only residue rule refuses mid-mount and refuses the remount
-  at startup; members in that state need the primary on ≥v0.1.148
-  or a resync. Still unproven: kernel-level packet loss/reorder
+  lapses). The upgrade-order constraint behind phase B is now
+  *enforced* rather than only documented (v0.1.150): replicas expose
+  their `agentfs_build` in `inspect` (old binaries omit it and are
+  treated as unversioned — serde ignores the field both directions,
+  proven against v0.1.146 in the same drill), and adoption surfaces —
+  startup validation, mid-mount reintegration, post-catch-up
+  revalidation, and `failover-ssh` observation — refuse a member
+  served by a strictly newer build fast, naming both builds, the
+  member's last_tx/prepared state, and the upgrade order that
+  resolves it (`sync_ssh_xversion_e2e.sh` phase E, stubbed v9.9.9
+  member). A v0.1.146 mount still cannot adopt a lagging+residue
+  member — that rule lives in the old binary and cannot change;
+  the new gate turns the same class of stall into an immediate,
+  operator-actionable refusal for every release from v0.1.150 on.
+  Still unproven: kernel-level packet loss/reorder
   (tc/netem — the relay models delay/cut/blackhole at the ssh
   layer), cross-host transport faults, cross-OS pairs, and the
   renewal thread over hours-long mounts (a bounded 3 h hold with a
