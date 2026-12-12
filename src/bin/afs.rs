@@ -3911,12 +3911,12 @@ fn attempt_replica_reintegration(
             && prepared_digest == Some(volume.state_digest().as_str())
         {
             replica.commit_inner(prepared_tx)?;
-        } else if volume.head_tx() + 1 == prepared_tx {
-            replica.abort_inner(prepared_tx)?;
         } else {
-            return Err(anyhow!(
-                "cannot reconcile prepared synchronous transaction {prepared_tx} during reintegration"
-            ));
+            // Stale or divergent uncommitted staging: the prepare never
+            // committed, so aborting is always safe; the catch-up stream
+            // re-delivers the real transaction (base digests enforce
+            // lineage, so a divergent committed base still fails closed).
+            replica.abort_inner(prepared_tx)?;
         }
     }
     replica.spawn_agent()?;
@@ -4129,29 +4129,32 @@ fn open_reconciled_sync_replica(
         membership,
         adopt_membership,
     )?;
-    let inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
+    let mut inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
     if let Some(prepared_tx) = inspection.prepared_replication_tx {
         let prepared_digest = inspection.prepared_replication_state_digest.as_deref();
         if volume.head_tx() == prepared_tx
             && prepared_digest == Some(volume.state_digest().as_str())
         {
             replica.commit_inner(prepared_tx)?;
-        } else if volume.head_tx() + 1 == prepared_tx {
-            replica.abort_inner(prepared_tx)?;
         } else {
-            return Err(anyhow!(
-                "cannot reconcile prepared synchronous transaction {prepared_tx}: source head {} digest {}",
-                volume.head_tx(),
-                volume.state_digest()
-            ));
+            // Any residue that is not verifiably this mount's committed
+            // head is uncommitted staging — never the source of truth.
+            // Aborting is safe at any lag depth: the catch-up below
+            // re-delivers the real transaction, and frame base digests
+            // enforce that the replica's committed base is on our lineage.
+            replica.abort_inner(prepared_tx)?;
         }
-        let reconciled = validate_direct_sync_replica(volume, destination, config, false)?;
-        if reconciled.prepared_replication_tx.is_some() {
+        // The abort can leave the replica lagging: tolerate that here so
+        // the catch-up block below gets to repair it. In all-required
+        // mode (no catch-up) the lag still fails closed.
+        inspection = validate_direct_sync_replica(volume, destination, config, allow_catch_up)?;
+        if inspection.prepared_replication_tx.is_some() {
             return Err(anyhow!(
                 "synchronous replica still has a prepared transaction after reconciliation"
             ));
         }
-    } else if inspection.last_tx < volume.head_tx() {
+    }
+    if inspection.last_tx < volume.head_tx() {
         // Quorum mode: this replica lagged while the majority committed.
         // Catch it up from exported journal frames (each frame's base
         // digest is enforced by prepare on the replica) before accepting
@@ -4300,8 +4303,13 @@ fn validate_direct_sync_replica(
             && prepared_tx == volume.head_tx()
             && prepared_matches_source
             && (exact_source_match || inspection.last_tx + 1 == volume.head_tx());
-        let abortable_uncommitted_prepare =
-            exact_source_match && Some(prepared_tx) == volume.head_tx().checked_add(1);
+        // Any other uncommitted residue on a self-consistent replica is
+        // abortable: the prepared transaction never committed, and the
+        // catch-up frames the caller streams re-deliver the real one —
+        // their base digests enforce lineage, so a divergent committed
+        // base still fails closed.
+        let abortable_uncommitted_prepare = replica_self_consistent
+            && (exact_source_match || (allow_lagging && inspection.last_tx < volume.head_tx()));
         committed_but_unfinished || abortable_uncommitted_prepare
     } else {
         // Quorum mode also accepts a self-consistent lagging replica; the
@@ -11477,11 +11485,12 @@ mod tests {
     use super::{
         claim_replication_epoch, claim_replication_epoch_with_joint, generation_link,
         managed_generation_leaf, newest_appendable_replication_files, newest_hex_managed_file,
-        now_unix_ms, open_read_volume, open_volume, parse_pruned_generation_output,
-        parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
-        read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
-        release_replication_lease, remote_doctor_identity, remote_parent, rename_noreplace,
-        renew_replication_lease, shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
+        now_unix_ms, open_read_volume, open_reconciled_sync_replica, open_volume,
+        parse_pruned_generation_output, parse_remote_doctor_verification, parse_ssh_destination,
+        parse_volume_inspection, read_bounded, read_replication_epoch, read_replication_lease,
+        read_replication_membership, release_replication_lease, remote_doctor_identity,
+        remote_parent, remote_volume_inspection, rename_noreplace, renew_replication_lease,
+        shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
         ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
         synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
@@ -12524,6 +12533,128 @@ mod tests {
             256,
             "accepted enqueue must charge its queued bytes"
         );
+    }
+
+    /// A replica that fell behind while holding a prepared transaction
+    /// (committed tx 3, prepared tx 4, source head 8) must reconcile at
+    /// startup: the stale staging is aborted and the catch-up stream
+    /// replays the real frames. Before the generalized reconcile, this
+    /// state failed `validate_direct_sync_replica` as "not an exact or
+    /// unambiguously reconcilable head/state match" on every round, so a
+    /// transport-partitioned replica could never rejoin without a full
+    /// resync. Reproduced over loopback ssh with a real staged prepare.
+    #[test]
+    fn sync_replica_lagging_with_stale_prepare_reconciles() {
+        let Some(ssh_port) = std::env::var("AGENTFS_TEST_SSH_PORT")
+            .ok()
+            .and_then(|port| port.parse::<u16>().ok())
+        else {
+            eprintln!("skipping: AGENTFS_TEST_SSH_PORT is not set");
+            return;
+        };
+        let identity = std::env::var("AGENTFS_TEST_SSH_KEY").ok();
+        let probe_ok = std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-p",
+                &ssh_port.to_string(),
+            ])
+            .args(
+                identity
+                    .as_deref()
+                    .map(|key| vec!["-i".to_string(), key.to_string()])
+                    .unwrap_or_default(),
+            )
+            .args(["localhost", "true"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !probe_ok {
+            eprintln!("skipping: ssh localhost is unavailable");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let src_root = temp.path().join("src");
+        let replica_root = temp.path().join("replica");
+        let source = Volume::create(&src_root).unwrap();
+        for index in 0..3 {
+            source
+                .put("main", &format!("f{index}"), b"value".to_vec())
+                .unwrap();
+        }
+        // Byte-copy at tx3: an exact replica that is about to lag.
+        assert!(std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&src_root)
+            .arg(&replica_root)
+            .status()
+            .unwrap()
+            .success());
+        for index in 3..8 {
+            source
+                .put("main", &format!("f{index}"), b"value".to_vec())
+                .unwrap();
+        }
+        assert_eq!(source.head_tx(), 8);
+        // Stage tx4 on the replica but never commit it: prepared 4 is now
+        // neither the source head nor head+1 — the state that deadlocked
+        // reintegration before the fix.
+        {
+            let replica = Volume::open(&replica_root).unwrap();
+            assert_eq!(replica.head_tx(), 3);
+            let frame = source
+                .replication_frames_since(3, 1)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            let prepared = replica.prepare_replication_frame(&frame).unwrap();
+            assert_eq!(prepared.tx, 4);
+        }
+
+        let destination = format!("localhost:{}", replica_root.display());
+        // The remote afs must be an absolute path: the hermetic sshd's
+        // PATH does not contain the build tree. Anchor on the test binary
+        // and take the first ancestor directory holding a real `afs`
+        // (works under both cargo's deps/ and forge's build/ layouts).
+        let remote_afs = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.ancestors()
+                    .map(|dir| dir.join("afs"))
+                    .find(|candidate| candidate.is_file())
+                    .map(|candidate| candidate.display().to_string())
+            })
+            .unwrap_or_else(|| "afs".to_string());
+        let config = SshRestoreConfig {
+            remote_afs: &remote_afs,
+            remote_key_file: None,
+            ssh_port: Some(ssh_port),
+            identity_file: identity.as_deref().map(std::path::Path::new),
+            local_external_key: false,
+        };
+        let membership = vec![destination.clone()];
+        let endpoint =
+            open_reconciled_sync_replica(&source, &destination, config, true, &membership, false)
+                .expect("lagging replica with stale prepared tx must reconcile at startup");
+        drop(endpoint);
+
+        let inspection = remote_volume_inspection(
+            "localhost",
+            Some(ssh_port),
+            identity.as_deref().map(std::path::Path::new),
+            &shell_quote_remote(&remote_afs),
+            None,
+            &replica_root.display().to_string(),
+        )
+        .expect("post-reconcile inspection");
+        assert_eq!(inspection.last_tx, source.head_tx());
+        assert_eq!(inspection.state_digest, source.state_digest());
+        assert_eq!(inspection.prepared_replication_tx, None);
     }
 
     #[test]
