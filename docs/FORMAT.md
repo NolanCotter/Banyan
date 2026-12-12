@@ -37,6 +37,9 @@ transaction or segment IDs followed by `.journal` or `.slab`.
 | `key.meta` | UTF-8 text with `agentfs-key-binding-v1`, custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. | Key-binding and rotation state. |
 | `writer.lock`, `snapshot.lock` | Advisory lock files. | Coordination only; not committed data. |
 | `indexes/trigram.bin` | Rebuildable trigram index, magic `AFSTRI\0\0`, version 3, bincode value, CRC32 trailer. A legacy plain-bincode form is also read. | Derived; journal replay is authoritative. |
+| `prune.watermark` | Decimal pruned-through transaction plus a CRC32 line; rewritten atomically before covered journal segments are removed. | Durable history-pruning watermark; historical opens below it fail loudly instead of mis-replaying. |
+| `indexes/compute.bin` | Rebuildable deterministic-compute memo cache, magic/versioned bincode value with CRC32 trailer. | Derived; journal replay is authoritative. |
+| `replication.epoch`, `replication.lease`, `replication.membership`, `replication.prepare` | Replication fencing epoch, lease (epoch + expiry), static replica-set membership (plain or joint C_old,new), and the two-phase prepare record, each written atomically. | Synchronous-replication coordination state on replica volumes; not part of the v1 namespace format. |
 | `journal/journal.anchor` | Decimal highest-created segment id plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file. |
 
 ## Slabs

@@ -29,7 +29,7 @@ backups or replicas. Never adopt two ambiguous copies independently.
 Set paths explicitly and use a destination separate from the source:
 
 ```sh
-AFS=/opt/agentfs/releases/v0.1.138/afs
+AFS=/opt/agentfs/releases/v0.1.139/afs
 VOLUME=/srv/agentfs/work
 BACKUP=/mnt/backup-disk/agentfs/work
 KEY=/secure-keys/agentfs-work.key # omit for internal-key volumes
@@ -74,7 +74,7 @@ restored copy has passed verification and application-level checks:
 
 ```sh
 set -euo pipefail
-AFS=/opt/agentfs/releases/v0.1.138/afs
+AFS=/opt/agentfs/releases/v0.1.139/afs
 BACKUP=/mnt/backup-disk/agentfs/work
 RESTORE=/srv/agentfs/recovered-work
 if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
@@ -122,7 +122,7 @@ Restore the currently published generation to a fresh local path:
 
 ```sh
 set -euo pipefail
-AFS=/opt/agentfs/releases/v0.1.138/afs
+AFS=/opt/agentfs/releases/v0.1.139/afs
 RESTORE=/srv/agentfs/recovered-work
 if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
   echo "restore destination already exists: $RESTORE" >&2

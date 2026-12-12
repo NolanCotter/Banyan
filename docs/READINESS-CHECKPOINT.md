@@ -88,7 +88,7 @@ full serialized `forge test` under `scripts/with_test_sshd.sh` passed on the
 fault-matrix tree (lib 29; CLI 130 passed/1 ignored; core 161 passed/1
 ignored; FUSE 9; one load-contention flake in
 `erasure_fault_severed_ssh_upload_resume_converges` re-verified green in
-isolation, 551 s). Durable-boundary crash coverage is process-kill +
+isolation, 551 s; superseded by the v0.1.139 gate below). Durable-boundary crash coverage is process-kill +
 file-layer modeling on the selected VM's ext4; it does not remove physical
 device power, so the hardware power-cut row in
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) stays open.
@@ -105,7 +105,7 @@ per-worldline `object_refs` index maintained incrementally by
 `apply_commit_parts`, so commits that touch only unshared objects skip the
 namespace scan; fork and replayed forks copy the index and
 `state_from_manifest` rebuilds it on open. Post-fix instrumentation shows
-apply flat at ~0.1–0.2 ms, and all 22 hard-link/exchange/merge/fork/attr
+apply flat at ~0.1–0.2 ms, and all hard-link/exchange/merge/fork/attr
 tests pass unchanged. Two post-fix 30-minute soaks verify it end-to-end on
 `nolan@10.0.0.9`: a contended run (41,880 files, load-oscillating windows,
 final window fastest at 62.5 writes/s) and a light-load threshold PASS
@@ -126,7 +126,7 @@ plus 800 occupancy-churn cycles — verify clean, doctor healthy.
 A complete fixture-inclusive release gate passed on `nolan@10.0.0.9` at
 `/tmp/agentfs-release-gate-v1-final-20261211`. It passed formatting, Clippy
 with `-D warnings`, the focused regressions, full serial suites, and optimized
-release build. Results: library 29 passed; CLI 131 passed/1 ignored; core 160
+release build. Results: library 29 passed; CLI 131 passed/1 ignored; core 161
 passed/1 ignored; FUSE 9 passed; doc tests 0. The ignored fault soak remains
 separate. The final-tree artifact and provenance manifest are recorded under
 `/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build VM;
