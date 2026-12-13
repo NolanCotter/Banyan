@@ -2,13 +2,13 @@
 
 ## Goal and current status
 
-Goal: qualify AgentFS for production use. **Not achieved.** A v1
-backward-readability + restore-only-rollback policy is *proposed* and its
-machinery is implemented and tested (frozen v1 fixture in the core suite;
-rollback = verified pre-upgrade backup opened with the old binary, never
-in-place) — but the policy scope **awaits maintainer ratification** (the
-assertion that it was already adopted predates that ratification; see the
-decision brief §1 for the options).
+Goal: qualify AgentFS for production use. **Not achieved.** The v1
+backward-readability + restore-only-rollback policy is **adopted**
+(maintainer-ratified, decision brief §1 option (a)) and its machinery is
+implemented and tested: frozen v1 fixture in the core suite; rollback =
+verified pre-upgrade backup opened with the old binary, or `restore-ssh`
+into a fresh volume — never in-place. Supported scope is likewise
+ratified: Linux + FUSE 3 + ext4-family backing store only.
 
 The target is Proxmox VM 100 (`192.0.2.9`) on host `192.0.2.2`, running Ubuntu
 24.04/Linux 6.8/x86_64 with ext4 on LVM-backed storage. Workload limits and
@@ -240,8 +240,8 @@ Previously completed supplemental checks:
    durable datasets, crash injection during active load, and published
    latency/availability targets.
 
-The v1 contract and rollback process are *proposed, pending maintainer
-ratification*; whichever scope is ratified, each future on-disk format still
+The v1 contract and rollback process are **adopted** (maintainer-ratified);
+under the ratified scope, each future on-disk format still
 needs an explicit version, immutable fixture and reader/migration tests while
 retaining v1 reading. Full qualification details are in
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).

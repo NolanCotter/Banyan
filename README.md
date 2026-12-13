@@ -451,10 +451,14 @@ The frozen v1 volume fixture is included in the core suite. The final release
 binary and its matching provenance manifest are recorded under
 `/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build VM.
 See [docs/READINESS-CHECKPOINT.md](docs/READINESS-CHECKPOINT.md) for the gate
-results. A v1 read-forever + restore-only-rollback compatibility policy is
-*proposed* (option (a) in the maintainer decision brief) and the machinery for
-it exists — frozen v1 fixture in the core suite, `restore-ssh` never
-overwrites in place — but the policy scope is **not yet ratified**.
+results. The v1 compatibility policy is **adopted**: every future version reads v1
+volumes (enforced by the frozen v1 fixture in the core suite), and rollback
+is restore-only — a verified pre-upgrade backup or `restore-ssh` into a
+fresh volume, never in-place downgrade, never an old binary writing a
+newer volume. Rollback returns bytes, not post-upgrade journal/history
+state. Supported platform scope is Linux + FUSE 3 + ext4-family backing
+store; other filesystems and operating systems are unsupported until
+drilled.
 Physical power-loss testing, deployment-specific restore,
 signed/reproducible artifacts, and workload qualification remain open; see the
 [production-readiness audit](docs/PRODUCTION_READINESS.md).
