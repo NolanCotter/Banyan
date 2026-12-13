@@ -140,7 +140,9 @@ TOKEN=$(./target/release/afs issue-token "$VOL" experiment --read-only --expires
 ./target/release/afs erasure-prune --site /mnt/fast/site --site ops@dr.example:/vol/erasure
 ./target/release/afs erasure-prune --site /mnt/fast/site --site ops@dr.example:/vol/erasure --apply
 
-# Bulk operations. Export refuses to overwrite existing host files unless --force is given.
+# Bulk operations. Export refuses to overwrite existing host files unless --force is given
+# (checked up front — a refused export writes nothing). `get --out` and `read-range --out`
+# likewise refuse to clobber an existing host file without --force.
 ./target/release/afs import "$VOL" ./some-directory --prefix corpus --batch 512
 ./target/release/afs export "$VOL" ./restored --prefix corpus
 
