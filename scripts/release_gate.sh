@@ -129,4 +129,17 @@ if [[ -n ${AGENTFS_RELEASE_ALLOWED_SIGNERS:-} || -n ${AGENTFS_RELEASE_IDENTITY:-
     --binary "$repo/target/release/afs"
 fi
 
+# Optional GitHub Releases distribution: set AGENTFS_RELEASE_PUBLISH=github
+# to push the gated binary + manifest (+ signature + allowed_signers when
+# present) to a release named after AGENTFS_RELEASE_TAG (default: build_id).
+# Needs gh authenticated with repo scope on the gate host.
+if [[ ${AGENTFS_RELEASE_PUBLISH:-} == github ]]; then
+  release_tag=${AGENTFS_RELEASE_TAG:-$build_id}
+  run_step publish-release "$repo/scripts/publish_release.sh" \
+    "$log_root/agentfs-build-manifest.json" \
+    "$repo/target/release/afs" \
+    "$release_tag" \
+    "${AGENTFS_RELEASE_REPO:-NolanCotter/agentfs}"
+fi
+
 echo "Release gate passed. Build manifest: $log_root/agentfs-build-manifest.json"
