@@ -66,6 +66,8 @@ enum Commands {
         path: String,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
         #[arg(long, default_value = "main")]
         worldline: String,
     },
@@ -108,6 +110,8 @@ enum Commands {
         len: u64,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
         #[arg(long, default_value = "main")]
         worldline: String,
     },
@@ -681,11 +685,12 @@ fn main() -> Result<()> {
             volume,
             path,
             out,
+            force,
             worldline,
         } => {
             let volume = open_read_volume(&volume, at, &options)?;
             let mut reader = volume.open_reader(&worldline, &path)?;
-            write_stream_output(out, &mut reader)?;
+            write_stream_output(out, &mut reader, force)?;
         }
         Commands::Mount {
             volume,
@@ -947,11 +952,12 @@ fn main() -> Result<()> {
             offset,
             len,
             out,
+            force,
             worldline,
         } => {
             let volume = open_read_volume(&volume, at, &options)?;
             let data = volume.read_range(&worldline, &path, offset, len)?;
-            write_output(out, &data)?;
+            write_output(out, &data, force)?;
         }
         Commands::Import {
             volume,
@@ -6318,8 +6324,19 @@ fn write_options(relaxed: bool) -> WriteOptions {
     }
 }
 
-fn write_stream_output(out: Option<PathBuf>, reader: &mut impl Read) -> Result<()> {
+fn refuse_existing_out(out: &Path, force: bool) -> Result<()> {
+    if !force && fs::symlink_metadata(out).is_ok() {
+        return Err(anyhow!(
+            "refusing to overwrite existing {} (pass --force to replace)",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_stream_output(out: Option<PathBuf>, reader: &mut impl Read, force: bool) -> Result<()> {
     if let Some(out) = out {
+        refuse_existing_out(&out, force)?;
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -6337,8 +6354,9 @@ fn write_stream_output(out: Option<PathBuf>, reader: &mut impl Read) -> Result<(
     Ok(())
 }
 
-fn write_output(out: Option<PathBuf>, data: &[u8]) -> Result<()> {
+fn write_output(out: Option<PathBuf>, data: &[u8], force: bool) -> Result<()> {
     if let Some(out) = out {
+        refuse_existing_out(&out, force)?;
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -11426,6 +11444,19 @@ fn export_command(
 ) -> Result<()> {
     let volume = open_read_volume(volume_path, access.at, access.options)?;
     let files = volume.list(worldline, prefix)?;
+    if !force {
+        // Refuse upfront: checking per file inside the parallel loop would
+        // still leave a partially exported tree next to the refusal.
+        if let Some(conflict) = files
+            .iter()
+            .find(|info| fs::symlink_metadata(output.join(&info.path)).is_ok())
+        {
+            return Err(anyhow!(
+                "refusing to overwrite existing {} (pass --force to replace)",
+                output.join(&conflict.path).display()
+            ));
+        }
+    }
     fs::create_dir_all(output)?;
     let results: Vec<Result<()>> = files
         .par_iter()
@@ -11713,8 +11744,63 @@ mod tests {
         JointPhase, ReplicationLease, ReplicationMembership, SshReplicationEndpoint,
         SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
+    use super::{export_command, write_output, write_stream_output, VolumeAccess};
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::{CommandFactory as _, Parser as _};
+
+    #[test]
+    fn output_writers_refuse_existing_path_without_force() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out = temp.path().join("out.bin");
+        std::fs::write(&out, b"sentinel").expect("seed file");
+
+        let mut reader = std::io::Cursor::new(b"replacement".to_vec());
+        let err = write_stream_output(Some(out.clone()), &mut reader, false).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err:#}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"sentinel");
+
+        let err = write_output(Some(out.clone()), b"replacement", false).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err:#}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"sentinel");
+
+        let mut reader = std::io::Cursor::new(b"replacement".to_vec());
+        write_stream_output(Some(out.clone()), &mut reader, true).expect("forced stream");
+        assert_eq!(std::fs::read(&out).unwrap(), b"replacement");
+        write_output(Some(out.clone()), b"again", true).expect("forced buffer");
+        assert_eq!(std::fs::read(&out).unwrap(), b"again");
+    }
+
+    #[test]
+    fn export_refusal_writes_nothing_without_force() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume.put("main", "a.bin", vec![1u8; 8]).expect("write a");
+        volume.put("main", "b.bin", vec![2u8; 8]).expect("write b");
+        drop(volume);
+
+        let outdir = temp.path().join("out");
+        std::fs::create_dir_all(&outdir).expect("outdir");
+        std::fs::write(outdir.join("b.bin"), b"sentinel").expect("seed conflict");
+
+        let options = VolumeOpenOptions::default();
+        let err = export_command(
+            &root,
+            &outdir,
+            "",
+            "main",
+            false,
+            VolumeAccess {
+                at: None,
+                options: &options,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err:#}");
+        // The refusal happens before any file is written — no partial tree.
+        assert!(!outdir.join("a.bin").exists());
+        assert_eq!(std::fs::read(outdir.join("b.bin")).unwrap(), b"sentinel");
+    }
 
     #[test]
     fn version_reports_build_and_source_provenance() {

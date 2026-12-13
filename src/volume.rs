@@ -5536,6 +5536,16 @@ impl Volume {
                                     desc.len
                                 )));
                             }
+                            // Same check the tagged branch makes: the batched
+                            // path serves read_file_meta, so an unverified v1
+                            // entry here reaches every ordinary get().
+                            if blake3::hash(stored).as_bytes() != &desc.hash {
+                                return Err(Error::CorruptSlab {
+                                    slab_id: chunk_ref.slab_id,
+                                    offset: chunk_ref.offset,
+                                    reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
+                                });
+                            }
                             stored.clone()
                         };
                         out.push(bytes);
@@ -5621,13 +5631,21 @@ impl Volume {
                     desc.len
                 )));
             }
-            let mut bytes = vec![0u8; len as usize];
-            read_exact_at(
-                &file,
-                &mut bytes,
-                chunk_ref.offset + ENTRY_HEADER_LEN + start,
-            )?;
-            return Ok(bytes);
+            // The content hash covers the whole chunk, so a partial read
+            // still has to verify the chunk it slices: read the full stored
+            // entry and check it before serving any range. Legacy v1
+            // entries land here — this was previously the only read path
+            // that never verified content at all.
+            let mut bytes = vec![0u8; chunk_ref.len as usize];
+            read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+            if blake3::hash(&bytes).as_bytes() != &desc.hash {
+                return Err(Error::CorruptSlab {
+                    slab_id: chunk_ref.slab_id,
+                    offset: chunk_ref.offset,
+                    reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
+                });
+            }
+            return Ok(bytes[start as usize..(start + len) as usize].to_vec());
         }
         // Tagged entries decode the whole chunk (at most one maximum-size
         // chunk) and slice out the requested logical range.
@@ -5647,7 +5665,9 @@ impl Volume {
                 desc.len
             )));
         }
-        if len == desc.len as u64 && blake3::hash(&decoded).as_bytes() != &desc.hash {
+        // The whole chunk is decoded either way, so a partial read verifies
+        // the decoded content against its declared hash before slicing.
+        if blake3::hash(&decoded).as_bytes() != &desc.hash {
             return Err(Error::CorruptSlab {
                 slab_id: chunk_ref.slab_id,
                 offset: chunk_ref.offset,
@@ -6987,6 +7007,118 @@ mod tests {
             provenance: Vec::new(),
             created_tx: 1,
             modified_tx: 1,
+        }
+    }
+
+    /// A version-1 (raw) entry serves bytes under whatever hash its header
+    /// declares — the on-disk shape of a corrupted legacy entry. Every read
+    /// must verify the payload against that declared hash; this branch
+    /// previously returned bytes with no check at all.
+    #[test]
+    fn read_chunk_part_verifies_uncompressed_v1_payload() {
+        use std::os::unix::fs::FileExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put("main", "seed.bin", incompressible_bytes(1, 128))
+            .expect("seed write");
+
+        // Forge a well-formed version-1 entry whose header declares a hash
+        // its payload does not satisfy.
+        let forged_payload = incompressible_bytes(9, 96);
+        let forged_hash = [0x5au8; 32];
+        let slab_file = volume
+            .slabs
+            .read()
+            .unwrap()
+            .get(&1)
+            .cloned()
+            .expect("slab 1 open");
+        let at = slab_file.metadata().expect("slab meta").len();
+        let header = encode_entry_header(&forged_hash, forged_payload.len() as u32, ENTRY_VERSION);
+        slab_file
+            .write_all_at(&header, at)
+            .and_then(|()| slab_file.write_all_at(&forged_payload, at + ENTRY_HEADER_LEN))
+            .expect("append forged v1 entry");
+        drop(slab_file);
+        drop(volume);
+
+        let reopened = Volume::open(&root).expect("reopen scans forged entry");
+        let desc = ChunkDesc {
+            hash: forged_hash,
+            len: forged_payload.len() as u32,
+        };
+        for (start, len) in [(0u64, forged_payload.len() as u64), (8u64, 32u64)] {
+            let outcome = reopened.read_chunk_part(&desc, start, len);
+            assert!(
+                matches!(outcome, Err(Error::CorruptSlab { .. })),
+                "corrupt v1 entry served through read_chunk_part({start}, {len}): {outcome:?}"
+            );
+        }
+        // The io_uring batched path backs read_file_meta — the forged entry
+        // must be refused there too.
+        let batched = reopened.read_chunks_batched(&[desc]);
+        assert!(
+            matches!(batched, Err(Error::CorruptSlab { .. })),
+            "corrupt v1 entry served through read_chunks_batched: {batched:?}"
+        );
+    }
+
+    /// A tagged v2 entry whose payload no longer satisfies its declared hash
+    /// must be refused by partial reads too: the whole chunk is decoded
+    /// either way, so only verifying on full-length reads let corrupted
+    /// bytes through every ranged read.
+    #[test]
+    fn read_chunk_part_verifies_partial_decoded_chunk() {
+        use std::os::unix::fs::FileExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put("main", "seed.bin", incompressible_bytes(1, 128))
+            .expect("seed write");
+
+        // Forge a version-2 tagged entry: header declares the hash of the
+        // ORIGINAL content while the stored payload carries corrupted bytes
+        // — the on-disk shape of a bit-rotted chunk under a valid header.
+        // Inner payload: TAG_RAW (0) + u32 logical len + data.
+        let mut corrupt = incompressible_bytes(7, 48);
+        corrupt[32] ^= 0xFF;
+        let declared_hash = *blake3::hash(&incompressible_bytes(7, 48)).as_bytes();
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&(corrupt.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&corrupt);
+        let slab_file = volume
+            .slabs
+            .read()
+            .unwrap()
+            .get(&1)
+            .cloned()
+            .expect("slab 1 open");
+        let at = slab_file.metadata().expect("slab meta").len();
+        let header =
+            encode_entry_header(&declared_hash, payload.len() as u32, ENTRY_VERSION_TAGGED);
+        slab_file
+            .write_all_at(&header, at)
+            .and_then(|()| slab_file.write_all_at(&payload, at + ENTRY_HEADER_LEN))
+            .expect("append forged tagged entry");
+        drop(slab_file);
+        drop(volume);
+
+        let reopened = Volume::open(&root).expect("reopen scans forged entry");
+        let desc = ChunkDesc {
+            hash: declared_hash,
+            len: corrupt.len() as u32,
+        };
+        for (start, len) in [(0u64, 40u64), (16u64, 24u64)] {
+            let outcome = reopened.read_chunk_part(&desc, start, len);
+            assert!(
+                matches!(outcome, Err(Error::CorruptSlab { .. })),
+                "corrupt tagged chunk served through partial read ({start}, {len}): {outcome:?}"
+            );
         }
     }
 
