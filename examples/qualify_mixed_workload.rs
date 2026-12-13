@@ -17,9 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-const DURABLE: WriteOptions = WriteOptions {
-    durability: Durability::DataAndJournal,
-};
+fn durable() -> WriteOptions {
+    WriteOptions {
+        durability: if std::env::var_os("AGENTFS_BENCH_RELAXED").is_some() {
+            Durability::Relaxed
+        } else {
+            Durability::DataAndJournal
+        },
+    }
+}
 
 struct Rng(u64);
 impl Rng {
@@ -122,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
             timed(&mut lat, || {
-                volume.put_batch_with_options("main", batch.clone(), DURABLE)
+                volume.put_batch_with_options("main", batch.clone(), durable())
             });
         } else {
             let size = 512 + (rng.below(60) as usize) * 256;
@@ -133,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         format!("small/f-{index:06}.bin"),
                         payload(index as u64, size),
                     )],
-                    DURABLE,
+                    durable(),
                 )
             });
             index += 1;
@@ -184,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             name.clone(),
                             payload(pick as u64 + seq as u64, 1024),
                         )],
-                        DURABLE,
+                        durable(),
                     )
                 });
             }
@@ -238,7 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             format!("w/w{w}-{i:05}.bin"),
                             payload(seq as u64, 2048),
                         )],
-                        DURABLE,
+                        durable(),
                     )
                     .expect("concurrent writer commit");
                 write_lat
@@ -275,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         timed(&mut lat, || {
-            volume.put_batch_with_options("main", batch.clone(), DURABLE)
+            volume.put_batch_with_options("main", batch.clone(), durable())
         });
         filled += (fill_chunk * 8) as u64;
     }
@@ -296,7 +302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     name.clone(),
                     payload(victim as u64 + round as u64, fill_chunk),
                 )],
-                DURABLE,
+                durable(),
             )
         });
     }
