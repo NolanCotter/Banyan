@@ -81,6 +81,38 @@ impl Volume {
 ///
 /// Callers must pass a non-empty needle (empty-needle scoring is handled by
 /// query callers before streaming).
+/// Exact ASCII identifier-token match over a stream: tokens are
+/// `[A-Za-z0-9_]` runs of at least two bytes and a hit requires the token
+/// to equal `id` exactly. Needs `id.len() >= 2`; tracked across read-block
+/// boundaries without materializing the stream.
+pub(crate) fn stream_identifier_match<R: Read>(mut reader: R, id: &[u8]) -> std::io::Result<bool> {
+    let mut token: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        for byte in &block[..n] {
+            if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                if token.len() <= id.len() {
+                    token.push(*byte);
+                } else {
+                    too_long = true;
+                }
+            } else {
+                if !too_long && token.len() >= 2 && token == id {
+                    return Ok(true);
+                }
+                token.clear();
+                too_long = false;
+            }
+        }
+    }
+    Ok(!too_long && token.len() >= 2 && token == id)
+}
+
 pub(crate) fn stream_contains<R: Read>(
     mut reader: R,
     needle: &[u8],
