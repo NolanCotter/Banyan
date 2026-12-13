@@ -1,5 +1,7 @@
+use crate::volume::ReadSnapshot;
 use crate::{FileMeta, Result, Volume};
 use std::io::Read;
+use std::sync::Arc;
 
 /// Incremental reader over one immutable file metadata snapshot.
 ///
@@ -8,6 +10,7 @@ use std::io::Read;
 pub struct VolumeReader<'v> {
     volume: &'v Volume,
     meta: FileMeta,
+    snap: Option<Arc<ReadSnapshot>>,
     position: u64,
     chunk_index: usize,
     chunk_offset: u64,
@@ -18,6 +21,22 @@ impl<'v> VolumeReader<'v> {
         Self {
             volume,
             meta,
+            snap: None,
+            position: 0,
+            chunk_index: 0,
+            chunk_offset: 0,
+        }
+    }
+
+    pub(crate) fn new_with_snapshot(
+        volume: &'v Volume,
+        meta: FileMeta,
+        snap: Arc<ReadSnapshot>,
+    ) -> Self {
+        Self {
+            volume,
+            meta,
+            snap: Some(snap),
             position: 0,
             chunk_index: 0,
             chunk_offset: 0,
@@ -52,10 +71,14 @@ impl Read for VolumeReader<'_> {
             if wanted == 0 {
                 return Ok(0);
             }
-            let part = self
-                .volume
-                .read_chunk_part(desc, self.chunk_offset, wanted)
-                .map_err(std::io::Error::other)?;
+            let part = match &self.snap {
+                Some(snap) => {
+                    self.volume
+                        .read_chunk_part_snap(snap, desc, self.chunk_offset, wanted)
+                }
+                None => self.volume.read_chunk_part(desc, self.chunk_offset, wanted),
+            }
+            .map_err(std::io::Error::other)?;
             out[..part.len()].copy_from_slice(&part);
             self.position += part.len() as u64;
             self.chunk_offset += part.len() as u64;
@@ -69,8 +92,9 @@ impl Volume {
     /// Open a streaming reader for one file. The metadata snapshot is stable because
     /// chunk content is immutable, even if the path is later overwritten or deleted.
     pub fn open_reader(&self, worldline: &str, path: &str) -> Result<VolumeReader<'_>> {
-        let meta = self.meta(worldline, path)?;
-        Ok(VolumeReader::new(self, meta))
+        let snap = self.snapshot();
+        let meta = self.meta_snap(&snap, worldline, path)?;
+        Ok(VolumeReader::new_with_snapshot(self, meta, snap))
     }
 }
 

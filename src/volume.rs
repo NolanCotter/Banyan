@@ -165,15 +165,26 @@ struct Worldline {
     /// worldline's files snapshot when it last merged into `t`, used as the
     /// three-way merge base for the next merge into `t`. Falls back to
     /// `base` (fork snapshot) for pairs that never merged.
-    merge_bases: BTreeMap<String, OrdMap<String, FileMeta>>,
+    merge_bases: im::OrdMap<String, OrdMap<String, FileMeta>>,
 }
 
 #[derive(Clone)]
 struct State {
     last_tx: u64,
     next_object: u64,
-    worldlines: BTreeMap<String, Worldline>,
-    revoked_tokens: BTreeSet<u64>,
+    worldlines: im::OrdMap<String, Worldline>,
+    revoked_tokens: im::OrdSet<u64>,
+}
+
+/// One consistent published view of the lock-guarded state, chunk index,
+/// and slab map, swapped in atomically at the end of every mutation so
+/// read paths never take those locks. All members are cheap to clone:
+/// the state and chunk index are persistent maps, and the slab map
+/// holds only a handful of file handles.
+pub(crate) struct ReadSnapshot {
+    state: State,
+    chunks: im::HashMap<Hash, ChunkRef>,
+    slabs: BTreeMap<u64, Arc<File>>,
 }
 
 struct ActiveSlab {
@@ -214,16 +225,31 @@ impl Drop for SnapshotSharedLock<'_> {
 /// critical sections hold it shared, so a backup observes the same quiesced
 /// on-disk generation that a closed-writer backup would.
 ///
-/// Field order matters: `_snapshot` is declared before `_write` so the
-/// flock unlock runs while the write mutex is still held. Sharing one
+/// Field order matters: `_publish` is declared before `_snapshot`, which
+/// is declared before `_write`, so the snapshot publish and the flock
+/// unlock both run while the write mutex is still held. Sharing one
 /// `snapshot.lock` descriptor is only safe because every lock/unlock pair
 /// is serialized by that mutex — flock state is per open file
 /// description, not refcounted, so an unlock landing after the mutex
 /// release could silently drop the *next* guard's freshly acquired shared
 /// lock (the hazard the per-guard descriptor documented above avoids).
 struct MutationGuard<'a> {
+    _publish: SnapshotPublisher<'a>,
     _snapshot: SnapshotSharedLock<'a>,
     _write: MutexGuard<'a, ()>,
+}
+
+/// Publishes the post-mutation read snapshot when the mutation guard
+/// drops. Declared first in `MutationGuard` so it runs before the flock
+/// unlock and while the write mutex still serializes publishers.
+struct SnapshotPublisher<'a> {
+    volume: &'a Volume,
+}
+
+impl Drop for SnapshotPublisher<'_> {
+    fn drop(&mut self) {
+        self.volume.publish_snapshot();
+    }
 }
 
 /// One deferred durable-commit waiter: the commit's journal frame
@@ -335,10 +361,11 @@ pub struct Volume {
     root: PathBuf,
     volume_identity: RwLock<Option<String>>,
     state: RwLock<State>,
-    chunks: RwLock<HashMap<Hash, ChunkRef>>,
+    chunks: RwLock<im::HashMap<Hash, ChunkRef>>,
     trigram_index: RwLock<TrigramIndex>,
     compute_cache: RwLock<ComputeCache>,
     slabs: RwLock<BTreeMap<u64, Arc<File>>>,
+    read_snap: arc_swap::ArcSwap<ReadSnapshot>,
     active_slab: Mutex<ActiveSlab>,
     journal: Mutex<JournalWriter>,
     /// Chunk slabs holding appended-but-not-yet-fsynced bytes. The
@@ -743,7 +770,7 @@ impl Volume {
         let scan = scan_slabs(&slab_dir, read_only)?;
         let mut slab_files = scan.files;
         let mut end_offsets = scan.end_offsets;
-        let chunk_index = scan.chunks;
+        let chunk_index: im::HashMap<Hash, ChunkRef> = scan.chunks.into_iter().collect();
         if slab_files.is_empty() && !read_only {
             let file = create_slab(&slab_dir, 1)?;
             slab_files.insert(1, file);
@@ -1034,6 +1061,11 @@ impl Volume {
 
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
+        let read_snap = arc_swap::ArcSwap::new(Arc::new(ReadSnapshot {
+            state: state.clone(),
+            chunks: chunk_index.clone(),
+            slabs: slab_files.clone(),
+        }));
         Ok(Self {
             root,
             volume_identity: RwLock::new(volume_identity),
@@ -1042,6 +1074,7 @@ impl Volume {
             trigram_index: RwLock::new(trigram_index),
             compute_cache: RwLock::new(compute_cache),
             slabs: RwLock::new(slab_files),
+            read_snap,
             active_slab: Mutex::new(ActiveSlab {
                 id: active_id,
                 len: active_len,
@@ -1177,9 +1210,37 @@ impl Volume {
         rustix::fs::flock(file, rustix::fs::FlockOperation::LockShared)
             .map_err(std::io::Error::from)?;
         Ok(MutationGuard {
+            _publish: SnapshotPublisher { volume: self },
             _snapshot: SnapshotSharedLock { file },
             _write: write,
         })
+    }
+
+    /// Publish one consistent snapshot of the state, chunk index, and
+    /// slab map for lock-free readers. Callers hold the write lock (via
+    /// `MutationGuard` or directly), so publishes stay serialized and
+    /// never observe a half-applied mutation; the state/chunk/slab
+    /// write guards have already been released by the time this runs.
+    ///
+    /// Runs inside `SnapshotPublisher::drop`, so it must not panic: a
+    /// poisoned lock (some writer panicked mid-guard) skips the publish
+    /// rather than aborting the process during unwind — every subsequent
+    /// lock acquisition still fails loudly on its own `expect`.
+    fn publish_snapshot(&self) {
+        let (Ok(state), Ok(chunks), Ok(slabs)) =
+            (self.state.read(), self.chunks.read(), self.slabs.read())
+        else {
+            return;
+        };
+        self.read_snap.store(Arc::new(ReadSnapshot {
+            state: state.clone(),
+            chunks: chunks.clone(),
+            slabs: slabs.clone(),
+        }));
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<ReadSnapshot> {
+        self.read_snap.load_full()
     }
 
     /// Return the intent-bearing DAG execution records preserved in the journal.
@@ -1237,7 +1298,9 @@ impl Volume {
             .read()
             .expect("state lock poisoned")
             .revoked_tokens
-            .clone()
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub(crate) fn revoke_token_id(&self, token_id: u64) -> Result<u64> {
@@ -1298,9 +1361,9 @@ impl Volume {
     pub fn scope(&self, capability: Capability) -> Result<ScopedVolume<'_>> {
         validate_worldline_name(capability.worldline())?;
         if !self
+            .read_snap
+            .load()
             .state
-            .read()
-            .expect("state lock poisoned")
             .worldlines
             .contains_key(capability.worldline())
         {
@@ -2662,7 +2725,7 @@ impl Volume {
                     tx,
                 }),
                 generation: 0,
-                merge_bases: BTreeMap::new(),
+                merge_bases: im::OrdMap::new(),
             },
         );
         state.last_tx = tx;
@@ -2903,8 +2966,9 @@ impl Volume {
     }
 
     pub fn get(&self, worldline: &str, path: &str) -> Result<Vec<u8>> {
-        let meta = self.meta(worldline, path)?;
-        self.read_file_meta(&meta)
+        let snap = self.read_snap.load_full();
+        let meta = self.meta_snap(&snap, worldline, path)?;
+        self.read_file_meta_snap(&snap, &meta)
     }
 
     pub fn read_range(
@@ -2914,7 +2978,8 @@ impl Volume {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
-        let meta = self.meta(worldline, path)?;
+        let snap = self.read_snap.load_full();
+        let meta = self.meta_snap(&snap, worldline, path)?;
         let end = offset.saturating_add(len);
         if offset > meta.size || end > meta.size {
             return Err(Error::RangeOutOfBounds {
@@ -2936,7 +3001,12 @@ impl Volume {
                 let overlap_end = end.min(chunk_end);
                 let within_start = overlap_start - chunk_start;
                 let read_len = overlap_end - overlap_start;
-                out.extend_from_slice(&self.read_chunk_part(desc, within_start, read_len)?);
+                out.extend_from_slice(&self.read_chunk_part_snap(
+                    &snap,
+                    desc,
+                    within_start,
+                    read_len,
+                )?);
             }
             chunk_start = chunk_end;
             if chunk_start >= end {
@@ -2947,7 +3017,8 @@ impl Volume {
     }
 
     pub fn stat(&self, worldline: &str, path: &str) -> Result<FileInfo> {
-        let meta = self.meta(worldline, path)?;
+        let snap = self.read_snap.load_full();
+        let meta = self.meta_snap(&snap, worldline, path)?;
         Ok(file_info(normalize_path(path)?, &meta))
     }
 
@@ -2958,8 +3029,9 @@ impl Volume {
         } else {
             normalize_path(prefix)?
         };
-        let state = self.state.read().expect("state lock poisoned");
-        let world = state
+        let snap = self.read_snap.load();
+        let world = snap
+            .state
             .worldlines
             .get(worldline)
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
@@ -2976,9 +3048,9 @@ impl Volume {
     }
 
     pub fn worldlines(&self) -> Vec<String> {
-        self.state
-            .read()
-            .expect("state lock poisoned")
+        self.read_snap
+            .load()
+            .state
             .worldlines
             .keys()
             .cloned()
@@ -2988,12 +3060,14 @@ impl Volume {
     pub fn diff(&self, left: &str, right: &str) -> Result<Vec<DiffEntry>> {
         validate_worldline_name(left)?;
         validate_worldline_name(right)?;
-        let state = self.state.read().expect("state lock poisoned");
-        let left_world = state
+        let snap = self.read_snap.load();
+        let left_world = snap
+            .state
             .worldlines
             .get(left)
             .ok_or_else(|| Error::WorldlineNotFound(left.into()))?;
-        let right_world = state
+        let right_world = snap
+            .state
             .worldlines
             .get(right)
             .ok_or_else(|| Error::WorldlineNotFound(right.into()))?;
@@ -3036,9 +3110,10 @@ impl Volume {
 
     pub fn query(&self, worldline: &str, filter: QueryFilter) -> Result<Vec<QueryHit>> {
         validate_worldline_name(worldline)?;
+        let snap = self.read_snap.load_full();
         let mut candidates: Vec<(String, FileMeta)> = {
-            let state = self.state.read().expect("state lock poisoned");
-            let world = state
+            let world = snap
+                .state
                 .worldlines
                 .get(worldline)
                 .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
@@ -3114,7 +3189,9 @@ impl Volume {
                             snippet: None,
                         });
                     }
-                    let (score, snippet) = self.stream_query_contains(&meta, needle).ok()??;
+                    let (score, snippet) = self
+                        .stream_query_contains(snap.clone(), &meta, needle)
+                        .ok()??;
                     Some(QueryHit {
                         path,
                         size: meta.size,
@@ -3122,7 +3199,9 @@ impl Volume {
                         snippet: Some(snippet),
                     })
                 } else if let Some(identifier) = &filter.identifier {
-                    let found = self.stream_query_identifier(&meta, identifier).ok()?;
+                    let found = self
+                        .stream_query_identifier(snap.clone(), &meta, identifier)
+                        .ok()?;
                     found.then_some(QueryHit {
                         path,
                         size: meta.size,
@@ -3155,8 +3234,9 @@ impl Volume {
         path: &str,
         needle: &[u8],
     ) -> Result<Option<(usize, String)>> {
-        let meta = self.meta(worldline, path)?;
-        self.stream_query_contains(&meta, needle)
+        let snap = self.read_snap.load_full();
+        let meta = self.meta_snap(&snap, worldline, path)?;
+        self.stream_query_contains(snap, &meta, needle)
     }
 
     /// Streaming equivalent of counting non-overlapping `needle` matches and
@@ -3166,21 +3246,27 @@ impl Volume {
     /// whole-file implementation exactly.
     fn stream_query_contains(
         &self,
+        snap: Arc<ReadSnapshot>,
         meta: &FileMeta,
         needle: &[u8],
     ) -> Result<Option<(usize, String)>> {
-        let reader = crate::reader::VolumeReader::new(self, meta.clone());
+        let reader = crate::reader::VolumeReader::new_with_snapshot(self, meta.clone(), snap);
         Ok(crate::reader::stream_contains(reader, needle)?)
     }
 
     /// Streaming equivalent of `contains_identifier`: exact ASCII identifier
     /// tokens are tracked across read-block boundaries without materializing
     /// the file, and only tokens of at least two bytes can match.
-    fn stream_query_identifier(&self, meta: &FileMeta, identifier: &str) -> Result<bool> {
+    fn stream_query_identifier(
+        &self,
+        snap: Arc<ReadSnapshot>,
+        meta: &FileMeta,
+        identifier: &str,
+    ) -> Result<bool> {
         if identifier.len() < 2 {
             return Ok(false);
         }
-        let reader = crate::reader::VolumeReader::new(self, meta.clone());
+        let reader = crate::reader::VolumeReader::new_with_snapshot(self, meta.clone(), snap);
         Ok(crate::reader::stream_identifier_match(
             reader,
             identifier.as_bytes(),
@@ -3195,8 +3281,9 @@ impl Volume {
         path: &str,
         identifier: &str,
     ) -> Result<bool> {
-        let meta = self.meta(worldline, path)?;
-        self.stream_query_identifier(&meta, identifier)
+        let snap = self.read_snap.load_full();
+        let meta = self.meta_snap(&snap, worldline, path)?;
+        self.stream_query_identifier(snap, &meta, identifier)
     }
 
     /// Current journal transaction head replayed by this handle.
@@ -3214,27 +3301,28 @@ impl Volume {
     }
 
     pub fn stats(&self, worldline: &str) -> Result<VolumeStats> {
-        let state = self.state.read().expect("state lock poisoned");
-        let world = state
+        let snap = self.read_snap.load();
+        let world = snap
+            .state
             .worldlines
             .get(worldline)
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
-        let slabs = self.slabs.read().expect("slab lock poisoned");
-        let slab_bytes = slabs
+        let slab_bytes = snap
+            .slabs
             .values()
             .map(|file| file.metadata().map(|meta| meta.len()).unwrap_or(0))
             .sum();
         Ok(VolumeStats {
-            worldlines: state.worldlines.len(),
+            worldlines: snap.state.worldlines.len(),
             files_in_worldline: world.files.len(),
             logical_bytes_in_worldline: world.files.iter().map(|(_, meta)| meta.size).sum(),
-            unique_chunks: self.chunks.read().expect("chunk lock poisoned").len(),
-            slabs: slabs.len(),
+            unique_chunks: snap.chunks.len(),
+            slabs: snap.slabs.len(),
             slab_bytes,
             journal_segments: journal_segments(&self.root.join("journal"))?.len(),
             manifests: manifest_segments(&self.root.join("manifests"))?.len(),
-            last_tx: state.last_tx,
-            next_object: state.next_object,
+            last_tx: snap.state.last_tx,
+            next_object: snap.state.next_object,
         })
     }
 
@@ -4816,6 +4904,11 @@ impl Volume {
             sync_directory(&slab_dir)?;
         }
 
+        // This path holds the write lock directly rather than a
+        // `MutationGuard`, so publish the snapshot explicitly: slab
+        // removals above must not linger in the lock-free reader view.
+        self.publish_snapshot();
+
         Ok(RepairReport {
             checkpoint_tx,
             removed_index_files,
@@ -4965,6 +5058,26 @@ impl Volume {
         let path = normalize_path(path)?;
         let state = self.state.read().expect("state lock poisoned");
         let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        world
+            .files
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
+    }
+
+    pub(crate) fn meta_snap(
+        &self,
+        snap: &ReadSnapshot,
+        worldline: &str,
+        path: &str,
+    ) -> Result<FileMeta> {
+        validate_worldline_name(worldline)?;
+        let path = normalize_path(path)?;
+        let world = snap
+            .state
             .worldlines
             .get(worldline)
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
@@ -5613,13 +5726,47 @@ impl Volume {
         Ok((file, current))
     }
 
+    fn resolve_chunk_snap(snap: &ReadSnapshot, hash: &Hash) -> Result<(Arc<File>, ChunkRef)> {
+        let chunk_ref = snap
+            .chunks
+            .get(hash)
+            .copied()
+            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
+        let file = snap
+            .slabs
+            .get(&chunk_ref.slab_id)
+            .cloned()
+            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
+        Ok((file, chunk_ref))
+    }
+
     /// Read many chunks, using batched io_uring reads in 64 MiB waves when
     /// available and dissolving to per-chunk positioned reads otherwise.
     /// Returned buffers are logical (decoded) chunk bytes in input order.
     fn read_chunks_batched(&self, descs: &[ChunkDesc]) -> Result<Vec<Vec<u8>>> {
+        self.read_chunks_batched_with(descs, None)
+    }
+
+    fn read_chunks_batched_snap(
+        &self,
+        snap: &ReadSnapshot,
+        descs: &[ChunkDesc],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.read_chunks_batched_with(descs, Some(snap))
+    }
+
+    fn read_chunks_batched_with(
+        &self,
+        descs: &[ChunkDesc],
+        snap: Option<&ReadSnapshot>,
+    ) -> Result<Vec<Vec<u8>>> {
         let mut resolved: Vec<(Arc<File>, ChunkRef)> = Vec::with_capacity(descs.len());
         for desc in descs {
-            resolved.push(self.resolve_chunk(&desc.hash)?);
+            let resolved_chunk = match snap {
+                Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
+                None => self.resolve_chunk(&desc.hash)?,
+            };
+            resolved.push(resolved_chunk);
         }
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(descs.len());
         let mut start = 0usize;
@@ -5702,13 +5849,26 @@ impl Volume {
             start = end;
         }
         for desc in &descs[start..] {
-            out.push(self.read_chunk(desc)?);
+            let bytes = match snap {
+                Some(snap) => self.read_chunk_snap(snap, desc)?,
+                None => self.read_chunk(desc)?,
+            };
+            out.push(bytes);
         }
         Ok(out)
     }
 
     fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
         let parts = self.read_chunks_batched(&meta.chunks)?;
+        let mut out = Vec::with_capacity(meta.size as usize);
+        for part in &parts {
+            out.extend_from_slice(part);
+        }
+        Ok(out)
+    }
+
+    fn read_file_meta_snap(&self, snap: &ReadSnapshot, meta: &FileMeta) -> Result<Vec<u8>> {
+        let parts = self.read_chunks_batched_snap(snap, &meta.chunks)?;
         let mut out = Vec::with_capacity(meta.size as usize);
         for part in &parts {
             out.extend_from_slice(part);
@@ -5754,11 +5914,35 @@ impl Volume {
         self.read_chunk_part(desc, 0, desc.len as u64)
     }
 
+    fn read_chunk_snap(&self, snap: &ReadSnapshot, desc: &ChunkDesc) -> Result<Vec<u8>> {
+        self.read_chunk_part_snap(snap, desc, 0, desc.len as u64)
+    }
+
     pub(crate) fn read_chunk_part(
         &self,
         desc: &ChunkDesc,
         start: u64,
         len: u64,
+    ) -> Result<Vec<u8>> {
+        self.read_chunk_part_with(desc, start, len, None)
+    }
+
+    pub(crate) fn read_chunk_part_snap(
+        &self,
+        snap: &ReadSnapshot,
+        desc: &ChunkDesc,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        self.read_chunk_part_with(desc, start, len, Some(snap))
+    }
+
+    fn read_chunk_part_with(
+        &self,
+        desc: &ChunkDesc,
+        start: u64,
+        len: u64,
+        snap: Option<&ReadSnapshot>,
     ) -> Result<Vec<u8>> {
         if start + len > desc.len as u64 {
             return Err(Error::RangeOutOfBounds {
@@ -5767,7 +5951,10 @@ impl Volume {
                 len: desc.len as u64,
             });
         }
-        let (file, chunk_ref) = self.resolve_chunk(&desc.hash)?;
+        let (file, chunk_ref) = match snap {
+            Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
+            None => self.resolve_chunk(&desc.hash)?,
+        };
         if !chunk_ref.compressed {
             if chunk_ref.len != desc.len {
                 return Err(Error::MissingChunk(format!(
@@ -6396,7 +6583,7 @@ pub(crate) fn validate_worldline_name(name: &str) -> Result<()> {
 }
 
 fn fresh_state() -> State {
-    let mut worldlines = BTreeMap::new();
+    let mut worldlines = im::OrdMap::new();
     worldlines.insert(
         "main".to_string(),
         Worldline {
@@ -6405,14 +6592,14 @@ fn fresh_state() -> State {
             base: OrdMap::new(),
             forked_from: None,
             generation: 0,
-            merge_bases: BTreeMap::new(),
+            merge_bases: im::OrdMap::new(),
         },
     );
     State {
         last_tx: 0,
         next_object: 1,
         worldlines,
-        revoked_tokens: BTreeSet::new(),
+        revoked_tokens: im::OrdSet::new(),
     }
 }
 
@@ -6814,7 +7001,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
                         tx: *tx,
                     }),
                     generation: 0,
-                    merge_bases: BTreeMap::new(),
+                    merge_bases: im::OrdMap::new(),
                 },
             );
         }
@@ -6884,7 +7071,7 @@ fn manifest_from_state(state: &State) -> Manifest {
         version: MANIFEST_VERSION,
         last_tx: state.last_tx,
         next_object: state.next_object,
-        revoked_tokens: state.revoked_tokens.clone(),
+        revoked_tokens: state.revoked_tokens.iter().copied().collect(),
         worldlines: state
             .worldlines
             .iter()
@@ -6927,7 +7114,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
             manifest.magic, manifest.version
         )));
     }
-    let mut worldlines = BTreeMap::new();
+    let mut worldlines = im::OrdMap::new();
     for world in manifest.worldlines {
         let mut files = OrdMap::new();
         for (path, meta) in world.files {
@@ -6938,7 +7125,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
         for (path, meta) in world.base {
             base.insert(path, meta);
         }
-        let mut merge_bases: BTreeMap<String, OrdMap<String, FileMeta>> = BTreeMap::new();
+        let mut merge_bases: im::OrdMap<String, OrdMap<String, FileMeta>> = im::OrdMap::new();
         for (target, entries) in world.merge_bases {
             merge_bases.insert(target, entries.into_iter().collect());
         }
@@ -6958,7 +7145,7 @@ fn state_from_manifest(manifest: Manifest) -> Result<State> {
         last_tx: manifest.last_tx,
         next_object: manifest.next_object,
         worldlines,
-        revoked_tokens: manifest.revoked_tokens,
+        revoked_tokens: manifest.revoked_tokens.into_iter().collect(),
     })
 }
 
@@ -7178,7 +7365,7 @@ fn path_inside(path: &Path, root: &Path) -> bool {
 
 fn encrypted_chunks_present(
     slab_files: &BTreeMap<u64, Arc<File>>,
-    chunks: &HashMap<Hash, ChunkRef>,
+    chunks: &im::HashMap<Hash, ChunkRef>,
 ) -> Result<bool> {
     for chunk in chunks.values().filter(|chunk| chunk.compressed) {
         let Some(file) = slab_files.get(&chunk.slab_id) else {
