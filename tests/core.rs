@@ -239,6 +239,67 @@ fn put_get_and_reopen() {
 }
 
 #[test]
+fn readers_observe_consistent_snapshots_during_overwrites() {
+    let (_temp, volume) = new_volume();
+    let volume = std::sync::Arc::new(volume);
+    let content_a = vec![b'a'; 4096];
+    let content_b = vec![b'b'; 4096];
+    volume
+        .put("main", "file.bin", content_a.clone())
+        .expect("seed put");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (writer_a, writer_b) = (content_a.clone(), content_b.clone());
+    std::thread::scope(|scope| {
+        let writer = {
+            let volume = volume.clone();
+            let stop = &stop;
+            scope.spawn(move || {
+                for iteration in 0..60 {
+                    let content = if iteration % 2 == 0 {
+                        writer_b.clone()
+                    } else {
+                        writer_a.clone()
+                    };
+                    volume
+                        .put("main", "file.bin", content)
+                        .expect("overwrite put");
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let volume = volume.clone();
+            let stop = &stop;
+            let content_a = &content_a;
+            let content_b = &content_b;
+            readers.push(scope.spawn(move || {
+                for _ in 0..5_000 {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let got = volume.get("main", "file.bin").expect("get during writes");
+                    assert!(
+                        got == *content_a || got == *content_b,
+                        "reader observed torn content ({} bytes)",
+                        got.len()
+                    );
+                    let ranged = volume
+                        .read_range("main", "file.bin", 0, 4096)
+                        .expect("read_range during writes");
+                    assert!(ranged == *content_a || ranged == *content_b);
+                    assert_eq!(volume.stat("main", "file.bin").expect("stat").size, 4096);
+                }
+            }));
+        }
+        writer.join().expect("writer thread");
+        for reader in readers {
+            reader.join().expect("reader thread");
+        }
+    });
+}
+
+#[test]
 fn duplicate_content_is_stored_once() {
     let (_temp, volume) = new_volume();
     volume
