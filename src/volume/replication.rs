@@ -311,7 +311,11 @@ impl Volume {
 
         let mut report = self.ingest_replication_chunks(&frame.chunks)?;
         report.tx = frame.tx;
-        self.append_journal(&event, Durability::DataAndJournal)?;
+        // Chunk bytes were already fdatasynced by ingest; the journal
+        // fsync is still resolved through the sync group so ordering
+        // matches ordinary commits.
+        let sync = self.append_journal(&event, Durability::DataAndJournal)?;
+        self.join_commit_sync(sync)?;
         let mut state = self.state.write().expect("state lock poisoned");
         apply_event(&mut state, &event)?;
         let actual_digest = canonical_state_digest(&state);

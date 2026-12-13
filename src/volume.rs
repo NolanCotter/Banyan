@@ -52,6 +52,45 @@ fn volume_fault_after(point: &str, count: u64) {
         std::process::exit(137);
     }
 }
+
+/// Non-fatal fsync injection (env-gated, test-only): when
+/// `AGENTFS_SYNC_FAULT` equals `kind` ("slab" or "journal"), the
+/// `AGENTFS_SYNC_FAULT_N`-th matching fdatasync (default 1) returns an
+/// injected I/O error instead of reaching the kernel. Unlike
+/// `volume_fault` the process survives, so tests can exercise the
+/// error-and-continue paths a real fsync failure produces.
+fn injected_sync_fault(kind: &str, count: &std::sync::atomic::AtomicU64) -> Option<std::io::Error> {
+    if std::env::var("AGENTFS_SYNC_FAULT").ok().as_deref() != Some(kind) {
+        return None;
+    }
+    let target = std::env::var("AGENTFS_SYNC_FAULT_N")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == target {
+        Some(std::io::Error::other(format!(
+            "injected {kind} fsync failure"
+        )))
+    } else {
+        None
+    }
+}
+
+/// Copy an fsync failure for fan-out to every pending sync waiter (the
+/// original goes to the flusher itself).
+fn clone_sync_error(error: &Error) -> Error {
+    match error {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
+        other => Error::InvalidInput(other.to_string()),
+    }
+}
+
+/// Counters backing `injected_sync_fault` — one armed sequence per
+/// fdatasync kind so a test can pick exactly which sync fails.
+static SLAB_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JOURNAL_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
     encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path, slab_path, ChunkRef,
@@ -71,7 +110,7 @@ use bincode::Options as _;
 use im::OrdMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -94,8 +133,9 @@ const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 2;
 
 /// One file's journal-ready draft inside a multi-worldline group commit:
-/// slab bytes are already durable when this exists, so only the journal
-/// append and in-memory apply remain.
+/// slab bytes are written and recorded dirty when this exists, so only
+/// the journal append, the deferred sync-group join, and the in-memory
+/// apply remain.
 struct GroupFileDraft {
     path: String,
     size: u64,
@@ -156,13 +196,71 @@ impl Drop for SnapshotSharedGuard {
     }
 }
 
+/// Borrowed-descriptor variant used by `MutationGuard`: the volume owns
+/// one shared `snapshot.lock` file (see `Volume::snapshot_lock_file`) so a
+/// commit does not pay an open+close just to take the snapshot lock.
+struct SnapshotSharedLock<'a> {
+    file: &'a File,
+}
+
+impl Drop for SnapshotSharedLock<'_> {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(self.file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// Serializes an in-process mutation and participates in the interprocess
 /// snapshot protocol. Live backups hold the file lock exclusively; mutation
 /// critical sections hold it shared, so a backup observes the same quiesced
 /// on-disk generation that a closed-writer backup would.
+///
+/// Field order matters: `_snapshot` is declared before `_write` so the
+/// flock unlock runs while the write mutex is still held. Sharing one
+/// `snapshot.lock` descriptor is only safe because every lock/unlock pair
+/// is serialized by that mutex — flock state is per open file
+/// description, not refcounted, so an unlock landing after the mutex
+/// release could silently drop the *next* guard's freshly acquired shared
+/// lock (the hazard the per-guard descriptor documented above avoids).
 struct MutationGuard<'a> {
+    _snapshot: SnapshotSharedLock<'a>,
     _write: MutexGuard<'a, ()>,
-    _snapshot: SnapshotSharedGuard,
+}
+
+/// One deferred durable-commit waiter: the commit's journal frame
+/// location (segment id + end offset) and the rendezvous a flusher
+/// resolves once an fdatasync round covers it.
+struct SyncWaiter {
+    seg_id: u64,
+    journal_end: u64,
+    result: std::sync::mpsc::Sender<Result<()>>,
+}
+
+/// Group-commit fsync batching queue. Every mutation section appends its
+/// journal event and queues a `SyncWaiter`; the first joining committer
+/// becomes the flusher and amortizes one slab+journal fdatasync pair over
+/// every event that reached the segment before the round's length
+/// snapshot.
+///
+/// Invariant: `pending` waiters always reference the *currently active*
+/// journal segment. Both writer-swap sites (size rotation in
+/// `append_journal`, checkpoint) fsync the outgoing segment and resolve
+/// its waiters before switching, so no waiter is stranded on a dead
+/// segment.
+#[derive(Default)]
+struct SyncGroup {
+    pending: VecDeque<SyncWaiter>,
+    flushing: bool,
+}
+
+/// Deferred durable-commit rendezvous returned by journal appends.
+/// `Relaxed` commits produce `Done`; durable commits produce `Pending`,
+/// which the caller resolves through `Volume::join_commit_sync`. Hot
+/// commit paths drop the write lock before joining so concurrent commits
+/// pile into the same flush round.
+#[must_use = "a pending durable commit must be joined or the commit silently loses its durability guarantee"]
+enum CommitSync {
+    Done,
+    Pending(std::sync::mpsc::Receiver<Result<()>>),
 }
 
 /// Read and strictly validate the non-secret persistent lineage identity for
@@ -243,6 +341,16 @@ pub struct Volume {
     slabs: RwLock<BTreeMap<u64, Arc<File>>>,
     active_slab: Mutex<ActiveSlab>,
     journal: Mutex<JournalWriter>,
+    /// Chunk slabs holding appended-but-not-yet-fsynced bytes. The
+    /// sync-group flusher fdatasyncs them before each journal fdatasync so
+    /// no durable journal event can reference un-durable slab bytes.
+    dirty_slabs: Mutex<BTreeSet<u64>>,
+    /// Group-commit fsync batching queue; see `SyncGroup`.
+    sync_group: Mutex<SyncGroup>,
+    /// Shared `snapshot.lock` descriptor for mutation guards, opened
+    /// lazily on the first mutation. flock lock/unlock pairs on it are
+    /// serialized by `write_lock`; see `MutationGuard`'s field order.
+    snapshot_lock_file: std::sync::OnceLock<File>,
     write_lock: Mutex<()>,
     read_only: bool,
     key_source: RwLock<KeySource>,
@@ -940,6 +1048,9 @@ impl Volume {
                 max_bytes: MAX_SLAB_BYTES,
             }),
             journal: Mutex::new(journal),
+            dirty_slabs: Mutex::new(BTreeSet::new()),
+            sync_group: Mutex::new(SyncGroup::default()),
+            snapshot_lock_file: std::sync::OnceLock::new(),
             write_lock: Mutex::new(()),
             read_only,
             key_source: RwLock::new(key_source_used),
@@ -1044,17 +1155,30 @@ impl Volume {
 
     fn mutation_guard(&self) -> Result<MutationGuard<'_>> {
         let write = self.write_lock.lock().expect("write lock poisoned");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join(SNAPSHOT_LOCK_FILE))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared)
+        let file = match self.snapshot_lock_file.get() {
+            Some(file) => file,
+            None => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(self.root.join(SNAPSHOT_LOCK_FILE))?;
+                // `write` serializes this section: the shared descriptor
+                // is initialized at most once.
+                self.snapshot_lock_file
+                    .set(file)
+                    .expect("snapshot lock file already set under write lock");
+                self.snapshot_lock_file
+                    .get()
+                    .expect("snapshot lock file set")
+            }
+        };
+        rustix::fs::flock(file, rustix::fs::FlockOperation::LockShared)
             .map_err(std::io::Error::from)?;
         Ok(MutationGuard {
+            _snapshot: SnapshotSharedLock { file },
             _write: write,
-            _snapshot: SnapshotSharedGuard { file },
         })
     }
 
@@ -1279,11 +1403,11 @@ impl Volume {
                 self.ingest_reader(write.reader, options.durability, &mut touched_slabs)?;
             streamed.push((write.path, size, chunks, write.attrs, write.provenance));
         }
-        if options.durability == Durability::DataAndJournal {
-            for file in touched_slabs.values() {
-                file.sync_data()?;
-            }
-        }
+        // Slab fdatasyncs are deferred to the sync-group round covering
+        // this commit's journal event: record the touched slabs after
+        // their writes and before the journal append so the flusher's
+        // length-then-dirty snapshot always observes a completed set.
+        self.mark_slabs_dirty(touched_slabs.keys().copied());
 
         let mut state = self.state.write().expect("state lock poisoned");
         let tx = state.last_tx + 1;
@@ -1772,11 +1896,11 @@ impl Volume {
             }
         }
 
-        if options.durability == Durability::DataAndJournal {
-            for file in touched_slabs.values() {
-                file.sync_data()?;
-            }
-        }
+        // Slab fdatasyncs are deferred to the sync-group round covering
+        // this commit's journal event: record the touched slabs after
+        // their writes and before the journal append so the flusher's
+        // length-then-dirty snapshot always observes a completed set.
+        self.mark_slabs_dirty(touched_slabs.keys().copied());
         let mut state = self.state.write().expect("state lock poisoned");
         let tx = state.last_tx + 1;
         let mut meta = existing;
@@ -1974,11 +2098,11 @@ impl Volume {
             }
         }
 
-        if options.durability == Durability::DataAndJournal {
-            for file in touched_slabs.values() {
-                file.sync_data()?;
-            }
-        }
+        // Slab fdatasyncs are deferred to the sync-group round covering
+        // this commit's journal event: record the touched slabs after
+        // their writes and before the journal append so the flusher's
+        // length-then-dirty snapshot always observes a completed set.
+        self.mark_slabs_dirty(touched_slabs.keys().copied());
 
         let mut state = self.state.write().expect("state lock poisoned");
         let tx = state.last_tx + 1;
@@ -2157,7 +2281,7 @@ impl Volume {
         }
 
         let append_start = Instant::now();
-        self.append_missing_chunks(&all_prepared, options.durability)?;
+        self.append_missing_chunks(&all_prepared)?;
         let append_elapsed = append_start.elapsed();
 
         let drafts = prepared_batches
@@ -2186,19 +2310,30 @@ impl Volume {
                 )
             })
             .collect::<Vec<_>>();
-        self.journal_commit_group(drafts, options, prepare_elapsed, append_elapsed)
+        let (tx, sync) =
+            self.journal_commit_group(drafts, options, prepare_elapsed, append_elapsed)?;
+        // Durability rendezvous runs after the write lock is released so
+        // concurrent commits pile into the same sync-group round.
+        drop(_write_guard);
+        self.join_commit_sync(sync)?;
+        Ok(tx)
     }
 
     /// Journal one validated multi-worldline group whose slab bytes are
-    /// already durable. The caller must hold the write lock and must have
-    /// validated namespace deletes and synced appended slabs.
+    /// written and recorded dirty. The caller must hold the write lock and
+    /// must have validated namespace deletes. The returned `CommitSync`
+    /// completes the commit's durability once joined; the in-memory state
+    /// is already applied (inside the serialized section, preserving the
+    /// transaction order), so a failed join means the journal frame exists
+    /// but its durability is unproven — the same ambiguity a power cut
+    /// leaves, which reopen recovery resolves.
     fn journal_commit_group(
         &self,
         prepared_batches: Vec<(String, Vec<GroupFileDraft>, Vec<String>)>,
         options: WriteOptions,
         prepare_elapsed: std::time::Duration,
         append_elapsed: std::time::Duration,
-    ) -> Result<u64> {
+    ) -> Result<(u64, CommitSync)> {
         let timing = std::env::var_os("AFS_TIMING").is_some();
         let metadata_start = Instant::now();
         let mut state = self.state.write().expect("state lock poisoned");
@@ -2278,7 +2413,8 @@ impl Volume {
         };
         let metadata_elapsed = metadata_start.elapsed();
         let journal_start = Instant::now();
-        self.append_journal_replicated(&mut state, &event, options.durability)?;
+        let sync =
+            self.append_journal_replicated_deferred(&mut state, &event, options.durability)?;
         let journal_elapsed = journal_start.elapsed();
 
         let apply_start = Instant::now();
@@ -2314,7 +2450,7 @@ impl Volume {
                 "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} apply={apply_elapsed:?}"
             );
         }
-        Ok(tx)
+        Ok((tx, sync))
     }
 
     /// Atomically apply a multi-worldline commit whose file contents are
@@ -2410,14 +2546,20 @@ impl Volume {
             drafts.push((worldline, files, deletes));
         }
         volume_fault("commit-slab-written");
-        if options.durability == Durability::DataAndJournal {
-            for file in touched_slabs.values() {
-                file.sync_data()?;
-            }
-        }
+        // Slab fdatasyncs are deferred to the sync-group round covering
+        // this commit's journal event: record the touched slabs after
+        // their writes and before the journal append so the flusher's
+        // length-then-dirty snapshot always observes a completed set.
+        self.mark_slabs_dirty(touched_slabs.keys().copied());
         volume_fault("commit-slab-synced");
         let ingest_elapsed = ingest_start.elapsed();
-        self.journal_commit_group(drafts, options, std::time::Duration::ZERO, ingest_elapsed)
+        let (tx, sync) =
+            self.journal_commit_group(drafts, options, std::time::Duration::ZERO, ingest_elapsed)?;
+        // Durability rendezvous runs after the write lock is released so
+        // concurrent commits pile into the same sync-group round.
+        drop(_write_guard);
+        self.join_commit_sync(sync)?;
+        Ok(tx)
     }
 
     pub fn delete_batch(&self, worldline: &str, paths: &[String]) -> Result<u64> {
@@ -2689,7 +2831,7 @@ impl Volume {
             if let Some(merged) = resolved_bytes {
                 let dst = dst.expect("structured merge requires a target entry");
                 let prepared = prepare_files(vec![WriteFile::new(path.clone(), merged)]);
-                self.append_missing_chunks(&prepared, Durability::DataAndJournal)?;
+                self.append_missing_chunks(&prepared)?;
                 let prepared = prepared.into_iter().next().expect("one merge file");
                 let mut meta = dst.clone();
                 meta.size = prepared.size;
@@ -3122,6 +3264,15 @@ impl Volume {
             ));
         }
         let _write_guard = self.mutation_guard()?;
+
+        // Deferred durable commits may still be pending: their events are
+        // already applied to the in-memory live set below but their journal
+        // frames are not yet durable. A crash before the covering flush
+        // replays without them and can re-reference a chunk this pass would
+        // have collected as dead. Flush while holding the write lock — no
+        // event can append or apply in the meantime — so the live set is
+        // exactly the durable journal's state. No-op when nothing pending.
+        self.sync_flush_pending(&self.journal.lock().expect("journal lock poisoned"))?;
 
         // Live chunk hash -> logical (uncompressed) length from file metadata.
         // Index entries carry stored lengths, which differ for compressed chunks.
@@ -4684,6 +4835,11 @@ impl Volume {
         write_manifest(&self.root, last_tx, &manifest)?;
 
         let mut journal = self.journal.lock().expect("journal lock poisoned");
+        // Resolve any deferred durable commits still pending on the
+        // outgoing segment before it ceases to be the active writer —
+        // the same ordering the size-based rotation in append_journal
+        // keeps. No-op when nothing is pending.
+        self.sync_flush_pending(&journal)?;
         let next_id = journal.id + 1;
         let journal_dir = self.root.join("journal");
         let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
@@ -5747,11 +5903,7 @@ impl Volume {
         Ok(ChunkDesc { hash, len })
     }
 
-    fn append_missing_chunks(
-        &self,
-        prepared: &[crate::chunker::PreparedFile],
-        durability: Durability,
-    ) -> Result<()> {
+    fn append_missing_chunks(&self, prepared: &[crate::chunker::PreparedFile]) -> Result<()> {
         let mut seen = HashSet::new();
         let mut missing: Vec<(&crate::chunker::PreparedFile, &PreparedChunk)> = Vec::new();
         {
@@ -5777,7 +5929,6 @@ impl Volume {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let sync_data = durability == Durability::DataAndJournal;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         let mut placements = Vec::with_capacity(missing.len());
         let mut start = 0usize;
@@ -5814,27 +5965,14 @@ impl Volume {
 
         volume_fault("commit-slab-written");
 
-        // One sync per touched slab after all groups are appended (still
-        // strictly before any journal commit referencing these chunks).
-        if sync_data {
-            let mut touched: Vec<u64> = placements.iter().map(|(_, r)| r.slab_id).collect();
-            touched.sort_unstable();
-            touched.dedup();
-            for slab_id in touched {
-                let file = self
-                    .slabs
-                    .read()
-                    .expect("slab lock poisoned")
-                    .get(&slab_id)
-                    .cloned()
-                    .ok_or_else(|| Error::CorruptSlab {
-                        slab_id,
-                        offset: 0,
-                        reason: "active slab missing".into(),
-                    })?;
-                file.sync_data()?;
-            }
-        }
+        // Slab fdatasyncs are deferred to the sync-group round covering
+        // this commit's journal event: record every touched slab after its
+        // writes and before the journal append so the flusher's
+        // length-then-dirty snapshot always observes a completed set. This
+        // marker still denotes the boundary "slab writes issued, journal
+        // not yet appended" — a crash here leaves the commit absent
+        // regardless of whether the deferred fsync has landed.
+        self.mark_slabs_dirty(placements.iter().map(|(_, r)| r.slab_id));
 
         volume_fault("commit-slab-synced");
 
@@ -5973,6 +6111,23 @@ impl Volume {
         event: &Event,
         durability: Durability,
     ) -> Result<()> {
+        let sync = self.append_journal_replicated_deferred(state, event, durability)?;
+        // Callers that keep holding the write lock complete durability
+        // inline — identical ordering to one fdatasync pair per commit.
+        self.join_commit_sync(sync)
+    }
+
+    /// `append_journal_replicated` variant returning the deferred
+    /// durable-commit rendezvous so the caller can release the write lock
+    /// before joining the flush round (the batching win). Replicated
+    /// commits still complete the local fsync inside — before
+    /// `coordinator.commit` — so they always return `CommitSync::Done`.
+    fn append_journal_replicated_deferred(
+        &self,
+        state: &mut State,
+        event: &Event,
+        durability: Durability,
+    ) -> Result<CommitSync> {
         let coordinator = self
             .replication_coordinator
             .read()
@@ -5990,7 +6145,11 @@ impl Volume {
             }
             let frame = self.frame_for_event_in_state(state, event)?;
             coordinator.prepare(&frame)?;
-            self.append_journal(event, durability)?;
+            let sync = self.append_journal(event, durability)?;
+            // The local journal — and the slab bytes its frames
+            // reference — must be durable before the remote commit may
+            // proceed.
+            self.join_commit_sync(sync)?;
             if let Err(error) = coordinator.commit(event.tx()) {
                 self.replication_commit_poisoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6002,24 +6161,43 @@ impl Volume {
                 apply_event(state, event)?;
                 return Err(error);
             }
-            Ok(())
+            Ok(CommitSync::Done)
         } else {
             self.append_journal(event, durability)
         }
     }
 
-    fn append_journal(&self, event: &Event, durability: Durability) -> Result<()> {
+    fn append_journal(&self, event: &Event, durability: Durability) -> Result<CommitSync> {
         let mut journal = self.journal.lock().expect("journal lock poisoned");
         journal.append(event)?;
         volume_fault("commit-journal-written");
-        if durability != Durability::Relaxed {
-            journal.sync()?;
-        }
-        volume_fault("commit-journal-synced");
+        let sync = if durability == Durability::Relaxed {
+            CommitSync::Done
+        } else {
+            // Queue the durable-completion waiter before the rotation
+            // check: a rotation triggered by this very event fsyncs the
+            // outgoing segment inline and resolves it.
+            let (result, rx) = std::sync::mpsc::channel();
+            self.sync_group
+                .lock()
+                .expect("sync group lock poisoned")
+                .pending
+                .push_back(SyncWaiter {
+                    seg_id: journal.id,
+                    journal_end: journal.len,
+                    result,
+                });
+            CommitSync::Pending(rx)
+        };
         if journal.len > journal_segment_max_bytes() {
-            // Rotate: the new segment's directory entry is synced before the
-            // writer switches, mirroring checkpoint rotation. A crash here
-            // leaves either the old segment (complete) or an empty new one.
+            // Rotate: the outgoing segment is fsynced (resolving its
+            // pending waiters) before the writer switches — the same
+            // ordering the pre-batching code got from syncing every
+            // commit before this check. The new segment's directory entry
+            // is synced before the writer switches, mirroring checkpoint
+            // rotation. A crash here leaves either the old segment
+            // (complete) or an empty new one.
+            self.sync_flush_pending(&journal)?;
             let next_id = journal.id + 1;
             let journal_dir = self.root.join("journal");
             let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
@@ -6032,7 +6210,164 @@ impl Volume {
             volume_fault("journal-rotate-dir-synced");
             *journal = next;
         }
-        Ok(())
+        Ok(sync)
+    }
+
+    /// Record slabs that received appended chunk bytes so a later
+    /// sync-group round fdatasyncs them before any journal event
+    /// referencing them can become durable. Always called after the slab
+    /// writes and before the journal append (mutation-section program
+    /// order) and unconditionally: marking is cheap, and a later durable
+    /// round then also covers bytes `Relaxed` commits left un-synced
+    /// (e.g. deduplicated chunks a durable commit references).
+    fn mark_slabs_dirty(&self, slab_ids: impl IntoIterator<Item = u64>) {
+        let mut dirty = self.dirty_slabs.lock().expect("dirty slabs lock poisoned");
+        dirty.extend(slab_ids);
+    }
+
+    /// Fsync the outgoing journal segment plus every queued dirty slab and
+    /// resolve all covered waiters before a writer swap (size rotation in
+    /// `append_journal`, checkpoint rotation), so no durable commit is
+    /// stranded on a segment that stops being the active writer. No-op
+    /// when nothing is pending: the only un-synced events possible then
+    /// belong to `Relaxed` commits, which promise nothing.
+    fn sync_flush_pending(&self, journal: &JournalWriter) -> Result<()> {
+        if self
+            .sync_group
+            .lock()
+            .expect("sync group lock poisoned")
+            .pending
+            .is_empty()
+        {
+            return Ok(());
+        }
+        self.sync_flush_round(journal)
+    }
+
+    /// One group-commit flush round, run while the caller holds the
+    /// journal lock for the whole round. Holding that lock is required
+    /// for correctness: fdatasync publishes whatever bytes exist at sync
+    /// time, so an event appended mid-round whose slab writes postdate
+    /// the dirty snapshot would otherwise become durable without its
+    /// chunks.
+    ///
+    /// Snapshot order is the invariant's other half: a waiter's
+    /// dirty-slab insert always precedes its journal append (mutation
+    /// program order), so every event with `journal_end <= len_j` has all
+    /// of its slab ids inside `dirty` here — or already fdatasynced by an
+    /// earlier round. The journal fdatasync then makes those events
+    /// durable only after their slab bytes are durable.
+    ///
+    /// On success, waiters with `seg_id == journal.id && journal_end <=
+    /// len_j` are resolved `Ok`. On failure every pending waiter gets the
+    /// error — nobody's bytes are provably durable — the dirty slab ids
+    /// are re-queued so a later round retries, and the error propagates.
+    fn sync_flush_round(&self, journal: &JournalWriter) -> Result<()> {
+        let len_j = journal.len;
+        let seg_id = journal.id;
+        let dirty: BTreeSet<u64> =
+            std::mem::take(&mut *self.dirty_slabs.lock().expect("dirty slabs lock poisoned"));
+        let files: Vec<Arc<File>> = {
+            let slabs = self.slabs.read().expect("slab lock poisoned");
+            dirty
+                .iter()
+                .filter_map(|slab_id| slabs.get(slab_id).cloned())
+                .collect()
+            // A dirty id absent from the slab map was retired (GC/repair)
+            // after its contents became durable — nothing to sync.
+        };
+        let mut result: Result<()> = Ok(());
+        for file in &files {
+            let synced = match injected_sync_fault("slab", &SLAB_SYNC_FAULT_COUNT) {
+                Some(error) => Err(error),
+                None => file.sync_data(),
+            };
+            if let Err(error) = synced {
+                result = Err(Error::Io(error));
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = match injected_sync_fault("journal", &JOURNAL_SYNC_FAULT_COUNT) {
+                Some(error) => Err(Error::Io(error)),
+                None => journal.sync().map_err(Error::Io),
+            };
+            // The durable-acknowledgement boundary: the journal frames of
+            // every covered waiter are on stable storage from here on.
+            if result.is_ok() {
+                volume_fault("commit-journal-synced");
+            }
+        }
+        let mut group = self.sync_group.lock().expect("sync group lock poisoned");
+        match result {
+            Ok(()) => {
+                let mut remaining = VecDeque::new();
+                for waiter in group.pending.drain(..) {
+                    if waiter.seg_id == seg_id && waiter.journal_end <= len_j {
+                        let _ = waiter.result.send(Ok(()));
+                    } else {
+                        remaining.push_back(waiter);
+                    }
+                }
+                group.pending = remaining;
+                Ok(())
+            }
+            Err(error) => {
+                self.dirty_slabs
+                    .lock()
+                    .expect("dirty slabs lock poisoned")
+                    .extend(dirty);
+                for waiter in group.pending.drain(..) {
+                    let _ = waiter.result.send(Err(clone_sync_error(&error)));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Resolve a deferred durable commit: join the sync group, becoming
+    /// the flusher when none is active, and return once this commit's
+    /// journal frame (and every slab byte preceding it) is durable — or
+    /// the covering round's fsync failed.
+    fn join_commit_sync(&self, sync: CommitSync) -> Result<()> {
+        let CommitSync::Pending(rx) = sync else {
+            return Ok(());
+        };
+        // Fast path: a rotation/checkpoint flush or a concurrent leader's
+        // round may already have covered this waiter — return without
+        // claiming leadership (and without a stray empty round).
+        if let Ok(result) = rx.try_recv() {
+            return result;
+        }
+        let lead = {
+            let mut group = self.sync_group.lock().expect("sync group lock poisoned");
+            !std::mem::replace(&mut group.flushing, true)
+        };
+        if lead {
+            // Each round covers every event appended before its
+            // journal-length snapshot, so waiters that arrived mid-round
+            // fall through to the next one. The loop ends only when the
+            // queue drains — required for liveness, since waiters already
+            // queued have nobody else left to resolve them — or when a
+            // round fails (the failure already reached every waiter).
+            loop {
+                let failed = {
+                    let journal = self.journal.lock().expect("journal lock poisoned");
+                    self.sync_flush_round(&journal).is_err()
+                };
+                let mut group = self.sync_group.lock().expect("sync group lock poisoned");
+                if failed || group.pending.is_empty() {
+                    group.flushing = false;
+                    break;
+                }
+            }
+        }
+        match rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(Error::Io(std::io::Error::other(
+                "sync group flusher exited without resolving the commit",
+            ))),
+        }
     }
 }
 
