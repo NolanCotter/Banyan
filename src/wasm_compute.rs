@@ -10,6 +10,10 @@ use wasmi::{
 pub(crate) const DEFAULT_FUEL: u64 = 5_000_000;
 pub(crate) const DEFAULT_MAX_MEMORY: usize = 64 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_OUTPUT: usize = 64 * 1024 * 1024;
+/// Longest guest-supplied path the host will copy out of guest memory.
+/// Paths are short metadata; the bound keeps a hostile guest from forcing a
+/// multi-gigabyte host allocation before the memory read can reject it.
+const MAX_GUEST_PATH_BYTES: usize = 64 * 1024;
 const MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Process-global engine (fuel-metered) shared by all executions, plus a
@@ -166,6 +170,9 @@ fn write_file_host(
     if path_ptr < 0 || path_len < 0 || data_ptr < 0 || data_len < 0 {
         return -1;
     }
+    if path_len as usize > MAX_GUEST_PATH_BYTES {
+        return -1;
+    }
     let mut path_bytes = vec![0u8; path_len as usize];
     if memory
         .read(&caller, path_ptr as usize, &mut path_bytes)
@@ -223,6 +230,9 @@ fn read_file_host(
         return -1;
     };
     if path_ptr < 0 || path_len < 0 || out_ptr < 0 || out_cap < 0 {
+        return -1;
+    }
+    if path_len as usize > MAX_GUEST_PATH_BYTES {
         return -1;
     }
     let mut path_bytes = vec![0u8; path_len as usize];
@@ -323,6 +333,11 @@ pub(crate) fn execute_wasm_transform(
         .instances(1)
         .memories(1)
         .tables(1)
+        // Table elements are materialized at instantiation without
+        // charging fuel, so an unbounded table is host RSS outside both
+        // the memory limit and the fuel meter. One function table with a
+        // small bound is all the guest ABI needs.
+        .table_elements(1_024)
         .memory_size(max_memory)
         .trap_on_grow_failure(true)
         .build();
@@ -409,6 +424,32 @@ pub(crate) fn execute_wasm_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_table_and_path_lengths_are_bounded() {
+        // A huge function table is materialized at instantiation without
+        // charging fuel; the store limit must refuse it instead of
+        // letting the guest force hundreds of MiB of host RSS.
+        let huge_table = br#"(module
+  (table 100000000 funcref)
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "transform") (param i32 i32) (result i64) (i64.const 0)))
+"#;
+        let error = execute_wasm_transform(huge_table, b"", None, None, None, None).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("table") || message.contains("limit"),
+            "unexpected error: {message}"
+        );
+        // A normal small module still runs under the same limit.
+        let small = br#"(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "transform") (param i32 i32) (result i64) (i64.const 0)))
+"#;
+        execute_wasm_transform(small, b"", None, None, None, None).unwrap();
+    }
 
     #[test]
     fn compiled_modules_are_cached_by_content() {
