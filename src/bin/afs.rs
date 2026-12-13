@@ -757,40 +757,97 @@ fn main() -> Result<()> {
                     let volume_ref = &volume;
                     let sync_ssh_ref = &sync_ssh;
                     let outcomes = std::thread::scope(|scope| {
+                        // Phase 1 — set-level gate: probe transport and run
+                        // each replica's READ-ONLY claim check in parallel.
+                        // Only after every replica is known compatible may
+                        // any claim run: a refused reconfiguration must not
+                        // strand epoch/lease/membership writes on a fresh
+                        // replica whose empty record accepts the refused
+                        // set (observed: rep3 claimed epoch 1 while rep1
+                        // refused, and the stray lease then fenced the
+                        // catch-up mount).
+                        let gate: Vec<Option<ReplicaStartup>> = {
+                            let workers: Vec<_> = sync_ssh_ref
+                                .iter()
+                                .map(|destination| {
+                                    scope.spawn(move || {
+                                        if let Err(error) = probe_sync_replica_transport(
+                                            destination,
+                                            sync_config,
+                                        ) {
+                                            return Some(ReplicaStartup::Degraded(format!(
+                                                "{destination}: {error:#}"
+                                            )));
+                                        }
+                                        match check_sync_replica_claim(
+                                            destination,
+                                            sync_config,
+                                            sync_ssh_ref,
+                                            adopt_sync_membership,
+                                        ) {
+                                            Ok(()) => None,
+                                            Err(error) => {
+                                                Some(ReplicaStartup::Fatal(error.context(
+                                                    format!(
+                                                        "reachable synchronous replica {destination} failed validation or reconciliation"
+                                                    ),
+                                                )))
+                                            }
+                                        }
+                                    })
+                                })
+                                .collect();
+                            workers
+                                .into_iter()
+                                .map(|worker| worker.join().expect("replica gate worker panicked"))
+                                .collect()
+                        };
+                        let gate_refused = gate
+                            .iter()
+                            .any(|r| matches!(r, Some(ReplicaStartup::Fatal(_))));
+                        // Phase 2 — the set is compatible (or the mount is
+                        // already doomed): claim, validate, reconcile, and
+                        // spawn agents in parallel as before.
                         let workers: Vec<_> = sync_ssh_ref
                             .iter()
-                            .map(|destination| {
-                                scope.spawn(move || {
-                                    if let Err(error) =
-                                        probe_sync_replica_transport(destination, sync_config)
-                                    {
-                                        return ReplicaStartup::Degraded(format!(
-                                            "{destination}: {error:#}"
-                                        ));
-                                    }
-                                    match open_reconciled_sync_replica(
-                                        volume_ref,
-                                        destination,
-                                        sync_config,
-                                        allow_catch_up,
-                                        sync_ssh_ref,
-                                        adopt_sync_membership,
-                                    ) {
-                                        Ok(replica) => {
-                                            ReplicaStartup::Connected(Box::new(replica))
+                            .zip(gate.iter())
+                            .map(|(destination, checked)| {
+                                if gate_refused || checked.is_some() {
+                                    None
+                                } else {
+                                    Some(scope.spawn(move || {
+                                        match open_reconciled_sync_replica(
+                                            volume_ref,
+                                            destination,
+                                            sync_config,
+                                            allow_catch_up,
+                                            sync_ssh_ref,
+                                            adopt_sync_membership,
+                                        ) {
+                                            Ok(replica) => {
+                                                ReplicaStartup::Connected(Box::new(replica))
+                                            }
+                                            Err(error) => ReplicaStartup::Fatal(error.context(
+                                                format!(
+                                                    "reachable synchronous replica {destination} failed validation or reconciliation"
+                                                ),
+                                            )),
                                         }
-                                        Err(error) => ReplicaStartup::Fatal(error.context(
-                                            format!(
-                                                "reachable synchronous replica {destination} failed validation or reconciliation"
-                                            ),
-                                        )),
-                                    }
-                                })
+                                    }))
+                                }
                             })
                             .collect();
-                        workers
-                            .into_iter()
-                            .map(|worker| worker.join().expect("replica startup worker panicked"))
+                        gate.into_iter()
+                            .zip(workers)
+                            .map(|(checked, worker)| match (checked, worker) {
+                                (Some(outcome), _) => outcome,
+                                (None, Some(worker)) => {
+                                    worker.join().expect("replica startup worker panicked")
+                                }
+                                (None, None) => ReplicaStartup::Fatal(anyhow!(
+                                    "replica-set claim gate refused on another member; no claim was attempted"
+                                )),
+                            })
                             .collect::<Vec<_>>()
                     });
                     // Outcomes arrive in declaration order, so zipping with
@@ -1214,6 +1271,7 @@ fn main() -> Result<()> {
                 prepared_replication_state_digest: prepared
                     .as_ref()
                     .map(|frame| frame.state_digest.clone()),
+                replication_epoch: read_replication_epoch(&path)?,
                 replication_lease_epoch: lease.map(|lease| lease.epoch),
                 replication_lease_expires_unix_ms: lease.map(|lease| lease.expires_unix_ms),
                 replication_lease_active: lease.map(|lease| now_unix_ms() < lease.expires_unix_ms),
@@ -1825,6 +1883,11 @@ struct VolumeInspection {
     prepared_replication_tx: Option<u64>,
     #[serde(default)]
     prepared_replication_state_digest: Option<String>,
+    /// Persisted replication epoch counter, if any claim has landed.
+    /// Older agents do not report it — the mount's claim gate then
+    /// treats a live lease as conservatively fencing.
+    #[serde(default)]
+    replication_epoch: Option<u64>,
     /// Epoch owning the current replica lease, if any.
     #[serde(default)]
     replication_lease_epoch: Option<u64>,
@@ -3009,6 +3072,97 @@ fn claim_replication_epoch(
     claim_replication_epoch_with_joint(path, break_lease, membership, adopt_membership, None)
 }
 
+/// Membership compatibility for a replication-epoch claim: given the
+/// replica's recorded set and the proposed canonical set, returns the
+/// membership state the claim must persist, or refuses. Shared by the
+/// remote claim and the mount's pre-claim replica-set gate so both
+/// evaluate one rule — a gate that drifted from the claim would let a
+/// refused reconfiguration strand writes on fresh members again.
+fn membership_claim_decision(
+    recorded: Option<&ReplicationMembership>,
+    canonical: &[String],
+    adopt_membership: bool,
+    joint: Option<JointPhase>,
+) -> Result<Option<ReplicationMembership>> {
+    if joint.is_some() && canonical.is_empty() {
+        // A joint phase without a target set would silently degrade to a
+        // plain claim (the membership block below is skipped) and leave
+        // the transition half-applied.
+        return Err(anyhow!(
+            "a joint membership phase requires an explicit --member target set"
+        ));
+    }
+    if canonical.is_empty() {
+        return Ok(None);
+    }
+    match (recorded, joint) {
+        (None, _) => Ok(Some(ReplicationMembership::Plain(canonical.to_vec()))),
+        (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Begin)) => {
+            if *recorded == *canonical {
+                return Err(anyhow!(
+                    "replica already belongs to {recorded:?}; nothing to transition"
+                ));
+            }
+            if !replication_reconfiguration_allowed(recorded, canonical) {
+                return Err(replication_reconfiguration_error(recorded, canonical));
+            }
+            Ok(Some(ReplicationMembership::Joint {
+                old: recorded.clone(),
+                new: canonical.to_vec(),
+            }))
+        }
+        (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Finalize)) => Err(anyhow!(
+            "replica is not in a joint membership transition (recorded {recorded:?})"
+        )),
+        (Some(ReplicationMembership::Plain(recorded)), None) => {
+            if *recorded == *canonical {
+                return Ok(None);
+            }
+            if !adopt_membership {
+                return Err(anyhow!(
+                    "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
+                ));
+            }
+            if !replication_reconfiguration_allowed(recorded, canonical) {
+                return Err(replication_reconfiguration_error(recorded, canonical));
+            }
+            Ok(Some(ReplicationMembership::Plain(canonical.to_vec())))
+        }
+        (Some(joint_recorded @ ReplicationMembership::Joint { .. }), Some(JointPhase::Begin)) => {
+            Err(anyhow!(
+                "replica is already in a joint transition ({joint_recorded:?})"
+            ))
+        }
+        (Some(ReplicationMembership::Joint { old, new }), Some(JointPhase::Finalize)) => {
+            if *canonical != *new {
+                return Err(anyhow!(
+                    "joint membership is transitioning to {new:?}; refusing to finalize to {canonical:?}"
+                ));
+            }
+            let joint_state = ReplicationMembership::Joint {
+                old: old.clone(),
+                new: new.clone(),
+            };
+            if !joint_state.fences(canonical) {
+                return Err(anyhow!(
+                    "finalizing to {canonical:?} would leave a majority of the old set unfenceable"
+                ));
+            }
+            Ok(Some(ReplicationMembership::Plain(canonical.to_vec())))
+        }
+        (Some(joint_recorded @ ReplicationMembership::Joint { .. }), None) => {
+            // While joint, a writer is only safe if it can fence a
+            // majority of both configurations.
+            if !joint_recorded.fences(canonical) {
+                return Err(anyhow!(
+                    "replica is in joint transition {joint_recorded:?}; replica set {canonical:?} cannot fence a majority of both sets"
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
 fn claim_replication_epoch_with_joint(
     path: &Path,
     break_lease: bool,
@@ -3018,87 +3172,13 @@ fn claim_replication_epoch_with_joint(
 ) -> Result<u64> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
     let canonical = canonical_membership(membership);
-    if joint.is_some() && canonical.is_empty() {
-        // A joint phase without a target set would silently degrade to a
-        // plain claim (the membership block below is skipped) and leave
-        // the transition half-applied.
-        return Err(anyhow!(
-            "a joint membership phase requires an explicit --member target set"
-        ));
-    }
-    let mut membership_write: Option<ReplicationMembership> = None;
-    if !canonical.is_empty() {
-        let recorded = read_replication_membership(path)?;
-        match (&recorded, joint) {
-            (None, _) => membership_write = Some(ReplicationMembership::Plain(canonical.clone())),
-            (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Begin)) => {
-                if *recorded == canonical {
-                    return Err(anyhow!(
-                        "replica already belongs to {recorded:?}; nothing to transition"
-                    ));
-                }
-                if !replication_reconfiguration_allowed(recorded, &canonical) {
-                    return Err(replication_reconfiguration_error(recorded, &canonical));
-                }
-                membership_write = Some(ReplicationMembership::Joint {
-                    old: recorded.clone(),
-                    new: canonical.clone(),
-                });
-            }
-            (Some(ReplicationMembership::Plain(recorded)), Some(JointPhase::Finalize)) => {
-                return Err(anyhow!(
-                    "replica is not in a joint membership transition (recorded {recorded:?})"
-                ));
-            }
-            (Some(ReplicationMembership::Plain(recorded)), None) => {
-                if *recorded != canonical {
-                    if !adopt_membership {
-                        return Err(anyhow!(
-                            "replica is bound to replica set {recorded:?}; refusing reconfiguration to {canonical:?} without explicit adoption"
-                        ));
-                    }
-                    if !replication_reconfiguration_allowed(recorded, &canonical) {
-                        return Err(replication_reconfiguration_error(recorded, &canonical));
-                    }
-                    membership_write = Some(ReplicationMembership::Plain(canonical.clone()));
-                }
-            }
-            (
-                Some(joint_recorded @ ReplicationMembership::Joint { .. }),
-                Some(JointPhase::Begin),
-            ) => {
-                return Err(anyhow!(
-                    "replica is already in a joint transition ({joint_recorded:?})"
-                ));
-            }
-            (Some(ReplicationMembership::Joint { old, new }), Some(JointPhase::Finalize)) => {
-                if canonical != *new {
-                    return Err(anyhow!(
-                        "joint membership is transitioning to {new:?}; refusing to finalize to {canonical:?}"
-                    ));
-                }
-                let joint_state = ReplicationMembership::Joint {
-                    old: old.clone(),
-                    new: new.clone(),
-                };
-                if !joint_state.fences(&canonical) {
-                    return Err(anyhow!(
-                        "finalizing to {canonical:?} would leave a majority of the old set unfenceable"
-                    ));
-                }
-                membership_write = Some(ReplicationMembership::Plain(canonical.clone()));
-            }
-            (Some(joint_recorded @ ReplicationMembership::Joint { .. }), None) => {
-                // While joint, a writer is only safe if it can fence a
-                // majority of both configurations.
-                if !joint_recorded.fences(&canonical) {
-                    return Err(anyhow!(
-                        "replica is in joint transition {joint_recorded:?}; replica set {canonical:?} cannot fence a majority of both sets"
-                    ));
-                }
-            }
-        }
-    }
+    let recorded = if canonical.is_empty() {
+        None
+    } else {
+        read_replication_membership(path)?
+    };
+    let membership_write =
+        membership_claim_decision(recorded.as_ref(), &canonical, adopt_membership, joint)?;
     let current = read_replication_epoch(path)?.unwrap_or(0);
     if let Some(lease) = read_replication_lease(path)? {
         let now = now_unix_ms();
@@ -4328,6 +4408,57 @@ fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>)
         &preflight,
     );
     run_output(&mut ssh, "synchronous replica preflight")?;
+    Ok(())
+}
+
+/// Read-only replica-set compatibility gate: inspect the replica and
+/// evaluate the same membership and lease refusals its claim would run
+/// (`membership_claim_decision` + the live-lease fence), with zero
+/// writes on either side. The mount runs this across the WHOLE set
+/// before any replica's real claim so a refused reconfiguration cannot
+/// strand epoch/lease/membership artifacts on a fresh replica whose
+/// empty record would accept a set the bound members refuse. Uses the
+/// established `inspect` verb so mixed-version replicas still answer.
+fn check_sync_replica_claim(
+    destination: &str,
+    config: SshRestoreConfig<'_>,
+    membership: &[String],
+    adopt_membership: bool,
+) -> Result<()> {
+    let remote = parse_ssh_destination(destination)?;
+    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let inspection = remote_volume_inspection(
+        &remote.target,
+        config.ssh_port,
+        config.identity_file,
+        &remote_afs_command,
+        config.remote_key_file,
+        &remote.path,
+    )?;
+    let recorded =
+        parse_recorded_membership_json(inspection.replication_membership_recorded.as_ref());
+    membership_claim_decision(
+        recorded.as_ref(),
+        &canonical_membership(membership),
+        adopt_membership,
+        None,
+    )?;
+    // Mirror the claim's lease fence: a lease at or above the replica's
+    // persisted epoch that has not expired refuses. `replication_epoch`
+    // is only reported by newer agents — when it is unknown, a live
+    // lease is conservatively treated as fencing (the verdict the claim
+    // reaches in almost every case) rather than let a stale claim land.
+    if inspection.replication_lease_active == Some(true) {
+        let lease_epoch = inspection.replication_lease_epoch.unwrap_or(0);
+        let current = inspection.replication_epoch.unwrap_or(lease_epoch);
+        if lease_epoch >= current {
+            return Err(anyhow!(
+                "replication lease for epoch {} is held until {} ms; wait for it to expire or use an explicit break-lease takeover",
+                lease_epoch,
+                inspection.replication_lease_expires_unix_ms.unwrap_or(0),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -11729,9 +11860,9 @@ fn print_bench_report(report: &BenchReport) {
 mod tests {
     use super::{
         claim_replication_epoch, claim_replication_epoch_with_joint, generation_link,
-        managed_generation_leaf, newest_appendable_replication_files, newest_hex_managed_file,
-        now_unix_ms, open_read_volume, open_reconciled_sync_replica, open_volume,
-        parse_agentfs_build_version, parse_pruned_generation_output,
+        managed_generation_leaf, membership_claim_decision, newest_appendable_replication_files,
+        newest_hex_managed_file, now_unix_ms, open_read_volume, open_reconciled_sync_replica,
+        open_volume, parse_agentfs_build_version, parse_pruned_generation_output,
         parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
         read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
         refuse_newer_sync_peer_with_local, release_replication_lease, remote_doctor_identity,
@@ -13482,6 +13613,52 @@ mod tests {
     }
 
     #[test]
+    fn claim_gate_decision_matches_claim_refusals() {
+        // The mount's pre-claim set gate evaluates
+        // `membership_claim_decision` over remote inspect data and the
+        // claim evaluates it under the epoch lock — the two must refuse
+        // identically or a refused reconfiguration could strand claim
+        // artifacts on a replica whose empty record accepts the set.
+        let old = vec!["a".to_string(), "b".to_string()];
+        let new = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let bound = ReplicationMembership::Plain(old.clone());
+
+        // A bound member refuses a different set without adoption.
+        let error = membership_claim_decision(Some(&bound), &new, false, None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refusing reconfiguration"),
+            "{error:#}"
+        );
+
+        // Under adoption a fenceable reconfiguration commits the new set.
+        assert_eq!(
+            membership_claim_decision(Some(&bound), &new, true, None).unwrap(),
+            Some(ReplicationMembership::Plain(new.clone()))
+        );
+
+        // A fresh replica (recorded=None) ACCEPTS the same set the bound
+        // member refused — the exact asymmetry that once let a racing
+        // worker strand claim artifacts; the gate exists to refuse
+        // set-wide before any claim runs.
+        assert_eq!(
+            membership_claim_decision(None, &new, false, None).unwrap(),
+            Some(ReplicationMembership::Plain(new.clone()))
+        );
+
+        // An identical recorded set needs no write.
+        assert_eq!(
+            membership_claim_decision(
+                Some(&ReplicationMembership::Plain(new.clone())),
+                &new,
+                false,
+                None
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn shell_quote_preserves_single_quotes() {
         assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
     }
@@ -13752,6 +13929,7 @@ mod tests {
             writer_locked: Some(false),
             prepared_replication_tx: prepared,
             prepared_replication_state_digest: None,
+            replication_epoch: None,
             replication_lease_epoch: None,
             replication_lease_expires_unix_ms: None,
             replication_lease_active: None,

@@ -236,6 +236,25 @@ grep -qi "refusing reconfiguration" "$work/mountC-refuse.log" \
   || fail "refusal did not cite reconfiguration: $(cat "$work/mountC-refuse.log")"
 ok "replica-set change refused without --adopt-sync-membership"
 
+# The refused mount must be claim-atomic across the set: a racing worker
+# on a fresh replica (recorded=None accepts any set) once claimed the
+# refused N-member set and stranded epoch/membership/(under load) lease
+# artifacts that then fenced the catch-up mount. Assert none landed.
+for v in "${replicas[@]:2}"; do
+  ! rep_exists "$v/replication.epoch" \
+    && ! rep_exists "$v/replication.lease" \
+    && ! rep_exists "$v/replication.membership" \
+    || fail "refused mount stranded claim artifacts on fresh member $v"
+done
+for v in "$repA" "$repB"; do
+  rinspect "$v" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+m=d.get("replication_membership") or []
+assert len(m)==2 and d.get("replication_epoch",1)==1, d' \
+    || fail "refused mount rewrote bound members on $v: $(rinspect "$v")"
+done
+ok "refused reconfiguration stranded no claim artifacts on any replica"
+
 # Adopt the N-member set while the hideable minority (N-QUORUM members) is
 # absent: the probes fail → degraded minority → mount still serves at quorum.
 for i in "${!HIDDEN[@]}"; do rep_mv "${HIDDEN[$i]}" "${HIDDEN[$i]}.held"; done
