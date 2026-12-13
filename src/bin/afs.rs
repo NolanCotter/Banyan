@@ -2987,6 +2987,14 @@ fn claim_replication_epoch_with_joint(
 ) -> Result<u64> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
     let canonical = canonical_membership(membership);
+    if joint.is_some() && canonical.is_empty() {
+        // A joint phase without a target set would silently degrade to a
+        // plain claim (the membership block below is skipped) and leave
+        // the transition half-applied.
+        return Err(anyhow!(
+            "a joint membership phase requires an explicit --member target set"
+        ));
+    }
     let mut membership_write: Option<ReplicationMembership> = None;
     if !canonical.is_empty() {
         let recorded = read_replication_membership(path)?;
@@ -9669,6 +9677,13 @@ fn erasure_spread_opts(
     if data == 0 {
         return Err(anyhow!("--data must be at least 1"));
     }
+    if opts.lease_ttl_ms == 0 {
+        // A zero TTL expires every lease immediately: peers would judge this
+        // writer dead between its own renewal points.
+        return Err(anyhow!(
+            "lease TTL must be positive; 0 would expire every lease immediately"
+        ));
+    }
     let total = data + parity;
     if sites.len() < total {
         return Err(ErasureSiteError::new(
@@ -10415,6 +10430,13 @@ fn erasure_prune_sites(
     apply: bool,
     freeze_ms: u64,
 ) -> Result<serde_json::Value> {
+    if freeze_ms == 0 {
+        // The freeze window is the only clock-skew proof before deletion: at
+        // 0 the first observation of any object already counts as dead.
+        return Err(anyhow!(
+            "freeze window must be positive; 0 would classify any coordination object dead on first sight"
+        ));
+    }
     // One physical site must not occupy multiple positions: spec
     // aliases (`s0`, `./s0`, `s0/../s0`, symlinks, port-forwarded
     // remotes) would otherwise inflate replication counts and let a
@@ -13155,6 +13177,25 @@ mod tests {
     }
 
     #[test]
+    fn zero_lease_ttl_and_freeze_window_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        let error = super::erasure_prune_sites(&sites, false, 0).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("freeze window must be positive"),
+            "{error:#}"
+        );
+        let input = erasure_fault_fixture(temp.path());
+        let mut opts = erasure_fault_opts("w-zero");
+        opts.lease_ttl_ms = 0;
+        let error = super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("lease TTL must be positive"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn arbitration_clean_passes_must_be_consecutive() {
         let mut clean = 0u32;
         assert!(!super::arbitration_pass_admitted(&mut clean, 2, true));
@@ -13203,6 +13244,16 @@ mod tests {
             1
         );
         release_replication_lease(root, 1).unwrap();
+
+        // A joint phase without a target set must refuse, never degrade
+        // to a plain claim.
+        let error =
+            claim_replication_epoch_with_joint(root, false, &[], false, Some(JointPhase::Finalize))
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("explicit --member target set"),
+            "{error:#}"
+        );
 
         // Phase 1 records the intermediate C_old,new state.
         assert_eq!(
@@ -22533,7 +22584,7 @@ mod tests {
                 .iter()
                 .map(|spec| super::ErasureSite::parse(spec, None, None).unwrap())
                 .collect();
-            let pruned = super::erasure_prune_sites(&aliased, true, 0).unwrap();
+            let pruned = super::erasure_prune_sites(&aliased, true, 1).unwrap();
             assert_eq!(
                 pruned["objects_removed"].as_u64().unwrap(),
                 0,
