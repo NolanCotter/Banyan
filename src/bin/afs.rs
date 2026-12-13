@@ -1175,6 +1175,14 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Inspect { volume } => {
+            if at.is_some() {
+                // Identity, writer lock, lease, and membership are read
+                // from the head path, so a historical `last_tx`/digest
+                // beside them would misrepresent one consistent view.
+                return Err(anyhow!(
+                    "inspect does not accept --at (it reports head identity, lock, and lease together)"
+                ));
+            }
             let path = volume.clone();
             let volume = open_read_volume(&volume, at, &options)?;
             let last_tx = volume.head_tx();
@@ -1558,6 +1566,11 @@ fn main() -> Result<()> {
             ssh_port,
             identity_file,
         } => {
+            if at.is_some() {
+                return Err(anyhow!(
+                    "status-ssh does not accept --at (it compares the source head with its replicas)"
+                ));
+            }
             let report = status_ssh_command(
                 &volume,
                 &destination,
@@ -1592,6 +1605,11 @@ fn main() -> Result<()> {
             ssh_port,
             identity_file,
         } => {
+            if at.is_some() {
+                return Err(anyhow!(
+                    "status-sync-ssh does not accept --at (it compares the source head with its replicas)"
+                ));
+            }
             let (report, safe) = status_sync_ssh_command(
                 &volume,
                 &replica,
@@ -1773,6 +1791,13 @@ fn main() -> Result<()> {
             baseline,
             json,
         } => {
+            if at.is_some() {
+                // bench writes (and may create) the volume: a historical
+                // view is read-only by construction.
+                return Err(anyhow!(
+                    "bench does not accept --at (it writes benchmark files to the volume)"
+                ));
+            }
             let report = bench_command(&volume, files, size, baseline, &options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

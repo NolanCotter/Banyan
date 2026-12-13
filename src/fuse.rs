@@ -1089,7 +1089,18 @@ impl Filesystem for AgentFuse {
     }
 
     fn destroy(&mut self) {
-        let _ = self.flush_all_dirty();
+        // destroy() has no reply channel, so a failed commit cannot be
+        // returned to the kernel — but it must never be silent: name every
+        // discarded file on stderr. Each key is attempted independently so
+        // one failing file does not strand the rest.
+        let keys: Vec<String> = self.dirty.keys().cloned().collect();
+        for key in keys {
+            if let Err(error) = self.flush_dirty(&key) {
+                eprintln!(
+                    "agentfs: ERROR: unmount could not commit dirty writes for {key} ({error:#}); they are discarded"
+                );
+            }
+        }
         // Clean unmount: hand the writer leases back so the next mount does
         // not have to wait for them to expire.
         self.volume.release_replication_coordinator();
