@@ -75,6 +75,16 @@ Hardware power-loss semantics are **not** validated (see N4).
   `random_corruption_never_panics_or_returns_wrong_bytes`,
   `verify_detects_committed_chunk_corruption`,
   `corrupt_journal_bytes_never_panic_replay`.
+- **G-CRASH-4 — Every slab read path verifies the declared content hash
+  before serving any range.** `read_chunk_part` checks the whole stored
+  entry for legacy v1 (raw) chunks — previously the only path that never
+  hashed — and verifies the decoded chunk even for partial v2 reads; the
+  io_uring `read_chunks_batched` path backing `read_file_meta` checks
+  every uncompressed entry the same way. Tests:
+  `read_chunk_part_verifies_uncompressed_v1_payload` (forged v1 entry
+  refused through ranged reads and the batched path),
+  `read_chunk_part_verifies_partial_decoded_chunk` (corrupted tagged
+  payload refused on a partial read).
 
 ### Journal head integrity
 
