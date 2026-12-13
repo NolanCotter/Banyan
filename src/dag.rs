@@ -1618,6 +1618,33 @@ fn query_logical(
                     score,
                     snippet: Some(snippet),
                 }))
+            } else if let Some(identifier) = &filter.identifier {
+                // Mirror Volume::query: identifier is the alternative content
+                // matcher when no substring needle is given — dropping it here
+                // would return every candidate regardless of content.
+                if identifier.len() < 2 {
+                    return Ok(None);
+                }
+                let overlaid = overlay.get(worldline).and_then(|entries| entries.get(path));
+                let found = match overlaid {
+                    Some(OverlayEntry::Upsert { blob, .. }) => {
+                        let mut blob_reader = blob.open_reader()?;
+                        crate::reader::stream_identifier_match(
+                            &mut blob_reader,
+                            identifier.as_bytes(),
+                        )?
+                    }
+                    Some(OverlayEntry::Delete) => {
+                        return Err(Error::FileNotFound(path.clone(), worldline.into()))
+                    }
+                    None => volume.query_identifier_path(worldline, path, identifier)?,
+                };
+                Ok(found.then_some(QueryHit {
+                    path: path.clone(),
+                    size: *size,
+                    score: 1,
+                    snippet: None,
+                }))
             } else {
                 Ok(Some(QueryHit {
                     path: path.clone(),

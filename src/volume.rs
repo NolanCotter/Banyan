@@ -3038,33 +3038,23 @@ impl Volume {
         if identifier.len() < 2 {
             return Ok(false);
         }
-        let id = identifier.as_bytes();
-        let mut reader = crate::reader::VolumeReader::new(self, meta.clone());
-        let mut token: Vec<u8> = Vec::new();
-        let mut too_long = false;
-        let mut block = vec![0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut block)?;
-            if n == 0 {
-                break;
-            }
-            for byte in &block[..n] {
-                if byte.is_ascii_alphanumeric() || *byte == b'_' {
-                    if token.len() <= id.len() {
-                        token.push(*byte);
-                    } else {
-                        too_long = true;
-                    }
-                } else {
-                    if !too_long && token.len() >= 2 && token == id {
-                        return Ok(true);
-                    }
-                    token.clear();
-                    too_long = false;
-                }
-            }
-        }
-        Ok(!too_long && token.len() >= 2 && token == id)
+        let reader = crate::reader::VolumeReader::new(self, meta.clone());
+        Ok(crate::reader::stream_identifier_match(
+            reader,
+            identifier.as_bytes(),
+        )?)
+    }
+
+    /// Path-level identifier lookup used by the DAG query path, mirroring
+    /// `query_contains_path`.
+    pub(crate) fn query_identifier_path(
+        &self,
+        worldline: &str,
+        path: &str,
+        identifier: &str,
+    ) -> Result<bool> {
+        let meta = self.meta(worldline, path)?;
+        self.stream_query_identifier(&meta, identifier)
     }
 
     /// Current journal transaction head replayed by this handle.

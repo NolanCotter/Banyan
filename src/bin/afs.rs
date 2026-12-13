@@ -11744,7 +11744,7 @@ mod tests {
         JointPhase, ReplicationLease, ReplicationMembership, SshReplicationEndpoint,
         SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
-    use super::{export_command, write_output, write_stream_output, VolumeAccess};
+    use super::{export_command, write_options, write_output, write_stream_output, VolumeAccess};
     use agentfs::{Volume, VolumeOpenOptions};
     use clap::{CommandFactory as _, Parser as _};
 
@@ -11800,6 +11800,74 @@ mod tests {
         // The refusal happens before any file is written — no partial tree.
         assert!(!outdir.join("a.bin").exists());
         assert_eq!(std::fs::read(outdir.join("b.bin")).unwrap(), b"sentinel");
+    }
+
+    /// The DAG query path dropped `identifier` entirely: a query naming a
+    /// token returned every candidate. The filter must apply to committed
+    /// content and to overlay-staged blobs alike.
+    #[test]
+    fn dag_query_honors_identifier_filter() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put("main", "has_token.txt", b"alpha beta_token gamma".to_vec())
+            .expect("write hit");
+        volume
+            .put("main", "no_token.txt", b"alpha beta gamma".to_vec())
+            .expect("write miss");
+        // Same bytes as a substring, but not an exact token — must not match.
+        volume
+            .put("main", "prefix.txt", b"beta_tokenized tail".to_vec())
+            .expect("write near-miss");
+
+        let query = |id: &str, depends_on: Vec<String>| agentfs::DagOp::Query {
+            id: id.into(),
+            worldline: None,
+            path_contains: None,
+            tag_key: None,
+            tag_value: None,
+            contains: None,
+            identifier: Some("beta_token".into()),
+            limit: None,
+            depends_on,
+        };
+        let detail = |report: &agentfs::DagReport, id: &str| {
+            report
+                .operations
+                .iter()
+                .find(|op| op.id == id)
+                .unwrap_or_else(|| panic!("missing op {id}"))
+                .detail
+                .clone()
+        };
+
+        // Committed content only.
+        let report = agentfs::execute_dag(
+            &volume,
+            &[query("q_committed", vec![])],
+            write_options(false),
+        )
+        .expect("dag run");
+        assert_eq!(detail(&report, "q_committed"), "1 hits");
+
+        // Overlay-staged content is searched through the same matcher.
+        let ops = vec![
+            agentfs::DagOp::Write {
+                id: "stage".into(),
+                path: "staged.txt".into(),
+                worldline: None,
+                input: None,
+                text: Some("zz beta_token yy".into()),
+                hex: None,
+                attrs: Default::default(),
+                provenance: vec![],
+                depends_on: vec![],
+            },
+            query("q_with_staged", vec!["stage".into()]),
+        ];
+        let report = agentfs::execute_dag(&volume, &ops, write_options(false)).expect("dag run");
+        assert_eq!(detail(&report, "q_with_staged"), "2 hits");
     }
 
     #[test]
