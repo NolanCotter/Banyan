@@ -114,6 +114,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -233,10 +234,36 @@ impl Drop for SnapshotSharedLock<'_> {
 /// description, not refcounted, so an unlock landing after the mutex
 /// release could silently drop the *next* guard's freshly acquired shared
 /// lock (the hazard the per-guard descriptor documented above avoids).
+/// `_inflight` is declared first so the count drops ahead of everything
+/// else: every journal append from the section has already landed.
 struct MutationGuard<'a> {
+    _inflight: InflightCount<'a>,
     _publish: SnapshotPublisher<'a>,
     _snapshot: SnapshotSharedLock<'a>,
     _write: MutexGuard<'a, ()>,
+}
+
+/// Counts one in-flight `mutation_guard` section. The sync-group flusher
+/// lingers (bounded) while the count is nonzero so commits still blocked
+/// on the journal lock land their append inside the covering round
+/// instead of losing the leader's re-lock race — see `join_commit_sync`.
+/// A section's count ends at guard drop, before the committer joins the
+/// sync group, so a lone writer never lingers on itself.
+struct InflightCount<'a> {
+    count: &'a AtomicUsize,
+}
+
+impl<'a> InflightCount<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self { count }
+    }
+}
+
+impl Drop for InflightCount<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Publishes the post-mutation read snapshot when the mutation guard
@@ -374,6 +401,10 @@ pub struct Volume {
     dirty_slabs: Mutex<BTreeSet<u64>>,
     /// Group-commit fsync batching queue; see `SyncGroup`.
     sync_group: Mutex<SyncGroup>,
+    /// Mutation sections queued-or-running right now. The flusher uses
+    /// the count to decide whether a bounded linger can pull more
+    /// commits into the covering round; see `InflightCount`.
+    inflight_mutations: AtomicUsize,
     /// Shared `snapshot.lock` descriptor for mutation guards, opened
     /// lazily on the first mutation. flock lock/unlock pairs on it are
     /// serialized by `write_lock`; see `MutationGuard`'s field order.
@@ -1083,6 +1114,7 @@ impl Volume {
             journal: Mutex::new(journal),
             dirty_slabs: Mutex::new(BTreeSet::new()),
             sync_group: Mutex::new(SyncGroup::default()),
+            inflight_mutations: AtomicUsize::new(0),
             snapshot_lock_file: std::sync::OnceLock::new(),
             write_lock: Mutex::new(()),
             read_only,
@@ -1187,6 +1219,10 @@ impl Volume {
     }
 
     fn mutation_guard(&self) -> Result<MutationGuard<'_>> {
+        // Count queued-and-running sections: incrementing before the
+        // mutex wait means a writer waiting on `write_lock` still keeps
+        // the flusher's linger honest.
+        let inflight = InflightCount::new(&self.inflight_mutations);
         let write = self.write_lock.lock().expect("write lock poisoned");
         let file = match self.snapshot_lock_file.get() {
             Some(file) => file,
@@ -1210,6 +1246,7 @@ impl Volume {
         rustix::fs::flock(file, rustix::fs::FlockOperation::LockShared)
             .map_err(std::io::Error::from)?;
         Ok(MutationGuard {
+            _inflight: inflight,
             _publish: SnapshotPublisher { volume: self },
             _snapshot: SnapshotSharedLock { file },
             _write: write,
@@ -6538,6 +6575,21 @@ impl Volume {
             // queued have nobody else left to resolve them — or when a
             // round fails (the failure already reached every waiter).
             loop {
+                // Bounded linger before the length snapshot: during the
+                // previous round, other commits sat blocked on the
+                // journal lock mid-append, and their waiters only post
+                // once it frees. Snapshotting immediately races the
+                // leader's own re-lock against those appends and keeps
+                // rounds ~1 commit deep; waiting for in-flight sections
+                // to drain (2 ms cap) folds them into this round. A lone
+                // writer's section already ended before it joined, so
+                // the count reads zero and nothing is delayed.
+                let linger_deadline = Instant::now() + std::time::Duration::from_millis(2);
+                while self.inflight_mutations.load(Ordering::Acquire) != 0
+                    && Instant::now() < linger_deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
                 let failed = {
                     let journal = self.journal.lock().expect("journal lock poisoned");
                     self.sync_flush_round(&journal).is_err()
