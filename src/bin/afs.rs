@@ -21890,7 +21890,12 @@ mod tests {
                 &[
                     ("AGENTFS_CHILD_WRITER", "w-dead"),
                     ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "1_000"),
+                    // 10s like every other live-until-killed writer here:
+                    // a 1s TTL lapses at a renewal check before the child
+                    // ever reaches pre-intent under gate load (observed:
+                    // exit 2 "lease at epoch 2 lapsed before renewal"
+                    // instead of the 137 kill — remote gate v156 flake).
+                    ("AGENTFS_CHILD_TTL_MS", "10_000"),
                     ("AGENTFS_ERASURE_FAULT", "pre-intent"),
                 ],
             );
@@ -21903,7 +21908,28 @@ mod tests {
             );
             // A new file for the racing commit so its flight is real.
             std::fs::write(input.join("c.txt"), b"third-wave".repeat(400)).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2_500));
+            // The racing prune must see the dead writer's coordination as
+            // EXPIRED — a fixed nap can't guarantee that: the lease
+            // deadline is last-renewal + TTL, and how long the child
+            // took to reach its fault point is load-dependent. Wait on
+            // the on-disk deadline itself.
+            let dead_lease_path = root.join("s0").join(super::erasure_lease_rel("w-dead"));
+            let mut dead_expired = false;
+            for _ in 0..80 {
+                if let Ok(bytes) = std::fs::read(&dead_lease_path) {
+                    if let Ok(lease) = serde_json::from_slice::<super::ErasureLease>(&bytes) {
+                        if super::erasure_now_unix_ms() > lease.deadline_unix_ms {
+                            dead_expired = true;
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            assert!(
+                dead_expired,
+                "(b) dead writer lease never expired within 40s — prune would see it live"
+            );
             let commit = erasure_spawn_child(
                 "erasure_prune_race_battery",
                 root,
