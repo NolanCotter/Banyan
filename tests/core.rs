@@ -5571,6 +5571,32 @@ fn gc_reclaim_history_releases_historical_versions() {
 }
 
 #[test]
+fn gc_preserves_chunks_of_older_manifests_after_prune() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "keep", b"checkpoint-one".to_vec())
+        .unwrap(); // tx1
+    volume.checkpoint().unwrap(); // M1 @1
+    volume
+        .put("main", "later", b"checkpoint-two".to_vec())
+        .unwrap(); // tx2
+    volume.checkpoint().unwrap(); // M2 @2
+    volume.delete_batch("main", &["keep".to_string()]).unwrap(); // tx3
+    volume.checkpoint().unwrap(); // M3 @3
+                                  // Prune drops tx1's journal upsert; the `--at 2` read now depends on
+                                  // M2, which is no longer the newest manifest.
+    volume.prune_journal_before(2).unwrap();
+    volume.collect_garbage().unwrap();
+    let at_two = Volume::open_at(&root, 2).expect("tx2 is at the prune watermark");
+    assert_eq!(
+        at_two.get("main", "keep").unwrap(),
+        b"checkpoint-one",
+        "GC must pin every retained manifest's chunks, not just the newest"
+    );
+}
+
+#[test]
 fn gc_preserves_merge_base_chunks_for_structured_merge() {
     let (_temp, volume) = new_volume();
     volume

@@ -11,6 +11,11 @@ pub(crate) struct JournalWriter {
     pub id: u64,
     pub len: u64,
     file: File,
+    /// Set when a frame write failed partway. The segment tail is then torn
+    /// and any later valid frame would sit after it: reopen recovery stops
+    /// at the torn frame and truncates the tail, silently dropping the later
+    /// (acknowledged) transactions. Refuse further appends until reopen.
+    poisoned: bool,
 }
 
 impl JournalWriter {
@@ -21,7 +26,12 @@ impl JournalWriter {
             .create(true)
             .open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self { id, file, len })
+        Ok(Self {
+            id,
+            file,
+            len,
+            poisoned: false,
+        })
     }
 
     /// Open without creating or requesting write access, so read-only
@@ -36,10 +46,21 @@ impl JournalWriter {
         } else {
             0
         };
-        Ok(Self { id, file, len })
+        Ok(Self {
+            id,
+            file,
+            len,
+            poisoned: false,
+        })
     }
 
     pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::CorruptJournal(format!(
+                "journal segment {} has a torn tail from a failed write; reopen the volume to recover it before appending",
+                self.id
+            )));
+        }
         let payload = bincode::serialize(event)?;
         if payload.len() > MAX_FRAME_LEN as usize {
             return Err(Error::CorruptJournal(format!(
@@ -55,7 +76,10 @@ impl JournalWriter {
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&checksum.to_le_bytes());
         frame.extend_from_slice(&payload);
-        self.file.write_all(&frame)?;
+        if let Err(error) = self.file.write_all(&frame) {
+            self.poisoned = true;
+            return Err(error.into());
+        }
         self.len += frame.len() as u64;
         Ok(())
     }

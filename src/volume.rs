@@ -3137,7 +3137,7 @@ impl Volume {
         // Index entries carry stored lengths, which differ for compressed chunks.
         //
         // By default the live set also pins every chunk reachable from
-        // retained history (fork/merge-base snapshots, the newest
+        // retained history (fork/merge-base snapshots, every retained
         // checkpoint manifest, and upserts in retained journal segments),
         // so time-travel reads and structured merges survive GC. History
         // becomes reclaimable only after `prune_journal_before` drops its
@@ -3199,8 +3199,12 @@ impl Volume {
                     _ => {}
                 })?;
             }
-            if let Some((_, path)) = manifest_segments(&self.root.join("manifests"))?.last() {
-                if let Some(manifest_state) = try_load_manifest(path) {
+            // Every retained manifest, not just the newest: a time-travel
+            // open at tx T loads the newest manifest at or before T, so any
+            // manifest still present can serve a `--at` read and its chunks
+            // must stay live until history is pruned or reclaimed.
+            for (_, path) in manifest_segments(&self.root.join("manifests"))? {
+                if let Some(manifest_state) = try_load_manifest(&path) {
                     for world in manifest_state.worldlines.values() {
                         for meta in world.files.values() {
                             add_live_meta(
