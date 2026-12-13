@@ -3,7 +3,7 @@ use crate::uring;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -245,7 +245,8 @@ pub(crate) fn encode_chunk_payload(data: &[u8], enc_key: Option<&[u8; 32]>) -> R
     };
     use chacha20poly1305::aead::{Aead, KeyInit};
     let mut nonce = [0u8; 24];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    rustix::rand::getrandom(&mut nonce, rustix::rand::GetRandomFlags::empty())
+        .map_err(std::io::Error::from)?;
     let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| Error::InvalidInput("chunk encryption key rejected".into()))?;
     let ciphertext = cipher
