@@ -1,6 +1,6 @@
 use agentfs::{
-    volume_identity_at, Capability, Error, MergePreference, QueryFilter, ReplicationCoordinator,
-    Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
+    volume_identity_at, Capability, Durability, Error, MergePreference, QueryFilter,
+    ReplicationCoordinator, Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
 };
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -7622,4 +7622,187 @@ fn doctor_reports_external_key_source_and_permissions() {
     let report = volume.doctor().unwrap();
     assert!(!report.capability_key_ok);
     assert!(!report.healthy);
+}
+
+// ---- group-commit sync batching ----
+
+/// N concurrent durable committers all complete through the sync-group
+/// flusher, and every acknowledged commit is durable after reopen.
+#[test]
+fn concurrent_durable_commits_all_land_after_reopen() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume");
+    let volume = std::sync::Arc::new(Volume::create(&root).expect("create volume"));
+    const WRITERS: usize = 4;
+    const OPS: usize = 64;
+    for w in 0..WRITERS {
+        volume
+            .fork("main", &format!("writer-{w}"))
+            .expect("fork writer worldline");
+    }
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let volume = std::sync::Arc::clone(&volume);
+            scope.spawn(move || {
+                let worldline = format!("writer-{w}");
+                for i in 0..OPS {
+                    volume
+                        .put_batch_with_options(
+                            &worldline,
+                            vec![WriteFile::new(
+                                format!("f{i:03}.bin"),
+                                format!("payload-{w}-{i}").into_bytes(),
+                            )],
+                            WriteOptions::default(),
+                        )
+                        .expect("concurrent durable commit");
+                }
+            });
+        }
+    });
+    let head = volume.head_tx();
+    drop(volume);
+
+    let volume = Volume::open(&root).expect("reopen");
+    assert_eq!(volume.head_tx(), head);
+    for w in 0..WRITERS {
+        let worldline = format!("writer-{w}");
+        for i in 0..OPS {
+            assert_eq!(
+                volume
+                    .get(&worldline, &format!("f{i:03}.bin"))
+                    .expect("committed file readable"),
+                format!("payload-{w}-{i}").into_bytes().as_slice()
+            );
+        }
+    }
+    assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+}
+
+/// A Relaxed commit never joins the sync group: while durable traffic
+/// keeps flush rounds pending, relaxed commits return without paying or
+/// awaiting any fsync. The bound is deliberately loose — a relaxed commit
+/// waits at most one mutation section (µs-scale), never a flush round.
+#[test]
+fn relaxed_commit_not_blocked_by_durable_sync_group() {
+    let (_temp, volume) = new_volume();
+    let volume = std::sync::Arc::new(volume);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let background = {
+        let volume = std::sync::Arc::clone(&volume);
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                volume
+                    .put(
+                        "main",
+                        &format!("durable-bg-{i}"),
+                        format!("durable-{i}").into_bytes(),
+                    )
+                    .expect("background durable commit");
+                i += 1;
+            }
+            i
+        })
+    };
+    for i in 0..32u64 {
+        let start = std::time::Instant::now();
+        volume
+            .put_batch_with_options(
+                "main",
+                vec![WriteFile::new(
+                    format!("relaxed-{i}"),
+                    format!("relaxed-{i}").into_bytes(),
+                )],
+                WriteOptions {
+                    durability: Durability::Relaxed,
+                },
+            )
+            .expect("relaxed commit");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "relaxed commit {i} stalled behind a pending sync-group flush"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let committed = background.join().expect("background writer");
+    assert!(committed > 0);
+}
+
+/// Fault-injection: an fsync failure inside a flush round fails every
+/// pending waiter (their bytes are not provably durable), re-queues the
+/// dirty slabs, and later durable commits still proceed. Runs the
+/// faulted commit in a child process because the injection is armed via
+/// environment.
+fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume");
+
+    if std::env::var_os("AGENTFS_SYNC_FAULT_CHILD").is_none() {
+        {
+            let volume = Volume::create(&root).expect("create volume");
+            volume
+                .put("main", "baseline.bin", b"baseline".to_vec())
+                .expect("baseline commit");
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .args([test_name, "--exact", "--nocapture"])
+            .env("AGENTFS_SYNC_FAULT_CHILD", "1")
+            .env("AGENTFS_SYNC_FAULT", kind)
+            .env("AGENTFS_SYNC_FAULT_N", "1")
+            .env("AGENTFS_SYNC_FAULT_ROOT", &root)
+            .output()
+            .expect("spawn sync-fault child");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "child must survive the injected {kind} fsync failure and finish: {:?}",
+            output.status
+        );
+
+        // The process exited cleanly, so the faulted commit's journal
+        // frame and slab bytes did reach storage; replay keeps it, and
+        // the post-failure durable commit landed too.
+        let volume = Volume::open(&root).expect("reopen");
+        assert_eq!(volume.head_tx(), 3);
+        assert_eq!(
+            volume
+                .get("main", "after.bin")
+                .expect("post-failure commit"),
+            b"recovered"
+        );
+        assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var("AGENTFS_SYNC_FAULT_ROOT").expect("fault root"));
+    let volume = Volume::open(&root).expect("child open");
+    let failed = volume.put("main", "failed.bin", b"unlucky".to_vec());
+    assert!(
+        failed.is_err(),
+        "injected {kind} fsync failure must fail the durable commit"
+    );
+    // The dirty slab ids were re-queued, the journal still accepts
+    // appends, and a later commit joins a fresh flush round that succeeds.
+    volume
+        .put("main", "after.bin", b"recovered".to_vec())
+        .expect("commit after fsync failure");
+    std::process::exit(0);
+}
+
+#[test]
+fn sync_group_slab_fsync_failure_fails_commit_and_recovers() {
+    sync_group_fsync_failure_case(
+        "sync_group_slab_fsync_failure_fails_commit_and_recovers",
+        "slab",
+    );
+}
+
+#[test]
+fn sync_group_journal_fsync_failure_fails_commit_and_recovers() {
+    sync_group_fsync_failure_case(
+        "sync_group_journal_fsync_failure_fails_commit_and_recovers",
+        "journal",
+    );
 }
