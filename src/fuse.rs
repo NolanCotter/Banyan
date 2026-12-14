@@ -36,6 +36,7 @@ struct FuseNode {
     object: u64,
     size: u64,
     modified_tx: u64,
+    mtime: SystemTime,
     key: String,
     attrs: BTreeMap<String, String>,
     children: BTreeMap<String, usize>,
@@ -50,6 +51,7 @@ impl FuseNode {
             object: 0,
             size: 0,
             modified_tx: 0,
+            mtime: SystemTime::now(),
             key,
             attrs: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -72,6 +74,7 @@ impl FuseNode {
             object,
             size,
             modified_tx,
+            mtime: SystemTime::now(),
             key: path,
             attrs,
             children: BTreeMap::new(),
@@ -123,6 +126,7 @@ pub struct AgentFuse {
     next_fh: u64,
     next_orphan: u64,
     handles: HashMap<u64, OpenHandle>,
+    directories: HashMap<u64, Vec<String>>,
     detached: BTreeMap<String, u64>,
     inode_overrides: HashMap<String, u64>,
 }
@@ -372,6 +376,7 @@ impl AgentFuse {
             next_fh: 1,
             next_orphan: 1,
             handles: HashMap::new(),
+            directories: HashMap::new(),
             detached: BTreeMap::new(),
             inode_overrides: HashMap::new(),
         }
@@ -379,7 +384,16 @@ impl AgentFuse {
 
     fn refresh(&mut self) -> Result<()> {
         let files = self.volume.list(&self.worldline, "/")?;
-        let (nodes, omitted_conflicts, ino_index) = build_nodes(&files, &mut self.inodes);
+        let (mut nodes, omitted_conflicts, ino_index) = build_nodes(&files, &mut self.inodes);
+        // A transaction ID is not a Unix timestamp. Keep unchanged sources
+        // stable within a mount; remounts conservatively invalidate build caches.
+        for node in &mut nodes {
+            if let Some(old) = self.node(node.ino) {
+                if old.object == node.object && old.modified_tx == node.modified_tx {
+                    node.mtime = old.mtime;
+                }
+            }
+        }
         self.inodes.retain_nodes(&nodes);
         self.nodes = nodes;
         self.ino_index = ino_index;
@@ -565,6 +579,7 @@ impl AgentFuse {
     /// all of them instead of leaving sibling nodes with stale sizes.
     fn update_object_nodes(&mut self, key: &str, size: u64, modified_tx: u64) {
         let object = self.object_for_key(key);
+        let now = SystemTime::now();
         for node in &mut self.nodes {
             let same = match object {
                 Some(object) if object != 0 => node.object == object,
@@ -573,6 +588,7 @@ impl AgentFuse {
             if same {
                 node.size = size;
                 node.modified_tx = modified_tx;
+                node.mtime = now;
             }
         }
     }
@@ -960,7 +976,7 @@ impl AgentFuse {
         let default_gid = unsafe { libc::getgid() };
         let uid = Self::numeric_attr(node, POSIX_UID_ATTR, default_uid, 10);
         let gid = Self::numeric_attr(node, POSIX_GID_ATTR, default_gid, 10);
-        let time = UNIX_EPOCH + Duration::from_secs(node.modified_tx);
+        let time = node.mtime;
         let directory_links = node
             .children
             .values()
@@ -1866,7 +1882,12 @@ impl Filesystem for AgentFuse {
                 return;
             }
         }
-        if self.refresh().is_err() {
+        let indexed = if exists {
+            self.refresh()
+        } else {
+            self.index_created_file(parent, &key)
+        };
+        if indexed.is_err() {
             reply.error(libc::EIO);
             return;
         }
@@ -2257,6 +2278,36 @@ impl Filesystem for AgentFuse {
         }
     }
 
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::Directory {
+            reply.error(libc::ENOTDIR);
+            return;
+        }
+        // Directory cookies must survive deletion of earlier entries during
+        // recursive cleanup. Resolve current inodes, not stale node indices.
+        let names = node.children.keys().cloned().collect();
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.directories.insert(fh, names);
+        reply.opened(fh, 0);
+    }
+
+    fn releasedir(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        self.directories.remove(&fh);
+        reply.ok();
+    }
+
     fn readdir(
         &mut self,
         _req: &Request<'_>,
@@ -2278,30 +2329,17 @@ impl Filesystem for AgentFuse {
         } else {
             node.parent
         };
-        let mut entries = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (parent, FileType::Directory, "..".to_string()),
-        ];
-        entries.extend(node.children.iter().map(|(name, child)| {
-            let child_ino = self
-                .nodes
-                .get(*child)
-                .map(|node| node.ino)
-                .unwrap_or(ROOT_INO);
-            let kind = self
-                .node(child_ino)
-                .map(|node| match node.kind {
-                    NodeKind::Directory => FileType::Directory,
-                    NodeKind::File => FileType::RegularFile,
-                    NodeKind::Symlink => FileType::Symlink,
-                    NodeKind::Fifo => FileType::NamedPipe,
-                })
-                .unwrap_or(FileType::RegularFile);
-            (child_ino, kind, name.clone())
-        }));
-        for (index, (entry_ino, kind, name)) in
-            entries.into_iter().enumerate().skip(offset as usize)
-        {
+        let Some(names) = self.directories.get(&_fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        for (index, entry_ino, name, child) in self.dir_entries(node, parent, names, offset) {
+            let kind = match child.kind {
+                NodeKind::Directory => FileType::Directory,
+                NodeKind::File => FileType::RegularFile,
+                NodeKind::Symlink => FileType::Symlink,
+                NodeKind::Fifo => FileType::NamedPipe,
+            };
             if reply.add(entry_ino, (index + 1) as i64, kind, name) {
                 break;
             }
@@ -2330,31 +2368,72 @@ impl Filesystem for AgentFuse {
         } else {
             node.parent
         };
-        let self_attr = self.attr(ino, node);
-        let parent_attr = self
-            .node(parent)
-            .map(|parent_node| self.attr(parent, parent_node))
-            .unwrap_or_else(|| self.attr(parent, node));
-        let mut entries = vec![
-            (ino, ".".to_string(), self_attr),
-            (parent, "..".to_string(), parent_attr),
-        ];
-        entries.extend(node.children.iter().map(|(name, child)| {
-            let child_node = self.nodes.get(*child);
-            let child_ino = child_node.map(|node| node.ino).unwrap_or(ROOT_INO);
-            let attr = child_node
-                .map(|node| self.attr(child_ino, node))
-                .unwrap_or_else(|| self.attr(child_ino, node));
-            (child_ino, name.clone(), attr)
-        }));
-        for (index, (entry_ino, name, attr)) in
-            entries.into_iter().enumerate().skip(offset as usize)
-        {
+        let Some(names) = self.directories.get(&_fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        for (index, entry_ino, name, child) in self.dir_entries(node, parent, names, offset) {
+            let attr = self.attr(entry_ino, child);
             if reply.add(entry_ino, (index + 1) as i64, name, &TTL, &attr, 0) {
                 break;
             }
         }
         reply.ok();
+    }
+}
+
+impl AgentFuse {
+    fn dir_entries<'a>(
+        &'a self,
+        node: &'a FuseNode,
+        parent: u64,
+        names: &'a [String],
+        offset: i64,
+    ) -> impl Iterator<Item = (usize, u64, &'a str, &'a FuseNode)> {
+        (offset as usize..names.len() + 2).filter_map(move |i| {
+            let (name, child) = match i {
+                0 => (".", node),
+                1 => ("..", self.node(parent)?),
+                _ => {
+                    let name = names[i - 2].as_str();
+                    (name, &self.nodes[*node.children.get(name)?])
+                }
+            };
+            Some((i, child.ino, name, child))
+        })
+    }
+
+    // A new leaf cannot change sibling mappings. Avoid rebuilding every
+    // inode for each compiler output; ambiguous projections still refresh.
+    fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
+        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+            return self.refresh();
+        }
+        let Some(&dir) = self.ino_index.get(&parent) else {
+            return self.refresh();
+        };
+        let file = self.volume.stat(&self.worldline, key)?;
+        if file.path != key {
+            return self.refresh();
+        }
+        let ino = self.inodes.inode_for(key, file.object);
+        if self.ino_index.contains_key(&ino) {
+            return self.refresh();
+        }
+        let index = self.nodes.len();
+        let name = key.rsplit('/').next().unwrap_or(key);
+        self.nodes[dir].children.insert(name.to_owned(), index);
+        self.ino_index.insert(ino, index);
+        self.nodes.push(FuseNode::file(
+            ino,
+            parent,
+            file.object,
+            file.size,
+            file.modified_tx,
+            file.path,
+            file.attrs,
+        ));
+        Ok(())
     }
 }
 

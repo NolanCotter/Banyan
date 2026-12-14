@@ -1,8 +1,10 @@
 # AgentFS
 
-A Linux filesystem for AI agents. Fork a workspace, let an agent edit its own
-copy, then review the diff and merge the changes you want. Branches share
-unchanged file data.
+A Linux filesystem for branchable development workspaces. Mount a branch as
+a directory, edit it with ordinary tools, then review and merge the changes.
+Branches share unchanged file data.
+
+[Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
 
 [Download the latest release](https://github.com/NolanCotter/agentfs/releases/latest) · [Version history](CHANGELOG.md) · [CLI and API reference](REFERENCE.md) · [Operations](docs/OPERATIONS.md)
 

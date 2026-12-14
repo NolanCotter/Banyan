@@ -1,5 +1,5 @@
 use agentfs::{
-    volume_identity_at, Capability, Durability, Error, MergePreference, QueryFilter,
+    volume_identity_at, Capability, DiffKind, Durability, Error, MergePreference, QueryFilter,
     ReplicationCoordinator, Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
 };
 use std::collections::BTreeMap;
@@ -12,6 +12,34 @@ fn new_volume() -> (TempDir, Volume) {
     let root = temp.path().join("volume");
     let volume = Volume::create(&root).expect("create volume");
     (temp, volume)
+}
+
+#[test]
+fn sparse_diff_preserves_order_direction_and_payload_semantics() {
+    let (_dir, v) = new_volume();
+    let files = (0..1024)
+        .map(|i| WriteFile::new(format!("f{i:04}"), vec![1]))
+        .collect();
+    v.put_batch("main", files).unwrap();
+    v.fork("main", "trial").unwrap();
+    assert!(v.diff("main", "trial").unwrap().is_empty());
+    v.put("trial", "f0512", vec![2, 3]).unwrap();
+    v.put("trial", "f0513", vec![1]).unwrap();
+    v.put("trial", "a", vec![4]).unwrap();
+    v.delete_batch("trial", &["f1023".into()]).unwrap();
+    let changes = v.diff("main", "trial").unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0].path, "a");
+    assert_eq!(changes[0].kind, DiffKind::Added);
+    assert_eq!(changes[1].path, "f0512");
+    assert_eq!(changes[1].kind, DiffKind::Modified);
+    assert_eq!(changes[1].left_size, Some(1));
+    assert_eq!(changes[1].right_size, Some(2));
+    assert_eq!(changes[2].path, "f1023");
+    assert_eq!(changes[2].kind, DiffKind::Removed);
+    let reverse = v.diff("trial", "main").unwrap();
+    assert_eq!(reverse[0].kind, DiffKind::Removed);
+    assert_eq!(reverse[2].kind, DiffKind::Added);
 }
 
 fn copy_dir_recursive(source: &Path, destination: &Path) {

@@ -114,6 +114,7 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use bincode::Options as _;
+use im::ordmap::DiffItem;
 use im::OrdMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -3422,35 +3423,31 @@ impl Volume {
             .get(right)
             .ok_or_else(|| Error::WorldlineNotFound(right.into()))?;
 
-        let mut keys = BTreeSet::new();
-        keys.extend(left_world.files.iter().map(|(key, _)| key.clone()));
-        keys.extend(right_world.files.iter().map(|(key, _)| key.clone()));
-
+        // Skip shared subtrees, but ignore transaction-only metadata changes.
         let mut out = Vec::new();
-        for path in keys {
-            let l = left_world.files.get(&path);
-            let r = right_world.files.get(&path);
-            let entry = match (l, r) {
-                (None, Some(right_meta)) => DiffEntry {
+        for change in left_world.files.diff(&right_world.files) {
+            let entry = match change {
+                DiffItem::Add(path, right_meta) => DiffEntry {
                     path: path.clone(),
                     kind: DiffKind::Added,
                     left_size: None,
                     right_size: Some(right_meta.size),
                 },
-                (Some(left_meta), None) => DiffEntry {
+                DiffItem::Remove(path, left_meta) => DiffEntry {
                     path: path.clone(),
                     kind: DiffKind::Removed,
                     left_size: Some(left_meta.size),
                     right_size: None,
                 },
-                (Some(left_meta), Some(right_meta)) if !same_payload(left_meta, right_meta) => {
-                    DiffEntry {
-                        path: path.clone(),
-                        kind: DiffKind::Modified,
-                        left_size: Some(left_meta.size),
-                        right_size: Some(right_meta.size),
-                    }
-                }
+                DiffItem::Update {
+                    old: (path, left_meta),
+                    new: (_, right_meta),
+                } if !same_payload(left_meta, right_meta) => DiffEntry {
+                    path: path.clone(),
+                    kind: DiffKind::Modified,
+                    left_size: Some(left_meta.size),
+                    right_size: Some(right_meta.size),
+                },
                 _ => continue,
             };
             out.push(entry);

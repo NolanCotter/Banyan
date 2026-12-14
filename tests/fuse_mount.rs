@@ -192,6 +192,14 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
 
     fs::create_dir(root.join("dir")).unwrap();
     fs::write(root.join("dir/file"), b"hello").unwrap();
+    let source = root.join("dir/file");
+    let before = fs::metadata(&source).unwrap().modified().unwrap();
+    fs::write(root.join("dir/other"), b"x").unwrap();
+    assert_eq!(before, fs::metadata(&source).unwrap().modified().unwrap());
+    let build = std::time::SystemTime::now();
+    fs::write(&source, b"hello").unwrap();
+    assert!(fs::metadata(&source).unwrap().modified().unwrap() >= build);
+    fs::remove_file(root.join("dir/other")).unwrap();
     fs::rename(root.join("dir/file"), root.join("dir/renamed")).unwrap();
     assert_eq!(fs::read(root.join("dir/renamed")).unwrap(), b"hello");
     symlink("dir/renamed", root.join("link-to-renamed")).unwrap();
