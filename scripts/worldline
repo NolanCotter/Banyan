@@ -111,16 +111,12 @@ def reserve(ref, drive, snapshot=False):
         yield
 
 
-def resolve(label):
+def reference(label, file):
     ref = HOME / "refs" / label
-    if not ref.exists():
-        raise RuntimeError(f"unknown workspace: {label}")
-    with ref.open() as file:
-        fcntl.flock(file, fcntl.LOCK_SH)
-        if not ref.exists() or not os.path.samestat(os.fstat(file.fileno()), ref.stat()):
-            raise RuntimeError("workspace creation failed; retry")
-        raw = file.read().strip()
-        drive = name(raw.removeprefix("@"))
+    if not ref.exists() or not os.path.samestat(os.fstat(file.fileno()), ref.stat()):
+        raise RuntimeError("workspace creation failed; retry")
+    raw = file.read().strip()
+    drive = name(raw.removeprefix("@"))
     root = HOME / "drives" / drive
     branch = "main" if label == drive else label
     if raw.startswith("@") or (root / "snapshots" / label).exists():
@@ -128,10 +124,58 @@ def resolve(label):
     return root, branch
 
 
+def resolve(label):
+    ref = HOME / "refs" / label
+    if not ref.exists():
+        raise RuntimeError(f"unknown workspace: {label}")
+    with ref.open() as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+        return reference(label, file)
+
+
+def recover_reference(label):
+    ref = HOME / "refs" / label
+    with ref.open() as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root, branch = reference(label, file)
+        if root.exists():
+            # No in-flight RPC may commit after we check the journal.
+            with (root / "startup.lock").open("a") as lock, \
+                    (root / "volume/writer.lock").open("r+") as writer:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                # A stale socket can outlive its writer, and a daemon started
+                # directly can own the volume before publishing its socket.
+                try:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError(f"run worldline stop {root.name} before recovery") from None
+                rows = json.loads(subprocess.check_output(
+                    [binary("afs"), "worldlines", root / "volume", "--json"]))
+                names = {row["worldline"] for row in rows}
+                if "main" not in names:
+                    raise RuntimeError("cannot verify volume")
+                if branch in names:
+                    return {"workspace": label, "state": "committed"}
+                return archive_reference(ref)
+        if branch != "main":
+            raise RuntimeError("backing drive missing; reference preserved")
+        return archive_reference(ref)
+
+
+def archive_reference(ref):
+    backup = Path(tempfile.mkdtemp(dir=ref.parent, prefix=".recovered-"))
+    ref.rename(backup / ref.name)
+    sync_dir(backup)
+    sync_dir(ref.parent)
+    return {"workspace": ref.name, "state": "unreserved", "backup": str(backup / ref.name)}
+
+
 def dispatch(args):
     os.umask(0o077)
     refs = HOME / "refs"
     refs.mkdir(parents=True, exist_ok=True)
+    if args.op == "recover":
+        return recover_reference(args.workspace)
     if args.op == "create":
         root = HOME / "drives" / args.workspace
         ref = refs / args.workspace
@@ -217,6 +261,8 @@ def dispatch(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
+    recover = commands.add_parser("recover", help="check an interrupted workspace reservation offline")
+    recover.add_argument("workspace", type=name)
     remote = commands.add_parser("run", help="run WORKSPACE --host HOST -- COMMAND ...")
     remote.add_argument("workspace", type=name)
     remote.add_argument("--host", required=True)
