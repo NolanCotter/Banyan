@@ -1,10 +1,28 @@
-# AgentFS
+# Worldline
 
 A Linux filesystem for branchable development workspaces. Mount a branch as
 a directory, edit it with ordinary tools, then review and merge the changes.
 Branches share unchanged file data.
 
-[Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
+Worldline is the developer interface to this repository's AgentFS storage
+engine. It is not Turso's AgentFS. The Rust crate, storage format and `afs`
+maintenance commands keep their existing names. The signed v0.1.161 release
+contains the engine only; build from source for the daemon and MCP server.
+
+```sh
+scripts/install-worldline
+worldline create dev --size 100GB
+worldline fork dev experiment --storage 2GB --files 50000 --expires 2h
+worldline mount experiment
+echo 'first draft' > ~/Worldline/experiment/notes.txt
+worldline unmount experiment
+worldline diff experiment
+```
+
+The example assumes `$HOME/.local/bin` is on `PATH` and Linux FUSE 3 is
+available. The size limits apply to logical files, not total disk use.
+
+[Workspaces and MCP](docs/WORLDLINE.md) · [Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
 
 [Download the latest release](https://github.com/NolanCotter/agentfs/releases/latest) · [Version history](CHANGELOG.md) · [CLI and API reference](REFERENCE.md) · [Operations](docs/OPERATIONS.md)
 
@@ -14,7 +32,7 @@ Branches share unchanged file data.
 > to `.journal2`. Older binaries refuse upgraded volumes. Before upgrading,
 > [verify a backup](docs/OPERATIONS.md) and keep the old binary for rollback.
 
-## Try a branch
+## Using the engine directly
 
 Build from source on Linux with Rust and Cargo, or use the signed Linux x86-64
 binary from [Releases](https://github.com/NolanCotter/agentfs/releases).

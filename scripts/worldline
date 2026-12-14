@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Manage local Worldline development drives."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -87,6 +89,28 @@ def rpc(root, op, **fields):
         return result["result"]
 
 
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def reserve(ref, drive, snapshot=False):
+    # Publish a populated, locked inode in one link. Readers never observe
+    # an empty file, even if the creating process dies before the RPC.
+    with tempfile.NamedTemporaryFile(dir=ref.parent, prefix=".ref-") as tmp:
+        fcntl.flock(tmp, fcntl.LOCK_EX)
+        tmp.write((("@" if snapshot else "") + drive).encode())
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.link(tmp.name, ref)
+        sync_dir(ref.parent)
+        yield
+
+
 def resolve(label):
     ref = HOME / "refs" / label
     if not ref.exists():
@@ -95,10 +119,11 @@ def resolve(label):
         fcntl.flock(file, fcntl.LOCK_SH)
         if not ref.exists() or not os.path.samestat(os.fstat(file.fileno()), ref.stat()):
             raise RuntimeError("workspace creation failed; retry")
-        drive = name(file.read().strip())
+        raw = file.read().strip()
+        drive = name(raw.removeprefix("@"))
     root = HOME / "drives" / drive
     branch = "main" if label == drive else label
-    if (root / "snapshots" / label).exists():
+    if raw.startswith("@") or (root / "snapshots" / label).exists():
         branch = "@" + label
     return root, branch
 
@@ -109,20 +134,28 @@ def dispatch(args):
     refs.mkdir(parents=True, exist_ok=True)
     if args.op == "create":
         root = HOME / "drives" / args.workspace
-        with (refs / args.workspace).open("x") as ref:
-            fcntl.flock(ref, fcntl.LOCK_EX)
+        ref = refs / args.workspace
+        with reserve(ref, args.workspace):
             try:
-                root.mkdir(parents=True)
-                subprocess.run([binary("afs"), "init", root / "volume"], check=True, stdout=sys.stderr)
+                root.parent.mkdir(parents=True, exist_ok=True)
+                if root.exists():
+                    raise RuntimeError("drive directory already exists; inspect it before recovery")
+                staging = Path(tempfile.mkdtemp(dir=root.parent, prefix=".init-"))
+                subprocess.run([binary("afs"), "init", staging / "volume"], check=True, stdout=sys.stderr)
                 if args.size:
-                    (root / "policies").mkdir()
-                    (root / "policies/main.json").write_text(json.dumps({"storage": args.size}))
-                ref.write(args.workspace)
-                ref.flush()
-                os.fsync(ref.fileno())
+                    (staging / "policies").mkdir()
+                    with (staging / "policies/main.json").open("x") as policy:
+                        json.dump({"storage": args.size}, policy)
+                        policy.flush()
+                        os.fsync(policy.fileno())
+                    sync_dir(staging / "policies")
+                sync_dir(staging)
+                staging.rename(root)
             except Exception:
-                Path(ref.name).unlink()
+                ref.unlink()
+                sync_dir(refs)
                 raise
+            sync_dir(root.parent)
         return rpc(root, "status")
     root, branch = resolve(args.workspace)
     if args.op in ("fork", "snapshot", "restore"):
@@ -130,20 +163,13 @@ def dispatch(args):
             raise RuntimeError("restore requires a snapshot; fork and snapshot require a live workspace")
         if args.target == "main":
             raise RuntimeError("main is reserved")
-        with (refs / args.target).open("x") as ref:
-            fcntl.flock(ref, fcntl.LOCK_EX)
-            ref.write(root.name)
-            ref.flush()
-            os.fsync(ref.fileno())
+        ref = refs / args.target
+        with reserve(ref, root.name, args.op == "snapshot"):
             fields = {}
             if args.op in ("fork", "restore"):
                 fields["limits"] = {"storage": args.storage, "files": args.files,
                                     "commits_per_second": args.rate, "protected": args.protect,
                                     "expires_at": int(time.time()) + args.expires if args.expires else None}
-            marker = root / "snapshots" / args.target
-            if args.op == "snapshot":
-                marker.parent.mkdir(exist_ok=True)
-                marker.touch(exist_ok=False)
             try:
                 return rpc(root, args.op, source=branch.removeprefix("@"), target=args.target, **fields)
             except Rejected:
@@ -151,15 +177,34 @@ def dispatch(args):
                 # A disconnect may instead mean the commit succeeded.
                 expected = ("@" if args.op == "snapshot" else "") + args.target
                 if expected not in rpc(root, "status")["branches"]:
-                    if args.op == "snapshot":
-                        marker.unlink()
-                    Path(ref.name).unlink()
+                    ref.unlink()
+                    sync_dir(refs)
                 raise
     if args.op in ("merge", "diff"):
         source, target = (branch, "main") if args.op == "merge" else ("main", branch)
         return rpc(root, args.op, source=source, target=target)
     if args.op == "status":
         return rpc(root, "status")
+    if args.op == "run":
+        helper = binary("worldline-remote")
+        if not shutil.which(helper):
+            raise RuntimeError("worldline-remote is not installed")
+        if not args.command:
+            raise RuntimeError("provide a command after --")
+        path = rpc(root, "status")["mounts"].get(branch)
+        owned = path is None
+        if owned:
+            point = Path.home() / "Worldline" / args.workspace
+            point.mkdir(parents=True, exist_ok=True)
+            path = rpc(root, "mount", branch=branch, path=str(point.resolve()))["mount"]
+        try:
+            if not os.path.ismount(path):
+                raise RuntimeError("workspace is not mounted")
+            returncode = subprocess.call([helper, path, "--host", args.host, "--", *args.command])
+        finally:
+            if owned:
+                rpc(root, "unmount", branch=branch)
+        raise SystemExit(returncode)
     if args.op == "destroy" and not args.confirm:
         raise RuntimeError("pass --confirm to retire this branch; history is retained")
     if args.op == "mount":
@@ -172,6 +217,9 @@ def dispatch(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
+    remote = commands.add_parser("run", help="run WORKSPACE --host HOST -- COMMAND ...")
+    remote.add_argument("workspace", type=name)
+    remote.add_argument("--host", required=True)
     for op in ("create", "fork", "snapshot", "restore", "mount", "unmount", "diff", "merge", "status", "usage", "destroy"):
         command = commands.add_parser(op)
         command.add_argument("workspace", type=name)
@@ -190,7 +238,14 @@ def main():
         if op == "mount":
             command.add_argument("path", type=Path, nargs="?")
     try:
-        print(json.dumps(dispatch(parser.parse_args()), indent=2))
+        argv = sys.argv[1:]
+        command = []
+        if argv[:1] == ["run"] and "--" in argv:
+            split = argv.index("--")
+            argv, command = argv[:split], argv[split + 1:]
+        args = parser.parse_args(argv)
+        args.command = command
+        print(json.dumps(dispatch(args), indent=2))
     except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as exc:
         sys.exit(f"worldline: {exc}")
 
