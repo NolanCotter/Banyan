@@ -34,6 +34,13 @@ fn immutable_v1_volume_fixture_remains_readable() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v1");
     copy_dir_recursive(&fixture, &root);
+    // Restore the secret-key custody mode (0600) git cannot record — see the
+    // v2 WAL fixture test.
+    std::fs::set_permissions(
+        root.join("capability.key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod fixture capability.key");
 
     assert_eq!(
         std::fs::read(root.join("VOLUME")).unwrap(),
@@ -68,6 +75,14 @@ fn immutable_v2_wal_fixture_remains_readable() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v2-wal");
     copy_dir_recursive(&fixture, &root);
+    // git cannot record the secret-key custody mode (0600) the fixture was
+    // generated with — restore it on the copy or doctor's capability check
+    // correctly reports unhealthy.
+    std::fs::set_permissions(
+        root.join("capability.key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod fixture capability.key");
 
     // The fixture's only committed transaction lives in the WAL stream: a v1
     // scan sees just the frozen genesis segment while the anchor records the
