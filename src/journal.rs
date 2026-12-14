@@ -7,9 +7,20 @@ use std::path::{Path, PathBuf};
 
 const MAX_FRAME_LEN: u32 = 512 * 1024 * 1024;
 
+/// Maximum stored-entry length (48-byte slab entry header + tagged
+/// payload) for a chunk to ride inside a `CommitGroupV2` journal record
+/// instead of being written to a slab in the commit path. Larger chunks
+/// keep the slab-first ordering.
+pub(crate) const WAL_MAX_INLINE: usize = 128 * 1024;
+
 pub(crate) struct JournalWriter {
     pub id: u64,
     pub len: u64,
+    /// True when this writer appends to a `.journal2` segment (the N8 WAL
+    /// stream). Derived from the segment path suffix at open so rotation
+    /// and upgrade paths always create the next segment in the same
+    /// stream.
+    journal2: bool,
     file: File,
     /// Set when a frame write failed partway. The segment tail is then torn
     /// and any later valid frame would sit after it: reopen recovery stops
@@ -20,6 +31,7 @@ pub(crate) struct JournalWriter {
 
 impl JournalWriter {
     pub(crate) fn open(id: u64, path: PathBuf) -> Result<Self> {
+        let journal2 = is_journal2_path(&path);
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -30,8 +42,13 @@ impl JournalWriter {
             id,
             file,
             len,
+            journal2,
             poisoned: false,
         })
+    }
+
+    pub(crate) fn is_journal2(&self) -> bool {
+        self.journal2
     }
 
     /// Open without creating or requesting write access, so read-only
@@ -39,6 +56,7 @@ impl JournalWriter {
     /// as a never-written placeholder (length 0) for volumes whose journal
     /// has no segments yet.
     pub(crate) fn open_readonly(id: u64, path: PathBuf) -> Result<Self> {
+        let journal2 = is_journal2_path(&path);
         let file = OpenOptions::new().read(true).open(path)?;
         let metadata = file.metadata()?;
         let len = if metadata.is_file() {
@@ -50,6 +68,7 @@ impl JournalWriter {
             id,
             file,
             len,
+            journal2,
             poisoned: false,
         })
     }
@@ -95,6 +114,27 @@ impl JournalWriter {
 
 pub(crate) fn journal_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.journal"))
+}
+
+/// N8 WAL segment path. `.journal2` names are deliberately invisible to
+/// `journal_id_from_path` (the v1 glob) so an old binary sees only the
+/// frozen `.journal` prefix — while `journal.anchor` records the
+/// combined newest id, which makes it refuse loudly instead of silently
+/// truncating at the first undecodable v2 frame.
+pub(crate) fn journal2_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:016x}.journal2"))
+}
+
+pub(crate) fn segment_path(dir: &Path, id: u64, journal2: bool) -> PathBuf {
+    if journal2 {
+        journal2_path(dir, id)
+    } else {
+        journal_path(dir, id)
+    }
+}
+
+pub(crate) fn is_journal2_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "journal2")
 }
 
 /// Durable record of the highest journal segment id this volume has ever
@@ -216,6 +256,12 @@ pub(crate) fn journal_id_from_path(path: &Path) -> Option<u64> {
     u64::from_str_radix(stem, 16).ok()
 }
 
+pub(crate) fn journal2_id_from_path(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".journal2")?;
+    u64::from_str_radix(stem, 16).ok()
+}
+
 pub(crate) fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
     // `exists()` cannot distinguish "no journal dir" from "cannot stat
@@ -234,6 +280,40 @@ pub(crate) fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
         }
     }
     segments.sort_by_key(|(id, _)| *id);
+    Ok(segments)
+}
+
+/// Union of the v1 (`.journal`) and WAL (`.journal2`) segment streams in
+/// one combined id space, sorted by id. `journal_segments` stays
+/// v1-only: it is the old binary's view, and the anchor tripwire relies
+/// on v2 segment ids being invisible to it. The same id appearing in
+/// both suffixes is corruption (ids are allocated from one sequence), so
+/// it fails loudly instead of replaying ambiguously.
+pub(crate) fn combined_journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut segments = journal_segments(dir)?;
+    match std::fs::metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if let Some(id) = journal2_id_from_path(&path) {
+                    segments.push((id, path));
+                }
+            }
+        }
+    }
+    segments.sort_by_key(|(id, _)| *id);
+    for pair in segments.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(Error::CorruptJournal(format!(
+                "duplicate journal segment id {} in both streams ({} and {}); refusing ambiguous replay",
+                pair[0].0,
+                pair[0].1.display(),
+                pair[1].1.display()
+            )));
+        }
+    }
     Ok(segments)
 }
 
@@ -264,8 +344,13 @@ pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>
         let mut tx_bytes = [0u8; 8];
         crate::slab::read_exact_at(&file, &mut tx_bytes, pos + 8 + 4)?;
         let tx = u64::from_le_bytes(tx_bytes);
-        first.get_or_insert(tx);
-        last = Some(tx);
+        // Backfill markers carry tx == through_tx (<= the surrounding
+        // commits), so the range is min/max over frames rather than
+        // first/last: for monotonic v1 streams the two are identical,
+        // and a segment ending in a Backfill marker must still report
+        // the highest namespace tx it contains.
+        first = Some(first.map_or(tx, |current: u64| current.min(tx)));
+        last = Some(last.map_or(tx, |current: u64| current.max(tx)));
         pos += 8 + frame_len;
     }
     Ok(match (first, last) {
@@ -316,7 +401,10 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
 
 #[cfg(test)]
 mod tests {
-    use super::for_each_journal_event;
+    use super::{
+        combined_journal_segments, for_each_journal_event, is_journal2_path, journal2_id_from_path,
+        journal2_path, journal_id_from_path, journal_path,
+    };
     use std::io::Write as _;
 
     #[test]
@@ -335,5 +423,118 @@ mod tests {
         let end = for_each_journal_event(&path, &mut |_| count += 1).unwrap();
         assert_eq!(end, 0);
         assert_eq!(count, 0);
+    }
+
+    /// The compat tripwire in miniature: a `.journal2` segment is
+    /// invisible to the v1 scan (`journal_id_from_path` / `journal_segments`)
+    /// but visible to the combined scan, in id order.
+    #[test]
+    fn journal2_segments_are_invisible_to_v1_scan_but_visible_combined() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for name in [
+            "0000000000000001.journal",
+            "0000000000000002.journal2",
+            "0000000000000003.journal2",
+            // A fake .journal2 file that is not a segment name at all.
+            "scratch.journal2",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        assert_eq!(journal_id_from_path(&journal2_path(dir, 2)), None);
+        assert_eq!(journal2_id_from_path(&journal2_path(dir, 2)), Some(2));
+        assert!(is_journal2_path(&journal2_path(dir, 2)));
+        assert!(!is_journal2_path(&journal_path(dir, 2)));
+
+        let v1 = super::journal_segments(dir).unwrap();
+        assert_eq!(v1, vec![(1, journal_path(dir, 1))]);
+
+        let combined = combined_journal_segments(dir).unwrap();
+        assert_eq!(
+            combined,
+            vec![
+                (1, journal_path(dir, 1)),
+                (2, journal2_path(dir, 2)),
+                (3, journal2_path(dir, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_events_round_trip_through_journal2_frames() {
+        use crate::types::Event;
+        let temp = tempfile::tempdir().unwrap();
+        let path = journal2_path(temp.path(), 7);
+        let mut writer = super::JournalWriter::open(7, path.clone()).unwrap();
+        assert!(writer.is_journal2());
+        writer
+            .append(&Event::Backfill {
+                tx: 3,
+                through_tx: 3,
+            })
+            .unwrap();
+        writer
+            .append(&Event::CommitGroupV2 {
+                tx: 4,
+                batches: Vec::new(),
+                payloads: vec![([9u8; 32], vec![1, 2, 3, 4])],
+            })
+            .unwrap();
+        writer.sync().unwrap();
+
+        let mut seen = Vec::new();
+        for_each_journal_event(&path, &mut |event| seen.push(event)).unwrap();
+        assert_eq!(seen.len(), 2);
+        match &seen[0] {
+            Event::Backfill { tx, through_tx } => assert_eq!((*tx, *through_tx), (3, 3)),
+            other => panic!("expected backfill marker, got {other:?}"),
+        }
+        match &seen[1] {
+            Event::CommitGroupV2 {
+                tx,
+                batches,
+                payloads,
+            } => {
+                assert_eq!(*tx, 4);
+                assert!(batches.is_empty());
+                assert_eq!(payloads, &vec![([9u8; 32], vec![1, 2, 3, 4])]);
+            }
+            other => panic!("expected WAL commit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v1_view_refuses_when_anchor_records_a_wal_segment() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(journal_path(dir, 1), b"").unwrap();
+        std::fs::write(journal2_path(dir, 2), b"").unwrap();
+        super::write_journal_anchor(dir, 2).unwrap();
+
+        // An old binary only scans `.journal` names: it sees newest 1 under
+        // an anchor of 2 and must refuse instead of replaying a short head.
+        let v1 = super::journal_segments(dir).unwrap();
+        let error = super::verify_journal_anchor(dir, &v1).unwrap_err();
+        assert!(
+            format!("{error}").contains("refusing silent replay"),
+            "{error}"
+        );
+
+        // The N8 combined view is complete and verifies.
+        let combined = combined_journal_segments(dir).unwrap();
+        super::verify_journal_anchor(dir, &combined).unwrap();
+    }
+
+    #[test]
+    fn combined_scan_rejects_duplicate_segment_id_across_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(journal_path(dir, 4), b"").unwrap();
+        std::fs::write(journal2_path(dir, 4), b"").unwrap();
+        let error = combined_journal_segments(dir).unwrap_err();
+        assert!(
+            format!("{error}").contains("duplicate journal segment id 4"),
+            "{error}"
+        );
     }
 }

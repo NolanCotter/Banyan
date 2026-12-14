@@ -14,9 +14,17 @@ impl Volume {
         let mut replay_state = state.clone();
         let mut hashes = BTreeSet::new();
         collect_event_chunk_hashes(event, &mut hashes);
+        let inline = event_inline_payloads(event);
         let mut chunks = Vec::with_capacity(hashes.len());
         for hash in hashes {
-            chunks.push(self.read_stored_replication_chunk(&hash)?);
+            chunks.push(match inline.get(&hash) {
+                Some(payload) => ReplicationChunk {
+                    hash,
+                    tagged: true,
+                    payload: payload.clone(),
+                },
+                None => self.read_stored_replication_chunk(&hash)?,
+            });
         }
         let event_bytes = bincode::serialize(event)?;
         apply_event(&mut replay_state, event)?;
@@ -58,13 +66,18 @@ impl Volume {
 
         let expected = after_tx + 1;
         let mut events = Vec::new();
-        for (_, path) in journal_segments(&self.root.join("journal"))? {
+        for (_, path) in combined_journal_segments(&self.root.join("journal"))? {
             if let Some((_, last_tx)) = journal_segment_tx_range(&path)? {
                 if last_tx < expected {
                     continue;
                 }
             }
             for_each_journal_event(&path, &mut |event| {
+                // Maintenance markers mirror a past commit's tx: never a
+                // replication frame of their own.
+                if matches!(event, Event::Backfill { .. }) {
+                    return;
+                }
                 if event.tx() >= expected && events.len() < max_frames {
                     events.push(event);
                 }
@@ -100,9 +113,17 @@ impl Volume {
             let base_state_digest = canonical_state_digest(&replay_state);
             let mut hashes = BTreeSet::new();
             collect_event_chunk_hashes(&event, &mut hashes);
+            let inline = event_inline_payloads(&event);
             let mut chunks = Vec::with_capacity(hashes.len());
             for hash in hashes {
-                chunks.push(self.read_stored_replication_chunk(&hash)?);
+                chunks.push(match inline.get(&hash) {
+                    Some(payload) => ReplicationChunk {
+                        hash,
+                        tagged: true,
+                        payload: payload.clone(),
+                    },
+                    None => self.read_stored_replication_chunk(&hash)?,
+                });
             }
             let event_bytes = bincode::serialize(&event)?;
             apply_event(&mut replay_state, &event)?;
@@ -331,8 +352,11 @@ impl Volume {
 
     fn journal_event_bytes_at_tx(&self, target_tx: u64) -> Result<Option<Vec<u8>>> {
         let mut found = None;
-        for (_, path) in journal_segments(&self.root.join("journal"))? {
+        for (_, path) in combined_journal_segments(&self.root.join("journal"))? {
             for_each_journal_event(&path, &mut |event| {
+                if matches!(event, Event::Backfill { .. }) {
+                    return;
+                }
                 if event.tx() == target_tx {
                     found = bincode::serialize(&event).ok();
                 }
@@ -347,38 +371,56 @@ impl Volume {
             .read()
             .expect("chunk lock poisoned")
             .get(hash)
-            .copied()
-            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        let file = self
-            .slabs
-            .read()
-            .expect("slab lock poisoned")
-            .get(&chunk_ref.slab_id)
-            .cloned()
-            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        let mut payload = vec![0u8; chunk_ref.len as usize];
-        read_exact_at(&file, &mut payload, chunk_ref.offset + ENTRY_HEADER_LEN)?;
-        let logical = if chunk_ref.compressed {
-            decode_chunk_payload(
-                &payload,
-                chunk_ref.slab_id,
-                chunk_ref.offset,
-                &self.enc_keys_snapshot(),
-            )?
-        } else {
-            payload.clone()
-        };
-        if blake3::hash(&logical).as_bytes() != hash {
-            return Err(Error::MissingChunk(format!(
-                "{} (stored payload hash mismatch)",
-                hex32(hash)
-            )));
+            .copied();
+        if let Some(chunk_ref) = chunk_ref {
+            let file = self
+                .slabs
+                .read()
+                .expect("slab lock poisoned")
+                .get(&chunk_ref.slab_id)
+                .cloned();
+            if let Some(file) = file {
+                let mut payload = vec![0u8; chunk_ref.len as usize];
+                read_exact_at(&file, &mut payload, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+                let logical = if chunk_ref.compressed {
+                    decode_chunk_payload(
+                        &payload,
+                        chunk_ref.slab_id,
+                        chunk_ref.offset,
+                        &self.enc_keys_snapshot(),
+                    )?
+                } else {
+                    payload.clone()
+                };
+                if blake3::hash(&logical).as_bytes() != hash {
+                    return Err(Error::MissingChunk(format!(
+                        "{} (stored payload hash mismatch)",
+                        hex32(hash)
+                    )));
+                }
+                return Ok(ReplicationChunk {
+                    hash: *hash,
+                    tagged: chunk_ref.compressed,
+                    payload,
+                });
+            }
         }
-        Ok(ReplicationChunk {
-            hash: *hash,
-            tagged: chunk_ref.compressed,
-            payload,
-        })
+        // Not backfilled yet: the journal-resident payload already is the
+        // exact stored entry the replica must receive.
+        if let Some(pending) = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .get(hash)
+            .cloned()
+        {
+            return Ok(ReplicationChunk {
+                hash: *hash,
+                tagged: true,
+                payload: (*pending.bytes).clone(),
+            });
+        }
+        Err(Error::MissingChunk(hex32(hash)))
     }
 
     fn ingest_replication_chunks(
@@ -595,7 +637,7 @@ fn collect_event_chunk_hashes(event: &Event, hashes: &mut BTreeSet<Hash>) {
                 hashes.extend(meta.chunks.iter().map(|chunk| chunk.hash));
             }
         }
-        Event::CommitGroup { batches, .. } => {
+        Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
             for batch in batches {
                 for (_, meta) in &batch.upserts {
                     hashes.extend(meta.chunks.iter().map(|chunk| chunk.hash));
@@ -607,6 +649,19 @@ fn collect_event_chunk_hashes(event: &Event, hashes: &mut BTreeSet<Hash>) {
                 hashes.extend(meta.chunks.iter().map(|chunk| chunk.hash));
             }
         }
-        Event::Fork { .. } | Event::DagExecution { .. } | Event::RevokeCapability { .. } => {}
+        Event::Fork { .. }
+        | Event::DagExecution { .. }
+        | Event::RevokeCapability { .. }
+        | Event::Backfill { .. } => {}
+    }
+}
+
+/// Inline stored payloads carried by a WAL commit event, keyed by chunk
+/// hash. These are authoritative before backfill has run, so frame export
+/// must prefer them over the (not yet existing) slab copy.
+fn event_inline_payloads(event: &Event) -> BTreeMap<Hash, Vec<u8>> {
+    match event {
+        Event::CommitGroupV2 { payloads, .. } => payloads.iter().cloned().collect(),
+        _ => BTreeMap::new(),
     }
 }
