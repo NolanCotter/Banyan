@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# A private, sparse ext4 container for a Linux AgentFS volume.
+set -euo pipefail
+umask 077
+afs=${AFS_BIN:-afs}
+if [[ $# -lt 3 ]]; then
+    echo "usage: afs-drive create IMAGE SIZE | mount IMAGE DIRECTORY [WORLDLINE] | run IMAGE AFS_COMMAND [ARGS...] | dev IMAGE DIRECTORY WORLDLINE COMMAND [ARGS...]" >&2
+    exit 2
+fi
+op=$1 image=$2
+shift 2
+case "$op" in
+    create)
+        [[ $# == 1 && $1 =~ ^[1-9][0-9]*[MGT]$ ]] || exit 2
+        # Exclusive creation, including for dangling symlinks.
+        (set -C; : > "$image")
+        truncate -s "$1" -- "$image"
+        mkfs.ext4 -q -m 0 -E "root_owner=$(id -u):$(id -g)" "$(realpath -- "$image")"
+        ;;
+    mount|dev)
+        if [[ $op == dev ]]; then
+            [[ $# -ge 3 ]] || exit 2
+        else
+            [[ $# -le 2 ]] || exit 2
+        fi
+        [[ -d $1 && ! -L $1 ]] || exit 2
+        point=$(realpath -- "$1")
+        mountpoint -q "$1" && exit 2
+        [[ -z $(ls -A -- "$1") ]] || exit 2
+        ;;
+    run)
+        case "$1" in
+            fork|diff|merge|worldlines|doctor|import|export|stat|ls|get|put) ;;
+            *) echo "unsupported drive command" >&2; exit 2 ;;
+        esac
+        ;;
+    *) exit 2 ;;
+esac
+[[ -f $image && ! -L $image ]] || exit 2
+image=$(realpath -- "$image")
+exec 9<>"$image"
+flock -n 9 || { echo "drive busy" >&2; exit 1; }
+back=$(mktemp -d)
+cleanup() {
+    local failed=0
+    if [[ -n ${child:-} ]]; then
+        if mountpoint -q "$point"; then
+            fusermount3 -u "$point" || { echo "close open handles and unmount $point then $back" >&2; exit 1; }
+        fi
+        wait "$child" || failed=1
+    fi
+    if mountpoint -q "$back"; then
+        fusermount3 -u "$back" || { echo "backing mount busy: $back" >&2; exit 1; }
+    fi
+    rmdir "$back"
+    if (( failed )); then exit 1; fi
+}
+trap cleanup EXIT
+fuse2fs -o fakeroot "$image" "$back" 9>&-
+mountpoint -q "$back" || exit 1
+vol=$back/volume
+case "$op" in
+    create) "$afs" init "$vol" ;;
+    mount) "$afs" mount "$vol" "$point" --worldline "${2:-main}" 9>&- ;;
+    dev)
+        "$afs" mount "$vol" "$point" --worldline "${2:-main}" 9>&- &
+        child=$!
+        shift 2
+        until mountpoint -q "$point"; do
+            kill -0 "$child" 2>/dev/null || exit 1
+            sleep .05
+        done
+        # Never share compiler output between independently writable branches.
+        export CARGO_TARGET_DIR
+        CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/afs-target.XXXXXXXX")
+        echo "Native target (retained): $CARGO_TARGET_DIR" >&2
+        (cd "$point" && "$@" 9>&-)
+        ;;
+    run) cmd=$1; shift; "$afs" "$cmd" "$vol" "$@" ;;
+esac
