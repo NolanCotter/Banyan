@@ -10,7 +10,9 @@ use crate::journal::{
     verify_segment_contiguity, write_journal_anchor, JournalWriter, WAL_MAX_INLINE,
 };
 
+mod limits;
 mod replication;
+pub use limits::BranchLimits;
 
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
 
@@ -509,6 +511,7 @@ pub struct Volume {
     /// Cached journal ancestry index keyed by head transaction, so repeated
     /// merges on a long-lived volume do not rescan the whole journal.
     ancestry_cache: Mutex<Option<(u64, Arc<AncestryIndex>)>>,
+    limits: Mutex<limits::Policies>,
     replication_coordinator: RwLock<Option<Arc<dyn ReplicationCoordinator>>>,
     /// Sticky local fence set when a replicated commit failed after the
     /// local journal append: this handle's head may diverge from the
@@ -1383,6 +1386,7 @@ impl Volume {
             capability_master: RwLock::new(capability_master),
             enc_keys: RwLock::new(enc_keys),
             ancestry_cache: Mutex::new(None),
+            limits: Mutex::default(),
             replication_coordinator: RwLock::new(None),
             replication_commit_poisoned: std::sync::atomic::AtomicBool::new(false),
             _process_lock: process_lock,
@@ -6959,6 +6963,10 @@ impl Volume {
         event: &Event,
         durability: Durability,
     ) -> Result<CommitSync> {
+        self.limits
+            .lock()
+            .expect("limits poisoned")
+            .check(state, event)?;
         let coordinator = self
             .replication_coordinator
             .read()

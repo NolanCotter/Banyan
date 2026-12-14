@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Stdio MCP adapter. A process owns only names it creates in its session."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+CLI = Path(__file__).resolve().with_name("worldline")
+TOOLS = {
+    "fork": "Fork the configured base into a new isolated workspace.",
+    "diff": "List committed changes compared with the base.",
+    "merge": "Strictly merge into the base (requires operator grant).",
+    "snapshot": "Create an immutable recovery point.",
+    "restore": "Create a new workspace from a recovery point.",
+    "usage": "Read workspace file and byte counts.",
+    "destroy": "Retire an unmounted workspace; history is retained.",
+}
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+NAME = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+
+
+def schema(op):
+    keys = ["workspace"]
+    if op in ("snapshot", "restore"):
+        keys.append("snapshot")
+    return {"type": "object", "required": keys, "additionalProperties": False,
+            "properties": {k: {"type": "string", "pattern": NAME} for k in keys}}
+
+
+class Session:
+    def __init__(self, args):
+        self.args = args
+        self.ready = False
+        self.active = set()
+        self.snapshots = set()
+        self.created = 0
+        self.tools = set(TOOLS)
+        if not args.allow_merge:
+            self.tools.remove("merge")
+        if not args.allow_destroy:
+            self.tools.remove("destroy")
+
+    def call(self, params):
+        tool = params["name"]
+        op = tool.removeprefix("workspace_")
+        if tool != "workspace_" + op or op not in self.tools:
+            raise ValueError("tool not granted")
+        fields = params["arguments"]
+        if not isinstance(fields, dict) or set(fields) != set(schema(op)["required"]):
+            raise ValueError("invalid arguments")
+        if not all(isinstance(v, str) and re.fullmatch(NAME, v) for v in fields.values()):
+            raise ValueError("invalid name")
+        name = fields["workspace"]
+        creating = op in ("fork", "restore", "snapshot")
+        if creating and self.created >= self.args.max_created:
+            raise ValueError("session creation limit reached")
+        if op == "fork":
+            command = ["fork", self.args.drive, name]
+        elif op == "restore":
+            if fields["snapshot"] not in self.snapshots:
+                raise ValueError("snapshot outside session")
+            command = ["restore", fields["snapshot"], name]
+        else:
+            if name not in self.active:
+                raise ValueError("workspace outside session")
+            command = [op, name]
+            if op == "snapshot":
+                command.append(fields["snapshot"])
+            if op == "destroy":
+                command.append("--confirm")
+        if op in ("fork", "restore"):
+            command.extend(["--storage", self.args.storage, "--files", str(self.args.files),
+                            "--rate", str(self.args.rate), "--expires", self.args.expires])
+            for path in self.args.protect:
+                command.extend(["--protect", path])
+        result = subprocess.run([CLI, *command], capture_output=True, text=True)
+        if not result.returncode:
+            if creating:
+                self.created += 1
+            if op in ("fork", "restore"):
+                self.active.add(name)
+            if op == "snapshot":
+                self.snapshots.add(fields["snapshot"])
+            if op == "destroy":
+                self.active.remove(name)
+        text = result.stderr if result.returncode else result.stdout
+        return {"isError": bool(result.returncode), "content": [{"type": "text", "text": text.strip()}]}
+
+    def request(self, method, params):
+        if method == "initialize":
+            offered = params.get("protocolVersion")
+            return {"protocolVersion": offered if offered in VERSIONS else VERSIONS[0],
+                    "serverInfo": {"name": "worldline", "version": "0.1.0"},
+                    "capabilities": {"tools": {}}}
+        if method == "notifications/initialized":
+            self.ready = True
+            return {}
+        if method == "ping":
+            return {}
+        if not self.ready:
+            raise ValueError("initialize first")
+        if method == "tools/list":
+            return {"tools": [{"name": "workspace_" + op, "description": TOOLS[op],
+                               "inputSchema": schema(op)} for op in sorted(self.tools)]}
+        if method == "tools/call":
+            return self.call(params)
+        raise NotImplementedError
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("drive")
+    parser.add_argument("--allow-merge", action="store_true")
+    parser.add_argument("--allow-destroy", action="store_true")
+    parser.add_argument("--storage", default="2GB")
+    parser.add_argument("--files", type=int, default=50000)
+    parser.add_argument("--rate", type=int, default=100)
+    parser.add_argument("--expires", default="2h")
+    parser.add_argument("--max-created", type=int, default=8)
+    parser.add_argument("--protect", action="append", default=[])
+    session = Session(parser.parse_args())
+    for line in sys.stdin:
+        response = {"jsonrpc": "2.0", "id": None}
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+                raise ValueError("invalid request")
+            method = request["method"]
+            if "id" not in request:
+                if method == "notifications/initialized":
+                    session.request(method, {})
+                continue
+            response["id"] = request["id"]
+            response["result"] = session.request(method, request.get("params", {}))
+        except json.JSONDecodeError:
+            response["error"] = {"code": -32700, "message": "parse error"}
+        except NotImplementedError:
+            response["error"] = {"code": -32601, "message": "method not found"}
+        except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+            response["error"] = {"code": -32602, "message": str(exc)}
+        print(json.dumps(response), flush=True)
+
+
+if __name__ == "__main__":
+    main()
