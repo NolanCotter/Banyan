@@ -497,6 +497,9 @@ fn doctor_reports_health_and_detects_corruption() {
     {
         let volume = Volume::open(&volume).unwrap();
         volume.put("main", "a", b"doctor-data".to_vec()).unwrap();
+        // Materialize the WAL payload so the corruption below lands in a real
+        // slab entry (journal-resident payloads are not slab bytes).
+        volume.backfill_journal().unwrap();
     }
     let run_doctor = |path: &Path| {
         Command::new(env!("CARGO_BIN_EXE_afs"))
