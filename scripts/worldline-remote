@@ -44,6 +44,8 @@ MIN_CHUNK_SIZE = 16
 MAX_CHUNK_SIZE = 16 * 1024 * 1024
 DEFAULT_EXCLUDES = (
     "target",
+    "node_modules",
+    ".venv",
     "__pycache__",
     ".mypy_cache",
     ".pytest_cache",
@@ -193,9 +195,9 @@ def _scan_tree_once(root, chunk_size, excludes, store):
                 again = os.lstat(path)
                 if stat_key(again) != stat_key(st):
                     raise RaceError(f"{path} changed while it was being scanned")
-                entries[rel] = {"type": "symlink", "size": 0, "target": target, **base}
+                entries[rel] = {"type": "symlink", "size": st.st_size, "target": target, **base}
             elif entry.is_dir(follow_symlinks=False):
-                entries[rel] = {"type": "dir", "size": 0, **base}
+                entries[rel] = {"type": "dir", "size": st.st_size, **base}
                 walk(path, child_parts)
             elif entry.is_file(follow_symlinks=False):
                 chunks, fst = scan_file(path, chunk_size, store)
@@ -466,17 +468,6 @@ def materialize(root, store, target, current, excludes):
 # Remote helpers (this file, executed on the build host)
 # --------------------------------------------------------------------------
 
-def helper_scan(tree, store, excludes):
-    manifest = scan_tree(tree, _helper_chunk_size(tree, excludes), excludes)
-    print(json.dumps({"manifest": manifest, "store": sorted(list_store(store))}))
-
-
-def _helper_chunk_size(_tree, _excludes):
-    # The chunk size is part of the session state; the client passes the
-    # manifest it expects via __scan's environment-free argument below.
-    raise RuntimeError("unreachable")
-
-
 def helper_main(argv):
     command = argv[0]
     if command == "__scan":
@@ -535,9 +526,9 @@ def helper_main(argv):
                         archive.addfile(info, io.BytesIO(data))
                         sent.add(digest)
     elif command == "__materialize":
-        # __materialize TREE STORE EXCLUDES_CSV ; stdin JSON {target, current}
+        # __materialize TREE STORE [EXCLUDE ...] ; stdin JSON {target, current}
         tree, store = Path(argv[1]), Path(argv[2])
-        excludes = argv[3].split(",") if len(argv) > 3 and argv[3] else []
+        excludes = argv[3:]
         request = json.load(sys.stdin)
         summary = materialize(tree, store, request["target"],
                               request["current"], excludes)
@@ -1015,7 +1006,7 @@ def main(argv=None):
                 f"existed={put_summary['existed']}")
         result["pushed_chunks"] = len(missing)
         materialize_summary = transport.helper_json(
-            ["__materialize", tree_dir, chunks_dir, ",".join(excludes)],
+            ["__materialize", tree_dir, chunks_dir, *excludes],
             {"target": local_before, "current": remote_before})
         expected_written = {
             rel for rel, entry in local_before["entries"].items()
@@ -1039,6 +1030,11 @@ def main(argv=None):
         # 5. Run the command natively on the build host.
         env = {
             "CARGO_TARGET_DIR": f"{native_dir}/cargo-target",
+            "CARGO_BUILD_BUILD_DIR": f"{native_dir}/cargo-target",
+            "npm_config_cache": f"{native_dir}/npm",
+            "UV_PROJECT_ENVIRONMENT": f"{native_dir}/.venv",
+            "PIP_CACHE_DIR": f"{native_dir}/pip",
+            "PYTHONPYCACHEPREFIX": f"{native_dir}/pycache",
             "CCACHE_DIR": f"{native_dir}/ccache",
             "SCCACHE_DIR": f"{native_dir}/sccache",
             "TMPDIR": f"{native_dir}/tmp",
