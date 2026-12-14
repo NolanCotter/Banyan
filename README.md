@@ -2,8 +2,9 @@
 
 > **Experimental:** Every future release must read v1 volumes. Rollback to an
 > older binary uses a verified pre-upgrade backup, restored to a fresh path.
-> The workload support envelope and storage-failure qualification are still
-> open. Do not use AgentFS as the only copy of valuable data. See the
+> The workload support envelope is adopted; physical storage-failure
+> qualification is still open. Do not use AgentFS as the only copy of
+> valuable data. See the
 > [format contract](docs/FORMAT.md), [operations runbook](docs/OPERATIONS.md),
 > and [readiness audit](docs/PRODUCTION_READINESS.md).
 
@@ -459,6 +460,23 @@ newer volume. Rollback returns bytes, not post-upgrade journal/history
 state. Supported platform scope is Linux + FUSE 3 + ext4-family backing
 store; other filesystems and operating systems are unsupported until
 drilled.
-Physical power-loss testing, deployment-specific restore,
+
+The workload support envelope is **adopted** (maintainer-ratified
+2026-12-14, qualified on an uncapped 16-core NVMe host after the N7
+optimization leg — group-commit sync groups, lock-free read snapshots,
+bounded commit linger):
+
+| Metric | Adopted target |
+|---|---|
+| Single-writer durable small commits | ≥1500 ops/s, p99 ≤5 ms |
+| 8 concurrent durable writers | ≥4000 ops/s, p99 ≤10 ms |
+| Bulk fill | ≥2500 ops/s |
+| Durable load with 4 flat-out readers | ≥800 writes/s, write p95 ≤5 ms, read p99 ≤50 µs |
+| Scale | ≥100k files, RSS ≤1 GiB |
+| Correctness floor | verify 0 bad chunks + doctor healthy under every drill |
+
+Numbers measured on `user-1000.slice`-capped hosts (one core) are treated as
+quota-bound floors, not envelope evidence; envelope qualification runs on an
+uncapped host. Physical power-loss testing, deployment-specific restore,
 signed/reproducible artifacts, and workload qualification remain open; see the
 [production-readiness audit](docs/PRODUCTION_READINESS.md).

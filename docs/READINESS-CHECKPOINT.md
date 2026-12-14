@@ -243,5 +243,9 @@ Previously completed supplemental checks:
 The v1 contract and rollback process are **adopted** (maintainer-ratified);
 under the ratified scope, each future on-disk format still
 needs an explicit version, immutable fixture and reader/migration tests while
-retaining v1 reading. Full qualification details are in
+retaining v1 reading. The workload support envelope is also **adopted**
+(maintainer-ratified 2026-12-14 after the N7 optimization leg — adopted
+table in README.md; qualified on an uncapped host, `.9` numbers treated as
+quota-bound floors under the deliberate `user-1000.slice` one-core backstop).
+Full qualification details are in
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
