@@ -1,0 +1,50 @@
+# Remote workspaces
+
+Use a trusted SSH host with Python 3 and the project toolchain on its
+non-interactive `PATH`. Configure `build-server` in your SSH config and
+check `ssh build-server 'python3 --version && cargo --version'` first.
+Install the CLI and `worldline-remote` together. Start with a fresh branch:
+
+```sh
+worldline fork dev experiment
+worldline snapshot experiment before-build
+worldline run experiment --host build-server -- cargo build
+worldline diff experiment
+```
+
+Leave the branch unmounted before `run`. The CLI mounts it privately and
+unmounts it after the helper exits. It never merges into main. The command
+runs **on the host**, with the remote tree as its working directory. It has
+the permissions of your SSH user. Neither endpoint is a sandbox.
+
+## Data movement
+
+The helper hashes regular files in 256 KiB chunks and sends missing chunks
+over SSH. This is a filesystem copy, not a Git checkout. Untracked files,
+dotfiles and Git metadata can travel too. Don't use a workspace containing
+secrets. Both sides rescan the tree, so zero transferred chunks does not
+mean zero disk reads. Native build outputs and chunk stores persist under
+`~/.cache/worldline-remote` by default. Logical branch quotas do not bound
+the remote host's disk usage.
+
+The remote command gets private Cargo, ccache, sccache and temporary
+directories. Use the helper directly for extra exclusions, for example
+`worldline-remote --host build-server --exclude vendor /absolute/mount -- make`.
+The helper keys its mirror by the absolute source path. Never reuse a
+standalone path for a different project. For `worldline run`, the CLI
+assigns a stable path per drive and branch.
+
+## Recovery
+
+Changes may come back even when a command exits nonzero. Reconciliation
+is not a single filesystem transaction. If a command disconnects, inspect
+both trees before retrying. A new push can replace remote-only changes.
+For concurrent edits, copy the remote version out of the reported mirror
+before the next run. A stale `.lock.d` warrants checking whether the
+previous command is still running. Do not clear a live lock.
+
+Use `worldline restore before-build inspection` to recover the pre-run
+contents into a separate branch without overwriting the current one.
+
+`python3 tests/remote_roundtrip.py` exercises the directory transport.
+Add `--host build-server` to use SSH and a fresh synthetic workspace.
