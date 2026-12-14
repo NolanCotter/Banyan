@@ -27,8 +27,13 @@ mean zero disk reads. Native build outputs and chunk stores persist under
 `~/.cache/worldline-remote` by default. Logical branch quotas do not bound
 the remote host's disk usage.
 
-The remote command gets private Cargo, ccache, sccache and temporary
-directories. Use the helper directly for extra exclusions, for example
+The remote command gets private Cargo, ccache, sccache, npm, pip, uv,
+Python bytecode and temporary directories. At any depth, `target`,
+`node_modules`, `.venv`, `__pycache__`, `.mypy_cache`, `.pytest_cache`,
+`.ruff_cache` and `.worldline-remote` stay on their own machine. Install
+dependencies on the build host; the mirror will not reuse a laptop's
+virtual environment. A file such as `target.txt` still travels normally.
+Use the helper directly for extra exclusions, for example
 `worldline-remote --host build-server --exclude vendor /absolute/mount -- make`.
 The helper keys its mirror by the absolute source path. Never reuse a
 standalone path for a different project. For `worldline run`, the CLI
