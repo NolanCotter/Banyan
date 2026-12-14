@@ -2,6 +2,7 @@
 """Stdio MCP adapter. A process owns only names it creates in its session."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -33,6 +34,7 @@ def schema(op):
 class Session:
     def __init__(self, args):
         self.args = args
+        self.negotiated = False
         self.ready = False
         self.active = set()
         self.snapshots = set()
@@ -91,13 +93,15 @@ class Session:
 
     def request(self, method, params):
         if method == "initialize":
+            if self.negotiated:
+                raise ValueError("already initialized")
             offered = params.get("protocolVersion")
+            if not isinstance(offered, str) or not offered:
+                raise ValueError("protocolVersion required")
+            self.negotiated = True
             return {"protocolVersion": offered if offered in VERSIONS else VERSIONS[0],
                     "serverInfo": {"name": "worldline", "version": "0.1.0"},
                     "capabilities": {"tools": {}}}
-        if method == "notifications/initialized":
-            self.ready = True
-            return {}
         if method == "ping":
             return {}
         if not self.ready:
@@ -121,25 +125,48 @@ def main():
     parser.add_argument("--expires", default="2h")
     parser.add_argument("--max-created", type=int, default=8)
     parser.add_argument("--protect", action="append", default=[])
-    session = Session(parser.parse_args())
-    for line in sys.stdin:
+    args = parser.parse_args()
+    home = Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline"))
+    if not re.fullmatch(NAME, args.drive):
+        parser.error("expected a drive name")
+    try:
+        drive = (home / "refs" / args.drive).read_text().strip()
+    except OSError as exc:
+        parser.error(str(exc))
+    if drive != args.drive:
+        parser.error("expected a drive, not a branch: merge targets the drive's main")
+    if min(args.max_created, args.files, args.rate) < 1 or args.rate > 2**32 - 1:
+        parser.error("invalid session limits")
+    session = Session(args)
+    limit = 65536
+    while line := sys.stdin.buffer.readline(limit + 1):
         response = {"jsonrpc": "2.0", "id": None}
         try:
+            if len(line) > limit:
+                while line and not line.endswith(b"\n"):
+                    line = sys.stdin.buffer.readline(limit + 1)
+                raise ValueError("request exceeds 64 KiB")
             request = json.loads(line)
-            if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
-                raise ValueError("invalid request")
+            if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+                    or not isinstance(request.get("method"), str)
+                    or ("id" in request and type(request["id"]) not in (int, str))):
+                raise TypeError("invalid request")
             method = request["method"]
             if "id" not in request:
-                if method == "notifications/initialized":
-                    session.request(method, {})
+                if method == "notifications/initialized" and session.negotiated:
+                    session.ready = True
                 continue
             response["id"] = request["id"]
+            if not isinstance(request.get("params", {}), dict):
+                raise ValueError("expected object params")
             response["result"] = session.request(method, request.get("params", {}))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             response["error"] = {"code": -32700, "message": "parse error"}
+        except TypeError:
+            response["error"] = {"code": -32600, "message": "invalid request"}
         except NotImplementedError:
             response["error"] = {"code": -32601, "message": "method not found"}
-        except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        except (KeyError, ValueError, AttributeError, OSError) as exc:
             response["error"] = {"code": -32602, "message": str(exc)}
         print(json.dumps(response), flush=True)
 
