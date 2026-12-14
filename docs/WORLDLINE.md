@@ -56,6 +56,25 @@ branch; it does not erase data, release its name, or prune history.
 ## MCP
 
 Launch `worldline-mcp dev` over stdio with the drive already created.
+The argument must be a drive name, not one of its branches. Strict merges
+target that drive's `main`. For example, the following client configuration
+grants no merge or retirement access:
+
+```json
+{
+  "mcpServers": {
+    "worldline": {
+      "command": "worldline-mcp",
+      "args": ["dev", "--files", "50000", "--protect", "release"]
+    }
+  }
+}
+```
+
+The client must complete `initialize` and `notifications/initialized` before
+listing or invoking tools. Each JSON-RPC request must fit on a single line
+of at most 64 KiB including the newline. A notification cannot invoke a tool.
+
 By default it can fork, diff, snapshot, restore and inspect usage for the
 workspaces created in that session. `--allow-merge` and `--allow-destroy`
 are separate operator grants for the session. Omit both for an untrusted
