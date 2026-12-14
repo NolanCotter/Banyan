@@ -61,6 +61,38 @@ fn immutable_v1_volume_fixture_remains_readable() {
     );
 }
 
+#[test]
+fn immutable_v2_wal_fixture_remains_readable() {
+    const PAYLOAD: &[u8] = b"AgentFS N8 WAL format v2 fixture.\n";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v2-wal");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("volume-v2-wal");
+    copy_dir_recursive(&fixture, &root);
+
+    // The fixture's only committed transaction lives in the WAL stream: a v1
+    // scan sees just the frozen genesis segment while the anchor records the
+    // combined newest id, which is what refuses an old binary loudly.
+    assert_eq!(newest_v1_journal_id(&root), 1);
+    let anchor: u64 = std::fs::read_to_string(root.join("journal").join("journal.anchor"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(anchor, 2);
+
+    let volume = Volume::open_read_only(&root).expect("open v2 WAL fixture");
+    assert_eq!(volume.head_tx(), 1);
+    assert_eq!(volume.get("main", "compatibility/v2.txt").unwrap(), PAYLOAD);
+    let report = volume.verify().expect("verify v2 fixture");
+    assert_eq!(report.files_checked, 1);
+    assert_eq!(report.bad_chunks, 0);
+    assert!(report.chunks_checked >= 1, "payload verified from journal2");
+    assert!(volume.doctor().unwrap().healthy);
+}
+
 fn cloned_empty_volumes(temp: &TempDir) -> (Volume, Volume) {
     let source_root = temp.path().join("source");
     let replica_root = temp.path().join("replica");
@@ -2055,7 +2087,7 @@ fn streaming_reader_reads_large_files_incrementally() {
 }
 
 fn corrupt_second_journal_frame(root: &std::path::Path) {
-    let journal = root.join("journal/0000000000000001.journal");
+    let journal = crash_newest_journal_segment(&root.join("journal")).expect("journal segment");
     let mut bytes = std::fs::read(&journal).expect("read journal");
     let first_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let second = 8 + first_len;
@@ -2125,6 +2157,9 @@ fn verify_detects_committed_chunk_corruption() {
     volume
         .put("main", "data.txt", b"corrupt me".to_vec())
         .unwrap();
+    // Force the payload into a slab so the corruption below lands in a real
+    // chunk entry (WAL commits keep small chunks in the journal).
+    volume.backfill_journal().unwrap();
     drop(volume);
     let slab = root.join("slabs/0000000000000001.slab");
     let mut bytes = std::fs::read(&slab).expect("read slab");
@@ -2700,12 +2735,16 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
 // truncate).
 
 fn crash_inflight_payload() -> Vec<u8> {
-    // High-entropy-ish 64 KiB so the appended slab entry and journal frame
-    // are comfortably larger than the tear offsets used below.
-    let mut bytes = Vec::with_capacity(64 * 1024);
-    for i in 0..64 * 1024u64 {
-        bytes.push((i.wrapping_mul(2654435761) >> 13) as u8 ^ (i % 251) as u8);
+    // Incompressible 192 KiB (BLAKE3 XOF): the stored entry stays above
+    // WAL_MAX_INLINE, so these crash cases keep exercising slab-first
+    // ordering rather than the journal-carried path.
+    let mut bytes = Vec::with_capacity(192 * 1024);
+    let mut counter = 0u64;
+    while bytes.len() < 192 * 1024 {
+        bytes.extend_from_slice(blake3::hash(&counter.to_le_bytes()).as_bytes());
+        counter += 1;
     }
+    bytes.truncate(192 * 1024);
     bytes
 }
 
@@ -2724,6 +2763,39 @@ fn crash_newest_file(dir: &Path, extension: &str) -> Option<PathBuf> {
                 .unwrap_or(false)
         })
         .max()
+}
+
+/// Both journal streams are journal segments: the frozen v1 `.journal`
+/// prefix and the N8 `.journal2` WAL stream share one id space.
+fn is_journal_segment_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "journal" || ext == "journal2")
+}
+
+fn crash_newest_journal_segment(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_journal_segment_path(path))
+        .max()
+}
+
+/// Lengths of every journal segment (v1 and WAL) for crash transforms.
+fn crash_journal_lengths(root: &Path) -> BTreeMap<PathBuf, u64> {
+    let mut lengths = BTreeMap::new();
+    let dir = root.join("journal");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_journal_segment_path(&path) {
+                if let Ok(meta) = path.metadata() {
+                    lengths.insert(path, meta.len());
+                }
+            }
+        }
+    }
+    lengths
 }
 
 fn crash_lengths(root: &Path, dir: &str, extension: &str) -> BTreeMap<PathBuf, u64> {
@@ -3536,13 +3608,18 @@ fn crash_apply_transform(root: &Path, case: &CrashCase, pre: &BTreeMap<PathBuf, 
     match case.transform {
         CrashTransform::None => {}
         CrashTransform::LoseSlabTail | CrashTransform::LoseJournalFrame => {
-            let (dir, ext) = if matches!(case.transform, CrashTransform::LoseSlabTail) {
-                ("slabs", "slab")
-            } else {
-                ("journal", "journal")
-            };
+            let journal_frame = matches!(case.transform, CrashTransform::LoseJournalFrame);
+            let dir = if journal_frame { "journal" } else { "slabs" };
             for (path, len) in pre {
-                if path.starts_with(root.join(dir)) && path.extension().is_some_and(|e| e == ext) {
+                if !path.starts_with(root.join(dir)) {
+                    continue;
+                }
+                let matches_kind = if journal_frame {
+                    is_journal_segment_path(path)
+                } else {
+                    path.extension().is_some_and(|e| e == "slab")
+                };
+                if matches_kind {
                     crash_truncate(path, *len);
                 }
             }
@@ -3565,18 +3642,18 @@ fn crash_apply_transform(root: &Path, case: &CrashCase, pre: &BTreeMap<PathBuf, 
             }
         }
         CrashTransform::DropNewestJournalSegment => {
-            let path = crash_newest_file(&root.join("journal"), "journal")
+            let path = crash_newest_journal_segment(&root.join("journal"))
                 .expect("rotated journal segment exists");
             std::fs::remove_file(path).expect("drop newest journal segment");
         }
         CrashTransform::DropNewestSegmentAndAnchor => {
             let dir = root.join("journal");
-            let path = crash_newest_file(&dir, "journal").expect("rotated journal segment exists");
+            let path = crash_newest_journal_segment(&dir).expect("rotated journal segment exists");
             std::fs::remove_file(path).expect("drop un-synced journal segment");
             // The anchor rename shared the segment's un-synced dir window
             // and reverts to the newest surviving segment id; the tmp
             // inode, synced before the rename, resurfaces.
-            let surviving = crash_newest_file(&dir, "journal")
+            let surviving = crash_newest_journal_segment(&dir)
                 .and_then(|p| {
                     p.file_stem()
                         .and_then(|s| s.to_str())
@@ -3650,11 +3727,7 @@ fn crash_apply_transform(root: &Path, case: &CrashCase, pre: &BTreeMap<PathBuf, 
                 .expect("journal dir")
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| {
-                    path.extension()
-                        .map(|ext| ext == "journal")
-                        .unwrap_or(false)
-                })
+                .filter(|path| is_journal_segment_path(path))
                 .collect();
             segments.sort();
             assert!(
@@ -3832,7 +3905,7 @@ fn run_crash_case(case: &CrashCase) {
         // Append a frame header + partial payload to the active segment so
         // the next open must truncate the tail — the child then dies
         // exactly before that truncate.
-        let journal = crash_newest_file(&root.join("journal"), "journal").expect("journal segment");
+        let journal = crash_newest_journal_segment(&root.join("journal")).expect("journal segment");
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&journal)
@@ -3844,7 +3917,7 @@ fn run_crash_case(case: &CrashCase) {
     }
 
     let pre_slab = crash_lengths(&root, "slabs", "slab");
-    let pre_journal = crash_lengths(&root, "journal", "journal");
+    let pre_journal = crash_journal_lengths(&root);
     let mut pre = pre_slab;
     pre.extend(pre_journal);
 
@@ -5172,14 +5245,7 @@ fn prune_journal_before_discards_covered_segments_safely() {
     let segment_count = |root: &std::path::Path| {
         std::fs::read_dir(root.join("journal"))
             .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "journal")
-            })
+            .filter(|entry| is_journal_segment_path(&entry.as_ref().unwrap().path()))
             .count()
     };
     assert!(segment_count(&root) >= 2);
@@ -5190,6 +5256,8 @@ fn prune_journal_before_discards_covered_segments_safely() {
         Err(Error::InvalidInput(_))
     ));
 
+    // WAL payloads must be materialized before their segments are prunable.
+    volume.backfill_journal().unwrap();
     let removed = volume.prune_journal_before(2).unwrap();
     assert!(removed >= 1, "expected the tx<=2 segment to be removed");
     assert!(segment_count(&root) < 2);
@@ -5241,16 +5309,17 @@ fn journal_gap_inner() -> Result<(), Box<dyn std::error::Error>> {
     let root = _temp.path().join("volume");
     drop(volume);
 
-    // Remove the first segment: later segments start at a transaction the
+    // Remove the first tx-bearing segment (the v1 genesis segment is empty
+    // after the N8 upgrade): later segments start at a transaction the
     // replayed state has never seen, so opening must fail closed rather than
     // silently fabricate a wrong state at a plausible head.
     let mut segments: Vec<_> = std::fs::read_dir(root.join("journal"))?
         .map(|entry| entry.expect("entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .filter(|path| is_journal_segment_path(path))
         .collect();
     segments.sort();
-    assert!(segments.len() >= 2, "need multiple segments for a gap");
-    std::fs::remove_file(&segments[0])?;
+    assert!(segments.len() >= 3, "need multiple segments for a gap");
+    std::fs::remove_file(&segments[1])?;
 
     let error = match Volume::open(&root) {
         Ok(_) => panic!("gapped journal must not open"),
@@ -5286,14 +5355,7 @@ fn journal_rotation_inner() -> Result<(), Box<dyn std::error::Error>> {
     }
     let root = _temp.path().join("volume");
     let segments = std::fs::read_dir(root.join("journal"))?
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "journal")
-        })
+        .filter(|entry| is_journal_segment_path(&entry.as_ref().unwrap().path()))
         .count();
     assert!(
         segments >= 3,
@@ -5481,14 +5543,13 @@ fn doctor_clean_volume_is_healthy() {
 
 #[test]
 fn doctor_detects_missing_slab_as_dangling_chunk_refs() {
+    // A v1 volume whose slab is lost: the journal/manifest still reference
+    // the chunk, so doctor must report dangling refs (a WAL volume would
+    // simply replay the payload out of journal2, which is not a defect).
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("volume");
-    {
-        let volume = Volume::create(&root).unwrap();
-        volume
-            .put_batch("main", vec![WriteFile::new("a.txt", b"lost slab".to_vec())])
-            .unwrap();
-    }
+    copy_dir_recursive(&fixture, &root);
     for entry in std::fs::read_dir(root.join("slabs")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "slab") {
@@ -5513,6 +5574,8 @@ fn doctor_reports_unreferenced_slab_files_without_failing() {
     volume
         .put_batch("main", vec![WriteFile::new("a.txt", b"kept".to_vec())])
         .unwrap();
+    // Put the chunk in a slab so the only unreferenced slab is the orphan.
+    volume.backfill_journal().unwrap();
     let source = std::fs::read_dir(root.join("slabs"))
         .unwrap()
         .next()
@@ -5605,7 +5668,7 @@ fn gc_preserves_time_travel_history_by_default() {
 }
 
 #[test]
-fn gc_reclaim_history_releases_historical_versions() {
+fn gc_reclaim_history_frees_slabs_but_wal_history_survives_until_pruned() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");
     volume
@@ -5624,10 +5687,14 @@ fn gc_reclaim_history_releases_historical_versions() {
         .expect("gc");
 
     assert_eq!(volume.get("main", "doc.txt").unwrap(), b"version-two");
+    // `reclaim_history` drops the historical chunk's slab copy, but the WAL
+    // journal is retained history: an `--at` read still replays the payload
+    // until `prune_journal_before` drops the segment.
     let historical = Volume::open_at(&root, 1).expect("historical open still replays");
-    assert!(
-        historical.get("main", "doc.txt").is_err(),
-        "reclaim_history GC drops historical-only chunks"
+    assert_eq!(
+        historical.get("main", "doc.txt").unwrap(),
+        b"version-one",
+        "journal-resident history survives slab reclamation"
     );
 }
 
@@ -5682,6 +5749,7 @@ fn replicate_heals_same_size_slab_corruption() {
     volume
         .put("main", "doc.txt", b"heal me please, replica".to_vec())
         .unwrap();
+    volume.backfill_journal().unwrap();
     let dest = _temp.path().join("replica");
 
     let first = volume.replicate_to(&dest).unwrap();
@@ -5719,6 +5787,7 @@ fn backup_heals_same_size_slab_corruption() {
     volume
         .put("main", "doc.txt", b"backup heal me please".to_vec())
         .unwrap();
+    volume.backfill_journal().unwrap();
     let dest = _temp.path().join("backup");
 
     let first = volume.backup_to(&dest).unwrap();
@@ -6013,8 +6082,15 @@ fn missing_middle_journal_segment_fails_open_loudly() {
     drop(volume);
 
     // Delete the tx-bearing middle segment and its covering manifest,
-    // keeping the empty newest segment and the anchor at 3.
-    std::fs::remove_file(root.join("journal").join("0000000000000002.journal")).unwrap();
+    // keeping the empty newest segment and the anchor at the newest id.
+    let mut segments: Vec<_> = std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| is_journal_segment_path(path))
+        .collect();
+    segments.sort();
+    assert!(segments.len() >= 3, "need a middle segment to delete");
+    std::fs::remove_file(&segments[1]).unwrap();
     std::fs::remove_file(root.join("manifests").join("0000000000000002.manifest")).unwrap();
 
     let error = Volume::open_read_only(&root)
@@ -6242,7 +6318,8 @@ fn corrupt_journal_bytes_never_panic_replay() {
     let segment = std::fs::read_dir(&journal_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .filter(|path| is_journal_segment_path(path))
+        .max()
         .expect("journal segment");
     let original = std::fs::read(&segment).unwrap();
     assert!(original.len() > 32);
@@ -6448,7 +6525,7 @@ fn backup_heals_same_size_journal_and_manifest_corruption() {
     let journal = std::fs::read_dir(dest.join("journal"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .filter(|path| is_journal_segment_path(path))
         .max_by_key(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
         .expect("replica journal segment");
     let mut bytes = std::fs::read(&journal).unwrap();
@@ -7806,6 +7883,11 @@ fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
             volume
                 .put("main", "baseline.bin", b"baseline".to_vec())
                 .expect("baseline commit");
+            // Drain the baseline WAL payload now: the child arms a sync fault,
+            // and a writable open that still had pending payloads would spend
+            // the injected failure on its recovery backfill instead of the
+            // commit under test.
+            volume.backfill_journal().expect("baseline backfill");
         }
         let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
             .args([test_name, "--exact", "--nocapture"])
@@ -7839,7 +7921,14 @@ fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
 
     let root = PathBuf::from(std::env::var("AGENTFS_SYNC_FAULT_ROOT").expect("fault root"));
     let volume = Volume::open(&root).expect("child open");
-    let failed = volume.put("main", "failed.bin", b"unlucky".to_vec());
+    // Slab syncs only happen for entries above WAL_MAX_INLINE; small payloads
+    // ride the journal and are covered by the journal2 sync instead.
+    let payload = if kind == "slab" {
+        crash_inflight_payload()
+    } else {
+        b"unlucky".to_vec()
+    };
+    let failed = volume.put("main", "failed.bin", payload);
     assert!(
         failed.is_err(),
         "injected {kind} fsync failure must fail the durable commit"
@@ -7861,9 +7950,194 @@ fn sync_group_slab_fsync_failure_fails_commit_and_recovers() {
 }
 
 #[test]
-fn sync_group_journal_fsync_failure_fails_commit_and_recovers() {
+fn sync_group_journal2_fsync_failure_fails_commit_and_recovers() {
     sync_group_fsync_failure_case(
-        "sync_group_journal_fsync_failure_fails_commit_and_recovers",
-        "journal",
+        "sync_group_journal2_fsync_failure_fails_commit_and_recovers",
+        "journal2",
     );
+}
+
+// ---- N8 journal-carried payloads (WAL) ----
+
+fn journal2_segment_count(root: &Path) -> usize {
+    std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "journal2"))
+        .count()
+}
+
+fn newest_v1_journal_id(root: &Path) -> u64 {
+    std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+        .filter_map(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| u64::from_str_radix(stem, 16).ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn slab_bytes(root: &Path) -> u64 {
+    std::fs::read_dir(root.join("slabs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum()
+}
+
+/// The one-sync claim, asserted behaviorally: a small chunk commit leaves the
+/// slab set byte-identical (nothing to fdatasync) while the payload is
+/// immediately readable from the journal-resident index, and `verify` covers
+/// it. Backfill then materializes it and the second drain is a no-op.
+#[test]
+fn wal_small_commit_skips_slab_write_and_reads_from_journal() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    assert!(
+        journal2_segment_count(&root) >= 1,
+        "writable open must upgrade to the WAL stream"
+    );
+    let slab_before = slab_bytes(&root);
+    volume
+        .put("main", "small.txt", b"journal-resident".to_vec())
+        .unwrap();
+    assert_eq!(
+        slab_bytes(&root),
+        slab_before,
+        "a WAL-routed chunk must not be written to a slab in the commit path"
+    );
+    assert_eq!(
+        volume.get("main", "small.txt").unwrap(),
+        b"journal-resident"
+    );
+    let report = volume.verify().unwrap();
+    assert_eq!(report.bad_chunks, 0);
+    assert!(report.chunks_checked >= 1, "verify must cover WAL payloads");
+
+    let frontier = volume.backfill_journal().unwrap();
+    assert!(frontier >= 1);
+    assert!(
+        slab_bytes(&root) > slab_before,
+        "backfill must materialize the payload in a slab"
+    );
+    assert_eq!(
+        volume.backfill_journal().unwrap(),
+        frontier,
+        "second drain is a no-op"
+    );
+    assert_eq!(
+        volume.get("main", "small.txt").unwrap(),
+        b"journal-resident"
+    );
+    volume.collect_garbage().unwrap();
+    assert_eq!(
+        volume.get("main", "small.txt").unwrap(),
+        b"journal-resident"
+    );
+}
+
+/// An un-backfilled WAL commit survives a close/reopen (payload replayed from
+/// journal2), and the old-binary view refuses it: the anchor records the
+/// combined newest id while the v1 scan cannot see `.journal2` names.
+#[test]
+fn wal_replays_across_reopen_and_old_binary_anchor_refuses() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a", b"one".to_vec()).unwrap();
+    drop(volume);
+
+    let v1_newest = newest_v1_journal_id(&root);
+    let anchor_text = std::fs::read_to_string(root.join("journal").join("journal.anchor")).unwrap();
+    let anchor: u64 = anchor_text.lines().next().unwrap().trim().parse().unwrap();
+    assert!(
+        anchor > v1_newest,
+        "anchor {anchor} must exceed the newest v1 segment {v1_newest}"
+    );
+    assert!(journal2_segment_count(&root) >= 1);
+
+    // The N8 binary replays the WAL stream and drains it on writable open.
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(reopened.get("main", "a").unwrap(), b"one");
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+}
+
+/// Upgrade from a pure-v1 volume (the frozen fixture): writable open freezes
+/// `.journal`, continues the id space in `.journal2`, and both pre-upgrade
+/// and post-upgrade data read back after a reopen.
+#[test]
+fn wal_upgrades_pure_v1_volume_in_place() {
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("upgraded");
+    copy_dir_recursive(&fixture, &root);
+    assert_eq!(
+        journal2_segment_count(&root),
+        0,
+        "fixture must start as a pure v1 volume"
+    );
+
+    let volume = Volume::open(&root).expect("writable open upgrades");
+    assert!(
+        journal2_segment_count(&root) >= 1,
+        "upgrade must allocate the next id in the WAL stream"
+    );
+    assert_eq!(volume.get("main", "compatibility/v1.txt").unwrap(), PAYLOAD);
+    volume
+        .put("main", "new/file.txt", b"post-upgrade".to_vec())
+        .unwrap();
+    assert_eq!(volume.get("main", "new/file.txt").unwrap(), b"post-upgrade");
+    drop(volume);
+
+    let reopened = Volume::open_read_only(&root).unwrap();
+    assert_eq!(
+        reopened.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(
+        reopened.get("main", "new/file.txt").unwrap(),
+        b"post-upgrade"
+    );
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+}
+
+/// GC pin: a `.journal2` segment holding not-yet-backfilled payloads is not
+/// prunable even when its transactions are below the prune target; after an
+/// explicit drain (durable `Backfill` marker) the same prune removes it.
+#[test]
+fn wal_prune_pins_unbackfilled_journal2_segments() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "a", b"one".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "a", b"two".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+
+    let before = journal2_segment_count(&root);
+    assert!(before >= 3);
+    volume.prune_journal_before(1).unwrap();
+    assert_eq!(
+        journal2_segment_count(&root),
+        before,
+        "journal2 segment with a journal-resident payload must be pinned"
+    );
+    assert_eq!(volume.get("main", "a").unwrap(), b"two");
+
+    volume.backfill_journal().unwrap();
+    volume.prune_journal_before(2).unwrap();
+    assert!(
+        journal2_segment_count(&root) < before,
+        "drained journal2 segments are prunable"
+    );
+    drop(volume);
+
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(reopened.get("main", "a").unwrap(), b"two");
+    assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
 }

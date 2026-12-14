@@ -488,6 +488,32 @@ pub(crate) enum Event {
         upserts: Vec<(String, FileMeta)>,
         deletes: Vec<String>,
     },
+    /// N8 journal-carried (WAL) group commit, appended at the end of the
+    /// enum so every pre-existing bincode discriminant is unchanged.
+    /// `payloads` carries stored-entry bytes (the exact version-2 tagged
+    /// payload `encode_chunk_payload` produces: codec byte + logical
+    /// length + body, then the XChaCha20-Poly1305 wrap when a key exists)
+    /// for chunks that are journal-resident instead of slab-resident.
+    /// Chunks absent from `payloads` are slab-resident (or already
+    /// journal-resident from an earlier commit). Every variant keeps
+    /// `tx` as its first field, preserving the tx-at-payload-offset-4
+    /// convention used by `journal_segment_tx_range`.
+    CommitGroupV2 {
+        tx: u64,
+        batches: Vec<CommitBatchData>,
+        payloads: Vec<(Hash, Vec<u8>)>,
+    },
+    /// Backfill frontier marker, appended at the end of the enum.
+    /// `tx` mirrors `through_tx` by design: this marker does NOT consume
+    /// a namespace transaction (it never advances `last_tx`), it only
+    /// records that every journal-resident payload from commits at or
+    /// below `through_tx` has been written to slabs and bulk-fsynced.
+    /// Journal2 segments whose transactions are all at or below the
+    /// frontier become prunable.
+    Backfill {
+        tx: u64,
+        through_tx: u64,
+    },
 }
 
 impl Event {
@@ -499,6 +525,8 @@ impl Event {
             Event::DagExecution { tx, .. } => *tx,
             Event::RevokeCapability { tx, .. } => *tx,
             Event::MergeCommit { tx, .. } => *tx,
+            Event::CommitGroupV2 { tx, .. } => *tx,
+            Event::Backfill { tx, .. } => *tx,
         }
     }
 }

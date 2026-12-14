@@ -27,7 +27,8 @@ The volume root contains the `VOLUME` marker and the `journal/`, `slabs/`,
 `manifests/`, and `indexes/` directories. Depending on key custody and
 lineage, it can also contain `capability.key`, `key.meta`, and `volume.id`.
 Journal and slab segments use 16-character, zero-padded lowercase hexadecimal
-transaction or segment IDs followed by `.journal` or `.slab`.
+transaction or segment IDs followed by `.journal`, `.journal2`, or `.slab`.
+Both journal suffixes share one segment id space.
 
 | Object | Current bytes / role | Authority |
 | --- | --- | --- |
@@ -41,7 +42,7 @@ transaction or segment IDs followed by `.journal` or `.slab`.
 | `indexes/compute.bin` | Rebuildable deterministic-compute memo cache, magic/versioned bincode value with CRC32 trailer. | Derived; journal replay is authoritative. |
 | `replication.epoch`, `replication.lease`, `replication.membership`, `replication.prepare` | Replication fencing epoch, lease (epoch + expiry), static replica-set membership (plain or joint C_old,new), and the two-phase prepare record, each written atomically. | Synchronous-replication coordination state on replica volumes; not part of the v1 namespace format. Claims report the pre-claim recorded membership; mount startup barriers reconfiguration on a claimed majority of every recorded old set (see CONTAINMENT.md G-SYNC-3). |
 | `replication.fenced` | Text marker written by `failover-ssh` into the superseded primary's directory after a fencing epoch majority holds. | Writable opens refuse while present; read-only opens unaffected. Removing it is a deliberate return-to-service decision. |
-| `journal/journal.anchor` | Decimal highest-created segment id plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment, or any gap in segment ids, fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file. |
+| `journal/journal.anchor` | Decimal highest-created segment id across the combined `.journal` + `.journal2` streams, plus a mandatory CRC32 line, rewritten atomically (tmp + `sync_data` + rename) at every segment rotation inside the same dir-sync window as the new segment's dentry. | Durable journal anchor: a recorded-but-missing segment, or any gap in segment ids, fails open loudly. Absent on pre-anchor volumes (adopted on the next writable open); older readers ignore the file, and a v1 reader whose `.journal` scan cannot see anchored `.journal2` ids refuses loudly instead of replaying a truncated head. |
 
 ## Slabs
 
@@ -85,19 +86,58 @@ representations are implementation-coupled. They are not stable schema
 identifiers. Adding or reordering an event or field can affect readability of
 existing journals.
 
+### Journal streams and the N8 WAL
+
+Two segment streams share one id space in `journal/`: the original
+`.journal` stream and the N8 write-ahead-log stream `.journal2`. A writable
+open by an N8 binary freezes the current `.journal` segment and allocates the
+next id as the first `.journal2`; every later rotation (size-based or
+checkpoint) stays in `.journal2`. Replay merges both streams in id order, so
+the transaction sequence is continuous across the split. Frames are identical
+in both streams.
+
+`.journal2` frames can carry two `Event` variants appended at the end of the
+enum (all earlier bincode discriminants are unchanged):
+
+- `CommitGroupV2 { tx, batches, payloads }` — a namespace group commit whose
+  `payloads` carries stored-entry bytes (the same version-2 tagged,
+  optionally encrypted payload a slab entry holds) for chunks that are
+  journal-resident instead of slab-resident. Chunks absent from `payloads`
+  are slab-resident or journal-resident from an earlier commit. A commit
+  whose stored entries are all at most `WAL_MAX_INLINE` (128 KiB) needs only
+  one journal fdatasync for payloads plus namespace; larger chunks keep the
+  slab-first ordering.
+- `Backfill { tx, through_tx }` — a maintenance marker (it consumes no
+  namespace transaction; `tx` mirrors `through_tx`) recording that every
+  journal-resident payload from commits at or below `through_tx` has been
+  written to slabs and fdatasynced. `.journal2` segments are prunable only
+  when the durable frontier covers their transactions and no pending payload
+  references them.
+
+Crash ordering is preserved in both directions: slab-first commits sync slab
+bytes before the journal frame that references them, while WAL payloads are
+durable in the same journal frame as the namespace commit. Slab writes are
+idempotent re-writes keyed by content hash, so replay re-materializes any
+committed-but-not-backfilled payload. A payload frame without its commit is a
+torn tail (dropped by the existing replay rules); a commit referencing a
+missing payload is corruption and is refused loudly.
+
 `journal/journal.anchor` records the highest segment id the volume has
-created and synced. It is rewritten at every segment rotation inside the
-same un-synced directory window as the new segment's dentry, so a power
-cut can only lose the segment and its anchor together. On open, a newest
-segment id below the anchored id means a synced directory entry vanished
-— outside the power-cut model — so open fails loudly instead of silently
-rewinding head and dropping acknowledged transactions. Present segment
-ids must also form a contiguous suffix — pruning only ever removes a
-prefix, so a hole means a synced segment vanished and open fails loudly
-for the same reason. Volumes created before the anchor existed adopt it
-on the next writable open; readers
-that predate the anchor ignore the file, and its absence is never
-treated as an error.
+created and synced across both streams. It is rewritten at every segment
+rotation inside the same un-synced directory window as the new segment's
+dentry, so a power cut can only lose the segment and its anchor together. On
+open, a newest segment id below the anchored id means a synced directory
+entry vanished — outside the power-cut model — so open fails loudly instead
+of silently rewinding head and dropping acknowledged transactions. Present
+segment ids must also form a contiguous suffix — pruning only ever removes a
+prefix, so a hole means a synced segment vanished and open fails loudly for
+the same reason. Because `.journal2` names are invisible to the v1
+`journal_segments` scan, a v1 binary sees a newest `.journal` id below the
+anchor and refuses loudly; that refusal is the compatibility tripwire that
+prevents an old binary from silently truncating acknowledged WAL commits at
+the first undecodable frame. Volumes created before the anchor existed adopt
+it on the next writable open; readers that predate the anchor ignore the
+file, and its absence is never treated as an error.
 
 ## Checkpoint manifests
 
@@ -117,11 +157,16 @@ of committed namespace state.
   volumes using this format.
 - Journal frame layout, event variant order, field order, bincode 1.3.3
   encoding, integer byte order, CRC behavior, and accepted length bounds are
-  part of v1. The current `Event` variant order is `CommitBatch`,
-  `CommitGroup`, `Fork`, `DagExecution`, `RevokeCapability`, `MergeCommit`.
+  part of v1. The v1 `Event` variant order is `CommitBatch`, `CommitGroup`,
+  `Fork`, `DagExecution`, `RevokeCapability`, `MergeCommit`; N8 appends
+  `CommitGroupV2` and `Backfill` after them, so every v1 discriminant is
+  unchanged, and a v1 reader stops at the first appended variant exactly as it
+  stops at any unknown frame (which is why the anchor tripwire above is
+  mandatory before an old binary may open the volume).
   `FileMeta`, `CommitBatchData`, and nested structs retain their serialized
   field order. A future implementation may change internal Rust types only
-  while preserving v1 decoding.
+  while preserving v1 decoding. `.journal2` segments are outside the v1
+  contract: a v1 reader does not see them.
 - Existing slab header and entry encodings remain readable: `AFSLAB01`, slab
   version 1, and entry versions 1 and 2. New v1 writes may use the existing
   version-2 tagged payloads but must not remove the version-1 reader.

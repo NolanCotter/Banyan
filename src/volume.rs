@@ -5,9 +5,9 @@ use crate::index::{
     content_key, should_index, TrigramIndex, MAX_INDEXED_FILE_BYTES, MAX_POSTING_REFERENCES,
 };
 use crate::journal::{
-    adopt_journal_anchor, for_each_journal_event, journal_path, journal_segment_tx_range,
-    journal_segments, verify_journal_anchor, verify_segment_contiguity, write_journal_anchor,
-    JournalWriter,
+    adopt_journal_anchor, combined_journal_segments, for_each_journal_event, is_journal2_path,
+    journal2_path, journal_path, journal_segment_tx_range, segment_path, verify_journal_anchor,
+    verify_segment_contiguity, write_journal_anchor, JournalWriter, WAL_MAX_INLINE,
 };
 
 mod replication;
@@ -25,6 +25,11 @@ fn journal_segment_max_bytes() -> u64 {
         .filter(|value| *value >= 1024)
         .unwrap_or(DEFAULT_JOURNAL_SEGMENT_BYTES)
 }
+
+/// Pending journal-resident payload entries that trigger an opportunistic
+/// drain on the next commit, bounding WAL memory between explicit backfills
+/// (each entry is at most `WAL_MAX_INLINE` stored bytes).
+const WAL_BACKFILL_HIGH_WATER: usize = 256;
 
 /// Crash-point injection (env-gated, test-only): when `AGENTFS_VOLUME_FAULT`
 /// equals `point` the process exits 137 as if kill -9 landed at that exact
@@ -91,6 +96,8 @@ fn clone_sync_error(error: &Error) -> Error {
 static SLAB_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JOURNAL_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static JOURNAL2_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 use crate::slab::{
     append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
     encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path, slab_path, ChunkRef,
@@ -145,6 +152,53 @@ struct GroupFileDraft {
     provenance: Vec<Provenance>,
 }
 
+/// Accumulates journal-resident payloads for one commit under a byte
+/// cap (one journal segment's worth), so a huge streaming commit spills
+/// its later WAL-eligible chunks to slabs instead of materializing an
+/// unbounded in-memory journal frame. Spilled chunks simply ride the
+/// slab-first path; the event's `payloads` list records exactly which
+/// hashes are journal-resident.
+struct WalCollector {
+    payloads: BTreeMap<Hash, Vec<u8>>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl WalCollector {
+    fn new() -> Self {
+        Self {
+            payloads: BTreeMap::new(),
+            bytes: 0,
+            // One segment of inline payloads at most; a single frame may
+            // still legitimately exceed the segment size (rotation
+            // happens after the append), but memory stays bounded.
+            cap: journal_segment_max_bytes().min(64 * 1024 * 1024) as usize,
+        }
+    }
+
+    fn contains(&self, hash: &Hash) -> bool {
+        self.payloads.contains_key(hash)
+    }
+
+    /// Record `payload` if it fits under the cap. Returns false when the
+    /// caller must spill this chunk to the slab path instead.
+    fn try_insert(&mut self, hash: Hash, payload: &[u8]) -> bool {
+        if self.contains(&hash) {
+            return true;
+        }
+        if self.bytes + payload.len() > self.cap && !self.payloads.is_empty() {
+            return false;
+        }
+        self.bytes += payload.len();
+        self.payloads.insert(hash, payload.to_vec());
+        true
+    }
+
+    fn into_vec(self) -> Vec<(Hash, Vec<u8>)> {
+        self.payloads.into_iter().collect()
+    }
+}
+
 /// Result of streaming one file into derived-index collections.
 enum IndexCollection {
     Skipped,
@@ -177,15 +231,40 @@ struct State {
     revoked_tokens: im::OrdSet<u64>,
 }
 
+/// One journal-resident (N8 WAL) chunk payload: the exact stored-entry
+/// bytes (tagged codec payload, encryption wrap included) that backfill
+/// will write to a slab verbatim, plus the committing transaction so
+/// backfill-frontier pruning can drop the entry once its slab copy is
+/// durable and marked.
+#[derive(Clone)]
+pub(crate) struct PendingPayload {
+    pub bytes: Arc<Vec<u8>>,
+    pub tx: u64,
+}
+
+pub(crate) type PendingMap = im::HashMap<Hash, PendingPayload>;
+
+/// Where one chunk's stored bytes live for a read: an immutable slab entry,
+/// or a journal-resident WAL payload that backfill has not yet moved.
+enum ResolvedChunk {
+    Slab(Arc<File>, ChunkRef),
+    Pending(Arc<Vec<u8>>),
+}
+
 /// One consistent published view of the lock-guarded state, chunk index,
-/// and slab map, swapped in atomically at the end of every mutation so
-/// read paths never take those locks. All members are cheap to clone:
-/// the state and chunk index are persistent maps, and the slab map
-/// holds only a handful of file handles.
+/// pending-payload index, and slab map, swapped in atomically at the end
+/// of every mutation so read paths never take those locks. All members
+/// are cheap to clone: the state, chunk index, and pending index are
+/// persistent maps, and the slab map holds only a handful of file
+/// handles. The pending index rides inside the snapshot so lock-free
+/// readers never observe a committed chunk hash without its payload:
+/// a WAL commit's state, payloads, and chunk-index view publish in the
+/// same swap.
 pub(crate) struct ReadSnapshot {
     state: State,
     chunks: im::HashMap<Hash, ChunkRef>,
     slabs: BTreeMap<u64, Arc<File>>,
+    pending: PendingMap,
 }
 
 struct ActiveSlab {
@@ -394,7 +473,19 @@ pub struct Volume {
     slabs: RwLock<BTreeMap<u64, Arc<File>>>,
     read_snap: arc_swap::ArcSwap<ReadSnapshot>,
     active_slab: Mutex<ActiveSlab>,
+    /// The single active journal writer: a `.journal` segment before the
+    /// N8 upgrade, the `.journal2` segment after it (`.journal` then
+    /// freezes). Segment ids come from one combined sequence, so
+    /// `SyncWaiter.seg_id` identifies the segment in either stream.
     journal: Mutex<JournalWriter>,
+    /// Journal-resident chunk payloads awaiting slab backfill, keyed by
+    /// content hash. Published inside `ReadSnapshot` (see there); this
+    /// lock-guarded map is the write-side source for publishes.
+    pending_payloads: RwLock<PendingMap>,
+    /// Highest `through_tx` of a durably synced Backfill marker this
+    /// handle has observed. Journal2 segments at or below it are the
+    /// only ones pruning may remove.
+    wal_backfill_frontier: std::sync::atomic::AtomicU64,
     /// Chunk slabs holding appended-but-not-yet-fsynced bytes. The
     /// sync-group flusher fdatasyncs them before each journal fdatasync so
     /// no durable journal event can reference un-durable slab bytes.
@@ -444,6 +535,26 @@ fn add_live_meta(
             *next_locality += 1;
         }
     }
+}
+
+/// Every chunk hash reachable from a `State`'s namespace, fork bases, and
+/// merge-base snapshots. Replayed WAL payloads outside this set belong to
+/// deleted or GC-reclaimed chunks and must not be resurrected.
+fn state_chunk_hashes(state: &State) -> HashSet<Hash> {
+    let mut hashes = HashSet::new();
+    for world in state.worldlines.values() {
+        for files in [&world.files, &world.base] {
+            for meta in files.values() {
+                hashes.extend(meta.chunks.iter().map(|chunk| chunk.hash));
+            }
+        }
+        for snapshot in world.merge_bases.values() {
+            for meta in snapshot.values() {
+                hashes.extend(meta.chunks.iter().map(|chunk| chunk.hash));
+            }
+        }
+    }
+    hashes
 }
 
 /// Structural three-way JSON merge of (base, target, source) byte contents.
@@ -909,7 +1020,9 @@ impl Volume {
                             key_path.display()
                         )));
                     }
-                    if encrypted_chunks_present(&slab_files, &chunk_index)? {
+                    if encrypted_chunks_present(&slab_files, &chunk_index)?
+                        || journal2_has_encrypted_payloads(&journal_dir)?
+                    {
                         return Err(Error::InvalidInput(format!(
                             "capability key at `{}` is missing but encrypted chunks exist; restore the key instead of generating a new one",
                             key_path.display()
@@ -981,10 +1094,12 @@ impl Volume {
                 "prune watermark {watermark} is ahead of the newest usable checkpoint (tx {base_tx}); refusing to replay across pruned history"
             )));
         }
-        let mut segments = journal_segments(&journal_dir)?;
+        let mut segments = combined_journal_segments(&journal_dir)?;
         // Check the durable anchor BEFORE creating any segment: if an
         // anchored segment vanished, recreating an empty segment with the
-        // same id would mask the loss and silently rewind head.
+        // same id would mask the loss and silently rewind head. The
+        // anchor tracks the combined (.journal + .journal2) id space, so
+        // this check is also the old-binary tripwire for WAL volumes.
         verify_journal_anchor(&journal_dir, &segments)?;
         verify_segment_contiguity(&segments)?;
         if segments.is_empty() && !read_only {
@@ -994,25 +1109,45 @@ impl Volume {
             // lost power can only drop both dentries together.
             write_journal_anchor(&journal_dir, 1)?;
             sync_directory(&journal_dir)?;
-            segments = journal_segments(&journal_dir)?;
+            segments = combined_journal_segments(&journal_dir)?;
         }
         let mut active_journal_tail = None;
         let active_journal_id = segments.last().map(|(id, _)| *id).unwrap_or(0);
+        // Pending-payload index rebuilt from the journal2 stream, and
+        // the durable backfill frontier from Backfill markers.
+        let mut pending: PendingMap = im::HashMap::new();
+        let mut wal_frontier_replayed: u64 = 0;
         for (id, path) in &segments {
+            let journal2_segment = is_journal2_path(path);
             // Skip segments the base manifest already covers, and (for
             // historical read-only opens) stop at the first segment past the
             // target. Transaction order increases monotonically with segment
             // id, so skipping is safe. The active segment is always fully
             // scanned in writable mode so a torn tail is still detected.
+            // Journal2 segments are the exception to the covered-skip:
+            // a manifest can cover a WAL commit whose payloads are not
+            // yet backfilled, so payloads and frontier markers must be
+            // collected even for covered segments (state application
+            // still skips them via the last_tx guard below).
             if *id != active_journal_id || read_only {
                 if let Some((first_tx, last_tx)) = journal_segment_tx_range(path)? {
-                    if last_tx <= base_tx {
-                        continue;
-                    }
-                    if read_only {
-                        if let Some(limit) = at_tx {
-                            if first_tx > limit {
-                                break;
+                    if journal2_segment {
+                        if read_only {
+                            if let Some(limit) = at_tx {
+                                if first_tx > limit {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        if last_tx <= base_tx {
+                            continue;
+                        }
+                        if read_only {
+                            if let Some(limit) = at_tx {
+                                if first_tx > limit {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1025,6 +1160,99 @@ impl Volume {
                     return;
                 }
                 let included = at_tx.is_none_or(|limit| event.tx() <= limit);
+                match &event {
+                    Event::Backfill { through_tx, .. } => {
+                        wal_frontier_replayed = wal_frontier_replayed.max(*through_tx);
+                        // entries whose commits are at/below the
+                        // frontier and that the slab scan can already
+                        // serve are no longer journal-resident.
+                        let frontier = *through_tx;
+                        pending.retain(|hash, payload| {
+                            !(payload.tx <= frontier && chunk_index.contains_key(hash))
+                        });
+                        return;
+                    }
+                    Event::CommitGroupV2 {
+                        tx,
+                        batches,
+                        payloads,
+                    } if included => {
+                        for (hash, bytes) in payloads {
+                            if !chunk_index.contains_key(hash) {
+                                // Validate decodability only when no slab
+                                // copy can serve reads: a retained
+                                // pre-rotation segment carries old-key
+                                // payloads for chunks since rewritten under
+                                // the new key, and the slab copy (plus the
+                                // frontier drop above) is authoritative for
+                                // those.
+                                match decode_chunk_payload(bytes, 0, 0, &enc_keys) {
+                                    Ok(decoded) if blake3::hash(&decoded).as_bytes() == hash => {}
+                                    Ok(_) => {
+                                        apply_error = Some(Error::CorruptJournal(format!(
+                                            "journal2 payload for chunk {} at tx {} does not hash to its key",
+                                            hex32(hash),
+                                            tx
+                                        )));
+                                        return;
+                                    }
+                                    Err(error) => {
+                                        // No key material at all: this may be
+                                        // an encrypted payload whose key is
+                                        // missing (open refuses below or
+                                        // verify reports it), not provably
+                                        // corrupt bytes. Keep the payload
+                                        // pending instead of failing the
+                                        // whole volume.
+                                        if !enc_keys.is_empty() {
+                                            apply_error = Some(Error::CorruptJournal(format!(
+                                                "journal2 payload for chunk {} at tx {} is undecodable: {error}",
+                                                hex32(hash),
+                                                tx
+                                            )));
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            // Slab-resident payloads are authoritative; never
+                            // shadow them with a duplicate pending entry.
+                            if chunk_index.contains_key(hash) {
+                                continue;
+                            }
+                            pending.insert(
+                                *hash,
+                                PendingPayload {
+                                    bytes: Arc::new(bytes.clone()),
+                                    tx: *tx,
+                                },
+                            );
+                        }
+                        // A commit referencing a hash that is neither
+                        // journal-resident nor slab-resident is corrupt: the
+                        // payload should have ridden this record (WAL path)
+                        // or the chunk should have been slabbed before the
+                        // journal sync (slab path). Refuse loudly.
+                        for batch in batches {
+                            for (_, meta) in &batch.upserts {
+                                for desc in &meta.chunks {
+                                    if !pending.contains_key(&desc.hash)
+                                        && !chunk_index.contains_key(&desc.hash)
+                                    {
+                                        apply_error = Some(Error::CorruptJournal(format!(
+                                            "journal commit tx {} references chunk {} with no payload in journal2 and no slab entry; refusing silent replay",
+                                            tx,
+                                            hex32(&desc.hash)
+                                        )));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Event::CommitGroupV2 { .. } => {}
+                    _ => {}
+                }
                 if included && event.tx() > state.last_tx {
                     // Journal history must be contiguous: a missing segment or
                     // dropped transaction must never silently yield a state
@@ -1054,6 +1282,13 @@ impl Volume {
             }
         }
 
+        // Retained journal segments still carry chunks that later commits
+        // deleted or that GC reclaimed. Reconstituting those into the pending
+        // index would resurrect dead slab bytes on the next backfill, so keep
+        // only payloads the replayed state still references.
+        let live_chunks = state_chunk_hashes(&state);
+        pending.retain(|hash, _| live_chunks.contains(hash));
+
         // A historical target beyond the head must not silently open the
         // head state: the caller asked for a specific past view.
         if let Some(limit) = at_tx {
@@ -1072,7 +1307,7 @@ impl Volume {
             adopt_journal_anchor(&journal_dir, &segments)?;
         }
 
-        let journal = if read_only {
+        let mut journal = if read_only {
             // Never create or request write access on a read-only open, so
             // snapshots on read-only media open cleanly. With no segments
             // the journal directory itself is the placeholder handle.
@@ -1090,14 +1325,37 @@ impl Volume {
             journal
         };
 
+        // N8 WAL upgrade: a writable open stops appending v1 frames. The
+        // next segment id in the combined space becomes the first
+        // `.journal2`; the old `.journal` stays frozen and replayable.
+        // The anchor records the combined newest id, which is exactly what
+        // makes every anchor-aware older binary refuse this volume loudly
+        // (it cannot see `.journal2` names) instead of replaying a
+        // truncated head. Creating the segment and rewriting the anchor
+        // share one dir-sync window, so power loss drops both together.
+        if !read_only && !journal.is_journal2() {
+            let next_id = journal.id + 1;
+            let next_path = journal2_path(&journal_dir, next_id);
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&next_path)?;
+            write_journal_anchor(&journal_dir, next_id)?;
+            volume_fault("journal2-upgrade-pre-dirsync");
+            File::open(&journal_dir)?.sync_all()?;
+            volume_fault("journal2-upgrade-dirsynced");
+            journal = JournalWriter::open(next_id, next_path)?;
+        }
+
         let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
         let read_snap = arc_swap::ArcSwap::new(Arc::new(ReadSnapshot {
             state: state.clone(),
             chunks: chunk_index.clone(),
+            pending: pending.clone(),
             slabs: slab_files.clone(),
         }));
-        Ok(Self {
+        let volume = Self {
             root,
             volume_identity: RwLock::new(volume_identity),
             state: RwLock::new(state),
@@ -1112,6 +1370,8 @@ impl Volume {
                 max_bytes: MAX_SLAB_BYTES,
             }),
             journal: Mutex::new(journal),
+            pending_payloads: RwLock::new(pending),
+            wal_backfill_frontier: std::sync::atomic::AtomicU64::new(wal_frontier_replayed),
             dirty_slabs: Mutex::new(BTreeSet::new()),
             sync_group: Mutex::new(SyncGroup::default()),
             inflight_mutations: AtomicUsize::new(0),
@@ -1125,7 +1385,23 @@ impl Volume {
             replication_coordinator: RwLock::new(None),
             replication_commit_poisoned: std::sync::atomic::AtomicBool::new(false),
             _process_lock: process_lock,
-        })
+        };
+        // Recovered journal-resident payloads are drained to slabs before
+        // the handle serves writes: this turns replay's pending index back
+        // into ordinary slab placements and advances the durable backfill
+        // frontier, so pruning and GC start from a fully-materialized
+        // state. A crash mid-drain is idempotent (slab copies are keyed by
+        // content hash and replay prefers them over the pending entry).
+        if !read_only
+            && !volume
+                .pending_payloads
+                .read()
+                .expect("pending lock poisoned")
+                .is_empty()
+        {
+            volume.backfill_journal()?;
+        }
+        Ok(volume)
     }
 
     pub fn root(&self) -> &Path {
@@ -1264,14 +1540,18 @@ impl Volume {
     /// rather than aborting the process during unwind — every subsequent
     /// lock acquisition still fails loudly on its own `expect`.
     fn publish_snapshot(&self) {
-        let (Ok(state), Ok(chunks), Ok(slabs)) =
-            (self.state.read(), self.chunks.read(), self.slabs.read())
-        else {
+        let (Ok(state), Ok(chunks), Ok(pending), Ok(slabs)) = (
+            self.state.read(),
+            self.chunks.read(),
+            self.pending_payloads.read(),
+            self.slabs.read(),
+        ) else {
             return;
         };
         self.read_snap.store(Arc::new(ReadSnapshot {
             state: state.clone(),
             chunks: chunks.clone(),
+            pending: pending.clone(),
             slabs: slabs.clone(),
         }));
     }
@@ -1286,7 +1566,7 @@ impl Volume {
     /// group-commit, and fork events.
     pub fn dag_history(&self) -> Result<Vec<DagExecutionRecord>> {
         let mut records = Vec::new();
-        for (_, path) in journal_segments(&self.root.join("journal"))? {
+        for (_, path) in combined_journal_segments(&self.root.join("journal"))? {
             for_each_journal_event(&path, &mut |event| {
                 if let Event::DagExecution {
                     tx,
@@ -2381,7 +2661,7 @@ impl Volume {
         }
 
         let append_start = Instant::now();
-        self.append_missing_chunks(&all_prepared)?;
+        let wal = self.append_missing_chunks(&all_prepared, true)?;
         let append_elapsed = append_start.elapsed();
 
         let drafts = prepared_batches
@@ -2411,7 +2691,7 @@ impl Volume {
             })
             .collect::<Vec<_>>();
         let (tx, sync) =
-            self.journal_commit_group(drafts, options, prepare_elapsed, append_elapsed)?;
+            self.journal_commit_group(drafts, wal, options, prepare_elapsed, append_elapsed)?;
         // Durability rendezvous runs after the write lock is released so
         // concurrent commits pile into the same sync-group round.
         drop(_write_guard);
@@ -2430,11 +2710,26 @@ impl Volume {
     fn journal_commit_group(
         &self,
         prepared_batches: Vec<(String, Vec<GroupFileDraft>, Vec<String>)>,
+        wal: WalCollector,
         options: WriteOptions,
         prepare_elapsed: std::time::Duration,
         append_elapsed: std::time::Duration,
     ) -> Result<(u64, CommitSync)> {
         let timing = std::env::var_os("AFS_TIMING").is_some();
+        // Bound WAL memory on long-lived writers: once enough payloads have
+        // accumulated, drain them to slabs before appending this commit. The
+        // drain is a bulk slab fdatasync + one marker sync, amortized over
+        // many commits, and runs under the same write lock as the commit.
+        if self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .len()
+            >= WAL_BACKFILL_HIGH_WATER
+        {
+            let mut journal = self.journal.lock().expect("journal lock poisoned");
+            self.wal_backfill_locked(u64::MAX, &mut journal)?;
+        }
         let metadata_start = Instant::now();
         let mut state = self.state.write().expect("state lock poisoned");
         let tx = state.last_tx + 1;
@@ -2497,7 +2792,17 @@ impl Volume {
             });
         }
 
-        let event = if commit_batches.len() == 1 {
+        // The WAL form carries inline payloads; when nothing was routed to
+        // the journal (empty collector, or a streaming commit) keep the
+        // historical event shapes so v1 readers see byte-identical events.
+        let payloads = wal.into_vec();
+        let event = if !payloads.is_empty() {
+            Event::CommitGroupV2 {
+                tx,
+                batches: commit_batches,
+                payloads,
+            }
+        } else if commit_batches.len() == 1 {
             let batch = commit_batches.pop().expect("one batch");
             Event::CommitBatch {
                 tx,
@@ -2518,15 +2823,15 @@ impl Volume {
         let journal_elapsed = journal_start.elapsed();
 
         let apply_start = Instant::now();
-        match event {
+        match &event {
             Event::CommitBatch {
                 worldline,
                 upserts,
                 deletes,
                 ..
-            } => apply_commit_parts(&mut state, &worldline, &upserts, &deletes)?,
-            Event::CommitGroup { batches, .. } => {
-                for batch in &batches {
+            } => apply_commit_parts(&mut state, worldline, upserts, deletes)?,
+            Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
+                for batch in batches {
                     apply_commit_parts(
                         &mut state,
                         &batch.worldline,
@@ -2535,6 +2840,7 @@ impl Volume {
                     )?;
                 }
             }
+            Event::Backfill { .. } => unreachable!("commit group never creates backfill markers"),
             Event::Fork { .. }
             | Event::DagExecution { .. }
             | Event::RevokeCapability { .. }
@@ -2653,8 +2959,13 @@ impl Volume {
         self.mark_slabs_dirty(touched_slabs.keys().copied());
         volume_fault("commit-slab-synced");
         let ingest_elapsed = ingest_start.elapsed();
-        let (tx, sync) =
-            self.journal_commit_group(drafts, options, std::time::Duration::ZERO, ingest_elapsed)?;
+        let (tx, sync) = self.journal_commit_group(
+            drafts,
+            WalCollector::new(),
+            options,
+            std::time::Duration::ZERO,
+            ingest_elapsed,
+        )?;
         // Durability rendezvous runs after the write lock is released so
         // concurrent commits pile into the same sync-group round.
         drop(_write_guard);
@@ -2931,7 +3242,9 @@ impl Volume {
             if let Some(merged) = resolved_bytes {
                 let dst = dst.expect("structured merge requires a target entry");
                 let prepared = prepare_files(vec![WriteFile::new(path.clone(), merged)]);
-                self.append_missing_chunks(&prepared)?;
+                // MergeCommit has no inline-payload form: keep these chunks
+                // slab-first so the merge event alone remains replayable.
+                self.append_missing_chunks(&prepared, false)?;
                 let prepared = prepared.into_iter().next().expect("one merge file");
                 let mut meta = dst.clone();
                 meta.size = prepared.size;
@@ -3349,14 +3662,21 @@ impl Volume {
             .values()
             .map(|file| file.metadata().map(|meta| meta.len()).unwrap_or(0))
             .sum();
+        // Journal-resident WAL payloads are unique chunks too; they only lack
+        // a slab placement until backfill.
+        let pending_only = snap
+            .pending
+            .keys()
+            .filter(|hash| !snap.chunks.contains_key(*hash))
+            .count();
         Ok(VolumeStats {
             worldlines: snap.state.worldlines.len(),
             files_in_worldline: world.files.len(),
             logical_bytes_in_worldline: world.files.iter().map(|(_, meta)| meta.size).sum(),
-            unique_chunks: snap.chunks.len(),
+            unique_chunks: snap.chunks.len() + pending_only,
             slabs: snap.slabs.len(),
             slab_bytes,
-            journal_segments: journal_segments(&self.root.join("journal"))?.len(),
+            journal_segments: combined_journal_segments(&self.root.join("journal"))?.len(),
             manifests: manifest_segments(&self.root.join("manifests"))?.len(),
             last_tx: snap.state.last_tx,
             next_object: snap.state.next_object,
@@ -3398,6 +3718,13 @@ impl Volume {
         // event can append or apply in the meantime — so the live set is
         // exactly the durable journal's state. No-op when nothing pending.
         self.sync_flush_pending(&self.journal.lock().expect("journal lock poisoned"))?;
+        // Materialize journal-resident payloads before grading slabs: GC's
+        // dead/live accounting and copy-forward path are slab-based, and a
+        // pending payload has no slab placement to grade yet.
+        {
+            let mut journal = self.journal.lock().expect("journal lock poisoned");
+            self.wal_backfill_locked(u64::MAX, &mut journal)?;
+        }
 
         // Live chunk hash -> logical (uncompressed) length from file metadata.
         // Index entries carry stored lengths, which differ for compressed chunks.
@@ -3428,7 +3755,7 @@ impl Volume {
             }
         }
         if !options.reclaim_history {
-            for (_, path) in journal_segments(&self.root.join("journal"))? {
+            for (_, path) in combined_journal_segments(&self.root.join("journal"))? {
                 for_each_journal_event(&path, &mut |event| match &event {
                     Event::CommitBatch { upserts, .. } => {
                         for (_, meta) in upserts {
@@ -3440,7 +3767,7 @@ impl Volume {
                             );
                         }
                     }
-                    Event::CommitGroup { batches, .. } => {
+                    Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
                         for batch in batches {
                             for (_, meta) in &batch.upserts {
                                 add_live_meta(
@@ -3712,6 +4039,16 @@ impl Volume {
             .iter()
             .map(|(hash, chunk)| (*hash, *chunk))
             .collect();
+        // Journal-resident payloads are part of stored truth too: verify
+        // them exactly like slab entries so a corrupt WAL frame is reported
+        // instead of hiding until some later backfill.
+        let pending: Vec<(Hash, Arc<Vec<u8>>)> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .iter()
+            .map(|(hash, payload)| (*hash, payload.bytes.clone()))
+            .collect();
         // io_uring batch reads when available (one submission wave per
         // 64 MiB of stored bytes); otherwise the portable parallel path.
         // Batch availability can still degrade mid-verify (ring creation
@@ -3828,8 +4165,20 @@ impl Volume {
             .values()
             .map(|world| world.files.len())
             .sum();
+        let enc_keys = self.enc_keys_snapshot();
+        for (expected, stored) in &pending {
+            match decode_chunk_payload(stored, 0, 0, &enc_keys) {
+                Ok(bytes) => {
+                    bytes_checked += bytes.len() as u64;
+                    if blake3::hash(&bytes).as_bytes() != expected {
+                        bad_chunks += 1;
+                    }
+                }
+                Err(_) => bad_chunks += 1,
+            }
+        }
         Ok(VerifyReport {
-            chunks_checked: entries.len(),
+            chunks_checked: entries.len() + pending.len(),
             bytes_checked,
             files_checked,
             bad_chunks,
@@ -3850,7 +4199,17 @@ impl Volume {
             .iter()
             .map(|(hash, chunk)| (*hash, *chunk))
             .collect();
-        let indexed: HashSet<Hash> = entries.iter().map(|(hash, _)| *hash).collect();
+        let mut indexed: HashSet<Hash> = entries.iter().map(|(hash, _)| *hash).collect();
+        // Journal-resident WAL payloads serve reads exactly like slab
+        // entries, so namespace/history cross-checks must treat them as
+        // resolvable even before backfill.
+        indexed.extend(
+            self.pending_payloads
+                .read()
+                .expect("pending lock poisoned")
+                .keys()
+                .copied(),
+        );
         let referenced_slabs: BTreeSet<u64> =
             entries.iter().map(|(_, chunk)| chunk.slab_id).collect();
 
@@ -3909,7 +4268,7 @@ impl Volume {
         let slab_bytes: u64 = disk_slabs.values().sum();
 
         // Retained journal segments must be numbered contiguously.
-        let segments = journal_segments(&self.root.join("journal"))?;
+        let segments = combined_journal_segments(&self.root.join("journal"))?;
         let journal_gaps = segments
             .windows(2)
             .map(|pair| pair[1].0.saturating_sub(pair[0].0).saturating_sub(1))
@@ -3948,7 +4307,7 @@ impl Volume {
                         count_missing(meta);
                     }
                 }
-                Event::CommitGroup { batches, .. } => {
+                Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
                     for batch in batches {
                         for (_, meta) in &batch.upserts {
                             count_missing(meta);
@@ -4504,7 +4863,10 @@ impl Volume {
                 let path = entry.path();
                 let recognized = match directory {
                     "slabs" => crate::slab::slab_id_from_path(&path).is_some(),
-                    "journal" => crate::journal::journal_id_from_path(&path).is_some(),
+                    "journal" => {
+                        crate::journal::journal_id_from_path(&path).is_some()
+                            || crate::journal::journal2_id_from_path(&path).is_some()
+                    }
                     "manifests" => manifest_tx_from_path(&path).is_some(),
                     _ => false,
                 };
@@ -4819,17 +5181,45 @@ impl Volume {
         sync_directory(&self.root)?;
 
         // 2. Remove covered segments (never the active writer segment).
+        //    A `.journal2` segment additionally requires that its payloads
+        //    are no longer journal-resident: the durable backfill frontier
+        //    must cover it. Pending WAL payloads are the only copy of their
+        //    chunks, so dropping their segment would destroy acknowledged
+        //    data. Backfill explicitly (`Volume::backfill_journal`) or let a
+        //    later open drain them before pruning that far.
         let active_id = self.journal.lock().expect("journal lock poisoned").id;
+        let frontier = self
+            .wal_backfill_frontier
+            .load(std::sync::atomic::Ordering::Acquire);
+        let pending_txs: BTreeSet<u64> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .values()
+            .map(|payload| payload.tx)
+            .collect();
         let mut removed = 0usize;
-        for (id, path) in journal_segments(&self.root.join("journal"))? {
+        for (id, path) in combined_journal_segments(&self.root.join("journal"))? {
             if id == active_id {
-                continue;
+                break;
             }
-            let covered = match journal_segment_tx_range(&path)? {
-                Some((_, last)) => last <= tx,
+            let range = journal_segment_tx_range(&path)?;
+            let covered = match range {
+                Some((first, last)) => {
+                    last <= tx
+                        && (!is_journal2_path(&path)
+                            || (last <= frontier
+                                && pending_txs.range(first..=last).next().is_none()))
+                }
                 None => std::fs::metadata(&path)?.len() == 0,
             };
-            if covered {
+            // Pruning must leave a contiguous suffix (open enforces it), so
+            // stop at the first pinned segment instead of deleting a later
+            // one and punching a hole.
+            if !covered {
+                break;
+            }
+            {
                 volume_fault_after("prune-mid-delete", removed as u64 + 1);
                 std::fs::remove_file(&path)?;
                 removed += 1;
@@ -4972,7 +5362,10 @@ impl Volume {
         self.sync_flush_pending(&journal)?;
         let next_id = journal.id + 1;
         let journal_dir = self.root.join("journal");
-        let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+        let next = JournalWriter::open(
+            next_id,
+            segment_path(&journal_dir, next_id, journal.is_journal2()),
+        )?;
         // Record the new highest segment id in the durable anchor; the
         // dir sync below commits this rename and the segment create in
         // one indivisible window.
@@ -5274,6 +5667,13 @@ impl Volume {
             ));
         }
         let _write_guard = self.mutation_guard()?;
+        // WAL payloads are key-wrapped chunk bytes: materialize them into
+        // slabs first so the copy-forward rewrite re-encrypts every copy and
+        // no journal-resident payload is left under a retired key.
+        {
+            let mut journal = self.journal.lock().expect("journal lock poisoned");
+            self.wal_backfill_locked(u64::MAX, &mut journal)?;
+        }
         if self.uses_external_key() {
             self.rotate_external_encryption_key()
         } else {
@@ -5727,24 +6127,38 @@ impl Volume {
         Ok(())
     }
 
-    /// Resolve a chunk hash to its current slab file and placement,
-    /// re-resolving once if copy-forward GC raced the first lookup.
-    fn resolve_chunk(&self, hash: &Hash) -> Result<(Arc<File>, ChunkRef)> {
-        let chunk_ref = self
-            .chunks
-            .read()
-            .expect("chunk lock poisoned")
-            .get(hash)
-            .copied()
-            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        if let Some(file) = self
-            .slabs
-            .read()
-            .expect("slab lock poisoned")
-            .get(&chunk_ref.slab_id)
-            .cloned()
-        {
-            return Ok((file, chunk_ref));
+    /// Resolve a chunk hash to its stored bytes: a slab placement when one
+    /// exists, otherwise the journal-resident WAL payload. Re-resolves once
+    /// if copy-forward GC raced the first slab lookup.
+    fn resolve_chunk(&self, hash: &Hash) -> Result<ResolvedChunk> {
+        let chunk_ref = {
+            self.chunks
+                .read()
+                .expect("chunk lock poisoned")
+                .get(hash)
+                .copied()
+        };
+        if let Some(chunk_ref) = chunk_ref {
+            let file = {
+                self.slabs
+                    .read()
+                    .expect("slab lock poisoned")
+                    .get(&chunk_ref.slab_id)
+                    .cloned()
+            };
+            if let Some(file) = file {
+                return Ok(ResolvedChunk::Slab(file, chunk_ref));
+            }
+        }
+        let pending = {
+            self.pending_payloads
+                .read()
+                .expect("pending lock poisoned")
+                .get(hash)
+                .cloned()
+        };
+        if let Some(pending) = pending {
+            return Ok(ResolvedChunk::Pending(pending.bytes));
         }
         let current = self
             .chunks
@@ -5760,21 +6174,19 @@ impl Volume {
             .get(&current.slab_id)
             .cloned()
             .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        Ok((file, current))
+        Ok(ResolvedChunk::Slab(file, current))
     }
 
-    fn resolve_chunk_snap(snap: &ReadSnapshot, hash: &Hash) -> Result<(Arc<File>, ChunkRef)> {
-        let chunk_ref = snap
-            .chunks
-            .get(hash)
-            .copied()
-            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        let file = snap
-            .slabs
-            .get(&chunk_ref.slab_id)
-            .cloned()
-            .ok_or_else(|| Error::MissingChunk(hex32(hash)))?;
-        Ok((file, chunk_ref))
+    fn resolve_chunk_snap(snap: &ReadSnapshot, hash: &Hash) -> Result<ResolvedChunk> {
+        if let Some(chunk_ref) = snap.chunks.get(hash).copied() {
+            if let Some(file) = snap.slabs.get(&chunk_ref.slab_id).cloned() {
+                return Ok(ResolvedChunk::Slab(file, chunk_ref));
+            }
+        }
+        if let Some(pending) = snap.pending.get(hash) {
+            return Ok(ResolvedChunk::Pending(pending.bytes.clone()));
+        }
+        Err(Error::MissingChunk(hex32(hash)))
     }
 
     /// Read many chunks, using batched io_uring reads in 64 MiB waves when
@@ -5797,40 +6209,59 @@ impl Volume {
         descs: &[ChunkDesc],
         snap: Option<&ReadSnapshot>,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut resolved: Vec<(Arc<File>, ChunkRef)> = Vec::with_capacity(descs.len());
+        let mut resolved: Vec<ResolvedChunk> = Vec::with_capacity(descs.len());
         for desc in descs {
-            let resolved_chunk = match snap {
+            resolved.push(match snap {
                 Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
                 None => self.resolve_chunk(&desc.hash)?,
-            };
-            resolved.push(resolved_chunk);
+            });
         }
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(descs.len());
         let mut start = 0usize;
         while start < descs.len() {
+            // Journal-resident payloads need no I/O: decode them through the
+            // portable path (in-memory, cheap) and keep output order.
+            if matches!(resolved[start], ResolvedChunk::Pending(_)) {
+                out.push(self.read_chunk_part_with(
+                    &descs[start],
+                    0,
+                    descs[start].len as u64,
+                    snap,
+                )?);
+                start += 1;
+                continue;
+            }
+            // Maximal run of slab-resident chunks, batched in 64 MiB waves.
             let mut end = start;
             let mut wave_bytes = 0usize;
             while end < descs.len() && (end == start || wave_bytes < 64 * 1024 * 1024) {
-                wave_bytes += resolved[end].1.len as usize;
+                let ResolvedChunk::Slab(_, chunk_ref) = &resolved[end] else {
+                    break;
+                };
+                wave_bytes += chunk_ref.len as usize;
                 end += 1;
             }
             let requests: Vec<(Arc<File>, u64, usize)> = resolved[start..end]
                 .iter()
-                .map(|(file, chunk_ref)| {
-                    (
+                .map(|chunk| match chunk {
+                    ResolvedChunk::Slab(file, chunk_ref) => (
                         file.clone(),
                         chunk_ref.offset + ENTRY_HEADER_LEN,
                         chunk_ref.len as usize,
-                    )
+                    ),
+                    ResolvedChunk::Pending(_) => unreachable!("run contains only slab chunks"),
                 })
                 .collect();
             match crate::uring::read_batch(&requests)? {
                 Some(buffers) => {
-                    for ((desc, (_, chunk_ref)), stored) in descs[start..end]
+                    for ((desc, chunk), stored) in descs[start..end]
                         .iter()
                         .zip(resolved[start..end].iter())
                         .zip(buffers.iter())
                     {
+                        let ResolvedChunk::Slab(_, chunk_ref) = chunk else {
+                            unreachable!("run contains only slab chunks");
+                        };
                         let bytes = if chunk_ref.compressed {
                             let decoded = decode_chunk_payload(
                                 stored,
@@ -5881,16 +6312,14 @@ impl Volume {
                         out.push(bytes);
                     }
                 }
+                // io_uring unavailable mid-read: finish everything remaining
+                // through the portable per-chunk path.
                 None => break,
             }
             start = end;
         }
         for desc in &descs[start..] {
-            let bytes = match snap {
-                Some(snap) => self.read_chunk_snap(snap, desc)?,
-                None => self.read_chunk(desc)?,
-            };
-            out.push(bytes);
+            out.push(self.read_chunk_part_with(desc, 0, desc.len as u64, snap)?);
         }
         Ok(out)
     }
@@ -5951,10 +6380,6 @@ impl Volume {
         self.read_chunk_part(desc, 0, desc.len as u64)
     }
 
-    fn read_chunk_snap(&self, snap: &ReadSnapshot, desc: &ChunkDesc) -> Result<Vec<u8>> {
-        self.read_chunk_part_snap(snap, desc, 0, desc.len as u64)
-    }
-
     pub(crate) fn read_chunk_part(
         &self,
         desc: &ChunkDesc,
@@ -5988,9 +6413,33 @@ impl Volume {
                 len: desc.len as u64,
             });
         }
-        let (file, chunk_ref) = match snap {
+        let resolved = match snap {
             Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
             None => self.resolve_chunk(&desc.hash)?,
+        };
+        let (file, chunk_ref) = match resolved {
+            ResolvedChunk::Slab(file, chunk_ref) => (file, chunk_ref),
+            ResolvedChunk::Pending(bytes) => {
+                // Journal-resident payload: same tagged decode + whole-chunk
+                // verification as a slab entry, with no slab placement to
+                // name in an error.
+                let decoded = decode_chunk_payload(&bytes, 0, 0, &self.enc_keys_snapshot())?;
+                if decoded.len() != desc.len as usize {
+                    return Err(Error::MissingChunk(format!(
+                        "{} (decoded length mismatch: decoded {}, metadata {})",
+                        hex32(&desc.hash),
+                        decoded.len(),
+                        desc.len
+                    )));
+                }
+                if blake3::hash(&decoded).as_bytes() != &desc.hash {
+                    return Err(Error::CorruptJournal(format!(
+                        "journal-resident chunk {} does not hash to its descriptor",
+                        hex32(&desc.hash)
+                    )));
+                }
+                return Ok(decoded[start as usize..(start + len) as usize].to_vec());
+            }
         };
         if !chunk_ref.compressed {
             if chunk_ref.len != desc.len {
@@ -6127,24 +6576,45 @@ impl Volume {
         Ok(ChunkDesc { hash, len })
     }
 
-    fn append_missing_chunks(&self, prepared: &[crate::chunker::PreparedFile]) -> Result<()> {
+    /// Write every chunk this commit introduces that is neither slab-resident
+    /// nor already journal-resident, routing by stored-entry size: entries at
+    /// or below `WAL_MAX_INLINE` ride the returned collector into the commit's
+    /// `CommitGroupV2` journal record (one fdatasync covers payload + commit),
+    /// larger entries keep the slab-first ordering. Bundled chunks are
+    /// recorded dirty for the covering sync-group round exactly as before.
+    fn append_missing_chunks(
+        &self,
+        prepared: &[crate::chunker::PreparedFile],
+        route_wal: bool,
+    ) -> Result<WalCollector> {
+        let wal_enabled = route_wal
+            && self
+                .journal
+                .lock()
+                .expect("journal lock poisoned")
+                .is_journal2();
         let mut seen = HashSet::new();
         let mut missing: Vec<(&crate::chunker::PreparedFile, &PreparedChunk)> = Vec::new();
         {
             let index = self.chunks.read().expect("chunk lock poisoned");
+            let pending = self.pending_payloads.read().expect("pending lock poisoned");
             for file in prepared {
                 for chunk in &file.chunks {
-                    if seen.insert(chunk.hash) && !index.contains_key(&chunk.hash) {
+                    if seen.insert(chunk.hash)
+                        && !index.contains_key(&chunk.hash)
+                        && !pending.contains_key(&chunk.hash)
+                    {
                         missing.push((file, chunk));
                     }
                 }
             }
         }
+        let mut wal = WalCollector::new();
         if missing.is_empty() {
-            return Ok(());
+            return Ok(wal);
         }
 
-        // Encode tagged payloads once; slab accounting below uses stored
+        // Encode tagged payloads once; routing below uses stored
         // (compressed) lengths so placements match bytes actually written.
         let payloads: Vec<Vec<u8>> = missing
             .iter()
@@ -6153,58 +6623,74 @@ impl Volume {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut active = self.active_slab.lock().expect("slab lock poisoned");
-        let mut placements = Vec::with_capacity(missing.len());
-        let mut start = 0usize;
-
-        while start < missing.len() {
-            let mut end = start;
-            let mut group_bytes = 0u64;
-            while end < missing.len() {
-                let entry_len = ENTRY_HEADER_LEN + payloads[end].len() as u64;
-                if active.len + group_bytes + entry_len > active.max_bytes {
-                    break;
-                }
-                group_bytes += entry_len;
-                end += 1;
-            }
-
-            if end == start {
-                self.rotate_active_slab(&mut active)?;
+        let mut slab_entries: Vec<(Hash, Vec<u8>)> = Vec::new();
+        for ((_, chunk), payload) in missing.into_iter().zip(payloads) {
+            let entry_len = ENTRY_HEADER_LEN as usize + payload.len();
+            if wal_enabled && entry_len <= WAL_MAX_INLINE && wal.try_insert(chunk.hash, &payload) {
                 continue;
             }
-
-            let group = &missing[start..end];
-            self.append_chunk_group(
-                active.id,
-                group,
-                &payloads[start..end],
-                active.len,
-                false,
-                &mut placements,
-            )?;
-            active.len += group_bytes;
-            start = end;
+            slab_entries.push((chunk.hash, payload));
         }
 
-        volume_fault("commit-slab-written");
+        if !slab_entries.is_empty() {
+            let mut active = self.active_slab.lock().expect("slab lock poisoned");
+            let mut placements = Vec::with_capacity(slab_entries.len());
+            let mut start = 0usize;
 
-        // Slab fdatasyncs are deferred to the sync-group round covering
-        // this commit's journal event: record every touched slab after its
-        // writes and before the journal append so the flusher's
-        // length-then-dirty snapshot always observes a completed set. This
-        // marker still denotes the boundary "slab writes issued, journal
-        // not yet appended" — a crash here leaves the commit absent
-        // regardless of whether the deferred fsync has landed.
-        self.mark_slabs_dirty(placements.iter().map(|(_, r)| r.slab_id));
+            while start < slab_entries.len() {
+                let mut end = start;
+                let mut group_bytes = 0u64;
+                while end < slab_entries.len() {
+                    let entry_len = ENTRY_HEADER_LEN + slab_entries[end].1.len() as u64;
+                    if active.len + group_bytes + entry_len > active.max_bytes {
+                        break;
+                    }
+                    group_bytes += entry_len;
+                    end += 1;
+                }
 
-        volume_fault("commit-slab-synced");
+                if end == start {
+                    if active.len == SLAB_HEADER_LEN {
+                        return Err(Error::CorruptSlab {
+                            slab_id: active.id,
+                            offset: active.len,
+                            reason: "chunk entry exceeds maximum slab capacity".into(),
+                        });
+                    }
+                    self.rotate_active_slab(&mut active)?;
+                    continue;
+                }
 
-        let mut index = self.chunks.write().expect("chunk lock poisoned");
-        for (hash, chunk_ref) in placements {
-            index.insert(hash, chunk_ref);
+                self.append_chunk_group(
+                    active.id,
+                    &slab_entries[start..end],
+                    active.len,
+                    false,
+                    &mut placements,
+                )?;
+                active.len += group_bytes;
+                start = end;
+            }
+
+            volume_fault("commit-slab-written");
+
+            // Slab fdatasyncs are deferred to the sync-group round covering
+            // this commit's journal event: record every touched slab after its
+            // writes and before the journal append so the flusher's
+            // length-then-dirty snapshot always observes a completed set. This
+            // marker still denotes the boundary "slab writes issued, journal
+            // not yet appended" — a crash here leaves the commit absent
+            // regardless of whether the deferred fsync has landed.
+            self.mark_slabs_dirty(placements.iter().map(|(_, r)| r.slab_id));
+
+            volume_fault("commit-slab-synced");
+
+            let mut index = self.chunks.write().expect("chunk lock poisoned");
+            for (hash, chunk_ref) in placements {
+                index.insert(hash, chunk_ref);
+            }
         }
-        Ok(())
+        Ok(wal)
     }
 
     fn rotate_active_slab(&self, active: &mut ActiveSlab) -> Result<()> {
@@ -6245,8 +6731,7 @@ impl Volume {
     fn append_chunk_group(
         &self,
         slab_id: u64,
-        group: &[(&crate::chunker::PreparedFile, &PreparedChunk)],
-        payloads: &[Vec<u8>],
+        entries: &[(Hash, Vec<u8>)],
         start_offset: u64,
         sync: bool,
         placements: &mut Vec<(Hash, ChunkRef)>,
@@ -6263,18 +6748,18 @@ impl Volume {
                 reason: "active slab missing".into(),
             })?;
 
-        let mut headers = Vec::with_capacity(group.len());
-        for (index, (_, chunk)) in group.iter().enumerate() {
+        let mut headers = Vec::with_capacity(entries.len());
+        for (hash, payload) in entries {
             headers.push(encode_entry_header(
-                &chunk.hash,
-                payloads[index].len() as u32,
+                hash,
+                payload.len() as u32,
                 ENTRY_VERSION_TAGGED,
             ));
         }
-        let mut pieces: Vec<&[u8]> = Vec::with_capacity(group.len() * 2);
-        for (index, _) in group.iter().enumerate() {
+        let mut pieces: Vec<&[u8]> = Vec::with_capacity(entries.len() * 2);
+        for (index, (_, payload)) in entries.iter().enumerate() {
             pieces.push(&headers[index][..]);
-            pieces.push(&payloads[index][..]);
+            pieces.push(&payload[..]);
         }
         append_vectored_at(&file, &pieces, start_offset)?;
         if sync {
@@ -6282,19 +6767,144 @@ impl Volume {
         }
 
         let mut offset = start_offset;
-        for (index, (_, chunk)) in group.iter().enumerate() {
+        for (hash, payload) in entries {
             placements.push((
-                chunk.hash,
+                *hash,
                 ChunkRef {
                     slab_id,
                     offset,
-                    len: payloads[index].len() as u32,
+                    len: payload.len() as u32,
                     compressed: true,
                 },
             ));
-            offset += ENTRY_HEADER_LEN + payloads[index].len() as u64;
+            offset += ENTRY_HEADER_LEN + payload.len() as u64;
         }
         Ok(())
+    }
+
+    /// Drain journal-resident payloads at or below `through` into slabs and
+    /// record a durably synced `Backfill` frontier marker. Crash ordering:
+    /// slab bytes are fdatasynced (idempotent, content-addressed) before the
+    /// marker can claim them durable, and the in-memory index/pending swap
+    /// happens only after the marker is synced. A crash in between leaves
+    /// duplicate slab entries plus a pending replay entry; the next open
+    /// resolves that by preferring the slab copy.
+    fn wal_backfill_locked(&self, through: u64, journal: &mut JournalWriter) -> Result<u64> {
+        let mut frontier = self.wal_backfill_frontier.load(Ordering::Acquire);
+        if !journal.is_journal2() {
+            return Ok(frontier);
+        }
+        let entries: Vec<(Hash, PendingPayload)> = {
+            let pending = self.pending_payloads.read().expect("pending lock poisoned");
+            pending
+                .iter()
+                .filter(|(_, payload)| payload.tx <= through)
+                .map(|(hash, payload)| (*hash, payload.clone()))
+                .collect()
+        };
+        if entries.is_empty() {
+            return Ok(frontier);
+        }
+        let marker_tx = entries
+            .iter()
+            .map(|(_, payload)| payload.tx)
+            .max()
+            .expect("entries nonempty");
+        let mut placements = Vec::with_capacity(entries.len());
+        let mut touched = BTreeSet::new();
+        {
+            let mut active = self.active_slab.lock().expect("slab lock poisoned");
+            for (hash, payload) in &entries {
+                let entry_len = ENTRY_HEADER_LEN + payload.bytes.len() as u64;
+                if active.len + entry_len > active.max_bytes {
+                    self.rotate_active_slab(&mut active)?;
+                }
+                let file = self
+                    .slabs
+                    .read()
+                    .expect("slab lock poisoned")
+                    .get(&active.id)
+                    .cloned()
+                    .ok_or_else(|| Error::CorruptSlab {
+                        slab_id: active.id,
+                        offset: 0,
+                        reason: "active slab missing".into(),
+                    })?;
+                let header =
+                    encode_entry_header(hash, payload.bytes.len() as u32, ENTRY_VERSION_TAGGED);
+                append_vectored_at(&file, &[&header, &payload.bytes[..]], active.len)?;
+                placements.push((
+                    *hash,
+                    ChunkRef {
+                        slab_id: active.id,
+                        offset: active.len,
+                        len: payload.bytes.len() as u32,
+                        compressed: true,
+                    },
+                ));
+                active.len += entry_len;
+                touched.insert(active.id);
+            }
+        }
+        for slab_id in &touched {
+            let file = self
+                .slabs
+                .read()
+                .expect("slab lock poisoned")
+                .get(slab_id)
+                .cloned()
+                .ok_or_else(|| Error::CorruptSlab {
+                    slab_id: *slab_id,
+                    offset: 0,
+                    reason: "backfill destination slab missing".into(),
+                })?;
+            match injected_sync_fault("slab", &SLAB_SYNC_FAULT_COUNT) {
+                Some(error) => return Err(Error::Io(error)),
+                None => file.sync_data()?,
+            }
+        }
+        volume_fault("wal-backfill-slabs-synced");
+        let marker = Event::Backfill {
+            tx: marker_tx,
+            through_tx: marker_tx,
+        };
+        journal.append(&marker)?;
+        volume_fault("wal-backfill-marker-written");
+        match injected_sync_fault("journal2", &JOURNAL2_SYNC_FAULT_COUNT) {
+            Some(error) => return Err(Error::Io(error)),
+            None => journal.sync().map_err(Error::Io)?,
+        }
+        volume_fault("wal-backfill-marker-synced");
+        {
+            let mut index = self.chunks.write().expect("chunk lock poisoned");
+            for (hash, chunk_ref) in placements {
+                index.insert(hash, chunk_ref);
+            }
+        }
+        {
+            let mut pending = self
+                .pending_payloads
+                .write()
+                .expect("pending lock poisoned");
+            for (hash, _) in &entries {
+                pending.remove(hash);
+            }
+        }
+        if marker_tx > frontier {
+            frontier = marker_tx;
+            self.wal_backfill_frontier
+                .store(frontier, Ordering::Release);
+        }
+        Ok(frontier)
+    }
+
+    /// Explicitly drain every pending journal-resident payload to slabs,
+    /// advancing the durable backfill frontier. Returns the frontier.
+    pub fn backfill_journal(&self) -> Result<u64> {
+        self.ensure_writable()?;
+        let _write_guard = self.mutation_guard()?;
+        let mut journal = self.journal.lock().expect("journal lock poisoned");
+        self.wal_backfill_locked(u64::MAX, &mut journal)
     }
 
     /// Install or clear the synchronous replication coordinator. This is
@@ -6370,6 +6980,11 @@ impl Volume {
             let frame = self.frame_for_event_in_state(state, event)?;
             coordinator.prepare(&frame)?;
             let sync = self.append_journal(event, durability)?;
+            // Record journal-resident payloads as soon as the frame exists:
+            // the replication failure path below still applies the event to
+            // memory (diverged-but-committed head), so its chunks must be
+            // resolvable even though the caller sees an error.
+            self.record_pending_payloads(event);
             // The local journal — and the slab bytes its frames
             // reference — must be durable before the remote commit may
             // proceed.
@@ -6387,7 +7002,39 @@ impl Volume {
             }
             Ok(CommitSync::Done)
         } else {
-            self.append_journal(event, durability)
+            let sync = self.append_journal(event, durability)?;
+            self.record_pending_payloads(event);
+            Ok(sync)
+        }
+    }
+
+    /// Publish a WAL commit's inline payloads into the pending index. Called
+    /// only after the journal frame append succeeded, so the index can never
+    /// claim payloads that were not written (a later commit would then skip
+    /// carrying them and replay could lose them).
+    fn record_pending_payloads(&self, event: &Event) {
+        let Event::CommitGroupV2 { tx, payloads, .. } = event else {
+            return;
+        };
+        let index = self.chunks.read().expect("chunk lock poisoned");
+        let mut pending = self
+            .pending_payloads
+            .write()
+            .expect("pending lock poisoned");
+        for (hash, bytes) in payloads {
+            // A slab copy already serves this hash (replica apply, or a
+            // concurrent backfill): the pending index would only add a
+            // duplicate to drain later.
+            if index.contains_key(hash) {
+                continue;
+            }
+            pending.insert(
+                *hash,
+                PendingPayload {
+                    bytes: Arc::new(bytes.clone()),
+                    tx: *tx,
+                },
+            );
         }
     }
 
@@ -6417,14 +7064,18 @@ impl Volume {
             // Rotate: the outgoing segment is fsynced (resolving its
             // pending waiters) before the writer switches — the same
             // ordering the pre-batching code got from syncing every
-            // commit before this check. The new segment's directory entry
-            // is synced before the writer switches, mirroring checkpoint
-            // rotation. A crash here leaves either the old segment
-            // (complete) or an empty new one.
+            // commit before this check. The new segment stays in the same
+            // stream (`.journal` before the N8 upgrade, `.journal2` after),
+            // and its directory entry is synced before the writer switches,
+            // mirroring checkpoint rotation. A crash here leaves either the
+            // old segment (complete) or an empty new one.
             self.sync_flush_pending(&journal)?;
             let next_id = journal.id + 1;
             let journal_dir = self.root.join("journal");
-            let next = JournalWriter::open(next_id, journal_path(&journal_dir, next_id))?;
+            let next = JournalWriter::open(
+                next_id,
+                segment_path(&journal_dir, next_id, journal.is_journal2()),
+            )?;
             // Record the new highest segment id in the durable anchor;
             // the dir sync below commits this rename and the segment
             // create in one indivisible window.
@@ -6512,7 +7163,15 @@ impl Volume {
             }
         }
         if result.is_ok() {
-            result = match injected_sync_fault("journal", &JOURNAL_SYNC_FAULT_COUNT) {
+            // A `.journal2` writer reports its syncs under the journal2 fault
+            // kind so tests can inject a failure at exactly the WAL payload
+            // sync (the durable-acknowledgement point of the one-sync path).
+            let (kind, counter) = if journal.is_journal2() {
+                ("journal2", &JOURNAL2_SYNC_FAULT_COUNT)
+            } else {
+                ("journal", &JOURNAL_SYNC_FAULT_COUNT)
+            };
+            result = match injected_sync_fault(kind, counter) {
                 Some(error) => Err(Error::Io(error)),
                 None => journal.sync().map_err(Error::Io),
             };
@@ -6846,7 +7505,7 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
     }
     let mut state = load_manifest_at_or_before(root, tx)?.unwrap_or_else(fresh_state);
     let base_tx = state.last_tx;
-    let segments = journal_segments(&root.join("journal"))?;
+    let segments = combined_journal_segments(&root.join("journal"))?;
     verify_segment_contiguity(&segments)?;
     for (_, path) in &segments {
         // Skip segments the base manifest already covers, and stop at the
@@ -6863,6 +7522,11 @@ fn state_at_tx(root: &Path, tx: u64) -> Result<State> {
         let mut apply_error: Option<Error> = None;
         for_each_journal_event(path, &mut |event| {
             if apply_error.is_some() {
+                return;
+            }
+            // Maintenance markers carry no namespace transaction: skip them
+            // before the contiguity check (their tx mirrors a past commit).
+            if matches!(event, Event::Backfill { .. }) {
                 return;
             }
             if event.tx() <= tx && event.tx() > state.last_tx + 1 {
@@ -6915,11 +7579,11 @@ fn build_ancestry(root: &Path) -> Result<AncestryIndex> {
             tips.push(tx);
         }
     };
-    for (_, path) in journal_segments(&root.join("journal"))? {
+    for (_, path) in combined_journal_segments(&root.join("journal"))? {
         for_each_journal_event(&path, &mut |event| {
             match &event {
                 Event::CommitBatch { tx, worldline, .. } => note_tip(&mut index, worldline, *tx),
-                Event::CommitGroup { tx, batches } => {
+                Event::CommitGroup { tx, batches } | Event::CommitGroupV2 { tx, batches, .. } => {
                     for batch in batches {
                         note_tip(&mut index, &batch.worldline, *tx);
                     }
@@ -6962,7 +7626,9 @@ fn build_ancestry(root: &Path) -> Result<AncestryIndex> {
                             .push((target.clone(), *tx));
                     }
                 }
-                Event::DagExecution { .. } | Event::RevokeCapability { .. } => {}
+                Event::DagExecution { .. }
+                | Event::RevokeCapability { .. }
+                | Event::Backfill { .. } => {}
             }
         })?;
     }
@@ -7000,7 +7666,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
             deletes,
             ..
         } => apply_commit_parts(state, worldline, upserts, deletes)?,
-        Event::CommitGroup { batches, .. } => {
+        Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
             for batch in batches {
                 apply_commit_parts(state, &batch.worldline, &batch.upserts, &batch.deletes)?;
             }
@@ -7029,6 +7695,7 @@ fn apply_event(state: &mut State, event: &Event) -> Result<()> {
             source_world.merge_bases.insert(target.clone(), snapshot);
         }
         Event::DagExecution { .. } => {}
+        Event::Backfill { .. } => return Ok(()),
         Event::RevokeCapability { token_id, .. } => {
             state.revoked_tokens.insert(*token_id);
         }
@@ -7415,6 +8082,29 @@ fn path_inside(path: &Path, root: &Path) -> bool {
     normalized_absolute(path).starts_with(normalized_absolute(root))
 }
 
+/// True when any retained WAL commit carries an encrypted chunk payload.
+/// The slab-only custody check cannot see those, and minting a fresh key
+/// over them would make acknowledged data permanently undecodable.
+fn journal2_has_encrypted_payloads(dir: &Path) -> Result<bool> {
+    let mut found = false;
+    for (_, path) in combined_journal_segments(dir)? {
+        if found {
+            break;
+        }
+        for_each_journal_event(&path, &mut |event| {
+            if let Event::CommitGroupV2 { payloads, .. } = &event {
+                if payloads
+                    .iter()
+                    .any(|(_, bytes)| bytes.first() == Some(&crate::slab::TAG_ENCRYPTED))
+                {
+                    found = true;
+                }
+            }
+        })?;
+    }
+    Ok(found)
+}
+
 fn encrypted_chunks_present(
     slab_files: &BTreeMap<u64, Arc<File>>,
     chunks: &im::HashMap<Hash, ChunkRef>,
@@ -7739,15 +8429,14 @@ mod tests {
     }
 
     fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
-        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            })
-            .collect()
+        let mut bytes = Vec::with_capacity(len);
+        let mut counter = seed;
+        while bytes.len() < len {
+            bytes.extend_from_slice(blake3::hash(&counter.to_le_bytes()).as_bytes());
+            counter = counter.wrapping_add(1);
+        }
+        bytes.truncate(len);
+        bytes
     }
 
     #[test]
@@ -7762,15 +8451,27 @@ mod tests {
         volume
             .put("main", "dead.bin", incompressible_bytes(2, 512))
             .expect("write dead");
+        // WAL commits keep content journal-resident; materialize so the slab
+        // layout this test exercises is real.
+        volume.backfill_journal().expect("materialize");
         assert_eq!(volume.active_slab.lock().unwrap().id, 1);
 
         // Force the next write into slab 2 without needing a 1 GiB fixture.
         // Slab 1 then contains both live (`keep`) and dead victim content while
-        // the active slab is not itself a GC victim.
+        // the active slab is not itself a GC victim. Streaming commits keep
+        // the slab-first path, so this is a real slab rotation.
         let slab1_len = volume.active_slab.lock().unwrap().len;
         volume.active_slab.lock().unwrap().max_bytes = slab1_len;
+        let mut spill = std::io::Cursor::new(incompressible_bytes(3, 512));
         volume
-            .put("main", "spill.bin", incompressible_bytes(3, 512))
+            .commit_streaming_group_with_options(
+                vec![StreamingWorldlineBatch::new(
+                    "main",
+                    vec![StreamingWrite::new("spill.bin", &mut spill)],
+                    Vec::new(),
+                )],
+                WriteOptions::default(),
+            )
             .expect("write spill");
         assert_eq!(volume.active_slab.lock().unwrap().id, 2);
 
@@ -7804,8 +8505,16 @@ mod tests {
         // Exercise the rotation path that previously reused the GC slab id.
         let len = volume.active_slab.lock().unwrap().len;
         volume.active_slab.lock().unwrap().max_bytes = len;
+        let mut post_gc = std::io::Cursor::new(incompressible_bytes(4, 512));
         volume
-            .put("main", "post-gc.bin", incompressible_bytes(4, 512))
+            .commit_streaming_group_with_options(
+                vec![StreamingWorldlineBatch::new(
+                    "main",
+                    vec![StreamingWrite::new("post-gc.bin", &mut post_gc)],
+                    Vec::new(),
+                )],
+                WriteOptions::default(),
+            )
             .expect("post-gc write");
         assert_eq!(volume.active_slab.lock().unwrap().id, 4);
         assert_eq!(volume.verify().expect("verify").bad_chunks, 0);

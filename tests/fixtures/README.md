@@ -8,6 +8,15 @@ internal test key. The committed payload is
 `AgentFS format v1 compatibility fixture.\n` at
 `compatibility/v1.txt`.
 
+`volume-v2-wal/` is the frozen N8 WAL reader fixture, created with the first
+journal-carried-payloads build on 2026-12-14. It contains one committed file
+whose payload lives only in `journal/0000000000000002.journal2` (the
+`0000000000000001.journal` genesis segment is empty), plus a synthetic
+internal test key. `journal.anchor` records the combined newest segment id 2.
+The committed payload is `AgentFS N8 WAL format v2 fixture.\n` at
+`compatibility/v2.txt`. It is the regression gate for WAL replay and for the
+old-binary anchor refusal.
+
 Do not regenerate or modify these bytes to make a test pass. Add a new,
 separately named fixture for each additional released writer or format
-version, and retain this fixture for every future release's v1 read test.
+version, and retain the v1 fixture for every future release's v1 read test.
