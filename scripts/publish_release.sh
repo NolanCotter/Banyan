@@ -13,11 +13,27 @@ repo=${4:-NolanCotter/agentfs}
 [[ -f "$manifest" ]] || { echo "manifest missing: $manifest" >&2; exit 2; }
 [[ -x "$binary" ]] || { echo "binary missing: $binary" >&2; exit 2; }
 
-# Notes = the manifest itself (provenance inline for anyone reading the release).
+# A changelog heading supplies the title and its section supplies the notes.
+# Keep the signed manifest as a downloadable asset.
+self=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+version=${tag#agentfs-}
+entry=$(awk -v version="$version" '
+  /^## / { if (found) exit; found = ($2 == version) }
+  found { print }
+' "$self/../CHANGELOG.md")
+title="AgentFS $version"
+notes=()
+if [[ -n "$entry" ]]; then
+  title="AgentFS $(head -n 1 <<<"$entry" | cut -c4-)"
+  notes=(--notes "$(tail -n +3 <<<"$entry")")
+fi
 if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-  gh release create "$tag" --repo "$repo" --title "$tag" --notes-file "$manifest"
-else
-  gh release edit "$tag" --repo "$repo" --notes-file "$manifest"
+  if (( ${#notes[@]} == 0 )); then
+    notes=(--notes "Download the AgentFS binary and build manifest from the assets below.")
+  fi
+  gh release create "$tag" --repo "$repo" --title "$title" "${notes[@]}"
+elif (( ${#notes[@]} )); then
+  gh release edit "$tag" --repo "$repo" --title "$title" "${notes[@]}"
 fi
 
 artifacts=("$binary#$tag-afs" "$manifest#${tag}-build-manifest.json")
