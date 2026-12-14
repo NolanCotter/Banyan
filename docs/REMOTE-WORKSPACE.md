@@ -44,8 +44,14 @@ assigns a stable path per drive and branch.
 Changes may come back even when a command exits nonzero. Reconciliation
 is not a single filesystem transaction. If a command disconnects, inspect
 both trees before retrying. A new push can replace remote-only changes.
-For concurrent edits, copy the remote version out of the reported mirror
-before the next run. A stale `.lock.d` warrants checking whether the
+When reconciliation detects divergent edits to one path, or a directory
+replacement that conflicts with an edit beneath it, it leaves the entire
+local tree unchanged. It prints a local recovery directory containing the
+remote tree and a sibling `paths.json` listing conflicts. These copies
+survive the next push. Review them before copying selected changes back.
+They require space for the remote tree, excluding caches. If snapshot
+creation fails, preserve the remote mirror before retrying.
+A stale `.lock.d` warrants checking whether the
 previous command is still running. Do not clear a live lock.
 
 Use `worldline restore before-build inspection` to recover the pre-run
