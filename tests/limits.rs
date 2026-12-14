@@ -1,6 +1,29 @@
 use agentfs::{BranchLimits, MergePreference, Volume, WriteFile};
 
 #[test]
+fn policies_can_be_replaced_without_charging_other_branches() {
+    let temp = tempfile::tempdir().unwrap();
+    let vol = Volume::create(temp.path().join("volume")).unwrap();
+    vol.put("main", "inherited", vec![1; 128]).unwrap();
+    vol.fork("main", "limited").unwrap();
+    vol.set_branch_limits(
+        "limited",
+        BranchLimits {
+            protected: vec!["keep".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    vol.put("limited", "inherited", vec![2]).unwrap();
+    assert!(vol.put("limited", "keep", vec![1]).is_err());
+    vol.put("main", "keep", vec![1]).unwrap();
+    vol.set_branch_limits("limited", BranchLimits::default())
+        .unwrap();
+    vol.put("limited", "keep", vec![3]).unwrap();
+    assert_eq!(vol.get("main", "keep").unwrap(), vec![1]);
+}
+
+#[test]
 fn limits_cover_batches_aliases_and_merges_without_partial_commits() {
     let temp = tempfile::tempdir().unwrap();
     let vol = Volume::create(temp.path().join("volume")).unwrap();
