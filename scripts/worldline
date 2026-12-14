@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Manage local Worldline development drives."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+
+HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline")).resolve()
+
+
+class Rejected(RuntimeError):
+    """A complete error reply, not an ambiguous disconnect."""
+
+
+def binary(name):
+    sibling = Path(__file__).resolve().with_name(name)
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which(name) or name
+
+
+def name(text):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", text):
+        raise argparse.ArgumentTypeError("expected a simple name, up to 64 characters")
+    return text
+
+
+def quantity(text, units):
+    match = re.fullmatch(r"([1-9][0-9]*)([A-Za-z]*)", text)
+    if not match or match[2] not in units:
+        raise argparse.ArgumentTypeError("expected a positive number with units: " + ", ".join(units))
+    value = int(match[1]) * units[match[2]]
+    if value >= 2**63:
+        raise argparse.ArgumentTypeError("quantity too large")
+    return value
+
+
+def size(text):
+    return quantity(text, {"": 1, "B": 1, "KB": 1000, "MB": 10**6, "GB": 10**9, "TB": 10**12})
+
+
+def connect(root):
+    endpoint = str(root / "engine.sock")
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.connect(endpoint)
+    except (FileNotFoundError, ConnectionRefusedError):
+        with (root / "startup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                sock.connect(endpoint)
+                return sock
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            with (root / "daemon.log").open("ab") as log:
+                process = subprocess.Popen([binary("worldlined"), root], stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=log, start_new_session=True)
+            while process.poll() is None:
+                try:
+                    sock.connect(endpoint)
+                    return sock
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.02)
+            raise RuntimeError(f"daemon exited; inspect {root / 'daemon.log'}")
+    return sock
+
+
+def rpc(root, op, **fields):
+    with connect(root) as sock:
+        # Do not retry after sending: the transaction may already be durable.
+        sock.sendall(json.dumps(dict(op=op, **fields)).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            line = stream.readline()
+        if not line.endswith(b"\n"):
+            raise RuntimeError("daemon disconnected; inspect state before retrying")
+        result = json.loads(line)
+        if "error" in result:
+            raise Rejected(result["error"])
+        return result["result"]
+
+
+def resolve(label):
+    ref = HOME / "refs" / label
+    if not ref.exists():
+        raise RuntimeError(f"unknown workspace: {label}")
+    with ref.open() as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+        if not ref.exists() or not os.path.samestat(os.fstat(file.fileno()), ref.stat()):
+            raise RuntimeError("workspace creation failed; retry")
+        drive = name(file.read().strip())
+    root = HOME / "drives" / drive
+    branch = "main" if label == drive else label
+    if (root / "snapshots" / label).exists():
+        branch = "@" + label
+    return root, branch
+
+
+def dispatch(args):
+    os.umask(0o077)
+    refs = HOME / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    if args.op == "create":
+        root = HOME / "drives" / args.workspace
+        with (refs / args.workspace).open("x") as ref:
+            fcntl.flock(ref, fcntl.LOCK_EX)
+            try:
+                root.mkdir(parents=True)
+                subprocess.run([binary("afs"), "init", root / "volume"], check=True, stdout=sys.stderr)
+                if args.size:
+                    (root / "policies").mkdir()
+                    (root / "policies/main.json").write_text(json.dumps({"storage": args.size}))
+                ref.write(args.workspace)
+                ref.flush()
+                os.fsync(ref.fileno())
+            except Exception:
+                Path(ref.name).unlink()
+                raise
+        return rpc(root, "status")
+    root, branch = resolve(args.workspace)
+    if args.op in ("fork", "snapshot", "restore"):
+        if (args.op == "restore") != branch.startswith("@"):
+            raise RuntimeError("restore requires a snapshot; fork and snapshot require a live workspace")
+        if args.target == "main":
+            raise RuntimeError("main is reserved")
+        with (refs / args.target).open("x") as ref:
+            fcntl.flock(ref, fcntl.LOCK_EX)
+            ref.write(root.name)
+            ref.flush()
+            os.fsync(ref.fileno())
+            fields = {}
+            if args.op in ("fork", "restore"):
+                fields["limits"] = {"storage": args.storage, "files": args.files,
+                                    "commits_per_second": args.rate, "protected": args.protect,
+                                    "expires_at": int(time.time()) + args.expires if args.expires else None}
+            marker = root / "snapshots" / args.target
+            if args.op == "snapshot":
+                marker.parent.mkdir(exist_ok=True)
+                marker.touch(exist_ok=False)
+            try:
+                return rpc(root, args.op, source=branch.removeprefix("@"), target=args.target, **fields)
+            except Rejected:
+                # Reconcile a definite refusal before releasing the reservation.
+                # A disconnect may instead mean the commit succeeded.
+                expected = ("@" if args.op == "snapshot" else "") + args.target
+                if expected not in rpc(root, "status")["branches"]:
+                    if args.op == "snapshot":
+                        marker.unlink()
+                    Path(ref.name).unlink()
+                raise
+    if args.op in ("merge", "diff"):
+        source, target = (branch, "main") if args.op == "merge" else ("main", branch)
+        return rpc(root, args.op, source=source, target=target)
+    if args.op == "status":
+        return rpc(root, "status")
+    if args.op == "destroy" and not args.confirm:
+        raise RuntimeError("pass --confirm to retire this branch; history is retained")
+    if args.op == "mount":
+        path = args.path or Path.home() / "Worldline" / args.workspace
+        path.mkdir(parents=True, exist_ok=True)
+        return rpc(root, "mount", branch=branch, path=str(path.resolve()))
+    return rpc(root, args.op, branch=branch)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="op", required=True)
+    for op in ("create", "fork", "snapshot", "restore", "mount", "unmount", "diff", "merge", "status", "usage", "destroy"):
+        command = commands.add_parser(op)
+        command.add_argument("workspace", type=name)
+        if op == "destroy":
+            command.add_argument("--confirm", action="store_true")
+        if op == "create":
+            command.add_argument("--size", type=size, help="logical byte limit for main, e.g. 100GB")
+        if op in ("fork", "restore"):
+            command.add_argument("--files", type=lambda s: quantity(s, {"": 1}))
+            command.add_argument("--storage", type=size)
+            command.add_argument("--rate", type=lambda s: quantity(s, {"": 1}), help="commits per second")
+            command.add_argument("--protect", action="append", default=[])
+            command.add_argument("--expires", type=lambda s: quantity(s, {"s": 1, "m": 60, "h": 3600, "d": 86400}))
+        if op in ("fork", "snapshot", "restore"):
+            command.add_argument("target", type=name)
+        if op == "mount":
+            command.add_argument("path", type=Path, nargs="?")
+    try:
+        print(json.dumps(dispatch(parser.parse_args()), indent=2))
+    except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"worldline: {exc}")
+
+
+if __name__ == "__main__":
+    main()
