@@ -100,6 +100,15 @@ enum Commands {
         #[arg(long)]
         sync_identity_file: Option<PathBuf>,
     },
+    /// Atomically patch a file with up to 16 MiB from stdin.
+    WriteRange {
+        volume: PathBuf,
+        path: String,
+        #[arg(long)]
+        offset: u64,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
     /// Read a byte range to a host path or stdout.
     ReadRange {
         volume: PathBuf,
@@ -1002,6 +1011,20 @@ fn main() -> Result<()> {
                 }
                 mount_result?;
             }
+        }
+        Commands::WriteRange {
+            volume,
+            path,
+            offset,
+            worldline,
+        } => {
+            const MAX: u64 = 16 << 20;
+            let mut data = Vec::new();
+            std::io::stdin().take(MAX + 1).read_to_end(&mut data)?;
+            anyhow::ensure!(data.len() as u64 <= MAX, "write exceeds 16 MiB");
+            let volume = open_volume(&volume, at, &options)?;
+            let tx = volume.write_range(&worldline, &path, offset, &data)?;
+            println!("{tx}");
         }
         Commands::ReadRange {
             volume,
