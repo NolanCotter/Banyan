@@ -1,0 +1,267 @@
+import Foundation
+@testable import WorldlineCore
+import XCTest
+
+final class WorldlineVolumeNameTests: XCTestCase {
+    func testPlainWorldline() {
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "main"), "Worldline-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "experiment-2"), "Worldline-experiment-2")
+    }
+
+    func testSanitizesFinderUnsafeCharacters() {
+        XCTAssertEqual(
+            WorldlineVolumeName.name(forWorldline: "feat: ui/refresh"),
+            "Worldline-feat--ui-refresh")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "café"), "Worldline-caf")
+    }
+
+    func testEmptyFallsBackToMain() {
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: ""), "Worldline-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "///"), "Worldline-main")
+    }
+
+    func testLengthCap() {
+        let long = String(repeating: "a", count: 200)
+        let name = WorldlineVolumeName.name(forWorldline: long)
+        XCTAssertLessThanOrEqual(name.utf8.count, WorldlineVolumeName.maximumByteLength)
+        XCTAssertTrue(name.hasPrefix("Worldline-"))
+        XCTAssertFalse(name.hasSuffix("-") || name.hasSuffix("."))
+    }
+
+    func testRoundTrip() {
+        XCTAssertEqual(
+            WorldlineVolumeName.worldline(fromVolumeName: "Worldline-trial"), "trial")
+        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Documents"))
+        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Worldline-"))
+    }
+}
+
+final class WorldlinePathTests: XCTestCase {
+    func testNormalize() {
+        XCTAssertEqual(WorldlinePath.normalize("a/b.txt"), "a/b.txt")
+        XCTAssertEqual(WorldlinePath.normalize("/a//b/"), "a/b")
+        XCTAssertEqual(WorldlinePath.normalize("a/./b/../c"), "a/c")
+        XCTAssertEqual(WorldlinePath.normalize(""), "")
+        XCTAssertEqual(WorldlinePath.normalize("/"), "")
+    }
+
+    func testRejectsEscapes() {
+        XCTAssertNil(WorldlinePath.normalize("../etc/passwd"))
+        XCTAssertNil(WorldlinePath.normalize("a/../../b"))
+        XCTAssertNil(WorldlinePath.normalize("a/\0b"))
+    }
+
+    func testChildAndParts() {
+        XCTAssertEqual(WorldlinePath.child(of: "", name: "x.txt"), "x.txt")
+        XCTAssertEqual(WorldlinePath.child(of: "a/b", name: "x.txt"), "a/b/x.txt")
+        XCTAssertNil(WorldlinePath.child(of: "a", name: "../x"))
+        XCTAssertNil(WorldlinePath.child(of: "a", name: "x/y"))
+        XCTAssertEqual(WorldlinePath.parent(of: "a/b/c.txt"), "a/b")
+        XCTAssertEqual(WorldlinePath.parent(of: "c.txt"), "")
+        XCTAssertEqual(WorldlinePath.lastComponent(of: "a/b/c.txt"), "c.txt")
+    }
+
+    func testInternalOrphanPrefix() {
+        XCTAssertTrue(WorldlinePath.isInternal("\u{1}agentfs/orphan/object"))
+        XCTAssertFalse(WorldlinePath.isInternal("agentfs/orphan/object"))
+    }
+}
+
+final class CapacityPolicyTests: XCTestCase {
+    func testHostBackedStatisticsStayCoherent() {
+        let host = HostFileSystemStatistics(
+            totalBytes: 1_000_000_000, freeBytes: 400_000_000, availableBytes: 350_000_000,
+            totalFiles: 10_000, freeFiles: 9_000, blockSize: 4096, ioSize: 4096)
+        let stats = CapacityPolicy.statistics(
+            host: host, logicalBytes: 123_456_789, filesInWorldline: 42)
+        XCTAssertEqual(stats.totalBytes, 1_000_000_000)
+        XCTAssertEqual(stats.freeBytes, 400_000_000)
+        XCTAssertEqual(stats.availableBytes, 350_000_000)
+        XCTAssertEqual(stats.usedBytes, 600_000_000)
+        XCTAssertEqual(stats.totalBlocks, 1_000_000_000 / 4096)
+        XCTAssertEqual(stats.logicalBytes, 123_456_789)
+        XCTAssertLessThanOrEqual(stats.availableBytes, stats.freeBytes)
+    }
+
+    func testClampsInconsistentHostNumbers() {
+        let host = HostFileSystemStatistics(
+            totalBytes: 1000, freeBytes: 999_999, availableBytes: 999_999,
+            totalFiles: 10, freeFiles: 999, blockSize: 512, ioSize: 512)
+        let stats = CapacityPolicy.statistics(host: host, logicalBytes: 0, filesInWorldline: 0)
+        XCTAssertEqual(stats.freeBytes, 1000)
+        XCTAssertEqual(stats.availableBytes, 1000)
+        XCTAssertEqual(stats.usedBytes, 0)
+        XCTAssertEqual(stats.freeFiles, 10)
+    }
+
+    func testUnknownHostFallsBackToLogicalSize() {
+        let stats = CapacityPolicy.statistics(
+            host: HostFileSystemStatistics(), logicalBytes: 10_000, filesInWorldline: 3)
+        XCTAssertEqual(stats.blockSize, 4096)
+        XCTAssertEqual(stats.totalBytes, 12_288)
+        XCTAssertEqual(stats.usedBytes, 12_288)
+        XCTAssertEqual(stats.freeBytes, 0)
+        XCTAssertEqual(stats.totalFiles, 3)
+        XCTAssertEqual(stats.freeFiles, 0)
+    }
+
+    func testRoundUpSaturates() {
+        XCTAssertEqual(CapacityPolicy.roundUp(0, blockSize: 4096), 0)
+        XCTAssertEqual(CapacityPolicy.roundUp(4096, blockSize: 4096), 4096)
+        XCTAssertEqual(CapacityPolicy.roundUp(4097, blockSize: 4096), 8192)
+        XCTAssertEqual(
+            CapacityPolicy.roundUp(UInt64.max, blockSize: 4096), UInt64.max)
+    }
+}
+
+final class SpotlightPolicyTests: XCTestCase {
+    func testTextFileWithTextSampleIndexes() {
+        let decision = SpotlightPolicy.evaluate(
+            normalizedPath: "notes/plan.md", sizeBytes: 2048, isDirectory: false,
+            sample: Data("# Plan\n\nShip   the drive.".utf8))
+        guard case .index(let metadata) = decision else {
+            return XCTFail("expected index, got \(decision)")
+        }
+        XCTAssertEqual(metadata.displayName, "plan.md")
+        XCTAssertEqual(metadata.contentTypeIdentifier, "net.daringfireball.markdown")
+        XCTAssertEqual(metadata.text, "# Plan Ship the drive.")
+        XCTAssertTrue(metadata.keywords.contains("plan"))
+        XCTAssertTrue(metadata.keywords.contains("notes"))
+    }
+
+    func testBinarySampleInTextFileSkips() {
+        let decision = SpotlightPolicy.evaluate(
+            normalizedPath: "notes/fake.md", sizeBytes: 100, isDirectory: false,
+            sample: Data([0x00, 0x01, 0x02, 0x03]))
+        XCTAssertEqual(decision, .skip(.binaryContent))
+    }
+
+    func testHiddenInternalAndOversizedSkip() {
+        XCTAssertEqual(
+            SpotlightPolicy.evaluate(
+                normalizedPath: ".git/config", sizeBytes: 10, isDirectory: false, sample: nil),
+            .skip(.hiddenOrSystemPath))
+        XCTAssertEqual(
+            SpotlightPolicy.evaluate(
+                normalizedPath: "\u{1}agentfs/orphan/x", sizeBytes: 10, isDirectory: false, sample: nil),
+            .skip(.internalObject))
+        XCTAssertEqual(
+            SpotlightPolicy.evaluate(
+                normalizedPath: "big.txt", sizeBytes: SpotlightPolicy.maximumIndexedBytes + 1,
+                isDirectory: false, sample: nil),
+            .skip(.tooLarge))
+        XCTAssertEqual(
+            SpotlightPolicy.evaluate(
+                normalizedPath: "dir", sizeBytes: 0, isDirectory: true, sample: nil),
+            .skip(.directory))
+        XCTAssertEqual(
+            SpotlightPolicy.evaluate(
+                normalizedPath: "empty.txt", sizeBytes: 0, isDirectory: false, sample: nil),
+            .skip(.emptyFile))
+    }
+
+    func testMetadataOnlyTypeNeverSamplesText() {
+        let decision = SpotlightPolicy.evaluate(
+            normalizedPath: "img/photo.png", sizeBytes: 999, isDirectory: false,
+            sample: Data("not really text".utf8))
+        guard case .index(let metadata) = decision else {
+            return XCTFail("expected index, got \(decision)")
+        }
+        XCTAssertEqual(metadata.contentTypeIdentifier, "public.png")
+        XCTAssertNil(metadata.text)
+    }
+
+    func testUnknownExtensionRequiresTextSample() {
+        let textDecision = SpotlightPolicy.evaluate(
+            normalizedPath: "data/blob", sizeBytes: 5, isDirectory: false,
+            sample: Data("hello".utf8))
+        guard case .index = textDecision else {
+            return XCTFail("expected index, got \(textDecision)")
+        }
+        let binaryDecision = SpotlightPolicy.evaluate(
+            normalizedPath: "data/blob", sizeBytes: 5, isDirectory: false,
+            sample: Data([0xff, 0xfe, 0x00]))
+        XCTAssertEqual(binaryDecision, .skip(.binaryContent))
+    }
+}
+
+final class LoginItemPolicyTests: XCTestCase {
+    func testDecisionTable() {
+        typealias Table = (Bool, LoginItemStatus, LoginItemAction, LoginItemStatus)
+        let cases: [Table] = [
+            (true, .enabled, .none, .enabled),
+            (true, .notRegistered, .register, .enabled),
+            (true, .notFound, .register, .enabled),
+            (true, .requiresApproval, .openSystemSettings, .requiresApproval),
+            (true, .unknown, .none, .unknown),
+            (false, .enabled, .unregister, .notRegistered),
+            (false, .requiresApproval, .unregister, .notRegistered),
+            (false, .notRegistered, .none, .notRegistered),
+            (false, .notFound, .none, .notFound),
+            (false, .unknown, .none, .unknown)
+        ]
+        for (desired, current, action, shown) in cases {
+            let decision = LoginItemPolicy.decide(desiredEnabled: desired, current: current)
+            XCTAssertEqual(decision.action, action, "\(desired) \(current)")
+            XCTAssertEqual(decision.statusToShow, shown, "\(desired) \(current)")
+        }
+    }
+}
+
+final class AfsCLICommandTests: XCTestCase {
+    func testArgvShapes() {
+        XCTAssertEqual(
+            AfsCLICommand.list(volume: "/v", worldline: "exp", prefix: "notes"),
+            ["ls", "/v", "notes", "--worldline", "exp", "--json"])
+        XCTAssertEqual(
+            AfsCLICommand.stat(volume: "/v", path: "a.txt", worldline: "main"),
+            ["stat", "/v", "a.txt", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.put(volume: "/v", path: "a.txt", worldline: "main"),
+            ["put", "/v", "a.txt", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.remove(volume: "/v", paths: ["a", "b"], worldline: "main"),
+            ["rm", "/v", "a", "b", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.readRange(volume: "/v", path: "a", offset: 5, length: 7, worldline: "m"),
+            ["read-range", "/v", "a", "--offset", "5", "--len", "7", "--worldline", "m"])
+        XCTAssertEqual(
+            AfsCLICommand.stats(volume: "/v", worldline: "m"),
+            ["stats", "/v", "--worldline", "m"])
+        XCTAssertEqual(
+            AfsCLICommand.worldlines(volume: "/v"), ["worldlines", "/v", "--json"])
+    }
+
+    func testDecodeListMatchesFileInfoJSON() throws {
+        // Field names mirror `FileInfo` in agentfs/src/types.rs.
+        let json = """
+        [{"path":"notes/a.txt","object":7,"size":42,"chunk_count":1,
+          "attrs":{},"provenance":[],"created_tx":1,"modified_tx":3}]
+        """
+        let entries = try AfsCLIResponse.decodeList(Data(json.utf8))
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].path, "notes/a.txt")
+        XCTAssertEqual(entries[0].objectID, 7)
+        XCTAssertEqual(entries[0].size, 42)
+        XCTAssertEqual(entries[0].modifiedTx, 3)
+    }
+
+    func testDecodeStatsAndWorldlines() throws {
+        let stats = try AfsCLIResponse.decodeStats(
+            Data(#"{"files_in_worldline":9,"logical_bytes_in_worldline":123}"#.utf8))
+        XCTAssertEqual(stats.filesInWorldline, 9)
+        XCTAssertEqual(stats.logicalBytesInWorldline, 123)
+
+        let names = try AfsCLIResponse.decodeWorldlines(
+            Data(#"[{"worldline":"main","stats":{"files_in_worldline":1,"logical_bytes_in_worldline":2}}]"#.utf8))
+        XCTAssertEqual(names, ["main"])
+    }
+
+    func testDecodeRejectsGarbage() {
+        XCTAssertThrowsError(try AfsCLIResponse.decodeList(Data("nope".utf8))) { error in
+            guard case .corruptResponse(_)? = error as? WorldlineBackendError else {
+                return XCTFail("expected corruptResponse, got \(error)")
+            }
+        }
+    }
+}

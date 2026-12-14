@@ -1,0 +1,237 @@
+import Foundation
+
+/// Argument-vector builders for the `afs` CLI.
+///
+/// Shapes verified against `src/bin/afs.rs` (`Commands::{Ls,Stat,Get,Put,
+/// Rm,ReadRange,Stats,Worldlines}`) in this repository: positional volume
+/// and path, `--worldline` defaulting to `main`, `ls --json` printing
+/// `FileInfo` objects, `stat`/`stats` printing JSON, `worldlines --json`
+/// printing `[{worldline, stats}]`. Kept pure (no process spawning) so
+/// the contract is unit-testable without an `afs` binary.
+public enum AfsCLICommand {
+    public static func list(volume: String, worldline: String, prefix: String) -> [String] {
+        ["ls", volume, prefix, "--worldline", worldline, "--json"]
+    }
+
+    public static func stat(volume: String, path: String, worldline: String) -> [String] {
+        ["stat", volume, path, "--worldline", worldline]
+    }
+
+    public static func get(volume: String, path: String, worldline: String) -> [String] {
+        ["get", volume, path, "--worldline", worldline]
+    }
+
+    public static func put(volume: String, path: String, worldline: String) -> [String] {
+        ["put", volume, path, "--worldline", worldline]
+    }
+
+    public static func remove(volume: String, paths: [String], worldline: String) -> [String] {
+        ["rm", volume] + paths + ["--worldline", worldline]
+    }
+
+    public static func readRange(
+        volume: String,
+        path: String,
+        offset: UInt64,
+        length: UInt64,
+        worldline: String
+    ) -> [String] {
+        [
+            "read-range", volume, path,
+            "--offset", String(offset),
+            "--len", String(length),
+            "--worldline", worldline
+        ]
+    }
+
+    public static func stats(volume: String, worldline: String) -> [String] {
+        ["stats", volume, "--worldline", worldline]
+    }
+
+    public static func worldlines(volume: String) -> [String] {
+        ["worldlines", volume, "--json"]
+    }
+}
+
+/// `FileInfo` as emitted by `afs ls --json` / `afs stat`
+/// (`src/types.rs`). Only the fields the projection consumes are decoded;
+/// unknown fields are ignored by `Decodable`.
+public struct AfsFileInfoJSON: Decodable, Equatable, Sendable {
+    public var path: String
+    public var object: UInt64
+    public var size: UInt64
+    public var createdTx: UInt64
+    public var modifiedTx: UInt64
+    public var attrs: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case object
+        case size
+        case createdTx = "created_tx"
+        case modifiedTx = "modified_tx"
+        case attrs
+    }
+}
+
+/// `VolumeStats` fields the capacity path consumes
+/// (`afs stats`, `worldlines --json`).
+public struct AfsVolumeStatsJSON: Decodable, Equatable, Sendable {
+    public var filesInWorldline: UInt64
+    public var logicalBytesInWorldline: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case filesInWorldline = "files_in_worldline"
+        case logicalBytesInWorldline = "logical_bytes_in_worldline"
+    }
+}
+
+public struct AfsWorldlineListJSON: Decodable, Equatable, Sendable {
+    public var worldline: String
+    public var stats: AfsVolumeStatsJSON
+}
+
+public enum AfsCLIResponse {
+    public static func decodeList(_ data: Data) throws -> [WorldlineEntry] {
+        do {
+            let infos = try JSONDecoder().decode([AfsFileInfoJSON].self, from: data)
+            return infos.map {
+                WorldlineEntry(path: $0.path, objectID: $0.object, size: $0.size, modifiedTx: $0.modifiedTx)
+            }
+        } catch {
+            throw WorldlineBackendError.corruptResponse("ls: \(error)")
+        }
+    }
+
+    public static func decodeStat(_ data: Data) throws -> WorldlineAttributes {
+        do {
+            let info = try JSONDecoder().decode(AfsFileInfoJSON.self, from: data)
+            return WorldlineAttributes(
+                path: info.path,
+                objectID: info.object,
+                size: info.size,
+                createdTx: info.createdTx,
+                modifiedTx: info.modifiedTx,
+                attrs: info.attrs
+            )
+        } catch {
+            throw WorldlineBackendError.corruptResponse("stat: \(error)")
+        }
+    }
+
+    public static func decodeStats(_ data: Data) throws -> AfsVolumeStatsJSON {
+        do {
+            return try JSONDecoder().decode(AfsVolumeStatsJSON.self, from: data)
+        } catch {
+            throw WorldlineBackendError.corruptResponse("stats: \(error)")
+        }
+    }
+
+    public static func decodeWorldlines(_ data: Data) throws -> [String] {
+        do {
+            let list = try JSONDecoder().decode([AfsWorldlineListJSON].self, from: data)
+            return list.map { $0.worldline }
+        } catch {
+            throw WorldlineBackendError.corruptResponse("worldlines: \(error)")
+        }
+    }
+}
+
+/// `WorldlineBackend` over the local `afs` executable.
+///
+/// This is the development/harness backend: it proves the projection
+/// logic against a real volume, but a sandboxed FSKit extension may not
+/// be able to spawn processes — production integration needs an
+/// in-process backend behind the same protocol. See README.md.
+public struct ProcessWorldlineBackend: WorldlineBackend {
+    public var executablePath: String
+    public var volumePath: String
+
+    public init(executablePath: String, volumePath: String) {
+        self.executablePath = executablePath
+        self.volumePath = volumePath
+    }
+
+    public func list(worldline: String, prefix: String) throws -> [WorldlineEntry] {
+        let data = try run(AfsCLICommand.list(volume: volumePath, worldline: worldline, prefix: prefix))
+        return try AfsCLIResponse.decodeList(data)
+    }
+
+    public func stat(worldline: String, path: String) throws -> WorldlineAttributes {
+        let data = try run(AfsCLICommand.stat(volume: volumePath, path: path, worldline: worldline))
+        return try AfsCLIResponse.decodeStat(data)
+    }
+
+    public func read(worldline: String, path: String, offset: UInt64, length: Int) throws -> Data {
+        guard length >= 0 else { throw WorldlineBackendError.invalidPath(path) }
+        let size = try stat(worldline: worldline, path: path).size
+        guard offset < size, length > 0 else { return Data() }
+        let data = try run(
+            AfsCLICommand.readRange(
+                volume: volumePath,
+                path: path,
+                offset: offset,
+                length: min(UInt64(length), size - offset),
+                worldline: worldline
+            ))
+        return Data(data.prefix(length))
+    }
+
+    public func put(worldline: String, path: String, data: Data) throws {
+        _ = try run(
+            AfsCLICommand.put(volume: volumePath, path: path, worldline: worldline),
+            stdin: data)
+    }
+
+    public func write(worldline: String, path: String, offset: UInt64, data: Data) throws {
+        guard !data.isEmpty else { return }
+        guard data.count <= 16 << 20 else { throw POSIXError(.EFBIG) }
+        _ = try run(["write-range", volumePath, path, "--offset", String(offset),
+                     "--worldline", worldline], stdin: data)
+    }
+
+    public func delete(worldline: String, paths: [String]) throws {
+        guard !paths.isEmpty else { return }
+        _ = try run(AfsCLICommand.remove(volume: volumePath, paths: paths, worldline: worldline))
+    }
+
+    public func logicalOccupancy(worldline: String) throws -> (bytes: UInt64, files: UInt64) {
+        let data = try run(AfsCLICommand.stats(volume: volumePath, worldline: worldline))
+        let stats = try AfsCLIResponse.decodeStats(data)
+        return (stats.logicalBytesInWorldline, stats.filesInWorldline)
+    }
+
+    public func worldlines() throws -> [String] {
+        let data = try run(AfsCLICommand.worldlines(volume: volumePath))
+        return try AfsCLIResponse.decodeWorldlines(data)
+    }
+
+    func run(_ arguments: [String], stdin: Data? = nil) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        if let stdin {
+            let input = Pipe()
+            process.standardInput = input
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: stdin)
+            try? input.fileHandleForWriting.close()
+        } else {
+            try process.run()
+        }
+        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw WorldlineBackendError.backendUnavailable(
+                "\(executablePath) \(arguments.first ?? "") exited \(process.terminationStatus): \(message)")
+        }
+        return outData
+    }
+}

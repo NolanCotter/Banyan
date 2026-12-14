@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for the FSKit extension target (create the real target in
+     Xcode from this file; SwiftPM does not build app extensions).
+     The single key below is Apple's documented FSKit module entitlement
+     (com.apple.developer.fskit.fsmodule). Whether the extension also
+     needs sandbox exceptions to reach the volume directory and the afs
+     binary must be decided on a Mac; see README.md "Integration notes". -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.fskit.fsmodule</key>
+	<true/>
+</dict>
+</plist>
