@@ -12,7 +12,8 @@ if [[ -z ${WORLDLINE_BIN_DIR:-} ]]; then
 fi
 bin=${WORLDLINE_BIN_DIR:-target/release}
 mkdir -p "$prefix/lib/worldline" "$prefix/bin"
-for name in worldline worldline-mcp; do
+commands=(worldline worldline-mcp worldline-remote)
+for name in "${commands[@]}"; do
     dst=$prefix/bin/$name
     if [[ -e $dst || -L $dst ]]; then
         [[ $(readlink "$dst" || true) == "$prefix/lib/worldline/current/$name" ]] ||
@@ -20,13 +21,14 @@ for name in worldline worldline-mcp; do
     fi
 done
 release=$(mktemp -d "$prefix/lib/worldline/build.XXXXXXXX")
-install -m 755 "$bin/afs" "$bin/worldlined" scripts/worldline scripts/worldline-mcp "$release/"
-if [[ -x scripts/worldline-remote ]]; then install -m 755 scripts/worldline-remote "$release/"; fi
-"$release/worldline" --help >/dev/null
-"$release/worldline-mcp" --help >/dev/null
+install -m 755 "$bin/afs" "$bin/worldlined" "$release/"
+for name in "${commands[@]}"; do
+    install -m 755 "scripts/$name" "$release/"
+    "$release/$name" --help >/dev/null
+done
 ln -s "$release" "$release.link"
 mv -T "$release.link" "$prefix/lib/worldline/current"
-for name in worldline worldline-mcp; do
+for name in "${commands[@]}"; do
     [[ -L $prefix/bin/$name ]] || ln -s "$prefix/lib/worldline/current/$name" "$prefix/bin/$name"
 done
-echo "Installed $prefix/bin/worldline and $prefix/bin/worldline-mcp ($release)"
+echo "Installed ${commands[*]} in $prefix/bin ($release)"
