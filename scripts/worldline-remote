@@ -10,8 +10,8 @@ the remote chunk store are transferred, the remote tree is materialized,
 and the command runs there with its caches (CARGO_TARGET_DIR, CCACHE_DIR,
 TMPDIR, ...) redirected to native storage under the remote root.  When the
 command exits, the remote tree is scanned again and changed files are
-reconciled back into the local mount.  Files changed on both sides during
-the run are reported as conflicts and left untouched on both sides.
+reconciled back into the local mount. Divergent edits abort reconciliation
+and save the remote tree outside the mount for manual recovery.
 
 See docs/REMOTE-WORKSPACE.md for the full contract.  This file also runs
 on the remote host as its own helper (the ``__`` subcommands); the client
@@ -1055,7 +1055,7 @@ def main(argv=None):
             return command_rc
 
         # 6. Reconcile: rescan both sides, detect races/conflicts, pull
-        #    only chunks the local side lacks, then apply atomically.
+        #    only chunks the local side lacks, then apply per file.
         remote_after_scan = transport.helper_json(
             ["__scan", tree_dir, chunks_dir, str(args.chunk_size), *excludes])
         remote_after = remote_after_scan["manifest"]
@@ -1086,11 +1086,27 @@ def main(argv=None):
                     to_delete.append(rel)
             else:
                 to_apply[rel] = remote_entry
+        # A deleted or replaced directory cannot be reconciled separately
+        # from concurrent edits beneath it. Do not apply a partial subtree.
+        for changes, other, final in ((remote_changes, local_changes, remote_after),
+                                      (local_changes, remote_changes, local_after)):
+            for rel in other:
+                parent = rel.rpartition("/")[0]
+                while parent:
+                    if parent in changes and final["entries"].get(parent, {}).get("type") != "dir":
+                        if not entries_equal(remote_after["entries"].get(parent),
+                                             local_after["entries"].get(parent)):
+                            conflicts.append(parent)
+                    parent = parent.rpartition("/")[0]
+        conflicts = sorted(set(conflicts))
         result["conflicts"] = conflicts
 
+        # On conflict, keep a complete remote snapshot outside the mount.
+        # Most of its bytes are already in the source-side chunk store.
+        incoming = remote_after["entries"] if conflicts else to_apply
         pull_files = {
             rel: {"size": entry["size"], "chunks": entry["chunks"]}
-            for rel, entry in to_apply.items() if entry["type"] == "file"}
+            for rel, entry in incoming.items() if entry["type"] == "file"}
         needed = set()
         for entry in pull_files.values():
             needed.update(entry["chunks"])
@@ -1102,6 +1118,19 @@ def main(argv=None):
                 transport, tree_dir, args.chunk_size, pull_files,
                 needed, local_store)
 
+        if conflicts:
+            recovery = workspace_cache / "conflicts" / uuid.uuid4().hex
+            recovery.mkdir(mode=0o700, parents=True)
+            saved = recovery / "tree"
+            saved.mkdir()
+            materialize(saved, local_store, remote_after, None, excludes)
+            (recovery / "paths.json").write_text(json.dumps(conflicts))
+            for rel in conflicts:
+                log(f"CONFLICT {rel}")
+            log(f"local tree unchanged; remote snapshot: {saved}")
+            print_summary(result, mount_resolved)
+            return command_rc or 1
+
         merged_entries = dict(local_after["entries"])
         for rel in to_delete:
             merged_entries.pop(rel, None)
@@ -1110,9 +1139,6 @@ def main(argv=None):
         merged = {"version": MANIFEST_VERSION,
                   "chunk_size": args.chunk_size, "entries": merged_entries}
         applied = materialize(mount, local_store, merged, local_after, excludes)
-        for rel in conflicts:
-            log(f"CONFLICT {rel}: changed on both sides; local version "
-                "kept, remote version left in the remote tree")
         log(f"reconciled: {len(applied['written'])} file(s) written, "
             f"{len(applied['linked'])} symlink(s), "
             f"{len(applied['deleted'])} deleted, {len(conflicts)} conflict(s)")
@@ -1120,7 +1146,7 @@ def main(argv=None):
         print_summary(result, mount_resolved)
         if command_rc != 0:
             return command_rc
-        return 1 if conflicts else 0
+        return 0
     except (RaceError, RemoteError, OSError, ValueError) as exc:
         print(f"worldline-remote: error: {exc}", file=sys.stderr)
         return 1
