@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 
-def run(root, cache):
+def prepare(root):
     src = root / "src"
     src.mkdir(parents=True)
     (root / "Cargo.toml").write_text('[package]\nname="drivebench"\nversion="0.1.0"\nedition="2021"\n')
@@ -17,10 +17,15 @@ def run(root, cache):
     (src / "main.rs").write_text("".join(f"mod m{i};\n" for i in range(100))
                                  + 'fn main(){println!("{}",'
                                  + "+".join(f"m{i}::value()" for i in range(100)) + ");}\n")
+
+
+def run(root, cache, *, prepared=False):
+    if not prepared:
+        prepare(root)
     env = dict(os.environ, CARGO_TARGET_DIR=str(cache))
     for phase, cmd in (("clean", "build"), ("edit", "build"), ("check", "check")):
         if phase == "edit":
-            (src / "m0.rs").write_text("pub fn value()->usize { 100 }\n")
+            (root / "src/m0.rs").write_text("pub fn value()->usize { 100 }\n")
         start = time.monotonic()
         subprocess.run([str(Path.home()/".forge/bin/forge"), cmd, "--no-store", "--offline", "-q"],
                        cwd=root, env=env, check=True)

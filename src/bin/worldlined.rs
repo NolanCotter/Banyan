@@ -346,3 +346,51 @@ fn main() -> Result<()> {
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_retires_only_expired_branches_and_preserves_recovery_points() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
+            mounts: Mutex::default(),
+            root: temp.path().to_owned(),
+        };
+        engine.volume.put("main", "a", vec![42]).unwrap();
+        engine
+            .handle(Request::Snapshot {
+                source: "main".into(),
+                target: "saved".into(),
+            })
+            .unwrap();
+        engine
+            .handle(Request::Fork {
+                source: "main".into(),
+                target: "expired".into(),
+                limits: BranchLimits {
+                    expires_at: Some(1),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert!(engine
+            .handle(Request::Merge {
+                source: "expired".into(),
+                target: "main".into(),
+            })
+            .is_err());
+        engine.maintain().unwrap();
+        engine.maintain().unwrap();
+        assert!(engine.retired("expired").unwrap());
+        assert!(!engine.retired("main").unwrap());
+        assert_eq!(engine.volume.get("@saved", "a").unwrap(), vec![42]);
+        assert!(engine
+            .handle(Request::Destroy {
+                branch: "main".into()
+            })
+            .is_err());
+    }
+}
