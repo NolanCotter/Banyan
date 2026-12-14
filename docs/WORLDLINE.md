@@ -76,3 +76,30 @@ transactions. Reopen mounts explicitly. A lost reply is ambiguous: check
 a request after sending it. Inspect `drives/dev/daemon.log` under the state
 directory for startup errors. A binary upgrade does not replace a running
 daemon. Keep backups outside the drive.
+
+## Reproducible checks
+
+With the installed tools on `PATH`, `scripts/demo-worldline` runs a real
+fork, edit, comparison and merge against a fresh temporary drive. It uses a
+private home, checks both mountpoints before writing, and checks the merged
+file. It leaves the synthetic drive in temporary storage for inspection.
+
+For Rust build timings, use the same Forge version, host and storage for
+every backend. The shared fixture builds 100 modules, edits one, executes
+both binaries and checks their answers, then runs `forge check`. The timed
+portion excludes checkout, mounting and population. Use an idle host and
+rotate the order across runs.
+
+```sh
+python3 scripts/bench_build.py target/release/afs
+python3 scripts/bench_build.py /path/to/turso/agentfs --turso
+python3 scripts/bench_worktrees.py native git fuse-overlayfs
+# Only in a mount namespace where kernel OverlayFS is available:
+python3 scripts/bench_worktrees.py overlay
+```
+
+Compare the `mounted` rows for full-tree builds. `split` uses a separate
+native target directory. The Git control uses a detached worktree. The
+overlay controls put the original source tree in the lower layer and edit
+through the merged mount. Kernel OverlayFS and fuse-overlayfs are distinct
+backends. The controls print their temporary directories and retain them.

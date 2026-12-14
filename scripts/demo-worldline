@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Run the actual CLI with a disposable HOME. Output pauses are for reading.
+set -euo pipefail
+umask 077
+export HOME
+HOME=$(mktemp -d)
+export WORLDLINE_HOME="$HOME/state"
+cd "$HOME"
+run() {
+    printf '\033[36m$ \033[0m%s\n' "$1"
+    shift
+    "$@"
+    sleep 1
+}
+cleanup() {
+    for name in trial dev; do
+        if mountpoint -q "Worldline/$name"; then worldline unmount "$name"; fi
+    done
+    if [[ -n ${owner:-} ]] && grep -Fxzq "$HOME/state/drives/dev" "/proc/$owner/cmdline"; then
+        kill -TERM "$owner"
+    fi
+}
+trap cleanup EXIT
+owner=$(worldline create dev 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["pid"])')
+worldline mount dev >/dev/null
+mountpoint -q Worldline/dev
+printf 'version = 1\n' > Worldline/dev/config
+worldline unmount dev >/dev/null
+clear
+run 'worldline fork dev trial' worldline fork dev trial
+run 'worldline mount dev' worldline mount dev
+run 'worldline mount trial' worldline mount trial
+mountpoint -q Worldline/dev && mountpoint -q Worldline/trial || exit 1
+run 'echo "version = 2" > Worldline/trial/config' sh -c 'echo "version = 2" > Worldline/trial/config'
+run 'cat Worldline/dev/config' cat Worldline/dev/config
+run 'cat Worldline/trial/config' cat Worldline/trial/config
+sleep 2
+clear
+run 'worldline unmount dev' worldline unmount dev
+run 'worldline unmount trial' worldline unmount trial
+run 'worldline diff trial' worldline diff trial
+sleep 2
+clear
+run 'worldline merge trial' worldline merge trial
+run 'worldline mount dev' worldline mount dev
+run 'cat Worldline/dev/config' cat Worldline/dev/config
+[[ $(cat Worldline/dev/config) == 'version = 2' ]]
+run 'worldline unmount dev' worldline unmount dev
+run 'worldline diff trial' worldline diff trial
+sleep 2
