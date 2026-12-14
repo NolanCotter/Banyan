@@ -1945,7 +1945,7 @@ fn probe_writer_lock(path: &Path) -> Option<bool> {
     }
 }
 
-const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 11] = [
+const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 12] = [
     "--include=/VOLUME",
     "--include=/volume.id",
     "--include=/key.meta",
@@ -1953,6 +1953,7 @@ const SSH_REPLICATION_RSYNC_INCLUDE_RULES: [&str; 11] = [
     "--include=/journal/",
     "--include=/journal/journal.anchor",
     "--include=/journal/????????????????.journal",
+    "--include=/journal/????????????????.journal2",
     "--include=/manifests/",
     "--include=/manifests/????????????????.manifest",
     "--include=/slabs/",
@@ -2167,7 +2168,22 @@ fn newest_hex_managed_file(directory: &Path, extension: &str) -> Result<Option<S
 
 fn newest_appendable_replication_files(volume: &Path) -> Result<Vec<String>> {
     let mut files = Vec::new();
-    if let Some(name) = newest_hex_managed_file(&volume.join("journal"), ".journal")? {
+    let journal_dir = volume.join("journal");
+    let mut newest_journal: Option<(u64, String)> = None;
+    // Both journal streams share one id space; the appendable (active)
+    // segment may be either suffix, so compare ids across both.
+    for extension in [".journal", ".journal2"] {
+        if let Some(name) = newest_hex_managed_file(&journal_dir, extension)? {
+            let id = u64::from_str_radix(name.trim_end_matches(extension), 16).unwrap_or(0);
+            if newest_journal
+                .as_ref()
+                .is_none_or(|(current, _)| id > *current)
+            {
+                newest_journal = Some((id, name));
+            }
+        }
+    }
+    if let Some((_, name)) = newest_journal {
         files.push(format!("journal/{name}"));
     }
     if let Some(name) = newest_hex_managed_file(&volume.join("slabs"), ".slab")? {
@@ -14119,6 +14135,7 @@ mod tests {
             "journal/000000000000000a.journal",
             "journal/0000000000000002.journal",
             "journal/not-a-journal.journal",
+            "journal/000000000000000b.journal2",
             "slabs/0000000000000003.slab",
             "slabs/000000000000000b.slab",
             "slabs/0000000000000004.slab",
@@ -14132,7 +14149,9 @@ mod tests {
         assert_eq!(
             newest_appendable_replication_files(&volume).unwrap(),
             vec![
-                "journal/000000000000000a.journal".to_string(),
+                // The WAL stream continues the same id space past the
+                // frozen v1 prefix; the active writer is the newest overall.
+                "journal/000000000000000b.journal2".to_string(),
                 "slabs/000000000000000b.slab".to_string()
             ]
         );
