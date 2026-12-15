@@ -51,10 +51,15 @@ forkweave accept agent-3
 forkweave commit agent-3
 ```
 
-Each agent starts from the same snapshot. Acceptance merges into the
-Forkweave drive. Export creates a new Git branch without switching your
-checkout. Use `forkweave dashboard` for a local review session or
+Each agent starts from the same snapshot. Acceptance merges the frozen
+result into the Forkweave drive. Export uses that same result to create
+a new Git branch without switching your checkout.
+Use `forkweave dashboard` for a local review session or
 `forkweave race status` in a second terminal.
+
+In [two Linux workspace benchmarks](docs/WORKSPACES.md), 100 open workspaces
+used about 3% of the disk space of ordinary Git worktrees including setup.
+Git reached the first synced edit 4–7× faster after setup.
 
 [Platform qualification](docs/PLATFORM.md) · [Backup and restore](docs/BACKUP.md)
 
