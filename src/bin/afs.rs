@@ -1328,6 +1328,8 @@ fn main() -> Result<()> {
             break_lease,
             member,
             adopt_membership,
+            // Protocol marker: older peers reject this option before claiming.
+            // This version always retains old membership on adoption.
             retain_old_membership: _,
             joint_begin,
             joint_finalize,
@@ -7368,6 +7370,13 @@ impl ErasureSite {
     fn write_object_atomic(&self, writer: &str, relative: &str, bytes: &[u8]) -> Result<()> {
         match self {
             ErasureSite::Local(root) => {
+                #[cfg(test)]
+                if root.ends_with("s2")
+                    && relative == erasure_lease_rel(writer)
+                    && erasure_fault_armed("lease-write-error")
+                {
+                    return Err(anyhow!("injected lease-write-error on s2"));
+                }
                 if relative.starts_with("data/") && erasure_fault_armed("upload-mid") {
                     // Simulated kill -9 mid-upload: a truncated staging
                     // temp is left behind and never renamed into place.
@@ -7461,6 +7470,13 @@ impl ErasureSite {
     fn create_object_new(&self, relative: &str, bytes: &[u8]) -> Result<bool> {
         match self {
             ErasureSite::Local(root) => {
+                #[cfg(test)]
+                if root.ends_with("s2")
+                    && relative.starts_with("lease-holder-e")
+                    && erasure_fault_armed("holder-create-error")
+                {
+                    return Err(anyhow!("injected holder-create-error on s2"));
+                }
                 let path = root.join(relative);
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
@@ -17248,6 +17264,45 @@ mod tests {
         assert_eq!(child.wait().unwrap().code(), Some(0));
     }
 
+    fn assert_no_claim_residue(root: &std::path::Path) {
+        for site in erasure_fault_local_sites(root) {
+            let files = site.list_objects("").unwrap();
+            assert!(
+                !files.iter().any(|name| name.starts_with("lease-")),
+                "claim residue on {}: {files:?}",
+                site.describe()
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_partial_claim_withdrawal() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        for fault in ["lease-write-error", "holder-create-error"] {
+            let temp = tempfile::tempdir().unwrap();
+            let output = erasure_spawn_child(
+                "erasure_partial_claim_withdrawal",
+                temp.path(),
+                &[
+                    ("AGENTFS_CHILD_WRITER", "w-partial"),
+                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("AGENTFS_ERASURE_FAULT", fault),
+                ],
+            )
+            .wait_with_output()
+            .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("injected {fault} on s2")),
+                "{stderr}"
+            );
+            assert_no_claim_residue(temp.path());
+        }
+    }
+
     /// Read-after-write self-check: a site scan that hides this
     /// writer's own just-written coordination evidence must abort the
     /// spread with a typed Visibility refusal *before* a single manifest
@@ -17278,6 +17333,7 @@ mod tests {
                 stderr.contains("(Visibility)"),
                 "{mode}: hidden own evidence must refuse as Visibility, got: {stderr}"
             );
+            assert_no_claim_residue(temp.path());
             // No manifests committed on any site — the refusal came
             // before a single shadowed object was written.
             for site in erasure_fault_local_sites(temp.path()) {
