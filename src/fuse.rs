@@ -3857,7 +3857,10 @@ pub fn mount_readonly(
             MountOption::RO,
             MountOption::DefaultPermissions,
             MountOption::FSName("agentfs".to_string()),
-            MountOption::AutoUnmount,
+            // No AutoUnmount: it implicitly requests allow_other in
+            // fuser, which stock Linux fuse.conf refuses for non-root
+            // users. Keep mounts usable on stock Linux.
+
         ],
     )?;
     Ok(())
@@ -3879,7 +3882,10 @@ pub fn mount_writable(
         &[
             MountOption::DefaultPermissions,
             MountOption::FSName("agentfs".to_string()),
-            MountOption::AutoUnmount,
+            // No AutoUnmount: it implicitly requests allow_other in
+            // fuser, which stock Linux fuse.conf refuses for non-root
+            // users. Keep mounts usable on stock Linux.
+
         ],
     )?;
     Ok(())
