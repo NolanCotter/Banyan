@@ -835,6 +835,7 @@ def parse_args(argv):
     parser.add_argument("--remote-root", metavar="DIR",
                         help="absolute remote workspace root (default: "
                              "~/.cache/worldline-remote/<mount-id> on the host)")
+    parser.add_argument("--workspace-key", help=argparse.SUPPRESS)
     parser.add_argument("--cache-dir", metavar="DIR",
                         help="local chunk-cache root (default: "
                              "$WORLDLINE_REMOTE_CACHE or ~/.cache/worldline-remote)")
@@ -906,7 +907,8 @@ def main(argv=None):
               file=sys.stderr)
         return 2
     mount_resolved = str(mount.resolve())
-    ident = mount_id(mount_resolved)
+    identity = args.workspace_key or mount_resolved
+    ident = mount_id(identity)
     excludes = list(DEFAULT_EXCLUDES) + args.exclude
 
     cache_root = Path(args.cache_dir).expanduser() if args.cache_dir else \
@@ -917,7 +919,7 @@ def main(argv=None):
     local_store = workspace_cache / "chunks"
     local_store.mkdir(parents=True, exist_ok=True)
     local_state_path = workspace_cache / "state.json"
-    wanted_state = {"chunk_size": args.chunk_size, "mount": mount_resolved}
+    wanted_state = {"chunk_size": args.chunk_size, "mount": identity}
 
     lock_handle = open(workspace_cache / "lock", "w")
     try:
@@ -979,7 +981,7 @@ def main(argv=None):
         existing_remote_state = transport.helper_json(
             ["__state", remote_root_str], wanted_state)
         check_state(existing_remote_state, wanted_state, f"remote workspace {remote_root_str}")
-        if existing_remote_state.get("mount") != mount_resolved:
+        if existing_remote_state.get("mount") != identity:
             raise RemoteError("remote directory belongs to a different workspace")
 
         # 3. Remote scan and missing-chunk computation.

@@ -12,8 +12,8 @@ worldline run experiment --host build-server -- cargo build
 worldline diff experiment
 ```
 
-Leave the branch unmounted before `run`. The CLI mounts it privately and
-unmounts it after the helper exits. It never merges into main. The command
+`run` borrows an existing branch mount or mounts it privately and unmounts
+only its own mount after the helper exits. It never merges into main. The command
 runs **on the host**, with the remote tree as its working directory. It has
 the permissions of your SSH user. Neither endpoint is a sandbox.
 
@@ -37,7 +37,7 @@ Use the helper directly for extra exclusions, for example
 `worldline-remote --host build-server --exclude vendor /absolute/mount -- make`.
 The helper keys its mirror by the absolute source path. Never reuse a
 standalone path for a different project. For `worldline run`, the CLI
-assigns a stable path per drive and branch.
+uses a stable key per drive and branch even when the mountpoint changes.
 
 ## Recovery
 
