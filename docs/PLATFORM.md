@@ -1,4 +1,4 @@
-# Worldline platform qualification
+# Forkweave platform qualification
 
 The Rust AgentFS library owns journal replay, slabs, persistent branches and
 logical limits. The single writer in worldlined serves a Unix socket and
@@ -13,7 +13,7 @@ transport. Swift bridges to afs and still needs a native FSKit host.
    command failure and no-change retry. Existing read timings are too noisy
    to support a speedup claim.
 2. Ship all commands together and verify install, upgrade and removal under
-   private prefixes. The published engine alone cannot run Worldline.
+   private prefixes. The published engine alone cannot run Forkweave.
 3. Import a clean Git commit once, fork through the daemon, run providers
    in parallel and export via a separate ref without touching the user index.
 4. Verify crash reconciliation and physical limits independently of logical
@@ -21,6 +21,6 @@ transport. Swift bridges to afs and still needs a native FSKit host.
 5. Verify Finder on macOS, connect the dashboard to real commands, exercise
    incremental backups, then qualify the assembled package from scratch.
 
-Use the Linux integration scripts with disposable WORLDLINE_HOME directories.
+Use disposable FORKWEAVE_HOME directories for manual checks. Legacy tests set WORLDLINE_HOME internally.
 The macOS SDK, a Finder session and physical power-cut hardware remain
-external requirements. See WORLDLINE.md for current trust boundaries.
+external requirements. See FORKWEAVE.md for current trust boundaries.

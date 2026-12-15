@@ -3,13 +3,13 @@
 Use a trusted SSH host with Python 3 and the project toolchain on its
 non-interactive `PATH`. Configure `build-server` in your SSH config and
 check `ssh build-server 'python3 --version && cargo --version'` first.
-Install the CLI and `worldline-remote` together. Start with a fresh branch:
+Install the CLI and `forkweave-remote` together. Start with a fresh branch:
 
 ```sh
-worldline fork dev experiment
-worldline snapshot experiment before-build
-worldline run experiment --host build-server -- cargo build
-worldline diff experiment
+forkweave fork dev experiment
+forkweave snapshot experiment before-build
+forkweave run experiment --host build-server -- cargo build
+forkweave diff experiment
 ```
 
 `run` borrows an existing branch mount or mounts it privately and unmounts
@@ -34,9 +34,9 @@ Python bytecode and temporary directories. At any depth, `target`,
 dependencies on the build host; the mirror will not reuse a laptop's
 virtual environment. A file such as `target.txt` still travels normally.
 Use the helper directly for extra exclusions, for example
-`worldline-remote --host build-server --exclude vendor /absolute/mount -- make`.
+`forkweave-remote --host build-server --exclude vendor /absolute/mount -- make`.
 The helper keys its mirror by the absolute source path. Never reuse a
-standalone path for a different project. For `worldline run`, the CLI
+standalone path for a different project. For `forkweave run`, the CLI
 uses a stable key per drive and branch even when the mountpoint changes.
 
 ## Recovery
@@ -54,7 +54,7 @@ creation fails, preserve the remote mirror before retrying.
 A stale `.lock.d` warrants checking whether the
 previous command is still running. Do not clear a live lock.
 
-Use `worldline restore before-build inspection` to recover the pre-run
+Use `forkweave restore before-build inspection` to recover the pre-run
 contents into a separate branch without overwriting the current one.
 
 `python3 tests/remote_roundtrip.py` exercises the directory transport.

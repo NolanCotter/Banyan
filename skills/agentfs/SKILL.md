@@ -1,23 +1,23 @@
 ---
 name: agentfs
-description: Work on an isolated Worldline or AgentFS branch, run Rust builds outside the versioned tree, and review changes before merging.
+description: Work on an isolated Forkweave or AgentFS branch, run Rust builds outside the versioned tree, and review changes before merging.
 ---
 
-For a named Worldline drive use `worldline status "$drive"` first. Do not
+For a named Forkweave drive use `forkweave status "$drive"` first. Do not
 open the daemon's backing volume directly. If only MCP is available, use the
 granted `workspace_*` tools, not a shell workaround for denied operations.
 
-1. Choose a fresh branch name. Run `worldline fork "$drive" "$task"` with
+1. Choose a fresh branch name. Run `forkweave fork "$drive" "$task"` with
    the operator's storage, file-count, protected-path and expiration limits.
 2. Create an empty directory with `point=$(mktemp -d)` and run
-   `worldline mount "$task" "$point"`. Confirm `mountpoint -q "$point"`
+   `forkweave mount "$task" "$point"`. Confirm `mountpoint -q "$point"`
    before writing. Each branch gets one writable mount; never reuse another
    task's projection. Use a private native `CARGO_TARGET_DIR` for builds.
-3. Test, close open files, leave the tree, then `worldline unmount "$task"`.
-   Run `worldline diff "$task"`. Inspect file contents before approval.
-4. A snapshot is immutable: `worldline snapshot "$task" "$saved"`.
-   `worldline restore "$saved" "$new"` creates a separate writable branch.
-   Merge only with explicit approval via `worldline merge "$task"`. A
+3. Test, close open files, leave the tree, then `forkweave unmount "$task"`.
+   Run `forkweave diff "$task"`. Inspect file contents before approval.
+4. A snapshot is immutable: `forkweave snapshot "$task" "$saved"`.
+   `forkweave restore "$saved" "$new"` creates a separate writable branch.
+   Merge only with explicit approval via `forkweave merge "$task"`. A
    disconnected request may have committed; inspect status before retrying.
 
 For legacy images and directory volumes use this project's `afs` binary,

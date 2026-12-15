@@ -3,10 +3,10 @@ import Foundation
 /// Finder-visible volume naming for a projected worldline.
 ///
 /// A mounted worldline appears in the Finder sidebar and under `/Volumes`
-/// as `Worldline-<worldline>`, the same name in both places, so the drive a
+/// as `Forkweave-<worldline>`, the same name in both places, so the drive a
 /// user sees is identifiable as an AgentFS worldline without opening it.
 public enum WorldlineVolumeName {
-    public static let prefix = "Worldline-"
+    public static let prefix = "Forkweave-"
 
     /// APFS volume labels and Finder sidebar names tolerate far more than
     /// this; 63 bytes keeps the result inside conservative volume-name
@@ -49,9 +49,9 @@ public enum WorldlineVolumeName {
     }
 
     /// Inverse of `name(forWorldline:)` for names this type produced.
-    /// Returns `nil` for names without the `Worldline-` prefix.
+    /// Accepts both Forkweave and legacy Worldline prefixes.
     public static func worldline(fromVolumeName name: String) -> String? {
-        guard name.hasPrefix(prefix) else { return nil }
+        guard let prefix = [Self.prefix, "Worldline-"].first(where: { name.hasPrefix($0) }) else { return nil }
         let rest = String(name.dropFirst(prefix.count))
         return rest.isEmpty ? nil : rest
     }

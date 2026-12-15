@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Worldline offsite backup: incremental SSH replication, retry, status, restore.
+"""Forkweave offsite backup: incremental SSH replication, retry, status, restore.
 
-Called by ``worldline backup ...``; ``main(argv)`` receives the arguments
+Called by ``forkweave backup ...``; ``main(argv)`` receives the arguments
 after ``backup`` and returns a process exit code. Every command prints one
 JSON object to stdout; errors go to stderr. All replication, verification
 and restore work is done by the existing ``afs`` engine commands
@@ -363,7 +363,7 @@ def run_with_retries(settings, volume, state):
             if settings.get("require_quiesced") and writer_locked is not False:
                 raise BackupError(
                     "source writer is live (writer.lock held); --require-quiesced "
-                    "refuses to replicate. Stop the drive with `worldline stop` "
+                    "refuses to replicate. Stop the drive with `forkweave stop` "
                     "or omit --require-quiesced (the engine coordinates live "
                     "writers through snapshot.lock).")
             ok, report, error = replicate_once(settings, volume)
@@ -400,7 +400,7 @@ def execute_run(settings, volume, state):
         if not watch:
             return code
         if code != 0 and state.data.get("last_error"):
-            print(f"worldline backup: round failed ({state.data['last_error']}); "
+            print(f"forkweave backup: round failed ({state.data['last_error']}); "
                   f"watch continues", file=sys.stderr)
         time.sleep(watch)
 
@@ -412,7 +412,7 @@ def start_background(settings, drive, volume, lock_fd):
             and pid_alive(existing.get("pid")):
         raise BackupError(
             f"a backup job for drive {drive!r} is already running "
-            f"(pid {existing.get('pid')}); check `worldline backup status {drive}`")
+            f"(pid {existing.get('pid')}); check `forkweave backup status {drive}`")
     sdir.mkdir(parents=True, exist_ok=True)
     spec_state_dir = str(sdir)
     spec = dict(settings)
@@ -507,7 +507,7 @@ def do_status(args):
     if args.no_live:
         if local is None:
             raise BackupError(f"no recorded backup job for drive {drive!r} "
-                              f"under {sdir}; run `worldline backup run {drive}` first")
+                              f"under {sdir}; run `forkweave backup run {drive}` first")
         result["healthy"] = local.get("status") == "succeeded"
         print(json.dumps(result, indent=2))
         return 0 if result["healthy"] else 1
@@ -655,7 +655,7 @@ def finish_restore(settings, drive, volume, fresh, report):
     }
     print(json.dumps(result, indent=2))
     if not result["healthy"]:
-        print(f"worldline backup: restore published to {fresh} but post-restore "
+        print(f"forkweave backup: restore published to {fresh} but post-restore "
               "verification failed; the directory is preserved for inspection "
               "and must not be promoted yet", file=sys.stderr)
         return 1
@@ -665,7 +665,7 @@ def finish_restore(settings, drive, volume, fresh, report):
 def run_worker(spec_path):
     spec = read_json(Path(spec_path))
     if not isinstance(spec, dict):
-        print("worldline backup worker: invalid job spec", file=sys.stderr)
+        print("forkweave backup worker: invalid job spec", file=sys.stderr)
         return 2
     drive = spec.get("drive")
     volume = Path(spec.get("volume") or "")
@@ -676,7 +676,7 @@ def run_worker(spec_path):
     except Exception as exc:  # worker must always leave a terminal state
         state.data["last_error"] = f"{type(exc).__name__}: {exc}"
         state.save("failed")
-        print(f"worldline backup worker: {exc}", file=sys.stderr)
+        print(f"forkweave backup worker: {exc}", file=sys.stderr)
         return 1
     return code
 
@@ -685,7 +685,7 @@ def add_common(parser):
     parser.add_argument("--remote", "--to", dest="remote",
                         help="[user@]host:/absolute/replica/path")
     parser.add_argument("--config", help="JSON backup config file")
-    parser.add_argument("--afs", help="local afs binary (default: sibling, $WORLDLINE_AFS, PATH)")
+    parser.add_argument("--afs", help="local afs binary (default: sibling, $FORKWEAVE_AFS, PATH)")
     parser.add_argument("--volume", help="volume path override (default: drives/<drive>/volume)")
     parser.add_argument("--remote-afs", help="afs path/command on the remote host")
     parser.add_argument("--key-file", help="local external volume key file")
@@ -702,8 +702,8 @@ def add_common(parser):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="worldline backup",
-        description="Incremental offsite replication of a Worldline drive "
+        prog="forkweave backup",
+        description="Incremental offsite replication of a Forkweave drive "
                     "over SSH (see docs/BACKUP.md).")
     sub = parser.add_subparsers(dest="op")
 
@@ -742,7 +742,7 @@ def main(argv=None):
             print("usage: wl_backup.py _worker SPEC", file=sys.stderr)
             return 2
         return run_worker(argv[1])
-    # Bare form: `worldline backup <drive> --remote ...` means `run`.
+    # Bare form: `forkweave backup <drive> --remote ...` means `run`.
     if argv and argv[0] not in ("run", "replicate", "status", "restore", "-h", "--help"):
         argv = ["run"] + argv
     elif argv[:1] in (["replicate"],):
@@ -766,7 +766,7 @@ def main(argv=None):
         parser.print_help(sys.stderr)
         return 2
     except BackupError as exc:
-        print(f"worldline backup: {exc}", file=sys.stderr)
+        print(f"forkweave backup: {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:
         return 1

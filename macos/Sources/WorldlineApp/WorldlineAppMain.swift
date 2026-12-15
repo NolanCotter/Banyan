@@ -39,7 +39,7 @@ struct WorldlineAppMain {
 
     static func printStatusAndUsage() {
         let status = LoginItemController.currentStatus
-        print("Worldline macOS companion")
+        print("Forkweave macOS companion")
         print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
         print("Usage:")
         print("  WorldlineApp login on|off|status")
@@ -57,7 +57,7 @@ struct WorldlineAppMain {
                 let status = try LoginItemController.setEnabled(true)
                 print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
                 if status == .requiresApproval {
-                    print("Approve Worldline in System Settings → General → Login Items.")
+                    print("Approve Forkweave in System Settings → General → Login Items.")
                 }
             case "off":
                 let status = try LoginItemController.setEnabled(false)

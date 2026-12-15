@@ -5,11 +5,11 @@ import os
 import subprocess
 import tempfile
 
-cli = Path(__file__).resolve().parents[1]/"scripts/worldline"
+cli = Path(__file__).resolve().parents[1]/"scripts/forkweave"
 base = Path(tempfile.mkdtemp(prefix="wl-race-"))
 home = base/"state"
 home.mkdir()
-os.environ["WORLDLINE_HOME"]=str(home)
+os.environ["FORKWEAVE_HOME"]=str(home)
 repo=base/"git"
 repo.mkdir()
 os.chdir(repo)
