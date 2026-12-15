@@ -275,6 +275,9 @@ enum Commands {
         /// Accept a different replica set than the one already recorded.
         #[arg(long)]
         adopt_membership: bool,
+        /// Require a peer that retains old membership across failed mount attempts.
+        #[arg(long, requires = "adopt_membership", conflicts_with_all = ["joint_begin", "joint_finalize"])]
+        retain_old_membership: bool,
         /// Enter the joint C_old,new membership state.
         #[arg(long, conflicts_with = "joint_finalize")]
         joint_begin: bool,
@@ -1325,6 +1328,7 @@ fn main() -> Result<()> {
             break_lease,
             member,
             adopt_membership,
+            retain_old_membership: _,
             joint_begin,
             joint_finalize,
         } => {
@@ -1336,8 +1340,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let recorded_before = read_replication_membership(&volume)?;
-            let epoch = claim_replication_epoch_with_joint(
+            let (epoch, recorded_before) = claim_replication_epoch_snapshot(
                 &volume,
                 break_lease,
                 &member,
@@ -3112,8 +3115,8 @@ enum JointPhase {
 /// Claiming with a different set is refused unless `adopt_membership` is
 /// set. Reconfiguration should use the two-phase joint protocol
 /// (`JointPhase`): begin records C_old,new (writers must fence a majority
-/// of both sets), then finalize commits C_new. A one-shot adoption is
-/// still accepted only when the new set can fence the old one.
+/// of both sets), then finalize commits C_new. Adoption also begins a joint
+/// transition so a failed startup cannot erase the previous set.
 #[cfg(test)]
 fn claim_replication_epoch(
     path: &Path,
@@ -3178,7 +3181,12 @@ fn membership_claim_decision(
             if !replication_reconfiguration_allowed(recorded, canonical) {
                 return Err(replication_reconfiguration_error(recorded, canonical));
             }
-            Ok(Some(ReplicationMembership::Plain(canonical.to_vec())))
+            // A local claim cannot prove that the other members were fenced.
+            // Keep the previous set through lease release, crashes and retries.
+            Ok(Some(ReplicationMembership::Joint {
+                old: recorded.clone(),
+                new: canonical.to_vec(),
+            }))
         }
         (Some(joint_recorded @ ReplicationMembership::Joint { .. }), Some(JointPhase::Begin)) => {
             Err(anyhow!(
@@ -3215,6 +3223,7 @@ fn membership_claim_decision(
     }
 }
 
+#[cfg(test)]
 fn claim_replication_epoch_with_joint(
     path: &Path,
     break_lease: bool,
@@ -3222,6 +3231,17 @@ fn claim_replication_epoch_with_joint(
     adopt_membership: bool,
     joint: Option<JointPhase>,
 ) -> Result<u64> {
+    Ok(claim_replication_epoch_snapshot(path, break_lease, membership, adopt_membership, joint)?.0)
+}
+
+// Report exactly the membership that was checked under the claim lock.
+fn claim_replication_epoch_snapshot(
+    path: &Path,
+    break_lease: bool,
+    membership: &[String],
+    adopt_membership: bool,
+    joint: Option<JointPhase>,
+) -> Result<(u64, Option<ReplicationMembership>)> {
     let _lock = lock_replication_epoch(path, rustix::fs::FlockOperation::LockExclusive)?;
     let canonical = canonical_membership(membership);
     let recorded = if canonical.is_empty() {
@@ -3259,7 +3279,7 @@ fn claim_replication_epoch_with_joint(
     if let Some(membership) = &membership_write {
         write_replication_membership_locked(path, membership)?;
     }
-    Ok(next)
+    Ok((next, recorded))
 }
 
 /// One-shot reconfiguration is only safe when the new set can fence the
@@ -3426,7 +3446,7 @@ impl SshReplicationEndpoint {
             claim.push_str(" --break-lease");
         }
         if adopt_membership {
-            claim.push_str(" --adopt-membership");
+            claim.push_str(" --adopt-membership --retain-old-membership");
         }
         for member in membership {
             claim.push_str(" --member ");
@@ -8849,11 +8869,14 @@ fn claim_lease_set(
                 };
                 let bytes = serde_json::to_vec(&lease)?;
                 for site in sites {
-                    site.write_object_atomic(
+                    if let Err(error) = site.write_object_atomic(
                         &opts.writer,
                         &erasure_lease_rel(&opts.writer),
                         &bytes,
-                    )?;
+                    ) {
+                        withdraw_claim(sites, opts, epoch, nonce);
+                        return Err(error);
+                    }
                 }
                 // Arbitrate the epoch: `lease-holder-e<epoch>.json` is
                 // create-if-absent, so at most one writer per site owns
@@ -8891,7 +8914,10 @@ fn claim_lease_set(
                                 lost = true;
                             }
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            withdraw_claim(sites, opts, epoch, nonce);
+                            return Err(error);
+                        }
                     }
                 }
                 if lost {
@@ -8988,8 +9014,8 @@ fn claim_lease_set(
                     continue;
                 }
                 if let Some(site_name) = invisible {
+                    withdraw_claim(sites, opts, epoch, nonce);
                     if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
-                        withdraw_claim(sites, opts, epoch, nonce);
                         return Err(ErasureSiteError::new(
                             ErasureSiteErrorKind::Visibility,
                             &site_name,
@@ -13672,21 +13698,77 @@ mod tests {
         );
         assert_eq!(
             read_replication_membership(root).unwrap(),
-            Some(ReplicationMembership::Plain(superset.clone()))
+            Some(ReplicationMembership::Joint {
+                old: reordered,
+                new: superset.clone()
+            })
         );
 
         // Removing one member from a three-member set still keeps a
         // majority of the old set and is accepted.
         release_replication_lease(root, 3).unwrap();
+        let finalized = claim_replication_epoch_with_joint(
+            root,
+            false,
+            &superset,
+            false,
+            Some(JointPhase::Finalize),
+        )
+        .unwrap();
+        release_replication_lease(root, finalized).unwrap();
         let reduced = vec!["a@example:/r1".to_string(), "c@example:/r3".to_string()];
         assert_eq!(
             claim_replication_epoch(root, false, &reduced, true).unwrap(),
-            4
+            5
         );
         assert_eq!(
             read_replication_membership(root).unwrap(),
-            Some(ReplicationMembership::Plain(reduced))
+            Some(ReplicationMembership::Joint {
+                old: superset,
+                new: reduced
+            })
         );
+    }
+
+    #[test]
+    fn membership_protocol_requires_adoption_for_retention_flag() {
+        let args = [
+            "afs",
+            "replication-claim",
+            "/volume",
+            "--retain-old-membership",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        Cli::try_parse_from(
+            args.into_iter()
+                .chain(["--adopt-membership", "--member", "c"]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reconfiguration_refusal_survives_lease_release_and_retry() {
+        let old = ["a", "b", "c", "d", "e"].map(String::from);
+        let new = ["a", "b", "c", "f", "g"].map(String::from);
+        let replicas = ["c", "f", "g"].map(|name| (name.to_string(), tempfile::tempdir().unwrap()));
+        let root = replicas[0].1.path();
+        let epoch = claim_replication_epoch(root, false, &old, false).unwrap();
+        release_replication_lease(root, epoch).unwrap();
+        for _ in 0..2 {
+            let mut claimed = Vec::new();
+            let mut epochs = Vec::new();
+            for (name, dir) in &replicas {
+                let (epoch, before) =
+                    super::claim_replication_epoch_snapshot(dir.path(), false, &new, true, None)
+                        .unwrap();
+                claimed.push((name.clone(), before));
+                epochs.push(epoch);
+            }
+            assert!(super::verify_reconfiguration_startup_barrier(&claimed, &new).is_err());
+            for ((_, dir), epoch) in replicas.iter().zip(epochs) {
+                release_replication_lease(dir.path(), epoch).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -13906,10 +13988,13 @@ mod tests {
             "{error:#}"
         );
 
-        // Under adoption a fenceable reconfiguration commits the new set.
+        // Adoption retains the old set until explicit finalization.
         assert_eq!(
             membership_claim_decision(Some(&bound), &new, true, None).unwrap(),
-            Some(ReplicationMembership::Plain(new.clone()))
+            Some(ReplicationMembership::Joint {
+                old: old.clone(),
+                new: new.clone()
+            })
         );
 
         // A fresh replica (recorded=None) ACCEPTS the same set the bound

@@ -27,3 +27,7 @@ engine, daemon, CLI, MCP and remote helpers, project modules and dashboard.
 This command creates an unsigned local archive. Verify the release channel
 separately before distribution. WORLDLINE_BIN_DIR selects prebuilt binaries
 for a private installation test.
+
+### Disconnected CLI mounts on Linux
+
+If a mount process crashes, a disconnected mount can remain. Confirm the mountpoint with `findmnt --mountpoint "$mountpoint"` and verify that the owning process has exited. As the mounting user, run `fusermount3 -u "$mountpoint"` before remounting.
