@@ -16025,9 +16025,16 @@ mod tests {
         super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
         let mut actual = Vec::new();
         super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        // Directory walks are unordered; the equality that matters here
+        // is set equality, so compare sorted orders. (Ext4 and tmpfs
+        // return entries in different sequences — this assert flaked on
+        // file order alone while both trees were byte-identical.)
+        let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        expected_rels.sort();
+        actual_rels.sort();
         assert_eq!(
-            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            expected_rels, actual_rels,
             "gathered tree must contain exactly the winner's files"
         );
         for (rel, _) in &expected {
@@ -16268,9 +16275,15 @@ mod tests {
         super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
         let mut actual = Vec::new();
         super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        // Compare sorted orders: directory walks are unordered and
+        // equality here is set equality (see the divergent-winner
+        // flake: identical trees, different readdir sequences).
+        let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        expected_rels.sort();
+        actual_rels.sort();
         assert_eq!(
-            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            expected_rels, actual_rels,
             "gathered tree must contain exactly the winner's files"
         );
         for (rel, _) in &expected {
@@ -16408,9 +16421,15 @@ mod tests {
         super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
         let mut actual = Vec::new();
         super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        // Compare sorted orders: directory walks are unordered and
+        // equality here is set equality (see the divergent-winner
+        // flake: identical trees, different readdir sequences).
+        let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        expected_rels.sort();
+        actual_rels.sort();
         assert_eq!(
-            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            expected_rels, actual_rels,
             "gathered tree must contain exactly the winner's files"
         );
         for (rel, _) in &expected {
@@ -16542,9 +16561,15 @@ mod tests {
         super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
         let mut actual = Vec::new();
         super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        // Compare sorted orders: directory walks are unordered and
+        // equality here is set equality (see the divergent-winner
+        // flake: identical trees, different readdir sequences).
+        let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        expected_rels.sort();
+        actual_rels.sort();
         assert_eq!(
-            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            expected_rels, actual_rels,
             "gathered tree must contain exactly the winner's files"
         );
         for (rel, _) in &expected {
@@ -16996,9 +17021,15 @@ mod tests {
         super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
         let mut actual = Vec::new();
         super::collect_tree_files(&output, &output, &mut actual).unwrap();
+        // Compare sorted orders: directory walks are unordered and
+        // equality here is set equality (see the divergent-winner
+        // flake: identical trees, different readdir sequences).
+        let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+        expected_rels.sort();
+        actual_rels.sort();
         assert_eq!(
-            expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-            actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+            expected_rels, actual_rels,
             "gathered tree must contain exactly the winner's files"
         );
         for (rel, _) in &expected {
@@ -26177,9 +26208,12 @@ mod tests {
             super::collect_tree_files(winner_input, winner_input, &mut expected).unwrap();
             let mut actual = Vec::new();
             super::collect_tree_files(&output, &output, &mut actual).unwrap();
+            let mut expected_rels = expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+            let mut actual_rels = actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>();
+            expected_rels.sort();
+            actual_rels.sort();
             assert_eq!(
-                expected.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
-                actual.iter().map(|(rel, _)| rel).collect::<Vec<_>>(),
+                expected_rels, actual_rels,
                 "gathered tree must contain exactly the winner's files"
             );
             for (rel, _) in &expected {
