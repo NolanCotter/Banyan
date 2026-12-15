@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -75,6 +76,28 @@ def connect(root):
     return sock
 
 
+def stop(root):
+    # Serialize restart with the writer's exit, not just its checkpoint reply.
+    with (root / "startup.lock").open("a") as lock, socket.socket(socket.AF_UNIX) as sock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            sock.connect(str(root / "engine.sock"))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return {"stopped": False}
+        pid = int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4], sys.byteorder)
+        handle = os.pidfd_open(pid)
+        try:
+            sock.sendall(b'{"op":"stop"}\n')
+            with sock.makefile("rb") as stream:
+                reply = json.loads(stream.readline())
+            if "error" in reply:
+                raise Rejected(reply["error"])
+            select.select([handle], [], [])
+            return reply["result"]
+        finally:
+            os.close(handle)
+
+
 def rpc(root, op, **fields):
     with connect(root) as sock:
         # Do not retry after sending: the transaction may already be durable.
@@ -86,6 +109,9 @@ def rpc(root, op, **fields):
         result = json.loads(line)
         if "error" in result:
             raise Rejected(result["error"])
+        if op == "mount":
+            from wl_recovery import remember
+            remember(root, fields["branch"], result["result"]["mount"])
         return result["result"]
 
 
@@ -171,7 +197,7 @@ def archive_reference(ref):
 
 
 def dispatch(args):
-    os.umask(0o077)
+    inherited_mask = os.umask(0o077)
     refs = HOME / "refs"
     refs.mkdir(parents=True, exist_ok=True)
     if args.op == "recover":
@@ -202,6 +228,15 @@ def dispatch(args):
             sync_dir(root.parent)
         return rpc(root, "status")
     root, branch = resolve(args.workspace)
+    if args.op in ("mount", "dev", "run", "recover-mount"):
+        from wl_recovery import reconcile
+        recovery = reconcile(root, branch)
+        if args.op == "recover-mount":
+            return {"workspace": args.workspace, "state": recovery}
+    if args.op == "stop":
+        if branch != "main":
+            raise RuntimeError("stop requires the drive name")
+        return stop(root)
     if args.op in ("fork", "snapshot", "restore"):
         if (args.op == "restore") != branch.startswith("@"):
             raise RuntimeError("restore requires a snapshot; fork and snapshot require a live workspace")
@@ -229,46 +264,87 @@ def dispatch(args):
         return rpc(root, args.op, source=source, target=target)
     if args.op == "status":
         return rpc(root, "status")
+    if args.op == "dev":
+        point = rpc(root, "status")["mounts"].get(branch)
+        owned = point is None
+        if owned:
+            path = Path.home() / "Worldline" / args.workspace
+            path.mkdir(parents=True, exist_ok=True)
+            point = rpc(root, "mount", branch=branch, path=str(path.resolve()),
+                        native_caches=True)["mount"]
+        try:
+            if not os.path.ismount(point):
+                raise RuntimeError("workspace is not mounted")
+            cache = root / "build-cache" / branch
+            cache.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(cache / "target"),
+                       CARGO_BUILD_BUILD_DIR=str(cache / "target"),
+                       npm_config_cache=str(cache / "npm"),
+                       UV_PROJECT_ENVIRONMENT=str(cache / ".venv"),
+                       PIP_CACHE_DIR=str(cache / "pip"),
+                       PYTHONPYCACHEPREFIX=str(cache / "pycache"))
+            command = args.command or [env.get("SHELL") or "/bin/sh"]
+            code = subprocess.call(command, cwd=point, env=env, umask=inherited_mask)
+        finally:
+            if owned:
+                rpc(root, "unmount", branch=branch)
+        raise SystemExit(code if code >= 0 else 128 - code)
     if args.op == "run":
         helper = binary("worldline-remote")
         if not shutil.which(helper):
             raise RuntimeError("worldline-remote is not installed")
         if not args.command:
             raise RuntimeError("provide a command after --")
+        # The transfer helper keys its mirror by canonical mount path. A
+        # user-selected mountpoint can be reused by unrelated branches.
+        point = HOME / "remote-mounts" / root.name / branch
         path = rpc(root, "status")["mounts"].get(branch)
         owned = path is None
         if owned:
-            point = Path.home() / "Worldline" / args.workspace
             point.mkdir(parents=True, exist_ok=True)
             path = rpc(root, "mount", branch=branch, path=str(point.resolve()))["mount"]
         try:
             if not os.path.ismount(path):
                 raise RuntimeError("workspace is not mounted")
-            returncode = subprocess.call([helper, path, "--host", args.host, "--", *args.command])
+            returncode = subprocess.call([helper, "--host", args.host, "--workspace-key",
+                                          str(point), path, "--", *args.command])
         finally:
             if owned:
                 rpc(root, "unmount", branch=branch)
-        raise SystemExit(returncode)
+        raise SystemExit(returncode if returncode >= 0 else 128 - returncode)
     if args.op == "destroy" and not args.confirm:
         raise RuntimeError("pass --confirm to retire this branch; history is retained")
     if args.op == "mount":
         path = args.path or Path.home() / "Worldline" / args.workspace
         path.mkdir(parents=True, exist_ok=True)
-        return rpc(root, "mount", branch=branch, path=str(path.resolve()))
+        # Older daemons reject unknown fields, even when set to false.
+        options = {"native_caches": True} if args.native_caches else {}
+        return rpc(root, "mount", branch=branch, path=str(path.resolve()), **options)
     return rpc(root, args.op, branch=branch)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
+    for op in ("install", "uninstall", "doctor", "version", "backup", "dashboard"):
+        commands.add_parser(op, help=f"{op} Worldline")
+    init = commands.add_parser("init", help="import a clean Git HEAD into a new drive")
+    init.add_argument("path", nargs="?", default=".")
+    for op in ("race", "compare", "inspect", "accept", "reject", "commit"):
+        commands.add_parser(op, help=f"{op} project experiments")
     recover = commands.add_parser("recover", help="check an interrupted workspace reservation offline")
     recover.add_argument("workspace", type=name)
+    dev = commands.add_parser("dev", help="open a shell or run WORKSPACE -- COMMAND with native build caches")
+    dev.add_argument("workspace", type=name)
     remote = commands.add_parser("run", help="run WORKSPACE --host HOST -- COMMAND ...")
     remote.add_argument("workspace", type=name)
     remote.add_argument("--host", required=True)
-    for op in ("create", "fork", "snapshot", "restore", "mount", "unmount", "diff", "merge", "status", "usage", "destroy"):
+    for op in ("recover-mount", "create", "fork", "snapshot", "restore", "mount", "unmount", "diff", "merge", "status", "stop", "usage", "destroy"):
         command = commands.add_parser(op)
-        command.add_argument("workspace", type=name)
+        if op == "status":
+            command.add_argument("workspace", type=name, nargs="?")
+        else:
+            command.add_argument("workspace", type=name)
         if op == "destroy":
             command.add_argument("--confirm", action="store_true")
         if op == "create":
@@ -283,13 +359,34 @@ def main():
             command.add_argument("target", type=name)
         if op == "mount":
             command.add_argument("path", type=Path, nargs="?")
+            command.add_argument("--native-caches", action="store_true",
+                                 help="shadow target, node_modules and .venv with native branch caches")
     try:
         argv = sys.argv[1:]
+        if argv and argv[0] in ("install", "uninstall", "doctor", "version", "--version"):
+            import wl_install
+            return wl_install.main(["version"] if argv[0] == "--version" else argv)
+        if argv[:1] == ["dashboard"]:
+            import wl_dashboard
+            return wl_dashboard.serve(argv[1:])
+        if argv[:1] == ["backup"]:
+            import wl_backup
+            return wl_backup.main(argv[1:])
+        if argv and argv[0] in ("race", "compare", "inspect", "accept", "reject", "commit"):
+            import wl_race
+            return wl_race.main(argv)
+        if argv == ["status"]:
+            import wl_project
+            argv.append(wl_project.load()[2]["drive"])
         command = []
-        if argv[:1] == ["run"] and "--" in argv:
+        if argv[:1] in (["run"], ["dev"]) and "--" in argv:
             split = argv.index("--")
             argv, command = argv[:split], argv[split + 1:]
         args = parser.parse_args(argv)
+        if args.op == "init":
+            import wl_project
+            print(json.dumps(wl_project.init(args.path), indent=2))
+            return
         args.command = command
         print(json.dumps(dispatch(args), indent=2))
     except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as exc:
@@ -297,4 +394,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
