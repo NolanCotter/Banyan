@@ -3843,7 +3843,8 @@ impl AgentFuse {
 }
 
 /// Mount a blocking read-only POSIX projection. This call owns the FUSE session
-/// until the filesystem is unmounted or the process exits.
+/// until the filesystem is unmounted or the process exits. After a crash,
+/// a disconnected mount can remain until explicitly unmounted.
 pub fn mount_readonly(
     volume: std::sync::Arc<Volume>,
     worldline: impl Into<String>,
