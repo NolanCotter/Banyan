@@ -43,7 +43,14 @@ amounts of Git functionality. Separate Forkweave CLI invocations still pay
 interpreter startup. See the original [two-command baseline](#keeping-workspaces-open).
 
 Budget 1.46 seconds with the asset or 9.68 seconds with small files for
-initial Forkweave import and session launch. The other tools started from
+initial Forkweave import and session launch.
+
+Update: `forkweave init` now imports offline through bounded streaming
+volume commits instead of writing every file through a FUSE mount. The
+same 1024 small-file fixture imports in a 0.40 second median (0.388,
+0.397, 0.402 across three trials, non-root WSL2) versus the 9.68 seconds
+recorded below — the one-time setup cost is no longer a meaningful line
+in the totals above. Per-workspace session timings are unchanged. The other tools started from
 the existing Git repo and paid any base creation cost on the first add.
 For example, at 100 small-file workspaces, median serial creation and edit
 time was 2.10 seconds for Forkweave plus 9.68 seconds setup, versus 3.64
