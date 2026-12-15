@@ -35,6 +35,29 @@ conflict detection. A restore creates a **new** writable branch. Workspace
 and snapshot names are unique within `WORLDLINE_HOME` (by default
 `~/.local/share/worldline`).
 
+## Native build output
+
+`worldline dev experiment -- cargo build` runs in the branch with native
+Cargo output. Omit `-- cargo build` for an interactive shell. The command
+borrows an existing mount or mounts the branch itself and unmounts it on
+exit. Close editors and background jobs before leaving the shell.
+
+Each drive and branch has its own `build-cache` directory outside the
+projection. Cargo target and build directories, uv's project environment,
+Python bytecode, npm downloads and pip downloads use this location. These
+settings apply to child processes, not to unrelated editor sessions.
+When `dev` creates its own mount, it also redirects directories named
+`target`, `node_modules` and `.venv` at any depth to branch-specific host
+storage. These names shadow existing versioned paths until unmount.
+An existing mount keeps its original settings: use `worldline mount
+experiment --native-caches` to opt in explicitly. Ordinary `mount` leaves
+these directories versioned. Branches with limits or protected paths
+always use the versioned projection so cache writes through the mount
+cannot skip policy checks. The mount response reports `native_caches`.
+Environment-directed outputs outside the mount remain host files.
+Native output persists across
+commands, does not merge, and does not count toward logical branch quotas.
+
 ## Limits and retention
 
 `--size` sets the logical byte limit on main. It does not preallocate a
@@ -90,11 +113,26 @@ The socket belongs to the drive owner. All processes running as that user
 are trusted. MCP restrictions do not sandbox a process with shell or
 direct storage access. Put untrusted code in a separate sandbox.
 The next request starts the daemon after a crash and replays durable
-transactions. Reopen mounts explicitly. A lost reply is ambiguous: check
+transactions. Reopen mounts explicitly. The daemon does not request
+`allow_other`. A crash with active mounts may leave a disconnected FUSE
+mount. Confirm its path and ownership with `findmnt` before using
+`fusermount3 -u` on that stale mount only. A lost reply is ambiguous: check
 `worldline status dev` and the diff before retrying. The CLI never retries
 a request after sending it. Inspect `drives/dev/daemon.log` under the state
 directory for startup errors. A binary upgrade does not replace a running
-daemon. Keep backups outside the drive.
+daemon. Before upgrading, unmount every branch and run `worldline stop dev`
+using the current installation. This checkpoints the drive and waits for
+the daemon to exit. An already stopped drive stays stopped; the next
+`worldline status dev` starts it again. Keep backups outside the drive.
+
+If an interrupted fork, snapshot or restore leaves a name reserved, first
+check `worldline status dev`, then unmount and `worldline stop dev`.
+Run `worldline recover experiment` with the reserved name. It checks the
+offline volume, preserves committed names (including retired branches),
+and moves an uncommitted reservation to the reported backup path. It does
+not retry a write or remove volume data. A live creation holds an exclusive
+lock and cannot be recovered. If the drive itself is missing, restore it
+before attempting to recover its branches.
 
 ## Reproducible checks
 
@@ -122,3 +160,16 @@ native target directory. The Git control uses a detached worktree. The
 overlay controls put the original source tree in the lower layer and edit
 through the merged mount. Kernel OverlayFS and fuse-overlayfs are distinct
 backends. The controls print their temporary directories and retain them.
+
+## Disconnected mounts
+
+The Linux CLI records each mount's kernel mount ID, device, boot ID,
+namespace, owner, source and path. Before mount, dev or run, it checks a
+previous receipt. Only an exact match returning ENOTCONN is eligible for
+ordinary unmount. A replaced, live or unidentified mount stays in place.
+Use `worldline recover-mount NAME` to run the same check explicitly. A
+successful remount reopens the journal. Unsynced application buffers cannot
+be recovered. Reservation recovery remains a separate offline operation.
+
+Native cache directories are separate storage. Rename across the cache
+boundary returns EXDEV. Copy, verify and then unlink if a move is needed.

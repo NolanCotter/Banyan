@@ -64,7 +64,10 @@ physical durability qualification remain open.
   wrong identity, untrusted key, and binary mismatch all rejected). The gate
   runs sign/verify when `AGENTFS_RELEASE_KEY`,
   `AGENTFS_RELEASE_ALLOWED_SIGNERS`, and `AGENTFS_RELEASE_IDENTITY` are set.
-  Remaining blocker is maintainer-held key material and a distribution target.
+  [v0.1.161](https://github.com/NolanCotter/agentfs/releases/tag/agentfs-v0.1.161)
+  shipped with a signed manifest. The downloaded binary matched the manifest
+  and both installations passed a write, read and health check. Keep an
+  independently trusted copy of the signer list for verification.
 - Added `scripts/key_rollback_drill.sh`: a clean-environment (env -i) key and
   rollback drill taking the current and retained previous-release binaries.
   It asserts fail-closed behavior for missing/corrupt/permissive-mode
