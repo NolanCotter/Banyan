@@ -10,7 +10,9 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-COMMANDS = ("worldline", "worldline-mcp", "worldline-remote")
+PRIMARY = ("forkweave", "forkweave-mcp", "forkweave-remote")
+ALIASES = ("worldline", "worldline-mcp", "worldline-remote")
+COMMANDS = PRIMARY + ALIASES
 BINARIES = ("afs", "worldlined")
 MODULES = ("wl_install", "wl_project", "wl_race", "wl_sandbox", "wl_dashboard", "wl_backup", "wl_recovery")
 
@@ -28,8 +30,10 @@ def bundle(dest, binaries):
         if not os.access(source,os.X_OK):
             raise RuntimeError(f"missing executable {source}")
         shutil.copy2(source,dest/name)
-    for name in (*COMMANDS,*(m+".py" for m in MODULES)):
+    for name in (*PRIMARY,*(m+".py" for m in MODULES)):
         shutil.copy2(HERE/name,dest/name)
+    for alias, command in zip(ALIASES, PRIMARY):
+        (dest/alias).symlink_to(command)
     shutil.copytree(HERE/"dashboard",dest/"dashboard")
     for name in COMMANDS:
         subprocess.run([dest/name,"--help"],check=True,stdout=subprocess.DEVNULL)
@@ -97,13 +101,13 @@ def install(prefix,remove):
 
 def main(argv):
     op=argv[0]
-    parser=argparse.ArgumentParser(prog="worldline "+op,description=__doc__)
+    parser=argparse.ArgumentParser(prog="forkweave "+op,description=__doc__)
     if op in ("install","uninstall"):
         parser.add_argument("--prefix",type=Path,default=Path(os.environ.get("PREFIX",Path.home()/".local")))
     args=parser.parse_args(argv[1:])
     if op=="version":
         engine=HERE/"afs" if (HERE/"afs").exists() else "afs"
-        print("Worldline · "+subprocess.check_output([engine,"--version"],text=True).strip())
+        print("Forkweave · "+subprocess.check_output([engine,"--version"],text=True).strip())
         return 0
     if op=="doctor":
         checks=diagnostics()

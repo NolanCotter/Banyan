@@ -4,35 +4,36 @@ import XCTest
 
 final class WorldlineVolumeNameTests: XCTestCase {
     func testPlainWorldline() {
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "main"), "Worldline-main")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "experiment-2"), "Worldline-experiment-2")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "main"), "Forkweave-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "experiment-2"), "Forkweave-experiment-2")
     }
 
     func testSanitizesFinderUnsafeCharacters() {
         XCTAssertEqual(
             WorldlineVolumeName.name(forWorldline: "feat: ui/refresh"),
-            "Worldline-feat--ui-refresh")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "café"), "Worldline-caf")
+            "Forkweave-feat--ui-refresh")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "café"), "Forkweave-caf")
     }
 
     func testEmptyFallsBackToMain() {
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: ""), "Worldline-main")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "///"), "Worldline-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: ""), "Forkweave-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "///"), "Forkweave-main")
     }
 
     func testLengthCap() {
         let long = String(repeating: "a", count: 200)
         let name = WorldlineVolumeName.name(forWorldline: long)
         XCTAssertLessThanOrEqual(name.utf8.count, WorldlineVolumeName.maximumByteLength)
-        XCTAssertTrue(name.hasPrefix("Worldline-"))
+        XCTAssertTrue(name.hasPrefix("Forkweave-"))
         XCTAssertFalse(name.hasSuffix("-") || name.hasSuffix("."))
     }
 
     func testRoundTrip() {
         XCTAssertEqual(
-            WorldlineVolumeName.worldline(fromVolumeName: "Worldline-trial"), "trial")
+            WorldlineVolumeName.worldline(fromVolumeName: "Forkweave-trial"), "trial")
+        XCTAssertEqual(WorldlineVolumeName.worldline(fromVolumeName: "Worldline-trial"), "trial")
         XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Documents"))
-        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Worldline-"))
+        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Forkweave-"))
     }
 }
 

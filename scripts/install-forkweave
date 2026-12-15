@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'Install Python 3.10 or newer.' >&2; exit 2; }
+exec "$(dirname "$0")/forkweave" install "$@"

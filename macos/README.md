@@ -1,4 +1,4 @@
-# Worldline macOS companion
+# Forkweave macOS companion
 
 This Swift package is a development prototype, not an installable Finder
 drive. The portable `WorldlineCore` backend has been tested on Linux against

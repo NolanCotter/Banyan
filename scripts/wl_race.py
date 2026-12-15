@@ -30,7 +30,7 @@ def execute(spec, task, point, folder, label, timeout):
     scratch = folder/label
     scratch.mkdir(mode=0o700)
     env = dict(PATH=os.defpath, HOME=str(scratch), TMPDIR=str(scratch),
-               LANG="C.UTF-8", WORLDLINE_AGENT=folder.name)
+               LANG="C.UTF-8", WORLDLINE_AGENT=folder.name, FORKWEAVE_AGENT=folder.name)
     for key in spec.get("env", []):
         if key in env or key.startswith(("LD_", "PYTHON")):
             raise ValueError(f"reserved variable {key}")
@@ -134,7 +134,7 @@ def start(directory, state, args):
 def main(argv):
     os.umask(0o077)
     op = argv[0]
-    parser = argparse.ArgumentParser(prog="worldline "+op, description=__doc__)
+    parser = argparse.ArgumentParser(prog="forkweave "+op, description=__doc__)
     if op == "race":
         parser.add_argument("task", help="task text, status, cancel or recover")
         parser.add_argument("--agents", type=int, default=2)

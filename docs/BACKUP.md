@@ -1,6 +1,6 @@
-# Worldline offsite backup
+# Forkweave offsite backup
 
-`worldline backup` replicates a Worldline drive's volume to an offsite SSH
+`forkweave backup` replicates a Forkweave drive's volume to an offsite SSH
 destination, incrementally, with retries, a recorded job status, and a
 verified restore into a fresh path. Implementation: `scripts/wl_backup.py`
 (dispatched as `wl_backup.main(argv)` with `argv` excluding `backup`; it
@@ -24,7 +24,7 @@ files itself.
   pausing writers only for the transfer; the attempt record stores
   `writer_locked` from `afs inspect`. `--require-quiesced` refuses (and
   retries) while the writer lock is held — use it when the drive must be
-  stopped first (`worldline stop <drive>`). This wrapper never takes,
+  stopped first (`forkweave stop <drive>`). This wrapper never takes,
   breaks or removes `writer.lock`.
 - **Lineage.** The engine refuses a remote generation whose `volume.id`
   does not match the source, a mutated published generation, or a
@@ -43,21 +43,21 @@ files itself.
 
 ```sh
 # One-shot (or watched) replication of drive "dev"
-worldline backup run dev --remote user@backup-host:/srv/agentfs/dev
-worldline backup dev --remote user@backup-host:/srv/agentfs/dev   # bare = run
+forkweave backup run dev --remote user@backup-host:/srv/agentfs/dev
+forkweave backup dev --remote user@backup-host:/srv/agentfs/dev   # bare = run
 
 # Detached background job; returns immediately with pid + state/log paths
-worldline backup run dev --remote user@backup-host:/srv/agentfs/dev --background
+forkweave backup run dev --remote user@backup-host:/srv/agentfs/dev --background
 
 # Repeat rounds forever (foreground or background)
-worldline backup run dev --remote user@backup-host:/srv/agentfs/dev --watch 3600
+forkweave backup run dev --remote user@backup-host:/srv/agentfs/dev --watch 3600
 
 # Status: live replica health/lag plus the recorded local job
-worldline backup status dev --remote user@backup-host:/srv/agentfs/dev
-worldline backup status dev --no-live --remote user@backup-host:/srv/agentfs/dev
+forkweave backup status dev --remote user@backup-host:/srv/agentfs/dev
+forkweave backup status dev --no-live --remote user@backup-host:/srv/agentfs/dev
 
 # Verified restore of the published generation to a fresh path
-worldline backup restore dev /srv/agentfs/recovered-dev \
+forkweave backup restore dev /srv/agentfs/recovered-dev \
   --remote user@backup-host:/srv/agentfs/dev
 ```
 
@@ -94,7 +94,7 @@ path still does not exist).
 ### Configuration file
 
 `--config PATH`, else `$WORLDLINE_BACKUP_CONFIG`, else
-`$WORLDLINE_HOME/backup-config.json` when present. JSON object; unknown
+`$FORKWEAVE_HOME/backup-config.json` when present. JSON object; unknown
 keys are rejected. Keys mirror the flags (`remote` or `to`, `remote_afs`,
 `key_file`, `remote_key_file`, `ssh_port`, `identity_file`,
 `keep_generations`, `retries`, `retry_delay`, `retry_max_delay`,
@@ -113,7 +113,7 @@ keys are rejected. Keys mirror the flags (`remote` or `to`, `remote_afs`,
 }
 ```
 
-Environment: `WORLDLINE_HOME` (same meaning as the `worldline` CLI),
+Environment: `FORKWEAVE_HOME` (same meaning as the `forkweave` CLI),
 `WORLDLINE_AFS`, `WORLDLINE_BACKUP_CONFIG`. The child `afs` inherits the
 caller's environment — service units must **not** export the test-only
 fault variables (`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
@@ -125,7 +125,7 @@ sets `AGENTFS_SSH_BINARY` itself.
 `--background` writes a job spec and spawns a detached worker
 (`start_new_session`, stdio to the job log). Starting a second background
 job for a drive while one is alive is refused. State lives in
-`$WORLDLINE_HOME/backup-state/<drive>/` (`--state-dir` overrides):
+`$FORKWEAVE_HOME/backup-state/<drive>/` (`--state-dir` overrides):
 
 - `state.json` — updated atomically (tmp file + fsync + rename) on every
   transition: `status` (`running`/`retrying`/`succeeded`/`failed`), `pid`,
@@ -141,7 +141,7 @@ record with a live `status-ssh` report (or skips the network with
 against pid reuse). A worker killed by signal leaves its last state
 behind; the next run overwrites it. There is no built-in scheduler:
 drive the cadence with `--watch`, or a cron/systemd timer calling
-`worldline backup run <drive> --background`.
+`forkweave backup run <drive> --background`.
 
 ## Retry semantics
 
@@ -157,7 +157,7 @@ unchanged rounds.
 ## Restore drill
 
 ```sh
-worldline backup restore dev /srv/agentfs/recovered-dev \
+forkweave backup restore dev /srv/agentfs/recovered-dev \
   --remote user@backup-host:/srv/agentfs/dev
 afs doctor /srv/agentfs/recovered-dev
 afs verify /srv/agentfs/recovered-dev
@@ -179,7 +179,7 @@ background completion, config precedence, writer-lock refusal, and
 restore refusal/identity mismatch. The real mode runs first/incremental/
 unchanged rounds, a background round, status, and a verified fresh
 restore with payload equality over a loopback sshd, against a synthetic
-volume in a temporary `WORLDLINE_HOME`.
+volume in a temporary `FORKWEAVE_HOME`.
 
 ## Limitations
 

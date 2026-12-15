@@ -7,7 +7,7 @@ import tempfile
 import urllib.request
 import urllib.error
 
-cli = Path(__file__).resolve().parents[1]/"scripts/worldline"
+cli = Path(__file__).resolve().parents[1]/"scripts/forkweave"
 base = Path(tempfile.mkdtemp(prefix="wl-dash-"))
 home = base/"state"
 home.mkdir()
@@ -33,7 +33,7 @@ assert rows[0]["status"]=="ready", rows
 with subprocess.Popen([cli,"dashboard"], stdout=subprocess.PIPE, text=True, env=env, cwd=repo) as proc:
     try:
         url, token = proc.stdout.readline().strip().split("#")
-        assert "Worldline" in urllib.request.urlopen(url).read().decode()
+        assert "Forkweave" in urllib.request.urlopen(url).read().decode()
         def request(path, auth=True, data=None):
             headers={"Origin":url.rstrip("/")}
             if auth:

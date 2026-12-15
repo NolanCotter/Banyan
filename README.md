@@ -1,29 +1,31 @@
-# Worldline
+# Forkweave
 
-A Linux filesystem for branchable development workspaces. Mount a branch as
+A Linux filesystem for running coding agents in parallel. Mount a branch as
 a directory, edit it with ordinary tools, then review and merge the changes.
 Branches share unchanged file data.
 
-Worldline is the developer interface to this repository's AgentFS storage
+Forkweave is the developer interface to this repository's AgentFS storage
 engine. It is not Turso's AgentFS. The Rust crate, storage format and `afs`
 maintenance commands keep their existing names. The signed v0.1.161 release
-contains the engine only; later releases bundle the Worldline CLI, daemon
+contains the engine only. Source builds bundle the Forkweave CLI, daemon
 and MCP server alongside it.
 
 ```sh
-scripts/install-worldline
-worldline create dev --size 100GB
-worldline fork dev experiment --storage 2GB --files 50000 --expires 2h
-worldline mount experiment
-echo 'first draft' > ~/Worldline/experiment/notes.txt
-worldline unmount experiment
-worldline diff experiment
+scripts/install-forkweave
+forkweave create dev --size 100GB
+forkweave fork dev experiment --storage 2GB --files 50000 --expires 2h
+forkweave mount experiment
+echo 'first draft' > ~/Forkweave/experiment/notes.txt
+forkweave unmount experiment
+forkweave diff experiment
 ```
+
+Formerly Worldline. Existing commands and workspace data remain available. See [upgrade details](docs/INSTALL.md#upgrading-from-worldline).
 
 The example assumes `$HOME/.local/bin` is on `PATH` and Linux FUSE 3 is
 available. The size limits apply to logical files, not total disk use.
 
-[Installation](docs/INSTALL.md) · [Workspaces and MCP](docs/WORLDLINE.md) · [Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
+[Installation](docs/INSTALL.md) · [Workspaces and MCP](docs/FORKWEAVE.md) · [Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
 
 [Download the latest release](https://github.com/NolanCotter/agentfs/releases/latest) · [Version history](CHANGELOG.md) · [CLI and API reference](REFERENCE.md) · [Operations](docs/OPERATIONS.md)
 
@@ -41,18 +43,18 @@ a working FUSE mount. Use trusted adapters and an isolated environment for
 untrusted code.
 
 ```sh
-worldline init .
-worldline race "Optimize the database" --agents 5
-worldline compare
-worldline inspect agent-3
-worldline accept agent-3
-worldline commit agent-3
+forkweave init .
+forkweave race "Optimize the database" --agents 5
+forkweave compare
+forkweave inspect agent-3
+forkweave accept agent-3
+forkweave commit agent-3
 ```
 
 Each agent starts from the same snapshot. Acceptance merges into the
-Worldline drive. Export creates a new Git branch without switching your
-checkout. Use `worldline dashboard` for a local review session or
-`worldline race status` in a second terminal.
+Forkweave drive. Export creates a new Git branch without switching your
+checkout. Use `forkweave dashboard` for a local review session or
+`forkweave race status` in a second terminal.
 
 [Platform qualification](docs/PLATFORM.md) · [Backup and restore](docs/BACKUP.md)
 
