@@ -96,7 +96,7 @@ public enum AfsCLIResponse {
         do {
             let infos = try JSONDecoder().decode([AfsFileInfoJSON].self, from: data)
             return infos.map {
-                WorldlineEntry(path: $0.path, objectID: $0.object, size: $0.size, modifiedTx: $0.modifiedTx)
+                WorldlineEntry(path: $0.path, objectID: $0.object, size: $0.size, modifiedTx: $0.modifiedTx, attrs: $0.attrs)
             }
         } catch {
             throw WorldlineBackendError.corruptResponse("ls: \(error)")

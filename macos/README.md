@@ -36,3 +36,7 @@ test mounting, writes, unmount and reopen on a disposable volume. Verify
 login behavior and Spotlight indexing independently. An enabled login item
 alone is not proof that the drive remounts. Directory creation, rename,
 links and extended attributes are not implemented in the prototype.
+Explicit directory-marker objects created by the Linux FUSE mount
+(`agentfs.posix.type=dir`) are recognized as directories when reading,
+enumerating, and removing an empty directory; creating one from macOS
+still needs marker-attribute write support in the CLI backend.

@@ -8,8 +8,9 @@
     /// `FSItem` is documented as a mostly-opaque snapshot carrier whose
     /// subclass defines the identity the volume implementation needs
     /// (Apple, "FSItem", fetched 2026-12-14). AgentFS file identity is
-    /// its object ID, stable across renames; directories are implicit
-    /// prefixes and get IDs derived from their path by the volume.
+    /// its object ID, stable across renames; implicit directories get
+    /// IDs derived from their path by the volume, while explicit
+    /// directory-marker objects carry a real object ID.
     ///
     /// Verification status: NOT type-checked against a macOS SDK (no
     /// macOS SDK was available to this change; see README.md). The
@@ -20,7 +21,8 @@
         /// Root-relative normalized path (`""` for the volume root).
         let path: String
         let isDirectory: Bool
-        /// AgentFS object ID for files; path-derived for directories.
+        /// AgentFS object ID for files and explicit directory markers;
+        /// path-derived for implicit directories.
         let objectID: UInt64
 
         init(path: String, isDirectory: Bool, objectID: UInt64) {
