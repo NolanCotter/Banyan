@@ -18,9 +18,10 @@ import time
 
 # Preserve the shared registry and old launchers during in-place upgrades.
 for key in ("HOME", "BIN_DIR", "AFS", "BACKUP_CONFIG", "REMOTE_CACHE", "REMOTE_SSH"):
-    if "FORKWEAVE_" + key in os.environ:
+    if os.environ.get("FORKWEAVE_" + key):
         os.environ["WORLDLINE_" + key] = os.environ["FORKWEAVE_" + key]
-MOUNT_DIR = "Worldline" if Path(sys.argv[0]).name == "worldline" else "Forkweave"
+PROGRAM = "worldline" if Path(sys.argv[0]).name == "worldline" else "forkweave"
+MOUNT_DIR = PROGRAM.capitalize()
 HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline")).resolve()
 
 
@@ -179,7 +180,7 @@ def recover_reference(label):
                 try:
                     fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    raise RuntimeError(f"run forkweave stop {root.name} before recovery") from None
+                    raise RuntimeError(f"run {PROGRAM} stop {root.name} before recovery") from None
                 rows = json.loads(subprocess.check_output(
                     [binary("afs"), "worldlines", root / "volume", "--json"]))
                 names = {row["worldline"] for row in rows}
@@ -295,9 +296,9 @@ def dispatch(args):
                 rpc(root, "unmount", branch=branch)
         raise SystemExit(code if code >= 0 else 128 - code)
     if args.op == "run":
-        helper = binary("forkweave-remote")
+        helper = binary(PROGRAM + "-remote")
         if not shutil.which(helper):
-            raise RuntimeError("forkweave-remote is not installed")
+            raise RuntimeError(f"{PROGRAM}-remote is not installed")
         if not args.command:
             raise RuntimeError("provide a command after --")
         # The transfer helper keys its mirror by canonical mount path. A
@@ -395,7 +396,7 @@ def main():
         args.command = command
         print(json.dumps(dispatch(args), indent=2))
     except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"forkweave: {exc}")
+        sys.exit(f"{PROGRAM}: {exc}")
 
 
 if __name__ == "__main__":
