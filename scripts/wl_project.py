@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -90,49 +91,51 @@ def load(path="."):
     return root, directory, state
 
 
-def import_tree(root, commit, point):
-    entries = git(root, "ls-tree", "-rz", commit).split(b"\0")
-    with subprocess.Popen(["git", "-C", root, "cat-file", "--batch"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}) as reader:
+def offline_import_binary():
+    sibling = CLI.with_name("worldlined")
+    if sibling.is_file():
+        return sibling
+    return shutil.which("worldlined")
+
+
+def import_tree_offline(root, commit, drive):
+    """Import COMMIT into the fresh, unmounted drive via worldlined.
+
+    The importer refuses any drive that is not a fresh empty ``main`` and
+    reports a single JSON result only after verifying and checkpointing
+    the whole tree; anything else raises here and init() publishes
+    nothing.
+    """
+    binary = offline_import_binary()
+    if binary is None:
+        raise RuntimeError("worldlined offline Git import is unavailable")
+    result = subprocess.run(
+        [str(binary), "import-git", str(HOME/"drives"/drive), str(root), commit],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"offline Git import failed{': ' + detail if detail else ''}")
+    lines = result.stdout.decode(errors="replace").strip().splitlines()
+    if not lines:
+        raise RuntimeError("offline Git import produced no result")
+    return json.loads(lines[-1])
+
+
+def unpublish_drive(drive):
+    # Best-effort removal of the reservation created for this import so a
+    # failed import cannot be mounted by name. The unbound drive directory
+    # is left for inspection; project.json is never written on failure.
+    refs = HOME/"refs"
+    try:
+        (refs/drive).unlink()
+    except OSError:
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(refs, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            for row in filter(None, entries):
-                header, raw = row.split(b"\t", 1)
-                mode, kind, oid = header.split()
-                path = os.fsdecode(raw)
-                if kind != b"blob" or mode not in (b"100644", b"100755", b"120000"):
-                    raise RuntimeError(f"unsupported Git entry {path} (submodules require separate drives)")
-                if any(p in ("", ".", "..", ".git") for p in path.split("/")):
-                    raise RuntimeError("invalid tree path")
-                dst = point/path
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                reader.stdin.write(oid+b"\n")
-                reader.stdin.flush()
-                result = reader.stdout.readline().split()
-                if result[:2] != [oid, b"blob"]:
-                    raise RuntimeError(f"missing blob for {path}")
-                size = int(result[2])
-                if mode == b"120000":
-                    if size > 4096:
-                        raise RuntimeError("oversized symlink")
-                    dst.symlink_to(os.fsdecode(reader.stdout.read(size)))
-                else:
-                    with dst.open("xb") as out:
-                        while size:
-                            chunk = reader.stdout.read(min(size, 1048576))
-                            if not chunk:
-                                raise RuntimeError("truncated Git blob")
-                            out.write(chunk)
-                            size -= len(chunk)
-                        out.flush()
-                        os.fchmod(out.fileno(), int(mode, 8) & 0o777)
-                        os.fsync(out.fileno())
-                if reader.stdout.read(1) != b"\n":
-                    raise RuntimeError("invalid Git batch response")
+            os.fsync(fd)
         finally:
-            reader.stdin.close()
-        if reader.wait():
-            raise RuntimeError("Git import failed")
+            os.close(fd)
 
 
 def init(path):
@@ -149,8 +152,18 @@ def init(path):
             raise RuntimeError("commit or stash local changes before importing")
         drive = "p-" + uuid.uuid4().hex[:16]
         command("create", drive)
-        with mount(drive) as point:
-            import_tree(root, base, point)
+        try:
+            # create() started the daemon via its status RPC. The offline
+            # importer needs the volume's exclusive writer, so stop the
+            # still-empty, unmounted daemon first: stop checkpoints the
+            # fresh volume and its process exit releases the writer lock.
+            # project.json remains the publish point -- nothing is bound
+            # to this project until the importer succeeds.
+            command("stop", drive)
+            import_tree_offline(root, base, drive)
+        except Exception:
+            unpublish_drive(drive)
+            raise
         state = dict(root=str(root), drive=drive, base=base)
         atomic(config, state)
         return state
