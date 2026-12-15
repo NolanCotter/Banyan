@@ -239,6 +239,10 @@ def dispatch(args):
         recovery = reconcile(root, branch)
         if args.op == "recover-mount":
             return {"workspace": args.workspace, "state": recovery}
+    if args.op in ("dev", "run"):
+        status = rpc(root, "status")
+        if branch in status.get("detached", []):
+            raise RuntimeError("workspace still active in another mount namespace")
     if args.op == "stop":
         if branch != "main":
             raise RuntimeError("stop requires the drive name")
@@ -271,7 +275,7 @@ def dispatch(args):
     if args.op == "status":
         return rpc(root, "status")
     if args.op == "dev":
-        point = rpc(root, "status")["mounts"].get(branch)
+        point = status["mounts"].get(branch)
         owned = point is None
         if owned:
             path = Path.home() / MOUNT_DIR / args.workspace
@@ -304,7 +308,7 @@ def dispatch(args):
         # The transfer helper keys its mirror by canonical mount path. A
         # user-selected mountpoint can be reused by unrelated branches.
         point = HOME / "remote-mounts" / root.name / branch
-        path = rpc(root, "status")["mounts"].get(branch)
+        path = status["mounts"].get(branch)
         owned = path is None
         if owned:
             point.mkdir(parents=True, exist_ok=True)
@@ -329,9 +333,35 @@ def dispatch(args):
     return rpc(root, args.op, branch=branch)
 
 
+def session(parser):
+    """One request per line. Keep normal reservation and recovery semantics."""
+    print(json.dumps({"ready": 1}), flush=True)
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            if not isinstance(request, list) or len(request) != 3:
+                raise ValueError("expected [source, target, mount_path]")
+            source, target, path = request
+            if not all(isinstance(x, str) and x and "\0" not in x for x in request):
+                raise ValueError("expected nonempty strings")
+            name(source)
+            name(target)
+            point = str(Path(path).absolute())
+            fork = dispatch(parser.parse_args(["fork", source, target]))
+            try:
+                mounted = dispatch(parser.parse_args(["mount", target, point]))
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise RuntimeError(f"created {target}, mount failed: {exc}") from exc
+            response = {"result": {**fork, **mounted}}
+        except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError) as exc:
+            response = {"error": str(exc)}
+        print(json.dumps(response), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
+    commands.add_parser("session", help="fork and mount workspaces over JSON lines on stdin")
     for op in ("install", "uninstall", "doctor", "version", "backup", "dashboard"):
         commands.add_parser(op, help=f"{op} Forkweave")
     init = commands.add_parser("init", help="import a clean Git HEAD into a new drive")
@@ -380,6 +410,11 @@ def main():
             return wl_backup.main(argv[1:])
         if argv and argv[0] in ("race", "compare", "inspect", "accept", "reject", "commit"):
             import wl_race
+            import wl_project
+            # A race already owns a Python process. Reuse the validated CLI
+            # dispatch path across workers instead of spawning one per RPC.
+            os.umask(0o077)
+            wl_project.local_dispatch = lambda args: dispatch(parser.parse_args(args))
             return wl_race.main(argv)
         if argv == ["status"]:
             import wl_project
@@ -389,6 +424,8 @@ def main():
             split = argv.index("--")
             argv, command = argv[:split], argv[split + 1:]
         args = parser.parse_args(argv)
+        if args.op == "session":
+            return session(parser)
         if args.op == "init":
             import wl_project
             print(json.dumps(wl_project.init(args.path), indent=2))

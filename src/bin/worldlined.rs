@@ -61,10 +61,16 @@ enum Request {
     },
 }
 
+struct Projection {
+    path: PathBuf,
+    session: BackgroundSession,
+    detached: bool,
+}
+
 struct Engine {
     stopping: AtomicBool,
     volume: Arc<Volume>,
-    mounts: Mutex<HashMap<String, (PathBuf, BackgroundSession)>>,
+    mounts: Mutex<HashMap<String, Projection>>,
     root: PathBuf,
 }
 
@@ -105,6 +111,11 @@ impl Engine {
             "invalid branch"
         );
         let dir = self.root.join("policies");
+        // Startup interprets an absent policy as unrestricted. A failed
+        // earlier claim can leave a policy, which must still be replaced.
+        if *limits == BranchLimits::default() && !dir.join(format!("{branch}.json")).try_exists()? {
+            return Ok(());
+        }
         fs::create_dir_all(&dir)?;
         let tmp = dir.join("pending");
         let mut file = fs::File::create(&tmp)?;
@@ -124,7 +135,7 @@ impl Engine {
             .mounts
             .lock()
             .map_err(|_| anyhow::anyhow!("mount registry unavailable"))?;
-        mounts.retain(|_, (_, session)| !session.guard.is_finished());
+        mounts.retain(|_, mount| !mount.session.guard.is_finished());
         ensure!(!self.stopping.load(Ordering::Acquire), "daemon stopping");
         let retiring = matches!(&request, Request::Destroy { .. });
         let idle = |name: &str| -> Result<()> {
@@ -162,7 +173,8 @@ impl Engine {
             }
             Request::Status => Ok(json!({
                 "pid":std::process::id(), "branches":v.worldlines().into_iter().filter(|name| matches!(self.retired(name),Ok(false))).collect::<Vec<_>>(),
-                "mounts":mounts.iter().map(|(k,(p,_))|(k,p)).collect::<HashMap<_,_>>()
+                "detached": mounts.iter().filter(|(_,m)| m.detached).map(|(k,_)|k).collect::<Vec<_>>(),
+                "mounts":mounts.iter().map(|(k,m)|(k,&m.path)).collect::<HashMap<_,_>>()
             })),
             Request::Snapshot { source, target } => {
                 idle(&source)?;
@@ -241,7 +253,8 @@ impl Engine {
                     !path.starts_with(&self.root) && !self.root.starts_with(&path),
                     "overlapping volume"
                 );
-                for (other, _) in mounts.values() {
+                for mount in mounts.values() {
+                    let other = &mount.path;
                     ensure!(
                         !path.starts_with(other) && !other.starts_with(&path),
                         "overlapping mounts"
@@ -271,18 +284,41 @@ impl Engine {
                         // fuser. Keep projections private on stock Linux.
                     ],
                 )?;
-                mounts.insert(branch, (path.clone(), session));
+                mounts.insert(
+                    branch,
+                    Projection {
+                        path: path.clone(),
+                        session,
+                        detached: false,
+                    },
+                );
                 Ok(json!({"mount":path,"native_caches":native_caches}))
             }
             Request::Unmount { branch } => {
-                let (path, _) = mounts.get(&branch).context("not mounted")?;
-                let status = std::process::Command::new("fusermount3")
-                    .arg("-u")
-                    .arg(path)
-                    .status()?;
-                ensure!(status.success(), "unmount failed; close open handles");
-                let (_, session) = mounts.remove(&branch).unwrap();
-                session
+                let mount = mounts.get_mut(&branch).context("not mounted")?;
+                if !mount.detached {
+                    let status = std::process::Command::new("fusermount3")
+                        .arg("-u")
+                        .arg(&mount.path)
+                        .status()?;
+                    ensure!(status.success(), "unmount failed; close open handles");
+                    mount.detached = true;
+                }
+                // Another namespace may retain the kernel mount indefinitely.
+                // Keep the path and branch reserved, never detach a replacement
+                // on retry, and bound time holding the global registry lock.
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !mount.session.guard.is_finished() {
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "detached {branch} locally but FUSE is still active; check other mount namespaces"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                mounts
+                    .remove(&branch)
+                    .unwrap()
+                    .session
                     .guard
                     .join()
                     .map_err(|_| anyhow::anyhow!("mount thread failed"))??;
@@ -404,6 +440,29 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_policy_skips_new_file_but_replaces_stale_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            stopping: AtomicBool::new(false),
+            volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
+            mounts: Mutex::default(),
+            root: temp.path().to_owned(),
+        };
+        engine.configure("fresh", &BranchLimits::default()).unwrap();
+        assert!(!temp.path().join("policies").exists());
+        let restricted = BranchLimits {
+            files: Some(1),
+            ..Default::default()
+        };
+        engine.configure("fresh", &restricted).unwrap();
+        let path = temp.path().join("policies/fresh.json");
+        assert!(path.exists());
+        engine.configure("fresh", &BranchLimits::default()).unwrap();
+        let saved: BranchLimits = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(saved == BranchLimits::default());
+    }
 
     #[test]
     fn maintenance_retires_only_expired_branches_and_preserves_recovery_points() {

@@ -70,16 +70,30 @@ def trial(base, backend, files, mib, repeat, counts):
     )
     start = time.monotonic()
     drive = None
+    rival = backend in ("simgit", "riftri")
+    client = None
     active = []
     times = []
     try:
-        if backend == "forkweave":
+        if backend in ("forkweave", "session"):
             drive = fw("init", ".")["drive"]
+        if backend == "session":
+            client = subprocess.Popen(
+                ["forkweave", "session"],
+                cwd=repo,
+                env=env,
+                text=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            assert json.loads(client.stdout.readline()) == {"ready": 1}
         setup = time.monotonic() - start
 
         # Count Git administrative files and all Forkweave state. Do not
         # traverse mounts, which would charge the same visible bytes repeatedly.
         def disk():
+            if rival:
+                return 0  # Overlay allocation is not comparable here.
             return allocated(repo, state) if drive else allocated(repo, spaces)
 
         initial = disk()
@@ -88,10 +102,52 @@ def trial(base, backend, files, mib, repeat, counts):
             name = f"w{i}"
             point = spaces / name
             start = time.monotonic()
-            if drive:
-                fw("fork", drive, name)
+            if rival:
                 active.append((name, point))
-                fw("mount", name, point)
+                if backend == "simgit":
+                    info = json.loads(
+                        run(
+                            "simgit",
+                            "add",
+                            "--require-cow",
+                            "--json",
+                            "--detach",
+                            "--path",
+                            point,
+                            "--base",
+                            "HEAD",
+                        )
+                    )
+                    assert info["mode"] == "overlay", info
+                else:
+                    info = json.loads(
+                        run(
+                            "riftri",
+                            "worktree",
+                            "add",
+                            "--no-progress",
+                            "--json",
+                            "--detach",
+                            point,
+                            "HEAD",
+                        )
+                    )
+                    assert info["backend"] == "overlay-fs", info
+                assert point.is_mount()
+            elif drive:
+                active.append((name, point))
+                if client:
+                    print(
+                        json.dumps([drive, name, str(point)]),
+                        file=client.stdin,
+                        flush=True,
+                    )
+                    reply = json.loads(client.stdout.readline())
+                    if "error" in reply:
+                        raise RuntimeError(reply["error"])
+                else:
+                    fw("fork", drive, name)
+                    fw("mount", name, point)
                 if not point.is_mount():
                     raise RuntimeError("missing FUSE mount")
             else:
@@ -128,8 +184,8 @@ def trial(base, backend, files, mib, repeat, counts):
                             "repeat": repeat,
                             "n": i,
                             "setup_s": setup,
-                            "initial_bytes": initial,
-                            "extra_bytes": disk() - initial,
+                            "initial_bytes": None if rival else initial,
+                            "extra_bytes": None if rival else disk() - initial,
                             "create_ms": statistics.median(t[0] for t in times) * 1000,
                             "first_edit_ms": statistics.median(t[1] for t in times)
                             * 1000,
@@ -140,9 +196,18 @@ def trial(base, backend, files, mib, repeat, counts):
                     flush=True,
                 )
     finally:
+        if client:
+            client.communicate()
         for name, point in reversed(active):
             if point.is_mount():
-                fw("unmount", name)
+                if rival:
+                    run(
+                        "fusermount3" if backend == "simgit" else "umount",
+                        *(["-u"] if backend == "simgit" else []),
+                        point,
+                    )
+                else:
+                    fw("unmount", name)
         if drive:
             fw("stop", drive)
         if any(p.is_mount() for p in spaces.iterdir()):
@@ -150,17 +215,20 @@ def trial(base, backend, files, mib, repeat, counts):
         shutil.rmtree(root)
 
 
-def summarize(path, counts, repeats):
+def summarize(path, counts, repeats, backend):
     """Reject partial or duplicate trials before reporting medians."""
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     indexed = {
         (r["files"], r["mib"], r["n"], r["backend"], r["repeat"]): r for r in rows
     }
+    backends = ["git", backend]
+    if backend == "session" and any(r["backend"] in ("simgit", "riftri") for r in rows):
+        backends += ["simgit", "riftri"]
     expected = {
         (files, mib, n, b, i)
         for files, mib in FIXTURES
         for n in counts
-        for b in ("git", "forkweave")
+        for b in backends
         for i in range(repeats)
     }
     if set(indexed) != expected or len(rows) != len(expected):
@@ -175,7 +243,7 @@ def summarize(path, counts, repeats):
         print(
             *key,
             *(
-                round(median(k) / scale, 3)
+                round(median(k) / scale, 3) if group[0][k] is not None else "-"
                 for k, scale in [
                     ("initial_bytes", 1 << 20),
                     ("extra_bytes", 1 << 20),
@@ -195,19 +263,31 @@ if __name__ == "__main__":
     parser.add_argument(
         "--summarize", type=Path, help="read JSONL instead of running trials"
     )
+    parser.add_argument(
+        "--session",
+        action="store_true",
+        help="reuse a Forkweave client, counting its launch in setup",
+    )
+    parser.add_argument(
+        "--rival",
+        choices=["simgit", "riftri"],
+        help="run only the selected Linux overlay backend in disposable repositories",
+    )
     args = parser.parse_args()
+    mode = "session" if args.session else "forkweave"
     if min(args.counts) < 1 or args.repeats < 1:
         parser.error("counts and repeats must be positive")
+    if args.rival and (args.summarize or args.session):
+        parser.error("--rival requires a separate run")
     if args.summarize:
-        summarize(args.summarize, args.counts, args.repeats)
+        summarize(args.summarize, args.counts, args.repeats, mode)
         raise SystemExit
     if not __debug__ or os.geteuid() == 0:
         raise SystemExit("use a regular user with assertions enabled")
     base = Path(tempfile.mkdtemp(prefix="fw-measure-"))
     for files, mib in FIXTURES:
         for repeat in range(args.repeats):
-            for backend in (
-                ["git", "forkweave"] if repeat % 2 == 0 else ["forkweave", "git"]
-            ):
+            backends = ["git", mode] if repeat % 2 == 0 else [mode, "git"]
+            for backend in [args.rival] if args.rival else backends:
                 trial(base, backend, files, mib, repeat, args.counts)
     base.rmdir()

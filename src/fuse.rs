@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_millis(250);
@@ -44,7 +45,7 @@ struct FuseNode {
     modified_tx: u64,
     mtime: SystemTime,
     key: String,
-    attrs: BTreeMap<String, String>,
+    attrs: Arc<BTreeMap<String, String>>,
     children: BTreeMap<String, usize>,
     /// Host hardlink count for native-cache entries (0 for volume
     /// objects, which derive nlink from object sharing instead). The
@@ -65,7 +66,7 @@ impl FuseNode {
             modified_tx: 0,
             mtime: SystemTime::now(),
             key,
-            attrs: BTreeMap::new(),
+            attrs: Arc::default(),
             children: BTreeMap::new(),
             host_nlink: 0,
         }
@@ -78,7 +79,7 @@ impl FuseNode {
         size: u64,
         modified_tx: u64,
         path: String,
-        attrs: BTreeMap<String, String>,
+        attrs: impl Into<Arc<BTreeMap<String, String>>>,
     ) -> Self {
         Self {
             ino,
@@ -89,7 +90,7 @@ impl FuseNode {
             modified_tx,
             mtime: SystemTime::now(),
             key: path,
-            attrs,
+            attrs: attrs.into(),
             children: BTreeMap::new(),
             host_nlink: 0,
         }
@@ -215,6 +216,9 @@ fn build_nodes(
     let mut sorted: Vec<&FileInfo> = files.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
+    // Adjacent files in a checkout usually share mode, uid and gid. Keep
+    // one immutable map per run, with no unbounded interning table.
+    let mut attrs = Arc::new(BTreeMap::new());
     for file in sorted {
         // With native caches opted in, volume copies under a cache
         // subtree are shadowed by the host directory of the same path.
@@ -265,10 +269,13 @@ fn build_nodes(
         let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
         let parent_ino = nodes[directory].ino;
         let ino = inodes.inode_for(&file.path, file.object);
+        if *attrs != file.attrs {
+            attrs = Arc::new(file.attrs.clone());
+        }
         if posix_type == Some("dir") {
             let mut node = FuseNode::directory(ino, parent_ino, file.path.clone());
             node.object = file.object;
-            node.attrs = file.attrs.clone();
+            node.attrs = attrs.clone();
             nodes.push(node);
         } else {
             let mut node = FuseNode::file(
@@ -278,7 +285,7 @@ fn build_nodes(
                 file.size,
                 file.modified_tx,
                 file.path.clone(),
-                file.attrs.clone(),
+                attrs.clone(),
             );
             if posix_type == Some("symlink") {
                 node.kind = NodeKind::Symlink;
@@ -765,10 +772,10 @@ impl AgentFuse {
                 for (attr, value) in changes {
                     match value {
                         Some(value) => {
-                            node.attrs.insert(attr.clone(), value.clone());
+                            Arc::make_mut(&mut node.attrs).insert(attr.clone(), value.clone());
                         }
                         None => {
-                            node.attrs.remove(attr);
+                            Arc::make_mut(&mut node.attrs).remove(attr);
                         }
                     }
                 }
@@ -1746,14 +1753,12 @@ fn native_fuse_node(
     }
     node.mtime = metadata.modified().unwrap_or_else(|_| SystemTime::now());
     node.host_nlink = metadata.nlink().max(1) as u32;
-    node.attrs.insert(
+    Arc::make_mut(&mut node.attrs).insert(
         POSIX_MODE_ATTR.to_string(),
         format!("{:o}", metadata.mode() & 0o7777),
     );
-    node.attrs
-        .insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
-    node.attrs
-        .insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
+    Arc::make_mut(&mut node.attrs).insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
+    Arc::make_mut(&mut node.attrs).insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
     Some(node)
 }
 
@@ -3861,7 +3866,6 @@ pub fn mount_readonly(
             // No AutoUnmount: it implicitly requests allow_other in
             // fuser, which stock Linux fuse.conf refuses for non-root
             // users. Keep mounts usable on stock Linux.
-
         ],
     )?;
     Ok(())
@@ -3886,7 +3890,6 @@ pub fn mount_writable(
             // No AutoUnmount: it implicitly requests allow_other in
             // fuser, which stock Linux fuse.conf refuses for non-root
             // users. Keep mounts usable on stock Linux.
-
         ],
     )?;
     Ok(())
@@ -3909,6 +3912,20 @@ mod tests {
             created_tx: 1,
             modified_tx: 1,
         }
+    }
+
+    #[test]
+    fn shared_attrs_detach_on_mutation() {
+        let mut files = [info("a"), info("bb"), info("ccc")];
+        for file in &mut files[..2] {
+            file.attrs.insert("mode".into(), "644".into());
+        }
+        let (mut nodes, _, _) =
+            super::build_nodes(&files, &mut super::InodeAllocator::new(), false);
+        assert!(super::Arc::ptr_eq(&nodes[1].attrs, &nodes[2].attrs));
+        super::Arc::make_mut(&mut nodes[1].attrs).clear();
+        assert_eq!(nodes[2].attrs["mode"], "644");
+        assert!(nodes[3].attrs.is_empty());
     }
 
     #[test]
