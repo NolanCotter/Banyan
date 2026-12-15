@@ -102,5 +102,15 @@ warnings in all three mounted-target runs. All binary output checks passed.
 The host variance and fixed order preclude a general speed ranking.
 Repeat on an idle host with larger crates before making performance claims.
 
+An independent paired replication ran on a 16-core Windows WSL2 host
+(the same 100-module dependency-free workload, seconds per phase):
+native 0.097 clean / 0.070 edit / 0.033 check;
+mounted source and target 0.989 / 1.012 / 0.100; mounted source with a
+split native cache 0.116 / 0.092 / 0.052. Direction agrees with the table
+above on a second host: in-projection targets cost roughly an order of
+magnitude, and a split native cache recovers clean builds to within
+about 1.2x of native. The host shared two cores with an unrelated VM, so
+treat ±5% as noise.
+
 See also [branch comparison timings](SPARSE-DIFF.md) and the
 [portable agent instructions](../skills/agentfs/SKILL.md).
