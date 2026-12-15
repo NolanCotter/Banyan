@@ -3321,9 +3321,9 @@ impl Volume {
     }
 
     pub fn get(&self, worldline: &str, path: &str) -> Result<Vec<u8>> {
-        let snap = self.read_snap.load_full();
-        let meta = self.meta_snap(&snap, worldline, path)?;
-        self.read_file_meta_snap(&snap, &meta)
+        let snap = self.read_snap.load();
+        let meta = Self::borrow_meta(&snap, worldline, path)?;
+        self.read_file_meta_snap(&snap, meta)
     }
 
     pub fn read_range(
@@ -3333,10 +3333,10 @@ impl Volume {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
-        let snap = self.read_snap.load_full();
-        let meta = self.meta_snap(&snap, worldline, path)?;
+        let snap = self.read_snap.load();
+        let meta = Self::borrow_meta(&snap, worldline, path)?;
         let end = offset.saturating_add(len);
-        if offset > meta.size || end > meta.size {
+        if offset > meta.size || len > meta.size - offset {
             return Err(Error::RangeOutOfBounds {
                 offset,
                 end,
@@ -3347,7 +3347,7 @@ impl Volume {
             return Ok(Vec::new());
         }
 
-        let mut out = Vec::with_capacity(len as usize);
+        let mut out = Vec::new();
         let mut chunk_start = 0u64;
         for desc in &meta.chunks {
             let chunk_end = chunk_start + desc.len as u64;
@@ -3356,6 +3356,12 @@ impl Volume {
                 let overlap_end = end.min(chunk_end);
                 let within_start = overlap_start - chunk_start;
                 let read_len = overlap_end - overlap_start;
+                if read_len == len {
+                    return self.read_chunk_part_snap(&snap, desc, within_start, read_len);
+                }
+                if out.is_empty() {
+                    out.reserve_exact(len as usize);
+                }
                 out.extend_from_slice(&self.read_chunk_part_snap(
                     &snap,
                     desc,
@@ -5505,6 +5511,14 @@ impl Volume {
         worldline: &str,
         path: &str,
     ) -> Result<FileMeta> {
+        Self::borrow_meta(snap, worldline, path).cloned()
+    }
+
+    fn borrow_meta<'a>(
+        snap: &'a ReadSnapshot,
+        worldline: &str,
+        path: &str,
+    ) -> Result<&'a FileMeta> {
         validate_worldline_name(worldline)?;
         let path = normalize_path(path)?;
         let world = snap
@@ -5515,7 +5529,6 @@ impl Volume {
         world
             .files
             .get(&path)
-            .cloned()
             .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
     }
 
@@ -6335,6 +6348,9 @@ impl Volume {
     }
 
     fn read_file_meta_snap(&self, snap: &ReadSnapshot, meta: &FileMeta) -> Result<Vec<u8>> {
+        if let [desc] = meta.chunks.as_slice() {
+            return self.read_chunk_part_snap(snap, desc, 0, desc.len as u64);
+        }
         let parts = self.read_chunks_batched_snap(snap, &meta.chunks)?;
         let mut out = Vec::with_capacity(meta.size as usize);
         for part in &parts {
@@ -6439,6 +6455,9 @@ impl Volume {
                         hex32(&desc.hash)
                     )));
                 }
+                if len == desc.len as u64 {
+                    return Ok(decoded);
+                }
                 return Ok(decoded[start as usize..(start + len) as usize].to_vec());
             }
         };
@@ -6464,6 +6483,9 @@ impl Volume {
                     offset: chunk_ref.offset,
                     reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
                 });
+            }
+            if len == desc.len as u64 {
+                return Ok(bytes);
             }
             return Ok(bytes[start as usize..(start + len) as usize].to_vec());
         }
@@ -6493,6 +6515,9 @@ impl Volume {
                 offset: chunk_ref.offset,
                 reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
             });
+        }
+        if len == desc.len as u64 {
+            return Ok(decoded);
         }
         Ok(decoded[start as usize..(start + len) as usize].to_vec())
     }

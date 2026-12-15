@@ -40,6 +40,8 @@ pub enum Error {
     InvalidCapabilityToken(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("{0}: {1}")]
+    BranchPolicy(String, &'static str, i32),
     #[error("empty write batch")]
     EmptyBatch,
     #[error("volume was opened read-only at a historical transaction")]
