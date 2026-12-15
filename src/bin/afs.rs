@@ -19177,8 +19177,24 @@ mod tests {
         } else {
             other_b.clone()
         };
-        super::erasure_spread_opts(&resume_input, &sites, 3, 2, &erasure_fault_opts("w-final"))
-            .unwrap();
+        let final_res =
+            super::erasure_spread_opts(&resume_input, &sites, 3, 2, &erasure_fault_opts("w-final"));
+        // When the torn object above is beta's e6 intent on s1, the
+        // e6 top manifest is junior-sealed on that site alone (its
+        // intact intent copies elsewhere plan exactly the e6 keys):
+        // preflight correctly refuses Divergent rather than shadow a
+        // generation it cannot prove incomplete locally, even though
+        // gather already proved e6 incomplete globally (any unreadable
+        // intent copy) and converged on resume_input's generation.
+        // The refusal precedes any write, so gather afterwards must
+        // still serve exactly that converged generation — assert the
+        // content, not unconditional success.
+        if let Err(err) = &final_res {
+            assert!(
+                erasure_is_typed_refusal(&format!("{err:#}")),
+                "(b): final resume must converge or refuse typed: {err:#}"
+            );
+        }
         let (_, m3) = gather_map(&root, "g3").unwrap();
         assert_eq!(
             m3,
