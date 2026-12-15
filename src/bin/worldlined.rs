@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use std::time::Duration;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Status,
+    Stop,
     Destroy {
         branch: String,
     },
@@ -50,6 +53,8 @@ enum Request {
     Mount {
         branch: String,
         path: PathBuf,
+        #[serde(default)]
+        native_caches: bool,
     },
     Unmount {
         branch: String,
@@ -57,6 +62,7 @@ enum Request {
 }
 
 struct Engine {
+    stopping: AtomicBool,
     volume: Arc<Volume>,
     mounts: Mutex<HashMap<String, (PathBuf, BackgroundSession)>>,
     root: PathBuf,
@@ -119,6 +125,7 @@ impl Engine {
             .lock()
             .map_err(|_| anyhow::anyhow!("mount registry unavailable"))?;
         mounts.retain(|_, (_, session)| !session.guard.is_finished());
+        ensure!(!self.stopping.load(Ordering::Acquire), "daemon stopping");
         let retiring = matches!(&request, Request::Destroy { .. });
         let idle = |name: &str| -> Result<()> {
             ensure!(!self.retired(name)?, "workspace retired");
@@ -132,6 +139,12 @@ impl Engine {
             Ok(())
         };
         match request {
+            Request::Stop => {
+                ensure!(mounts.is_empty(), "unmount all branches before stopping");
+                let tx = v.checkpoint()?;
+                self.stopping.store(true, Ordering::Release);
+                Ok(json!({"stopped":true,"checkpoint":tx}))
+            }
             Request::Destroy { branch } => {
                 idle(&branch)?;
                 ensure!(
@@ -212,7 +225,11 @@ impl Engine {
                 drop(mounts);
                 Ok(serde_json::to_value(v.stats(&branch)?)?)
             }
-            Request::Mount { branch, path } => {
+            Request::Mount {
+                branch,
+                path,
+                native_caches,
+            } => {
                 ensure!(
                     !branch.starts_with('@'),
                     "restore snapshot into a fresh branch first"
@@ -234,18 +251,28 @@ impl Engine {
                     fs::read_dir(&path)?.next().is_none(),
                     "mount directory not empty"
                 );
-                let projection = AgentFuse::writable_snapshot(v.clone(), &branch)?;
+                let native_caches = native_caches && v.allows_native_caches(&branch);
+                let projection = if native_caches {
+                    AgentFuse::writable_snapshot_with_native_caches(
+                        v.clone(),
+                        &branch,
+                        self.root.join("native-caches"),
+                    )?
+                } else {
+                    AgentFuse::writable_snapshot(v.clone(), &branch)?
+                };
                 let session = fuser::spawn_mount2(
                     projection,
                     &path,
                     &[
                         MountOption::DefaultPermissions,
                         MountOption::FSName("agentfs".into()),
-                        MountOption::AutoUnmount,
+                        // AutoUnmount implicitly requests allow_other in
+                        // fuser. Keep projections private on stock Linux.
                     ],
                 )?;
                 mounts.insert(branch, (path.clone(), session));
-                Ok(json!({"mount":path}))
+                Ok(json!({"mount":path,"native_caches":native_caches}))
             }
             Request::Unmount { branch } => {
                 let (path, _) = mounts.get(&branch).context("not mounted")?;
@@ -264,7 +291,7 @@ impl Engine {
         }
     }
 
-    fn serve(&self, mut stream: UnixStream) -> Result<()> {
+    fn serve(&self, listener: &UnixListener, mut stream: UnixStream) -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         let mut line = Vec::new();
@@ -274,7 +301,19 @@ impl Engine {
         let result = if line.last() == Some(&b'\n') {
             serde_json::from_slice(&line)
                 .map_err(anyhow::Error::from)
-                .and_then(|r| self.handle(r))
+                .and_then(|r| {
+                    let stop = matches!(&r, Request::Stop);
+                    let value = self.handle(r)?;
+                    if stop {
+                        // Wake every worker blocked in accept, even if the
+                        // client drops the reply. The listener remains owned.
+                        if unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+                            self.stopping.store(false, Ordering::Release);
+                            return Err(std::io::Error::last_os_error().into());
+                        }
+                    }
+                    Ok(value)
+                })
         } else {
             Err(anyhow::anyhow!(
                 "expected one newline-terminated request under 64 KiB"
@@ -320,30 +359,45 @@ fn main() -> Result<()> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-    let engine = Arc::new(Engine {
+    let engine = Engine {
+        stopping: AtomicBool::new(false),
         volume,
         mounts: Mutex::default(),
         root,
-    });
-    let listener = Arc::new(listener);
-    let maintenance = engine.clone();
-    std::thread::spawn(move || loop {
-        if let Err(err) = maintenance.maintain() {
-            eprintln!("workspace maintenance: {err:#}");
-        }
-        std::thread::sleep(Duration::from_secs(60));
-    });
+    };
     std::thread::scope(|scope| {
+        let maintenance = scope.spawn(|| {
+            while !engine.stopping.load(Ordering::Acquire) {
+                if let Err(err) = engine.maintain() {
+                    eprintln!("workspace maintenance: {err:#}");
+                }
+                std::thread::park_timeout(Duration::from_secs(60));
+            }
+        });
         for _ in 0..8 {
-            scope.spawn(|| {
-                for stream in listener.incoming().flatten() {
-                    if let Err(err) = engine.serve(stream) {
-                        eprintln!("{err:#}");
+            let wake = maintenance.thread().clone();
+            let (engine, listener) = (&engine, &listener);
+            scope.spawn(move || {
+                while !engine.stopping.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if let Err(err) = engine.serve(listener, stream) {
+                                eprintln!("{err:#}");
+                            }
+                        }
+                        Err(_) if engine.stopping.load(Ordering::Acquire) => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            eprintln!("accept: {err}");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
+                wake.unpark();
             });
         }
     });
+    fs::remove_file(socket)?;
     Ok(())
 }
 
@@ -355,6 +409,7 @@ mod tests {
     fn maintenance_retires_only_expired_branches_and_preserves_recovery_points() {
         let temp = tempfile::tempdir().unwrap();
         let engine = Engine {
+            stopping: AtomicBool::new(false),
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),

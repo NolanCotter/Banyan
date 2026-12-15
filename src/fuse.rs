@@ -1,13 +1,19 @@
+mod cache;
+
 use crate::{FileInfo, Result, Volume, WriteFile};
+use cache::{is_native_cache_key, NativeCacheRoot};
 use fuser::{
     consts, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate,
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen,
     ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
+use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_millis(250);
@@ -40,6 +46,12 @@ struct FuseNode {
     key: String,
     attrs: BTreeMap<String, String>,
     children: BTreeMap<String, usize>,
+    /// Host hardlink count for native-cache entries (0 for volume
+    /// objects, which derive nlink from object sharing instead). The
+    /// kernel decrements its cached nlink on unlink; under-reporting
+    /// drives the count to zero and the kernel kills the shared inode
+    /// while other hard links still reference it.
+    host_nlink: u32,
 }
 
 impl FuseNode {
@@ -55,6 +67,7 @@ impl FuseNode {
             key,
             attrs: BTreeMap::new(),
             children: BTreeMap::new(),
+            host_nlink: 0,
         }
     }
 
@@ -78,6 +91,7 @@ impl FuseNode {
             key: path,
             attrs,
             children: BTreeMap::new(),
+            host_nlink: 0,
         }
     }
 }
@@ -105,6 +119,10 @@ struct OpenHandle {
     key: String,
     readable: bool,
     writable: bool,
+    /// Host file backing a native-cache open. Native-cache files are
+    /// written straight to the host (positional `pwrite`), never queued
+    /// in the volume writeback map, so an open handle is the file.
+    native_file: Option<std::fs::File>,
 }
 
 /// POSIX projection of one worldline.
@@ -129,6 +147,10 @@ pub struct AgentFuse {
     directories: HashMap<u64, Vec<String>>,
     detached: BTreeMap<String, u64>,
     inode_overrides: HashMap<String, u64>,
+    /// Opt-in native disposable caches (`target`, `node_modules`,
+    /// `.venv` subtrees served from the host instead of the volume).
+    /// `None` on every pre-existing construction path.
+    native_caches: Option<NativeCacheRoot>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +208,7 @@ impl InodeAllocator {
 fn build_nodes(
     files: &[FileInfo],
     inodes: &mut InodeAllocator,
+    skip_native_caches: bool,
 ) -> (Vec<FuseNode>, usize, HashMap<u64, usize>) {
     let mut nodes = vec![FuseNode::directory(ROOT_INO, ROOT_INO, String::new())];
     let mut omitted_conflicts = 0usize;
@@ -193,6 +216,11 @@ fn build_nodes(
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
     for file in sorted {
+        // With native caches opted in, volume copies under a cache
+        // subtree are shadowed by the host directory of the same path.
+        if skip_native_caches && is_native_cache_key(&file.path) {
+            continue;
+        }
         let parts: Vec<&str> = file
             .path
             .split('/')
@@ -359,9 +387,77 @@ impl AgentFuse {
         Ok(fs)
     }
 
+    /// Directory names served from native disposable caches when opted
+    /// in via [`Self::writable_snapshot_with_native_caches`].
+    pub const NATIVE_CACHE_DIR_NAMES: [&'static str; 3] = cache::NATIVE_CACHE_DIR_NAMES;
+
+    /// Writable snapshot with opt-in native disposable caches.
+    ///
+    /// Paths containing a `target`, `node_modules`, or `.venv` component
+    /// (at any depth) are served from `<cache_root>/<worldline>` on the
+    /// host filesystem instead of the volume: writes there never enter
+    /// the branch, so they cannot appear in diffs or merges, and the
+    /// subtree can be deleted wholesale at any time. Each worldline has
+    /// its own directory under `cache_root`, so branches sharing a cache
+    /// root are isolated from each other. Committed volume copies under
+    /// those names are shadowed while the opt-in is active and visible
+    /// again on a mount without it. The cache root is retained across
+    /// mounts (incremental builds reuse it) and is never deleted by
+    /// AgentFuse; deleting it is always safe.
+    pub fn writable_snapshot_with_native_caches(
+        volume: std::sync::Arc<Volume>,
+        worldline: impl Into<String>,
+        cache_root: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let mut fs = Self::writable_snapshot(volume, worldline)?;
+        let worldline = fs.worldline.clone();
+        if !fs.volume.allows_native_caches(&worldline) {
+            return Err(crate::Error::InvalidInput(
+                "native caches require an unrestricted branch".into(),
+            ));
+        }
+        let root = NativeCacheRoot::new(&cache_root.into(), &worldline)?;
+        fs.native_caches = Some(root);
+        fs.refresh()?;
+        Ok(fs)
+    }
+
+    /// Mount a writable projection with native disposable caches; see
+    /// [`Self::writable_snapshot_with_native_caches`]. This call owns the
+    /// FUSE session until the filesystem is unmounted or the process
+    /// exits.
+    pub fn mount_writable_with_native_caches(
+        volume: std::sync::Arc<Volume>,
+        worldline: impl Into<String>,
+        mountpoint: &Path,
+        cache_root: impl Into<PathBuf>,
+    ) -> Result<()> {
+        let fs = Self::writable_snapshot_with_native_caches(volume, worldline, cache_root)?;
+        fuser::mount2(
+            fs,
+            mountpoint,
+            &[
+                MountOption::DefaultPermissions,
+                MountOption::FSName("agentfs".to_string()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Per-worldline native cache root, when caches were opted in.
+    pub fn native_cache_root(&self) -> Option<&Path> {
+        self.native_caches.as_ref().map(|root| root.branch_root())
+    }
+
+    /// Host path backing virtual `key` under the native caches, or
+    /// `None` when caches are not enabled or `key` is not a cache path.
+    pub fn native_cache_path_for(&self, key: &str) -> Option<PathBuf> {
+        self.cache_path(key)
+    }
+
     fn from_files(volume: std::sync::Arc<Volume>, worldline: String, files: &[FileInfo]) -> Self {
         let mut inodes = InodeAllocator::new();
-        let (nodes, omitted_conflicts, ino_index) = build_nodes(files, &mut inodes);
+        let (nodes, omitted_conflicts, ino_index) = build_nodes(files, &mut inodes, false);
         inodes.retain_nodes(&nodes);
         Self {
             volume,
@@ -379,12 +475,15 @@ impl AgentFuse {
             directories: HashMap::new(),
             detached: BTreeMap::new(),
             inode_overrides: HashMap::new(),
+            native_caches: None,
         }
     }
 
     fn refresh(&mut self) -> Result<()> {
         let files = self.volume.list(&self.worldline, "/")?;
-        let (mut nodes, omitted_conflicts, ino_index) = build_nodes(&files, &mut self.inodes);
+        let skip_native_caches = self.native_caches.is_some();
+        let (mut nodes, omitted_conflicts, ino_index) =
+            build_nodes(&files, &mut self.inodes, skip_native_caches);
         // A transaction ID is not a Unix timestamp. Keep unchanged sources
         // stable within a mount; remounts conservatively invalidate build caches.
         for node in &mut nodes {
@@ -394,12 +493,15 @@ impl AgentFuse {
                 }
             }
         }
-        self.inodes.retain_nodes(&nodes);
         self.nodes = nodes;
         self.ino_index = ino_index;
         self.omitted_conflicts = omitted_conflicts;
         self.apply_inode_overrides();
         self.append_detached_nodes();
+        self.append_native_cache_nodes();
+        // Kernel dentries still refer to native inodes after a volume
+        // commit. Prune only once both halves of the tree are present.
+        self.inodes.retain_nodes(&self.nodes);
         Ok(())
     }
 
@@ -435,7 +537,12 @@ impl AgentFuse {
         Some(join_key(&parent_node.key, name.to_str()?))
     }
 
-    fn allocate_handle(&mut self, key: String, flags: i32) -> u64 {
+    fn allocate_handle(
+        &mut self,
+        key: String,
+        flags: i32,
+        native_file: Option<std::fs::File>,
+    ) -> u64 {
         let fh = self.next_fh;
         self.next_fh += 1;
         let access = flags & libc::O_ACCMODE;
@@ -445,6 +552,7 @@ impl AgentFuse {
                 key,
                 readable: access != libc::O_WRONLY,
                 writable: access != libc::O_RDONLY,
+                native_file,
             },
         );
         fh
@@ -466,6 +574,17 @@ impl AgentFuse {
     }
 
     fn committed_file_size(&self, key: &str) -> u64 {
+        if self.is_native_key(key) {
+            if let Some(node) = self.nodes.iter().find(|node| node.key == key) {
+                return node.size;
+            }
+            if let Some(path) = self.cache_path(key) {
+                if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                    return metadata.len();
+                }
+            }
+            return 0;
+        }
         self.nodes
             .iter()
             .find(|node| node.key == key)
@@ -485,6 +604,14 @@ impl AgentFuse {
     }
 
     fn logical_size(&self, key: &str, committed_size: u64) -> u64 {
+        if self.is_native_key(key) {
+            // Native writes land on the host immediately; there is no
+            // writeback overlay to fold into the size.
+            return self.committed_file_size(key);
+        }
+        if self.dirty.is_empty() {
+            return committed_size;
+        }
         // Sibling hard links share one object: dirty writes staged through
         // any of its paths count toward the logical size seen via all.
         let object = self.object_for_key(key);
@@ -507,13 +634,16 @@ impl AgentFuse {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let mut output = vec![0u8; len as usize];
         let committed_len = len.min(size.saturating_sub(offset));
-        if committed_len > 0 {
-            let base = self
-                .volume
-                .read_range(&self.worldline, key, offset, committed_len)?;
-            output[..base.len()].copy_from_slice(&base);
+        let mut output = if committed_len == 0 {
+            Vec::new()
+        } else {
+            self.volume
+                .read_range(&self.worldline, key, offset, committed_len)?
+        };
+        output.resize(len as usize, 0);
+        if self.dirty.is_empty() {
+            return Ok(output);
         }
         // Overlay unflushed writes from every path of this object, not
         // just `key`: a write staged through one hard link must be visible
@@ -547,6 +677,35 @@ impl AgentFuse {
 
     fn queue_write(&mut self, key: String, offset: u64, data: &[u8]) -> Result<()> {
         if data.is_empty() {
+            return Ok(());
+        }
+        if self.is_native_key(&key) {
+            // Safety net for internal callers that reach the volume
+            // writeback queue with a cache key: write through to the
+            // host file instead of ever staging cache bytes in the
+            // volume writeback map.
+            let Some(path) = self.cache_path(&key) else {
+                return Err(crate::Error::Io(std::io::Error::from_raw_os_error(
+                    libc::ENOENT,
+                )));
+            };
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.write_at(data, offset)?;
+            if let Ok(metadata) = file.metadata() {
+                self.refresh_native_node_from_metadata(&key, &metadata);
+            }
+            return Ok(());
+        }
+        // Reject restricted writes before acknowledging them to the kernel.
+        // A denied buffered write could otherwise become visible on retry.
+        if !self.volume.allows_native_caches(&self.worldline) {
+            let tx = self
+                .volume
+                .write_range(&self.worldline, &key, offset, data)?;
+            let size = self
+                .committed_file_size(&key)
+                .max(offset + data.len() as u64);
+            self.update_object_nodes(&key, size, tx);
             return Ok(());
         }
         let dirty = self.dirty.entry(key.clone()).or_default();
@@ -639,6 +798,9 @@ impl AgentFuse {
     }
 
     fn flush_dirty(&mut self, key: &str) -> Result<()> {
+        if self.is_native_key(key) {
+            return Ok(());
+        }
         let Some(mut dirty) = self.dirty.remove(key) else {
             return Ok(());
         };
@@ -861,6 +1023,32 @@ impl AgentFuse {
             reply.ok();
             return;
         }
+        let source_native = self.is_native_key(&source_key);
+        let target_native = self.is_native_key(&target_key);
+        if source_native && target_native {
+            let exchanged = (|| -> std::result::Result<(), std::io::Error> {
+                let source_path = self
+                    .cache_path(&source_key)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+                let target_path = self
+                    .cache_path(&target_key)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+                host_rename_exchange(&source_path, &target_path)
+            })();
+            match exchanged {
+                Ok(()) => {
+                    self.swap_handle_prefixes(&source_key, &target_key);
+                    self.rebuild_native_nodes();
+                    reply.ok();
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
+        if source_native != target_native {
+            reply.error(libc::EXDEV);
+            return;
+        }
         if self.flush_dirty_prefix(&source_key).is_err()
             || self.flush_dirty_prefix(&target_key).is_err()
         {
@@ -986,7 +1174,11 @@ impl AgentFuse {
                     .is_some_and(|node| node.kind == NodeKind::Directory)
             })
             .count() as u32;
-        let size = self.logical_size(&node.key, node.size);
+        let size = if self.is_native_key(&node.key) {
+            node.size
+        } else {
+            self.logical_size(&node.key, node.size)
+        };
         FileAttr {
             ino,
             size,
@@ -1015,18 +1207,9 @@ impl AgentFuse {
             },
             nlink: match node.kind {
                 NodeKind::Directory => 2 + directory_links,
-                NodeKind::File => self
-                    .nodes
-                    .iter()
-                    .filter(|other| {
-                        matches!(other.kind, NodeKind::File | NodeKind::Fifo)
-                            && other.object == node.object
-                            && node.object != 0
-                    })
-                    .count()
-                    .max(1) as u32,
                 NodeKind::Symlink => 1,
-                NodeKind::Fifo => self
+                NodeKind::File | NodeKind::Fifo if node.host_nlink != 0 => node.host_nlink,
+                NodeKind::File | NodeKind::Fifo => self
                     .nodes
                     .iter()
                     .filter(|other| {
@@ -1046,6 +1229,534 @@ impl AgentFuse {
     }
 }
 
+impl AgentFuse {
+    fn is_native_key(&self, key: &str) -> bool {
+        self.native_caches.is_some() && is_native_cache_key(key)
+    }
+
+    fn cache_path(&self, key: &str) -> Option<PathBuf> {
+        if !self.is_native_key(key) {
+            return None;
+        }
+        self.native_caches
+            .as_ref()
+            .map(|root| root.path_for_key(key))
+    }
+
+    fn ensure_native_parent(&self, key: &str) -> Result<PathBuf> {
+        let Some(root) = &self.native_caches else {
+            return Err(crate::Error::Io(std::io::Error::from_raw_os_error(
+                libc::ENOENT,
+            )));
+        };
+        root.ensure_parent_dir(key)
+    }
+
+    fn node_index_for_key(&self, key: &str) -> Option<usize> {
+        self.nodes.iter().position(|node| node.key == key)
+    }
+
+    fn file_size_for_key(&self, key: &str, fh: u64) -> u64 {
+        if self.is_native_key(key) {
+            if let Some(file) = self
+                .handles
+                .get(&fh)
+                .and_then(|handle| handle.native_file.as_ref())
+            {
+                if let Ok(metadata) = file.metadata() {
+                    return metadata.len();
+                }
+            }
+            return self.committed_file_size(key);
+        }
+        self.logical_size(key, self.committed_file_size(key))
+    }
+
+    /// Insert (or refresh in place) the node for a native cache key
+    /// from host metadata. Returns false when the entry cannot be
+    /// represented (missing, ghost parent, or an unsupported file type
+    /// such as a socket or device).
+    /// Refresh every node sharing `ino` (hard links to one host file)
+    /// from the same metadata, keeping per-node key/parent/children.
+    /// Hard-linked siblings must never disagree about size or link
+    /// count: the kernel cache is coherent only as long as every
+    /// revalidation receives the truth.
+    fn propagate_native_metadata(&mut self, ino: u64, metadata: &std::fs::Metadata, skip: usize) {
+        let siblings: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(position, node)| node.ino == ino && *position != skip)
+            .map(|(position, _)| position)
+            .collect();
+        for sibling in siblings {
+            let sibling_parent = self.nodes[sibling].parent;
+            let sibling_children = self.nodes[sibling].children.clone();
+            let sibling_key = self.nodes[sibling].key.clone();
+            if let Some(mut refreshed) =
+                native_fuse_node(ino, sibling_parent, sibling_key, metadata)
+            {
+                refreshed.children = sibling_children;
+                self.nodes[sibling] = refreshed;
+            }
+        }
+    }
+
+    fn insert_native_node_with_metadata(
+        &mut self,
+        key: &str,
+        metadata: &std::fs::Metadata,
+        preferred_ino: Option<u64>,
+        host_inodes: Option<&mut HashMap<(u64, u64), u64>>,
+    ) -> bool {
+        let (parent_key, name) = match key.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", key),
+        };
+        let Some(parent_index) = self.node_index_for_key(parent_key) else {
+            return false;
+        };
+        if self.nodes[parent_index].kind != NodeKind::Directory {
+            return false;
+        }
+        let parent_ino = self.nodes[parent_index].ino;
+        if let Some(&existing_index) = self.nodes[parent_index].children.get(name) {
+            let ino = self.nodes[existing_index].ino;
+            let children = self.nodes[existing_index].children.clone();
+            if let Some(mut node) = native_fuse_node(ino, parent_ino, key.to_string(), metadata) {
+                node.children = children;
+                self.nodes[existing_index] = node;
+                self.propagate_native_metadata(ino, metadata, existing_index);
+                return true;
+            }
+            return false;
+        }
+        let kind = match native_fuse_node(ROOT_INO, ROOT_INO, String::new(), metadata) {
+            Some(node) => node.kind,
+            None => return false,
+        };
+        let ino = if let Some(preferred) = preferred_ino {
+            preferred
+        } else if kind == NodeKind::File {
+            // Hard-linked host files share one inode, including across
+            // refreshes: dedupe by host identity during a walk.
+            match host_inodes {
+                Some(map) => {
+                    let host_key = (metadata.dev(), metadata.ino());
+                    if let Some(existing) = map.get(&host_key) {
+                        let existing = *existing;
+                        self.inodes.current.insert(key.to_string(), existing);
+                        existing
+                    } else {
+                        let ino = self.inodes.inode_for(key, 0);
+                        map.insert(host_key, ino);
+                        ino
+                    }
+                }
+                None => self.inodes.inode_for(key, 0),
+            }
+        } else {
+            self.inodes.inode_for(key, 0)
+        };
+        let Some(node) = native_fuse_node(ino, parent_ino, key.to_string(), metadata) else {
+            return false;
+        };
+        let index = self.nodes.len();
+        self.nodes.push(node);
+        self.nodes[parent_index]
+            .children
+            .insert(name.to_string(), index);
+        self.ino_index.insert(ino, index);
+        // Sibling hard links share this host inode: inserting another
+        // link raised the count for all of them, and every node must
+        // agree before any kernel revalidation reads the stale one.
+        self.propagate_native_metadata(ino, metadata, index);
+        true
+    }
+
+    fn insert_native_node(&mut self, key: &str, preferred_ino: Option<u64>) -> bool {
+        let Some(path) = self.cache_path(key) else {
+            return false;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        self.insert_native_node_with_metadata(key, &metadata, preferred_ino, None)
+    }
+
+    fn refresh_native_node_from_metadata(&mut self, key: &str, metadata: &std::fs::Metadata) {
+        let Some(index) = self.node_index_for_key(key) else {
+            return;
+        };
+        let ino = self.nodes[index].ino;
+        let parent_ino = self.nodes[index].parent;
+        let children = self.nodes[index].children.clone();
+        if let Some(mut node) = native_fuse_node(ino, parent_ino, key.to_string(), metadata) {
+            node.children = children;
+            self.nodes[index] = node;
+        }
+        // Hard links share one inode and one host file: refresh every
+        // sibling, not just the resolved key, so no node can hand the
+        // kernel a stale size or link count.
+        self.propagate_native_metadata(ino, metadata, index);
+    }
+
+    fn update_native_node(&mut self, key: &str) {
+        if !self.is_native_key(key) {
+            return;
+        }
+        let Some(path) = self.cache_path(key) else {
+            return;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return;
+        };
+        if self.node_index_for_key(key).is_some() {
+            self.refresh_native_node_from_metadata(key, &metadata);
+        } else {
+            self.insert_native_node_with_metadata(key, &metadata, None, None);
+        }
+    }
+
+    /// Walk the native cache root and append nodes for every cache
+    /// entry. Non-cache mirror directories (the volume ancestors of a
+    /// nested cache root, mirrored on the host) are descended into but
+    /// get no node of their own. Symlinked directories are never
+    /// followed during the walk.
+    fn append_native_cache_nodes(&mut self) {
+        let Some(root) = self.native_caches.clone() else {
+            return;
+        };
+        let branch_root = root.branch_root().to_path_buf();
+        if !branch_root.is_dir() {
+            return;
+        }
+        let mut host_inodes: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut stack: Vec<(PathBuf, String)> = vec![(branch_root.clone(), String::new())];
+        while let Some((host_path, key)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&host_path) else {
+                continue;
+            };
+            let mut children: Vec<(PathBuf, String, String)> = Vec::new();
+            for entry in entries.flatten() {
+                // Non-UTF-8 host names cannot be addressed by the
+                // slash-key projection; skip rather than alias them.
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let child_key = join_key(&key, &name);
+                children.push((entry.path(), child_key, name));
+            }
+            children.sort_by(|left, right| left.2.cmp(&right.2));
+            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+            for (child_path, child_key, _name) in children {
+                let Ok(metadata) = std::fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    subdirs.push((child_path.clone(), child_key.clone()));
+                }
+                if !is_native_cache_key(&child_key) {
+                    continue;
+                }
+                if !self.insert_native_node_with_metadata(
+                    &child_key,
+                    &metadata,
+                    None,
+                    Some(&mut host_inodes),
+                ) {
+                    self.omitted_conflicts += 1;
+                }
+            }
+            stack.extend(subdirs.into_iter().rev());
+        }
+    }
+
+    fn strip_native_nodes(&mut self) {
+        if self.native_caches.is_none() {
+            return;
+        }
+        let old_nodes = std::mem::take(&mut self.nodes);
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        let mut nodes: Vec<FuseNode> = Vec::new();
+        for (old_index, node) in old_nodes.into_iter().enumerate() {
+            if is_native_cache_key(&node.key) {
+                continue;
+            }
+            remap.insert(old_index, nodes.len());
+            nodes.push(node);
+        }
+        for node in &mut nodes {
+            node.children
+                .retain(|_, child_index| remap.contains_key(child_index));
+            for child_index in node.children.values_mut() {
+                *child_index = remap[child_index];
+            }
+        }
+        self.nodes = nodes;
+        self.ino_index = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.ino, index))
+            .collect();
+    }
+
+    fn rebuild_native_nodes(&mut self) {
+        self.strip_native_nodes();
+        self.append_native_cache_nodes();
+    }
+
+    /// Remove a leaf node (unlink/rmdir of a native entry) and repair
+    /// the vec indices stored in every surviving `children` map.
+    fn remove_leaf_node(&mut self, key: &str) {
+        let Some(index) = self.node_index_for_key(key) else {
+            return;
+        };
+        if !self.nodes[index].children.is_empty() {
+            return;
+        }
+        let parent_ino = self.nodes[index].parent;
+        let name = key.rsplit('/').next().unwrap_or(key).to_string();
+        if let Some(&parent_index) = self.ino_index.get(&parent_ino) {
+            if parent_index != index {
+                self.nodes[parent_index].children.remove(&name);
+            }
+        }
+        self.nodes.remove(index);
+        for node in &mut self.nodes {
+            for child_index in node.children.values_mut() {
+                if *child_index > index {
+                    *child_index -= 1;
+                }
+            }
+        }
+        self.ino_index = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(position, node)| (node.ino, position))
+            .collect();
+    }
+
+    fn rename_native(&self, source: &str, target: &str) -> std::io::Result<()> {
+        let target_path = self
+            .ensure_native_parent(target)
+            .map_err(|error| crate_io_error(&error))?;
+        let source_path = self
+            .cache_path(source)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        std::fs::rename(&source_path, &target_path)
+    }
+
+    fn copy_range_mixed(
+        &mut self,
+        source: &str,
+        target: &str,
+        offset_in: u64,
+        offset_out: u64,
+        len: u64,
+    ) -> std::result::Result<u64, i32> {
+        let source_native = self.is_native_key(source);
+        let target_native = self.is_native_key(target);
+        let source_path = if source_native {
+            self.cache_path(source).ok_or(libc::ENOENT)?
+        } else {
+            self.flush_dirty(source).map_err(|_| libc::EIO)?;
+            PathBuf::new()
+        };
+        let source_file = if source_native {
+            Some(std::fs::File::open(&source_path).map_err(|error| errno_of(&error))?)
+        } else {
+            None
+        };
+        let source_committed = if source_native {
+            std::fs::metadata(&source_path)
+                .map_err(|error| errno_of(&error))?
+                .len()
+        } else {
+            self.committed_file_size(source)
+        };
+        let target_path = if target_native {
+            self.cache_path(target).ok_or(libc::ENOENT)?
+        } else {
+            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+            PathBuf::new()
+        };
+        let target_file = if target_native {
+            Some(
+                OpenOptions::new()
+                    .write(true)
+                    .open(&target_path)
+                    .map_err(|error| errno_of(&error))?,
+            )
+        } else {
+            None
+        };
+        let mut copied = 0u64;
+        while copied < len {
+            let logical = if source_native {
+                source_committed
+            } else {
+                self.logical_size(source, source_committed)
+            };
+            let avail = logical.saturating_sub(offset_in + copied);
+            if avail == 0 {
+                break;
+            }
+            let want = (len - copied).min(1024 * 1024).min(avail) as usize;
+            let mut buffer = vec![0u8; want];
+            let read = match &source_file {
+                Some(file) => file
+                    .read_at(&mut buffer, offset_in + copied)
+                    .map_err(|error| errno_of(&error))?,
+                None => {
+                    let data = self
+                        .read_with_dirty(source, offset_in + copied, want as u64, source_committed)
+                        .map_err(|_| libc::EIO)?;
+                    buffer[..data.len()].copy_from_slice(&data);
+                    data.len()
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            match &target_file {
+                Some(file) => {
+                    file.write_at(&buffer[..read], offset_out + copied)
+                        .map_err(|error| errno_of(&error))?;
+                }
+                None => {
+                    self.queue_write(target.to_string(), offset_out + copied, &buffer[..read])
+                        .map_err(|_| libc::EIO)?;
+                }
+            }
+            copied += read as u64;
+        }
+        if target_native {
+            if let Some(file) = &target_file {
+                if let Ok(metadata) = file.metadata() {
+                    self.refresh_native_node_from_metadata(target, &metadata);
+                }
+            }
+        } else {
+            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+        }
+        Ok(copied)
+    }
+}
+
+fn errno_of(error: &std::io::Error) -> i32 {
+    error.raw_os_error().unwrap_or(libc::EIO)
+}
+
+fn crate_errno(error: &crate::Error) -> i32 {
+    match error {
+        crate::Error::BranchPolicy(_, _, errno) => *errno,
+        crate::Error::ReadOnly => libc::EROFS,
+        crate::Error::FileNotFound(_, _) => libc::ENOENT,
+        crate::Error::Io(io) => errno_of(io),
+        _ => libc::EIO,
+    }
+}
+
+fn crate_io_error(error: &crate::Error) -> std::io::Error {
+    match error {
+        crate::Error::Io(io) => std::io::Error::from_raw_os_error(errno_of(io)),
+        other => std::io::Error::new(std::io::ErrorKind::Other, other.to_string()),
+    }
+}
+
+fn c_path(path: &Path) -> Option<CString> {
+    CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+fn open_native_file(
+    path: &Path,
+    flags: i32,
+    create: bool,
+    create_new: bool,
+) -> std::io::Result<std::fs::File> {
+    let access = flags & libc::O_ACCMODE;
+    let mut options = OpenOptions::new();
+    options.read(access != libc::O_WRONLY);
+    options.write(access != libc::O_RDONLY);
+    if create_new {
+        options.create_new(true);
+    } else if create {
+        options.create(true);
+    }
+    if flags & libc::O_TRUNC != 0 && access != libc::O_RDONLY {
+        options.truncate(true);
+    }
+    if flags & libc::O_APPEND != 0 && access != libc::O_RDONLY {
+        options.append(true);
+    }
+    options.open(path)
+}
+
+fn host_rename_exchange(source: &Path, target: &Path) -> std::io::Result<()> {
+    let source_c = c_path(source).ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let target_c = c_path(target).ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source_c.as_ptr(),
+            libc::AT_FDCWD,
+            target_c.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Build a projection node from host metadata (`symlink_metadata`
+/// semantics: a symlink is reported as itself, never followed).
+/// Sockets and devices return `None` — they have no projection.
+fn native_fuse_node(
+    ino: u64,
+    parent_ino: u64,
+    key: String,
+    metadata: &std::fs::Metadata,
+) -> Option<FuseNode> {
+    let file_type = metadata.file_type();
+    let kind = if file_type.is_dir() {
+        NodeKind::Directory
+    } else if file_type.is_file() {
+        NodeKind::File
+    } else if file_type.is_symlink() {
+        NodeKind::Symlink
+    } else if file_type.is_fifo() {
+        NodeKind::Fifo
+    } else {
+        return None;
+    };
+    let mut node = if kind == NodeKind::Directory {
+        FuseNode::directory(ino, parent_ino, key)
+    } else {
+        FuseNode::file(ino, parent_ino, 0, metadata.len(), 0, key, BTreeMap::new())
+    };
+    node.kind = kind;
+    if kind == NodeKind::Directory || kind == NodeKind::Fifo {
+        node.size = 0;
+    }
+    node.mtime = metadata.modified().unwrap_or_else(|_| SystemTime::now());
+    node.host_nlink = metadata.nlink().max(1) as u32;
+    node.attrs.insert(
+        POSIX_MODE_ATTR.to_string(),
+        format!("{:o}", metadata.mode() & 0o7777),
+    );
+    node.attrs
+        .insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
+    node.attrs
+        .insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
+    Some(node)
+}
+
 impl Filesystem for AgentFuse {
     fn init(
         &mut self,
@@ -1056,11 +1767,14 @@ impl Filesystem for AgentFuse {
         // inline, saving a lookup round-trip per entry). Ignored when the
         // kernel does not advertise the capability.
         let _ = config.add_capabilities(consts::FUSE_DO_READDIRPLUS);
+        if let Some(root) = &self.native_caches {
+            let _ = root.ensure_branch_root();
+        }
         Ok(())
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let Some(parent_node) = self.node(parent) else {
+        let Some(parent_key) = self.node(parent).map(|node| node.key.clone()) else {
             reply.error(libc::ENOENT);
             return;
         };
@@ -1068,16 +1782,23 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        let Some(child_index) = parent_node.children.get(name).copied() else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        let Some(child) = self.nodes.get(child_index) else {
-            reply.error(libc::EIO);
-            return;
-        };
-        let ino = child.ino;
-        reply.entry(&TTL, &self.attr(ino, child), 0);
+        if self.child(parent, name.as_ref()).is_none() && self.native_caches.is_some() {
+            // Native cache entries are host-owned and can change
+            // between kernel lookups (a disposable cache may be pruned
+            // externally); resync the native subtree once before
+            // reporting ENOENT.
+            let candidate = join_key(&parent_key, name);
+            if is_native_cache_key(&candidate) || is_native_cache_key(&parent_key) {
+                self.rebuild_native_nodes();
+            }
+        }
+        match self.child(parent, name.as_ref()) {
+            Some((ino, node)) => {
+                let attr = self.attr(ino, node);
+                reply.entry(&TTL, &attr, 0);
+            }
+            None => reply.error(libc::ENOENT),
+        }
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
@@ -1086,6 +1807,16 @@ impl Filesystem for AgentFuse {
             return;
         }
         if let Some(handle) = fh.and_then(|fh| self.handles.get(&fh)) {
+            if let Some(file) = handle.native_file.as_ref() {
+                if let Ok(metadata) = file.metadata() {
+                    if let Some(node) =
+                        native_fuse_node(ino, ROOT_INO, handle.key.clone(), &metadata)
+                    {
+                        reply.attr(&TTL, &self.attr(ino, &node));
+                        return;
+                    }
+                }
+            }
             if self.volume.list(&self.worldline, &handle.key).is_ok() {
                 let size = self.committed_file_size(&handle.key);
                 let node = FuseNode::file(
@@ -1105,6 +1836,9 @@ impl Filesystem for AgentFuse {
     }
 
     fn destroy(&mut self) {
+        // Native-cache handles hold host files and are closed when the
+        // handle map drops; their bytes are already on the host, so
+        // only volume writeback can be stranded here.
         // destroy() has no reply channel, so a failed commit cannot be
         // returned to the kernel — but it must never be silent: name every
         // discarded file on stderr. Each key is attempted independently so
@@ -1123,8 +1857,29 @@ impl Filesystem for AgentFuse {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        match self.node(ino).map(|node| (node.kind, node.key.clone())) {
-            Some((NodeKind::File, key)) => {
+        let Some((kind, key)) = self.node(ino).map(|node| (node.kind, node.key.clone())) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if kind == NodeKind::File && self.is_native_key(&key) {
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match open_native_file(&path, flags, false, false) {
+                Ok(file) => {
+                    if let Ok(metadata) = file.metadata() {
+                        self.refresh_native_node_from_metadata(&key, &metadata);
+                    }
+                    let fh = self.allocate_handle(key, flags, Some(file));
+                    reply.opened(fh, 0);
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
+        match kind {
+            NodeKind::File => {
                 if flags & libc::O_TRUNC != 0 && flags & libc::O_ACCMODE != libc::O_RDONLY {
                     if self.flush_object_dirty(&key).is_err() {
                         reply.error(libc::EIO);
@@ -1144,16 +1899,15 @@ impl Filesystem for AgentFuse {
                     };
                     self.update_object_nodes(&key, 0, tx);
                 }
-                let fh = self.allocate_handle(key, flags);
+                let fh = self.allocate_handle(key, flags, None);
                 reply.opened(fh, 0);
             }
-            Some((NodeKind::Directory, _)) => reply.error(libc::EISDIR),
-            Some((NodeKind::Symlink, _)) => reply.error(libc::ELOOP),
+            NodeKind::Directory => reply.error(libc::EISDIR),
+            NodeKind::Symlink => reply.error(libc::ELOOP),
             // Linux normally handles FIFO open/read/write in the pipe layer
             // without forwarding them to FUSE. If a kernel does forward one,
             // fail rather than pretending a stored object is a pipe.
-            Some((NodeKind::Fifo, _)) => reply.error(libc::ENXIO),
-            None => reply.error(libc::ENOENT),
+            NodeKind::Fifo => reply.error(libc::ENXIO),
         }
     }
 
@@ -1164,6 +1918,17 @@ impl Filesystem for AgentFuse {
         };
         if node.kind != NodeKind::Symlink {
             reply.error(libc::EINVAL);
+            return;
+        }
+        if self.is_native_key(&node.key) {
+            let Some(path) = self.cache_path(&node.key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match std::fs::read_link(&path) {
+                Ok(target) => reply.data(target.as_os_str().as_bytes()),
+                Err(error) => reply.error(errno_of(&error)),
+            }
             return;
         }
         match self
@@ -1191,6 +1956,31 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         };
+        if self.is_native_key(&key) {
+            if !self.writable {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if let Err(error) = self.ensure_native_parent(&key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            if let Err(error) = std::os::unix::fs::symlink(target, &path) {
+                reply.error(errno_of(&error));
+                return;
+            }
+            self.insert_native_node(&key, None);
+            let Some((ino, node)) = self.child(parent, link_name) else {
+                reply.error(libc::EIO);
+                return;
+            };
+            reply.entry(&TTL, &self.attr(ino, node), 0);
+            return;
+        }
         let mut write = WriteFile::new(key, target.as_os_str().as_bytes().to_vec());
         write
             .attrs
@@ -1238,6 +2028,66 @@ impl Filesystem for AgentFuse {
         };
         if size.is_some() && kind != NodeKind::File {
             reply.error(libc::EISDIR);
+            return;
+        }
+        if self.is_native_key(&key) {
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            if let Some(size) = size {
+                let result = match self
+                    .handles
+                    .get(&_fh.unwrap_or(0))
+                    .and_then(|handle| handle.native_file.as_ref())
+                {
+                    Some(file) => file.set_len(size),
+                    None => OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_len(size)),
+                };
+                if let Err(error) = result {
+                    reply.error(errno_of(&error));
+                    return;
+                }
+            }
+            if let Some(mode) = mode {
+                if kind != NodeKind::Symlink {
+                    let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
+                    if let Err(error) = std::fs::set_permissions(&path, permissions) {
+                        reply.error(errno_of(&error));
+                        return;
+                    }
+                }
+            }
+            if uid.is_some() || gid.is_some() {
+                let Some(c_path) = c_path(&path) else {
+                    reply.error(libc::EINVAL);
+                    return;
+                };
+                let result = unsafe {
+                    libc::chown(
+                        c_path.as_ptr(),
+                        uid.unwrap_or(u32::MAX),
+                        gid.unwrap_or(u32::MAX),
+                    )
+                };
+                if result != 0 {
+                    reply.error(
+                        std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EIO),
+                    );
+                    return;
+                }
+            }
+            self.update_native_node(&key);
+            let Some(node) = self.node(ino) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            reply.attr(&TTL, &self.attr(ino, node));
             return;
         }
         if let Some(size) = size {
@@ -1310,6 +2160,51 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         };
+        if self.is_native_key(&key) {
+            if !self.writable {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if let Err(error) = self.ensure_native_parent(&key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            if let Err(error) = std::fs::create_dir(&path) {
+                reply.error(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    libc::EEXIST
+                } else {
+                    errno_of(&error)
+                });
+                return;
+            }
+            let mut effective_mode = (mode & !umask) & 0o7777;
+            if self.parent_is_setgid(parent) {
+                effective_mode |= libc::S_ISGID;
+            }
+            let _ =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(effective_mode));
+            let gid = if self.parent_is_setgid(parent) {
+                self.node(parent)
+                    .map(|node| Self::numeric_attr(node, POSIX_GID_ATTR, req.gid(), 10))
+                    .unwrap_or_else(|| req.gid())
+            } else {
+                req.gid()
+            };
+            if let Some(c_path) = c_path(&path) {
+                let _ = unsafe { libc::chown(c_path.as_ptr(), req.uid(), gid) };
+            }
+            self.insert_native_node(&key, None);
+            let Some((ino, node)) = self.child(parent, name) else {
+                reply.error(libc::EIO);
+                return;
+            };
+            reply.entry(&TTL, &self.attr(ino, node), 0);
+            return;
+        }
         let mut write = WriteFile::new(key, Vec::new());
         write
             .attrs
@@ -1350,6 +2245,39 @@ impl Filesystem for AgentFuse {
             return;
         }
         let key = node.key.clone();
+        if self.is_native_key(&key) {
+            // Host unlink drops the name immediately; an open native
+            // handle keeps the host file alive through its fd.
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    let shared_ino = self
+                        .node_index_for_key(&key)
+                        .map(|index| self.nodes[index].ino);
+                    self.remove_leaf_node(&key);
+                    // The host inode survived through other hard links:
+                    // propagate the dropped link count so a later
+                    // revalidation cannot resurrect a stale count.
+                    if let Some(shared_ino) = shared_ino {
+                        let sibling_keys: Vec<String> = self
+                            .nodes
+                            .iter()
+                            .filter(|node| node.ino == shared_ino)
+                            .map(|node| node.key.clone())
+                            .collect();
+                        for sibling_key in sibling_keys {
+                            self.update_native_node(&sibling_key);
+                        }
+                    }
+                    reply.ok();
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
         if self.flush_dirty(&key).is_err() {
             reply.error(libc::EIO);
             return;
@@ -1388,6 +2316,21 @@ impl Filesystem for AgentFuse {
         }
         if !node.children.is_empty() {
             reply.error(libc::ENOTEMPTY);
+            return;
+        }
+        if self.is_native_key(&node.key) {
+            let key = node.key.clone();
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match std::fs::remove_dir(&path) {
+                Ok(()) => {
+                    self.remove_leaf_node(&key);
+                    reply.ok();
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
             return;
         }
         // Implicit directories have no object to remove. Explicit directory markers do.
@@ -1448,6 +2391,29 @@ impl Filesystem for AgentFuse {
             libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE;
         if mode & !SUPPORTED != 0 {
             reply.error(libc::EOPNOTSUPP);
+            return;
+        }
+        if self.is_native_key(&key) {
+            let Some(fd) = self
+                .handles
+                .get(&fh)
+                .and_then(|handle| handle.native_file.as_ref())
+                .map(|file| file.as_raw_fd())
+            else {
+                reply.error(libc::EBADF);
+                return;
+            };
+            let result = unsafe { libc::fallocate(fd, mode, offset, length) };
+            if result != 0 {
+                reply.error(
+                    std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+                return;
+            }
+            self.update_native_node(&key);
+            reply.ok();
             return;
         }
         if self.flush_object_dirty(&key).is_err() {
@@ -1512,7 +2478,7 @@ impl Filesystem for AgentFuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        let Some((_, source_node)) = self.node(ino).map(|node| (ino, node)) else {
+        let Some((source_ino, source_node)) = self.node(ino).map(|node| (ino, node)) else {
             reply.error(libc::ENOENT);
             return;
         };
@@ -1532,6 +2498,35 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         };
+        let source_key = source_node.key.clone();
+        let source_native = self.is_native_key(&source_key);
+        let target_native = self.is_native_key(&target_key);
+        if source_native && target_native {
+            let linked = self
+                .ensure_native_parent(&target_key)
+                .and_then(|target_path| {
+                    let source_path = self.cache_path(&source_key).ok_or_else(|| {
+                        crate::Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT))
+                    })?;
+                    std::fs::hard_link(&source_path, &target_path).map_err(crate::Error::from)
+                });
+            if let Err(error) = linked {
+                reply.error(crate_errno(&error));
+                return;
+            }
+            self.insert_native_node(&target_key, Some(source_ino));
+            let Some((target_ino, target_node)) = self.child(newparent, newname) else {
+                reply.error(libc::EIO);
+                return;
+            };
+            reply.entry(&TTL, &self.attr(target_ino, target_node), 0);
+            return;
+        }
+        if source_native != target_native {
+            // A hard link cannot span the volume/native boundary.
+            reply.error(libc::EXDEV);
+            return;
+        }
         if self
             .volume
             .hard_link(&self.worldline, &source_node.key, &target_key)
@@ -1611,6 +2606,38 @@ impl Filesystem for AgentFuse {
             }
             replaced_target_ino = Some(target_ino);
         }
+        let source_native = self.is_native_key(&source_key);
+        let target_native = self.is_native_key(&target_key);
+        if source_native && target_native {
+            match self.rename_native(&source_key, &target_key) {
+                Ok(()) => {
+                    self.rewrite_handle_prefix(&source_key, &target_key);
+                    for (key, ino) in self.subtree_key_inodes(source_ino) {
+                        if let Some(suffix) = key.strip_prefix(&source_key) {
+                            self.inodes.current.remove(&key);
+                            self.inodes
+                                .current
+                                .insert(format!("{target_key}{suffix}"), ino);
+                        }
+                    }
+                    self.rebuild_native_nodes();
+                    reply.ok();
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
+        if source_native != target_native {
+            // The native cache and the journal have no shared atomic
+            // commit. Let callers opt into copy/unlink across stores.
+            reply.error(libc::EXDEV);
+            return;
+        }
+        // Both volume-side: a native cache subtree under the renamed
+        // directory is not moved with it. The cache is disposable and
+        // keyed by path, so the stale subtree simply stays under the
+        // old key in the cache root where it can be deleted; the
+        // renamed directory starts with an empty cache.
         if self.flush_dirty_prefix(&source_key).is_err() {
             reply.error(libc::EIO);
             return;
@@ -1700,10 +2727,40 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EISDIR);
             return;
         }
+        if self.is_native_key(&key) {
+            let written = match self
+                .handles
+                .get(&_fh)
+                .and_then(|handle| handle.native_file.as_ref())
+            {
+                Some(file) => file.write_at(data, offset as u64),
+                None => match self.cache_path(&key) {
+                    Some(path) => OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.write_at(data, offset as u64)),
+                    None => Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                },
+            };
+            match written {
+                Ok(count) => {
+                    if let Some(metadata) = self
+                        .handles
+                        .get(&_fh)
+                        .and_then(|handle| handle.native_file.as_ref())
+                        .and_then(|file| file.metadata().ok())
+                    {
+                        self.refresh_native_node_from_metadata(&key, &metadata);
+                    }
+                    reply.written(count as u32);
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
         match self.queue_write(key, offset as u64, data) {
             Ok(()) => reply.written(data.len() as u32),
-            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -1719,6 +2776,20 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.is_native_key(&key) {
+            match self
+                .handles
+                .get(&fh)
+                .and_then(|handle| handle.native_file.as_ref())
+            {
+                Some(file) => match file.sync_data() {
+                    Ok(()) => reply.ok(),
+                    Err(error) => reply.error(errno_of(&error)),
+                },
+                None => reply.ok(),
+            }
+            return;
+        }
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
             Err(_) => reply.error(libc::EIO),
@@ -1744,6 +2815,13 @@ impl Filesystem for AgentFuse {
             reply.ok();
             return;
         };
+        if self.is_native_key(&key) {
+            // Removing the handle above closed the host file; refresh
+            // the projected size/mtime from what is actually on disk.
+            self.update_native_node(&key);
+            reply.ok();
+            return;
+        }
         let result = self.flush_dirty(&key).and_then(|_| {
             if key.starts_with(ORPHAN_PREFIX) && !self.has_open_handles(&key) {
                 self.detached.remove(&key);
@@ -1765,6 +2843,27 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.is_native_key(&key) {
+            match self
+                .handles
+                .get(&fh)
+                .and_then(|handle| handle.native_file.as_ref())
+            {
+                Some(file) => {
+                    let result = if _datasync {
+                        file.sync_data()
+                    } else {
+                        file.sync_all()
+                    };
+                    match result {
+                        Ok(()) => reply.ok(),
+                        Err(error) => reply.error(errno_of(&error)),
+                    }
+                }
+                None => reply.ok(),
+            }
+            return;
+        }
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
             Err(_) => reply.error(libc::EIO),
@@ -1774,8 +2873,20 @@ impl Filesystem for AgentFuse {
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
         // Capacity is the host filesystem holding the volume (slabs and
         // journal live there), so report its statvfs verbatim; fall back
-        // to file-count-only zeros if the host probe fails.
-        let root = self.volume.root();
+        // to file-count-only zeros if the host probe fails. Inside a
+        // native cache subtree the relevant capacity is the cache
+        // root's filesystem instead.
+        let root = if self
+            .node(_ino)
+            .is_some_and(|node| self.is_native_key(&node.key))
+        {
+            self.native_caches
+                .as_ref()
+                .map(|root| root.branch_root().to_path_buf())
+                .unwrap_or_else(|| self.volume.root().to_path_buf())
+        } else {
+            self.volume.root().to_path_buf()
+        };
         let c_path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok();
         let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
         let probed = c_path
@@ -1821,6 +2932,18 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         }
+        if self.is_native_key(&node.key) {
+            let key = node.key.clone();
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match std::fs::File::open(&path).and_then(|dir| dir.sync_all()) {
+                Ok(()) => reply.ok(),
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
         let result = if node.key.is_empty() {
             self.flush_all_dirty()
         } else {
@@ -1852,6 +2975,44 @@ impl Filesystem for AgentFuse {
             return;
         }
         let exists = existing_kind.is_some();
+        if self.is_native_key(&key) {
+            if !self.writable {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if exists && flags & libc::O_EXCL != 0 {
+                reply.error(libc::EEXIST);
+                return;
+            }
+            if let Err(error) = self.ensure_native_parent(&key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match open_native_file(&path, flags, true, flags & libc::O_EXCL != 0) {
+                Ok(file) => {
+                    if !exists {
+                        let _ = file.set_permissions(std::fs::Permissions::from_mode(
+                            (mode & !umask) & 0o7777,
+                        ));
+                    }
+                    self.insert_native_node(&key, None);
+                    let Some((ino, node)) = self.child(parent, name) else {
+                        reply.error(libc::EIO);
+                        return;
+                    };
+                    let attr = self.attr(ino, node);
+                    let node_key = node.key.clone();
+                    let fh = self.allocate_handle(node_key, flags, Some(file));
+                    reply.created(&TTL, &attr, 0, fh, 0);
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
         if !exists {
             if let Err(error) = self.volume.put_batch(&self.worldline, {
                 let mut write = WriteFile::new(&key, Vec::new());
@@ -1862,10 +3023,7 @@ impl Filesystem for AgentFuse {
                 self.insert_owner_attrs(&mut write.attrs, req, parent);
                 vec![write]
             }) {
-                reply.error(match error {
-                    crate::Error::ReadOnly => libc::EROFS,
-                    _ => libc::EIO,
-                });
+                reply.error(crate_errno(&error));
                 return;
             }
         } else if flags & libc::O_TRUNC != 0 {
@@ -1897,7 +3055,7 @@ impl Filesystem for AgentFuse {
         };
         let attr = self.attr(ino, node);
         let key = node.key.clone();
-        let fh = self.allocate_handle(key.clone(), flags);
+        let fh = self.allocate_handle(key.clone(), flags, None);
         reply.created(&TTL, &attr, 0, fh, 0);
     }
 
@@ -1928,6 +3086,53 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         };
+        if self.is_native_key(&key) {
+            if !self.writable {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if let Err(error) = self.ensure_native_parent(&key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            let effective_mode = (mode & !umask) & 0o7777;
+            let created = if is_fifo {
+                match c_path(&path) {
+                    Some(c_path) => {
+                        let result = unsafe { libc::mkfifo(c_path.as_ptr(), effective_mode) };
+                        if result == 0 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::last_os_error())
+                        }
+                    }
+                    None => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                }
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|file| {
+                        file.set_permissions(std::fs::Permissions::from_mode(effective_mode))
+                    })
+            };
+            if let Err(error) = created {
+                reply.error(errno_of(&error));
+                return;
+            }
+            self.insert_native_node(&key, None);
+            let Some((ino, node)) = self.child(parent, name) else {
+                reply.error(libc::EIO);
+                return;
+            };
+            reply.entry(&TTL, &self.attr(ino, node), 0);
+            return;
+        }
         let mut write = WriteFile::new(key, Vec::new());
         if is_fifo {
             write
@@ -1987,12 +3192,46 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EINVAL);
             return;
         }
+        if self.is_native_key(&key) {
+            if size == 0 {
+                reply.data(&[]);
+                return;
+            }
+            let mut buffer = vec![0u8; size as usize];
+            let read = match self
+                .handles
+                .get(&_fh)
+                .and_then(|handle| handle.native_file.as_ref())
+            {
+                Some(file) => file.read_at(&mut buffer, offset as u64),
+                None => match self.cache_path(&key) {
+                    Some(path) => std::fs::File::open(&path)
+                        .and_then(|file| file.read_at(&mut buffer, offset as u64)),
+                    None => Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                },
+            };
+            match read {
+                Ok(0) => reply.data(&[]),
+                Ok(count) => {
+                    buffer.truncate(count);
+                    reply.data(&buffer);
+                }
+                Err(error) => reply.error(errno_of(&error)),
+            }
+            return;
+        }
         let offset = offset as u64;
         if size == 0 {
             reply.data(&[]);
             return;
         }
-        let committed_size = self.committed_file_size(&key);
+        // The handle may point at a detached orphan or a sibling hard link.
+        // Use the inode index only when the path still matches exactly.
+        let committed_size = self
+            .node(ino)
+            .filter(|node| node.key == key)
+            .map(|node| node.size)
+            .unwrap_or_else(|| self.committed_file_size(&key));
         let logical_size = self.logical_size(&key, committed_size);
         if offset >= logical_size {
             reply.data(&[]);
@@ -2028,6 +3267,36 @@ impl Filesystem for AgentFuse {
             return;
         };
         let key = node.key.clone();
+        if self.is_native_key(&key) {
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            let (Some(c_path), Some(c_name)) = (c_path(&path), CString::new(name.as_bytes()).ok())
+            else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let result = unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    value.len(),
+                    flags,
+                )
+            };
+            if result == 0 {
+                reply.ok();
+            } else {
+                reply.error(
+                    std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+            }
+            return;
+        }
         let exists = node.attrs.contains_key(&storage_key);
         if flags & libc::XATTR_CREATE != 0 && exists {
             reply.error(libc::EEXIST);
@@ -2070,6 +3339,58 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.is_native_key(&node.key) {
+            let key = node.key.clone();
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            let (Some(c_path_v), Some(c_name)) =
+                (c_path(&path), CString::new(name.as_bytes()).ok())
+            else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let needed = unsafe {
+                libc::getxattr(c_path_v.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0)
+            };
+            if needed < 0 {
+                reply.error(
+                    std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+                return;
+            }
+            if size == 0 {
+                reply.size(needed as u32);
+                return;
+            }
+            if size as usize >= needed as usize {
+                let mut value = vec![0u8; needed as usize];
+                let read = unsafe {
+                    libc::getxattr(
+                        c_path_v.as_ptr(),
+                        c_name.as_ptr(),
+                        value.as_mut_ptr() as *mut libc::c_void,
+                        value.len(),
+                    )
+                };
+                if read < 0 {
+                    reply.error(
+                        std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EIO),
+                    );
+                } else {
+                    value.truncate(read as usize);
+                    reply.data(&value);
+                }
+            } else {
+                reply.error(libc::ERANGE);
+            }
+            return;
+        }
         let Some(encoded) = node.attrs.get(&storage_key) else {
             reply.error(libc::ENODATA);
             return;
@@ -2092,6 +3413,53 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.is_native_key(&node.key) {
+            let key = node.key.clone();
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            let Some(c_path_v) = c_path(&path) else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let needed = unsafe { libc::listxattr(c_path_v.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed < 0 {
+                reply.error(
+                    std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+                return;
+            }
+            if size == 0 {
+                reply.size(needed as u32);
+                return;
+            }
+            if size as usize >= needed as usize {
+                let mut names = vec![0u8; needed as usize];
+                let read = unsafe {
+                    libc::listxattr(
+                        c_path_v.as_ptr(),
+                        names.as_mut_ptr() as *mut libc::c_char,
+                        names.len(),
+                    )
+                };
+                if read < 0 {
+                    reply.error(
+                        std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EIO),
+                    );
+                } else {
+                    names.truncate(read as usize);
+                    reply.data(&names);
+                }
+            } else {
+                reply.error(libc::ERANGE);
+            }
+            return;
+        }
         let mut names = Vec::new();
         for key in node.attrs.keys() {
             if let Some(name) = key.strip_prefix(XATTR_ATTR_PREFIX) {
@@ -2117,6 +3485,30 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.is_native_key(&node.key) {
+            let key = node.key.clone();
+            let Some(path) = self.cache_path(&key) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            let (Some(c_path_v), Some(c_name)) =
+                (c_path(&path), CString::new(name.as_bytes()).ok())
+            else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let result = unsafe { libc::removexattr(c_path_v.as_ptr(), c_name.as_ptr()) };
+            if result == 0 {
+                reply.ok();
+            } else {
+                reply.error(
+                    std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+            }
+            return;
+        }
         if !node.attrs.contains_key(&storage_key) {
             reply.error(libc::ENODATA);
             return;
@@ -2168,6 +3560,19 @@ impl Filesystem for AgentFuse {
         });
         if !kinds_ok {
             reply.error(libc::EINVAL);
+            return;
+        }
+        if self.is_native_key(&src_key) || self.is_native_key(&dst_key) {
+            match self.copy_range_mixed(
+                &src_key,
+                &dst_key,
+                offset_in as u64,
+                offset_out as u64,
+                len,
+            ) {
+                Ok(copied) => reply.written(copied as u32),
+                Err(error) => reply.error(error),
+            }
             return;
         }
         if self.flush_dirty(&src_key).is_err() || self.flush_dirty(&dst_key).is_err() {
@@ -2253,7 +3658,7 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        let size = self.logical_size(&key, self.committed_file_size(&key)) as i64;
+        let size = self.file_size_for_key(&key, fh) as i64;
         let next = match whence {
             libc::SEEK_SET => offset,
             libc::SEEK_END => size.saturating_add(offset),
@@ -2570,6 +3975,73 @@ mod tests {
         fs.flush_dirty("file").unwrap();
         let reader = Volume::open_read_only(&root).unwrap();
         assert_eq!(reader.get("main", "file").unwrap(), b"aXYdefghij");
+    }
+
+    #[test]
+    fn native_cache_constructor_shadows_volume_and_appends_host_nodes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "src/main.rs", b"code".to_vec()).unwrap();
+        volume
+            .put("main", "crates/foo/Cargo.toml", b"[package]".to_vec())
+            .unwrap();
+        volume
+            .put("main", "target/debug/committed", b"stale".to_vec())
+            .unwrap();
+        drop(volume);
+
+        let cache_root = temp.path().join("caches");
+        let branch = cache_root.join("main");
+        std::fs::create_dir_all(branch.join("target/debug")).unwrap();
+        std::fs::write(branch.join("target/debug/native"), b"fresh").unwrap();
+        std::fs::create_dir_all(branch.join("crates/foo/node_modules/pkg")).unwrap();
+        std::fs::write(branch.join("crates/foo/node_modules/pkg/index.js"), b"js").unwrap();
+
+        // Without the opt-in the committed cache copy is projected.
+        let plain_volume = Volume::open_read_only(&root).unwrap();
+        let plain = AgentFuse::snapshot(std::sync::Arc::new(plain_volume), "main").unwrap();
+        assert!(plain
+            .nodes
+            .iter()
+            .any(|node| node.key == "target/debug/committed"));
+        assert!(plain.native_cache_root().is_none());
+        drop(plain);
+
+        let volume = Volume::open(&root).unwrap();
+        let fs = AgentFuse::writable_snapshot_with_native_caches(
+            std::sync::Arc::new(volume),
+            "main",
+            &cache_root,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.native_cache_root().map(|path| path.to_path_buf()),
+            Some(branch.canonicalize().unwrap())
+        );
+        assert_eq!(
+            fs.native_cache_path_for("target/debug/native"),
+            Some(branch.canonicalize().unwrap().join("target/debug/native"))
+        );
+        assert_eq!(fs.native_cache_path_for("src/main.rs"), None);
+        // Volume cache copies are shadowed; host entries are projected
+        // under their volume ancestors (or the root).
+        assert!(!fs
+            .nodes
+            .iter()
+            .any(|node| node.key == "target/debug/committed"));
+        let native = fs
+            .nodes
+            .iter()
+            .find(|node| node.key == "target/debug/native")
+            .unwrap();
+        assert_eq!(native.size, 5);
+        assert!(fs
+            .nodes
+            .iter()
+            .any(|node| node.key == "crates/foo/node_modules/pkg/index.js"));
+        assert!(fs.nodes.iter().any(|node| node.key == "src/main.rs"));
     }
 
     #[test]
