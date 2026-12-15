@@ -42,28 +42,39 @@ def execute(spec, task, point, folder, label, timeout):
     elif task:
         argv.append(task)
     start = time.monotonic()
+    # Deathwatch channel: the read end travels with the agent; the write
+    # end is held exactly as long as this coordinator manages the agent.
+    # Any coordinator death — SIGKILL included — closes it, and the
+    # watchdog forked inside the sandbox kills the agent's process group.
+    death_r, death_w = os.pipe()
+    env["WORLDLINE_DEATH_FD"] = str(death_r)
     with (folder/(label+".log")).open("xb") as log:
-        with subprocess.Popen([sys.executable, "-I", SANDBOX, *argv], env=env, cwd=point,
-                              start_new_session=True, stdin=subprocess.PIPE,
-                              stdout=log, stderr=subprocess.STDOUT) as child:
-            try:
-                deadline = start + timeout
-                while True:
-                    if CANCEL.is_set() or (folder.parent/"cancel").exists():
-                        raise RuntimeError("race cancelled")
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise RuntimeError(f"{label} exceeded {timeout}s")
-                    try:
-                        child.communicate(payload, timeout=min(1, remaining))
-                        break
-                    except subprocess.TimeoutExpired:
-                        payload = None
-            finally:
+        try:
+            with subprocess.Popen([sys.executable, "-I", SANDBOX, *argv], env=env, cwd=point,
+                                  start_new_session=True, stdin=subprocess.PIPE,
+                                  stdout=log, stderr=subprocess.STDOUT,
+                                  pass_fds=(death_r,)) as child:
+                os.close(death_r)
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    deadline = start + timeout
+                    while True:
+                        if CANCEL.is_set() or (folder.parent/"cancel").exists():
+                            raise RuntimeError("race cancelled")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(f"{label} exceeded {timeout}s")
+                        try:
+                            child.communicate(payload, timeout=min(1, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            payload = None
+                finally:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        finally:
+            os.close(death_w)
     return {"exit":child.returncode, "seconds":round(time.monotonic()-start, 4)}
 
 

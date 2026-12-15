@@ -50,6 +50,46 @@ def restrict(work, scratch):
         os.close(rules)
 
 
+def deathwatch(fd, group):
+    """Kill the agent process group when the coordinator's pipe closes.
+
+    The coordinator holds the write end of a pipe for the lifetime of the
+    agent. Whatever kills it — SIGKILL, power loss, a crashed thread —
+    closes that pipe, and the watchdog reads EOF within a fraction of a
+    second. Cleanup inside the coordinator (``killpg`` in its ``finally``)
+    cannot cover SIGKILL, so without this watchdog a dead race leaves
+    agents running for their full timeout, pinning mounts and storage.
+    """
+    try:
+        if os.fork():
+            return  # parent carries on to restrict + exec the provider
+    except OSError:
+        return  # best effort: no watchdog rather than no agent
+    try:
+        import select
+        import signal
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.25)
+            if ready:
+                # EOF: the write end only closes when the coordinator is gone.
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except OSError:
+                    pass
+                os._exit(0)
+            try:
+                os.killpg(group, 0)
+            except OSError:
+                os._exit(0)  # provider finished normally; nothing to guard
+    except BaseException:
+        os._exit(1)
+
+
 if __name__ == "__main__":
+    death_fd = os.environ.get("WORLDLINE_DEATH_FD")
+    if death_fd is not None:
+        # The process is its own session leader (start_new_session), so its
+        # pid is the process group id the watchdog must kill.
+        deathwatch(int(death_fd), os.getpid())
     restrict(os.getcwd(), os.environ["HOME"])
     os.execvp(sys.argv[1], sys.argv[1:])
