@@ -54,14 +54,14 @@ struct PlanEntry {
     size: u64,
 }
 
-struct Report {
-    files: usize,
-    dirs: usize,
-    symlinks: usize,
-    streamed: usize,
-    bytes: u64,
-    commits: u64,
-    checkpoint_tx: u64,
+pub(crate) struct Report {
+    pub(crate) files: usize,
+    pub(crate) dirs: usize,
+    pub(crate) symlinks: usize,
+    pub(crate) streamed: usize,
+    pub(crate) bytes: u64,
+    pub(crate) commits: u64,
+    pub(crate) checkpoint_tx: u64,
 }
 
 /// Entry point for `worldlined import-git DRIVE_ROOT REPO COMMIT_HEX`.
@@ -505,7 +505,7 @@ impl CatFile {
     fn finish_blob(&mut self) -> Result<()> {
         let mut trailer = [0u8; 1];
         self.stdout.read_exact(&mut trailer)?;
-        ensure!(trailer == [b'\n'], "invalid git cat-file trailer");
+        ensure!(trailer == *b"\n", "invalid git cat-file trailer");
         Ok(())
     }
 
@@ -658,12 +658,7 @@ impl<'a> BulkImporter<'a> {
         for ancestor in ancestors(&entry.path) {
             self.queue_dir(&ancestor)?;
         }
-        if entry.kind == GitKind::Symlink {
-            let data = self.cat.read_blob(&entry.oid, entry.size)?;
-            let mut write = WriteFile::new(entry.path.clone(), data);
-            write.attrs = entry_attrs(entry);
-            self.queue_write(write)?;
-        } else if entry.size <= SMALL_BLOB_MAX {
+        if entry.kind == GitKind::Symlink || entry.size <= SMALL_BLOB_MAX {
             let data = self.cat.read_blob(&entry.oid, entry.size)?;
             let mut write = WriteFile::new(entry.path.clone(), data);
             write.attrs = entry_attrs(entry);
