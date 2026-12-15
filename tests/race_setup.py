@@ -78,7 +78,7 @@ proc = run(["--write"])
 assert proc.returncode == 1, proc.stdout
 assert "nothing written" in json.loads(proc.stdout)["error"]
 proc = run(["--write", "--provider", "codex", "--default", "codex"])
-assert proc.returncode != 0 and "sandbox-ready" in proc.stderr, proc.stderr
+assert proc.returncode == 1 and "sandbox-ready" in json.loads(proc.stdout)["error"]
 assert not providers_file.exists() and not marker.exists()
 
 # An existing providers.json is never overwritten or merged, valid or not.
@@ -111,6 +111,14 @@ assert config["providers"]["codex"] == {
 assert config["benchmarks"] == {}
 assert stat.S_IMODE(providers_file.stat().st_mode) == 0o600
 assert not marker.exists()
+empty = report(run(["--provider", "codex"], extra_env={"OPENAI_API_KEY": ""}))
+assert not by_name(empty, "codex")["env_present"]
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=4) as pool:
+    replies = list(pool.map(lambda _: run(["--write", "--provider", "codex"], home=base/"concurrent"), range(4)))
+assert sorted(p.returncode for p in replies) == [0, 1, 1, 1]
+assert all(json.loads(p.stdout)["error"] for p in replies if p.returncode)
+assert json.loads((base/"concurrent/providers.json").read_text()) == config
 saved = providers_file.read_bytes()
 proc = run(["--write"])
 assert proc.returncode == 1 and providers_file.read_bytes() == saved
