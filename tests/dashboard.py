@@ -11,7 +11,7 @@ cli = Path(__file__).resolve().parents[1]/"scripts/forkweave"
 base = Path(tempfile.mkdtemp(prefix="wl-dash-"))
 home = base/"state"
 home.mkdir()
-env = dict(os.environ, WORLDLINE_HOME=str(home))
+env = dict(os.environ, FORKWEAVE_HOME=str(home), WORLDLINE_HOME=str(home))
 repo = base/"git"
 repo.mkdir()
 def git(*a):
@@ -49,7 +49,14 @@ with subprocess.Popen([cli,"dashboard"], stdout=subprocess.PIPE, text=True, env=
         assert "main" in state["status"]["branches"]
         code,result=request("accept",data=b'{"agent":"agent-1","run":"wrong"}')
         assert code==409 and "race changed" in result["error"],result
-        print("PASS dashboard, real drive usage, history, authentication, stale race refusal")
+        body=json.dumps({"agent":"agent-1","run":state["latest"]["id"]}).encode()
+        code,result=request("accept",data=body)
+        assert code==200 and result["upserts"]==1 and result["conflicts"]==[],result
+        code,updated=request("state")
+        assert code==200 and updated["history"][0]["results"][0]["status"]=="accepted"
+        assert request("accept",data=body)[0]==409
+        assert (repo/"hello").read_text()=="base"
+        print("PASS dashboard state, history, authentication, stale and duplicate refusal, acceptance")
     finally:
         proc.terminate()
         proc.wait()

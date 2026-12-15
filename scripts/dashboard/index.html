@@ -1,47 +1,663 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Forkweave · Project</title>
-<style>
-*{box-sizing:border-box}body{background:#f7f7f2;color:#23251f;font:15px/1.5 system-ui;margin:0}
-main{width:min(1140px,92%);margin:0 auto;padding:36px 0 90px}header,.row{display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap}
-header{border-bottom:1px solid #c9ccc1;padding-bottom:20px;font-size:18px}small,code,select,.meta{font:13px/1.6 monospace;color:#565c53}
-h1{font:normal clamp(42px,6vw,76px)/1.1 Georgia;margin:40px 0 15px;overflow-wrap:anywhere}h2{font-size:19px;font-weight:550;margin:0}
-section{padding:24px 0;border-top:1px solid #c9ccc1;margin-top:32px}button,select{border:1px solid #c6c9c0;background:transparent;padding:9px 14px;border-radius:6px;cursor:pointer;color:inherit}
-button:hover,button[aria-pressed=true],.primary{background:#263b31;color:white}button:disabled{opacity:.48;cursor:default}
-#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:16px;margin:30px 0 42px}
-strong{display:block;font-weight:500;font-size:26px;font-variant-numeric:tabular-nums}
-#agents,#branches{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}#agents button{text-align:left;min-width:150px;flex:1}#agents small{display:block;color:inherit}
-table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:12px 8px;border-bottom:1px solid #dcdfd7;overflow-wrap:anywhere}th{font-size:12px;font-weight:500;color:#555d50}td:first-child{width:50%;font-family:monospace}
-#health{color:#32634b}#error{color:#963b2b;white-space:pre-wrap}#task{font:normal 24px Georgia;margin-top:18px}
-#detail{background:#ededE6;padding:20px;border-radius:8px;overflow:auto}#actions{display:flex;gap:10px}#branches code{border-left:3px solid #89a58b;padding:4px 12px;overflow-wrap:anywhere}
-</style>
-<main><header><b>◩ &nbsp; Forkweave</b><span class="meta" id="health">Connecting…</span></header>
-<h1 id="name">Project</h1><div id="error" role="alert"></div><div id="stats"></div>
-<section><div class="row"><h2>Experiments</h2><select id="runs" aria-label="Run history"></select></div>
-<div id="task"></div><div id="agents"></div><div id="detail"></div></section>
-<section><h2>Branches and snapshots</h2><div id="branches"></div></section></main>
-<script>
-const $=id=>document.getElementById(id),token=location.hash.slice(1),headers={Authorization:'Bearer '+token};
-let selected='',run='',busy=false;
-function el(tag,text,parent){let n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
-function bytes(n){if(n==null)return '—';let i=0;while(n>=1024&&i<4){n/=1024;i++}return (+n.toFixed(1))+' '+['B','KiB','MiB','GiB','TiB'][i]}
-async function request(path,options={}){let r=await fetch(path,{headers,...options});let data=await r.json();if(!r.ok)throw Error(data.error||'Access denied. Open the full dashboard URL.');return data}
-function render(s){
- $('name').textContent=s.name;$('health').textContent='Connected · tx '+s.usage.last_tx;
- $('stats').replaceChildren();for(let [label,value] of [['Files',s.usage.files_in_worldline],['Logical size',bytes(s.usage.logical_bytes_in_worldline)],['Drive allocation',bytes(s.physical)],['Mounted',Object.keys(s.status.mounts).length],['Journal segments',s.usage.journal_segments]]){let d=el('div','',$('stats'));el('small',label,d);el('strong',value,d)}
- $('branches').replaceChildren();for(let b of s.status.branches)el('code',b+(s.status.mounts[b]?' · mounted':''),$('branches'));
- $('runs').replaceChildren();$('agents').replaceChildren();$('detail').replaceChildren();
- if(!s.latest){$('task').textContent='No experiments yet.';$('detail').textContent='Start a race in this project to compare results.';return}
- run=run||s.latest.id;for(let r of s.history){let opt=el('option',r.id+(r.id===s.latest.id?' · latest':''),$('runs'));opt.value=r.id;opt.selected=r.id===run}
- $('runs').onchange=()=>{run=$('runs').value;selected='';render(s)};
- let rows=s.history.find(r=>r.id===run)?.results||[];$('task').textContent=run===s.latest.id?s.latest.task:'Archived experiment';
- let a=rows.find(x=>x.agent===selected)||rows[0];if(!a)return;
- for(let r of rows){let btn=el('button',r.agent,$('agents'));btn.setAttribute('aria-pressed',r===a);el('small',r.provider+' · '+r.status,btn);el('small',(r.changes||[]).length+' files · '+(r.benchmark?.seconds??r.run?.seconds??'—')+' s',btn);btn.onclick=()=>{selected=r.agent;render(s)}}
- let top=el('div','',$('detail'));top.className='row';el('code',a.branch,top);let actions=el('div','',top);actions.id='actions';
- if(run===s.latest.id&&a.status==='ready')for(let op of ['Reject','Accept']){let b=el('button',op,actions);if(op==='Accept')b.className='primary';b.onclick=async()=>{if(!confirm(op+' '+a.agent+' in '+run+'?'))return;b.disabled=true;try{await request('/'+op.toLowerCase(),{method:'POST',body:JSON.stringify({agent:a.agent,run})});await refresh()}catch(e){$('error').textContent=e.message}finally{b.disabled=false}}}
- if(a.error)el('p',a.error,$('detail'));let table=el('table','',$('detail'));let head=el('tr','',table);for(let k of ['Path','Change','Base','Result'])el('th',k,head);
- for(let d of a.changes||[]){let tr=el('tr','',table);for(let v of [d.path,d.kind,bytes(d.left_size),bytes(d.right_size)])el('td',v,tr)}
-}
-async function refresh(){if(busy)return;busy=true;try{render(await request('/state'))}catch(e){$('health').textContent='Disconnected';$('error').textContent=e.message}finally{busy=false}}
-refresh();setInterval(refresh,10000)
-</script></html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Forkweave · Project</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      --ink: #191923;
+      --line: #dedee7;
+      --muted: #626574;
+      --blue: #5139e9;
+      --paper: #fafafc;
+    }
+    body {
+      background: var(--paper);
+      color: var(--ink);
+      margin: 0;
+      font:
+        15px/1.45 Inter,
+        system-ui,
+        sans-serif;
+      letter-spacing: -0.015em;
+    }
+    main,
+    header > div {
+      margin: auto;
+      width: min(1120px, 91%);
+    }
+    header {
+      background: white;
+      border-bottom: 1px solid var(--line);
+    }
+    header > div,
+    .row,
+    .actions,
+    .brand,
+    .identity,
+    .cell {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    header > div,
+    .row {
+      justify-content: space-between;
+      flex-wrap: wrap;
+    }
+    header > div {
+      min-height: 74px;
+      padding: 12px 0;
+    }
+    .brand {
+      font-size: 22px;
+      font-weight: 680;
+      letter-spacing: -0.055em;
+      gap: 9px;
+    }
+    .brand svg {
+      width: 33px;
+      height: 32px;
+    }
+    #name {
+      border-left: 1px solid var(--line);
+      padding-left: 17px;
+      margin-left: 5px;
+      overflow-wrap: anywhere;
+    }
+    #health {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    #health:before,
+    .state:before {
+      content: "";
+      display: inline-block;
+      height: 7px;
+      width: 7px;
+      border-radius: 50%;
+      margin-right: 8px;
+      background: currentColor;
+    }
+    #health.online:before,
+    .ready:before {
+      color: #18a16e;
+    }
+    main {
+      padding: 44px 0 80px;
+    }
+    small,
+    th,
+    .label {
+      font:
+        500 12px/1.4 ui-monospace,
+        "DejaVu Sans Mono",
+        monospace;
+      color: var(--muted);
+      letter-spacing: 0.055em;
+      text-transform: uppercase;
+    }
+    button,
+    select {
+      font: inherit;
+      color: inherit;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 9px 15px;
+      background: white;
+      cursor: pointer;
+    }
+    button:hover,
+    select:hover {
+      border-color: #8a8aab;
+    }
+    button:focus-visible,
+    select:focus-visible,
+    summary:focus-visible {
+      outline: 3px solid #8977ff;
+      outline-offset: 3px;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: wait;
+    }
+    select,
+    code,
+    .state {
+      font:
+        13px ui-monospace,
+        "DejaVu Sans Mono",
+        monospace;
+      letter-spacing: 0;
+    }
+    select {
+      max-width: 100%;
+    }
+    h1 {
+      font-size: clamp(30px, 3.25vw, 48px);
+      letter-spacing: -0.055em;
+      font-weight: 570;
+      line-height: 1.13;
+      margin: 13px 0 34px;
+      overflow-wrap: anywhere;
+    }
+    h1:first-letter {
+      text-transform: uppercase;
+    }
+    h2 {
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: -0.035em;
+      margin: 0;
+    }
+    #agents {
+      position: relative;
+      padding: 23px 26px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background:
+        radial-gradient(#dbdce6 0.8px, transparent 1px) 0 0/14px 14px,
+        #f2f3f8;
+      margin: 0 0 24px;
+      isolation: isolate;
+      overflow: hidden;
+    }
+    #base {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      left: 4%;
+      background: #1d1c29;
+      color: white;
+      border-radius: 10px;
+      padding: 14px 20px;
+      font-weight: 550;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    #base svg {
+      width: 20px;
+      height: 20px;
+    }
+    #paths {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: -1;
+    }
+    #choices {
+      display: grid;
+      margin-left: 34%;
+      gap: 10px;
+      max-height: 410px;
+      overflow: auto;
+      padding: 4px;
+    }
+    .agent {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr 0.9fr 0.75fr;
+      align-items: center;
+      text-align: left;
+      min-height: 65px;
+      padding: 12px 19px;
+      gap: 12px;
+      border-radius: 10px;
+      box-shadow: 0 2px 4px #23204806;
+    }
+    .agent[aria-pressed="true"] {
+      background: #f5f3ff;
+      border-color: var(--blue);
+      box-shadow: 0 0 0 1px var(--blue);
+    }
+    .cell {
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .glyph {
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      color: var(--tone);
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: color-mix(in srgb, var(--tone) 10%, white);
+    }
+    .glyph svg {
+      width: 23px;
+    }
+    .provider {
+      overflow-wrap: anywhere;
+    }
+    .duration,
+    .provider {
+      color: #515463;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    .state {
+      font-size: 13px;
+      text-transform: capitalize;
+      justify-self: end;
+    }
+    .accepted,
+    .committed,
+    .ready {
+      color: #08764e;
+    }
+    .failed,
+    #error {
+      color: #aa2828;
+    }
+    #error:not(:empty) {
+      margin-bottom: 20px;
+    }
+    #detail,
+    details {
+      padding: 24px 28px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: white;
+      overflow-wrap: anywhere;
+    }
+    #detail code {
+      color: var(--muted);
+      display: block;
+      margin-top: 5px;
+    }
+    .primary {
+      background: var(--blue);
+      color: white;
+      border-color: transparent;
+      font-weight: 550;
+      padding-inline: 22px;
+    }
+    .primary:hover {
+      background: #3925be;
+    }
+    table {
+      border-collapse: collapse;
+      text-align: left;
+      width: 100%;
+      table-layout: fixed;
+      margin-top: 24px;
+    }
+    th,
+    td {
+      padding: 11px 0;
+      border-top: 1px solid #e8e8ef;
+    }
+    th:first-child {
+      width: 45%;
+    }
+    td:first-child {
+      font:
+        14px ui-monospace,
+        monospace;
+    }
+    td:nth-child(n + 3),
+    th:nth-child(n + 3) {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    details {
+      margin-top: 18px;
+      padding-block: 17px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 550;
+    }
+    #stats,
+    #branches {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 22px;
+      margin-top: 22px;
+    }
+    #stats div {
+      flex: 1;
+    }
+    strong {
+      display: block;
+      font-size: 22px;
+      font-weight: 550;
+    }
+    #branches code {
+      padding: 6px 10px;
+      background: #f4f4f8;
+      border-radius: 5px;
+    }
+    @media (max-width: 780px) {
+      main {
+        padding-top: 24px;
+      }
+      #agents {
+        padding: 10px;
+      }
+      #base,
+      #paths {
+        display: none;
+      }
+      #choices {
+        margin: 0;
+      }
+      .agent {
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 10px 13px;
+      }
+      .state {
+        grid-column: 2;
+        grid-row: 1;
+      }
+      .provider {
+        text-align: right;
+      }
+      .duration {
+        grid-column: 1;
+        grid-row: 2;
+      }
+      #detail,
+      details {
+        padding: 16px;
+      }
+      th:first-child {
+        width: 33%;
+      }
+      th,
+      td,
+      td:first-child {
+        font-size: 12px;
+      }
+      .actions {
+        flex-wrap: wrap;
+      }
+      #health {
+        font-size: 11px;
+      }
+    }
+  </style>
+  <header>
+    <div>
+      <div class="identity">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" aria-hidden="true">
+            <path
+              d="M2 11Q11 11 16 5H34Q29 12 21 12H2ZM2 19Q11 19 16 13H31Q26 20 18 20H2ZM2 27Q11 27 16 21H25Q19 31 2 31Z"
+              fill="#5139e9"
+            /></svg
+          >Forkweave
+        </div>
+        <span id="name"></span>
+      </div>
+      <span id="health" role="status">Connecting…</span>
+    </div>
+  </header>
+  <main>
+    <div id="error" role="alert"></div>
+    <div class="row">
+      <span class="label" id="count">Agent race</span
+      ><select id="runs" aria-label="Run history"></select>
+    </div>
+    <h1 id="task">Loading workspace…</h1>
+    <section id="agents" aria-label="Parallel branches" hidden>
+      <div id="base">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="6" cy="5" r="2.5" />
+          <circle cx="6" cy="19" r="2.5" />
+          <circle cx="18" cy="6" r="2.5" />
+          <path d="M6 8V16M18 9Q18 16 7 16" /></svg
+        >main
+      </div>
+      <svg id="paths" aria-hidden="true"></svg>
+      <div id="choices"></div>
+    </section>
+    <section id="detail"></section>
+    <details>
+      <summary>Storage and branches</summary>
+      <div id="stats"></div>
+      <div id="branches"></div>
+    </details>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      token = location.hash.slice(1),
+      headers = { Authorization: "Bearer " + token };
+    let selected = "",
+      run = "",
+      busy = false,
+      state;
+    function el(tag, text, parent) {
+      let n = document.createElement(tag);
+      n.textContent = text;
+      parent.append(n);
+      return n;
+    }
+    function bytes(n) {
+      if (n == null) return "—";
+      let i = 0;
+      while (n >= 1024 && i < 4) {
+        n /= 1024;
+        i++;
+      }
+      return +n.toFixed(1) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][i];
+    }
+    async function request(path, options = {}) {
+      let r = await fetch(path, { headers, ...options });
+      let data = await r.json();
+      if (!r.ok) throw Error(data.error || "Access denied. Open the full dashboard URL.");
+      return data;
+    }
+    const tones = ["#e15b32", "#168978", "#5139e9"];
+    function paths() {
+      const svg = $("paths"),
+        rect = svg.getBoundingClientRect(),
+        base = $("base").getBoundingClientRect();
+      svg.replaceChildren();
+      if (!rect.width) return;
+      const x = base.right - rect.left - 1,
+        y = rect.height / 2;
+      Array.from($("choices").children).forEach((b, i) => {
+        const pos = b.getBoundingClientRect(),
+          end = pos.left - rect.left,
+          mid = pos.top + pos.height / 2 - rect.top;
+        if (mid < 0 || mid > rect.height) return;
+        const p = document.createElementNS(svg.namespaceURI, "path");
+        p.setAttribute(
+          "d",
+          "M" +
+            x +
+            " " +
+            y +
+            " C" +
+            (x + 0.52 * (end - x)) +
+            " " +
+            y +
+            " " +
+            (end - 0.52 * (end - x)) +
+            " " +
+            mid +
+            " " +
+            end +
+            " " +
+            mid,
+        );
+        p.setAttribute("fill", "none");
+        p.setAttribute("stroke", tones[i % 3]);
+        p.setAttribute("stroke-width", b.ariaPressed === "true" ? 3 : 1.7);
+        svg.append(p);
+      });
+    }
+    new ResizeObserver(paths).observe($("agents"));
+    $("choices").onscroll = paths;
+    function render(s) {
+      state = s;
+      $("name").textContent = s.name;
+      $("health").textContent = "Connected · tx " + s.usage.last_tx;
+      $("health").className = "online";
+      $("stats").replaceChildren();
+      for (let [label, value] of [
+        ["Files", s.usage.files_in_worldline],
+        ["Logical size", bytes(s.usage.logical_bytes_in_worldline)],
+        ["Drive allocation", bytes(s.physical)],
+        ["Mounted", Object.keys(s.status.mounts).length],
+        ["Journal segments", s.usage.journal_segments],
+      ]) {
+        let d = el("div", "", $("stats"));
+        el("small", label, d);
+        el("strong", value, d);
+      }
+      $("branches").replaceChildren();
+      for (let b of s.status.branches)
+        el("code", b + (s.status.mounts[b] ? " · mounted" : ""), $("branches"));
+      $("runs").replaceChildren();
+      $("runs").hidden = !s.latest;
+      if (!s.history.some((r) => r.id === run)) {
+        run = s.latest?.id;
+        selected = "";
+      }
+      for (let r of s.history) {
+        let opt = el("option", r.id + (r.id === s.latest?.id ? " · latest" : ""), $("runs"));
+        opt.value = r.id;
+        opt.selected = r.id === run;
+      }
+      $("runs").onchange = () => {
+        run = $("runs").value;
+        selected = "";
+        draw();
+      };
+      draw();
+    }
+    function draw() {
+      const s = state,
+        rows = s.history.find((r) => r.id === run)?.results || [],
+        latest = run === s.latest?.id;
+      $("task").textContent = !s.latest
+        ? "No experiments yet"
+        : latest
+          ? s.latest.task
+          : "Archived experiment";
+      $("count").textContent =
+        "Agent race  /  " + rows.length + " result" + (rows.length === 1 ? "" : "s");
+      $("agents").hidden = !rows.length;
+      $("choices").replaceChildren();
+      if (!rows.length) {
+        $("detail").textContent = s.latest
+          ? "Waiting for agent results…"
+          : "Run forkweave race in this project to compare changes.";
+        return;
+      }
+      const a = rows.find((r) => r.agent === selected) || rows[0];
+      for (const [i, r] of rows.entries()) {
+        const btn = el("button", "", $("choices"));
+        btn.className = "agent";
+        btn.setAttribute("aria-pressed", r === a);
+        const cell = el("span", "", btn);
+        cell.className = "cell";
+        const glyph = el("span", "", cell);
+        glyph.className = "glyph";
+        glyph.style.setProperty("--tone", tones[i % 3]);
+        const shape = [
+          "M3 12h18M12 3v18M5 5l14 14M5 19L19 5",
+          "M3 10l9-6 9 6-9 6zM3 15l9 6 9-6",
+          "M3 19L11 5M9 19L17 5M15 19L21 8",
+        ][i % 3];
+        glyph.innerHTML =
+          '<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" fill="none"><path d="' +
+          shape +
+          '"/></svg>';
+        el("span", r.agent, cell);
+        el("span", r.provider, btn).className = "provider";
+        el(
+          "span",
+          r.fork_seconds == null ? "—" : (r.fork_seconds * 1000).toFixed(1) + " ms fork",
+          btn,
+        ).className = "duration";
+        el("span", r.status, btn).className = "state " + r.status;
+        btn.onclick = () => {
+          selected = r.agent;
+          for (const b of $("choices").children) b.setAttribute("aria-pressed", b === btn);
+          detail(r, latest);
+          paths();
+        };
+      }
+      detail(a, latest);
+      paths();
+    }
+    function detail(a, latest) {
+      const panel = $("detail");
+      panel.replaceChildren();
+      const top = el("div", "", panel);
+      top.className = "row";
+      const meta = el("div", "", top);
+      el("h2", a.agent + "  /  " + a.provider, meta);
+      const secs = a.benchmark?.seconds ?? a.run?.seconds;
+      el(
+        "code",
+        a.branch + (secs == null ? "" : "  ·  " + (a.benchmark ? "benchmark " : "run ") + secs + " s"),
+        meta,
+      );
+      const actions = el("div", "", top);
+      actions.className = "actions";
+      if (latest && a.status === "ready")
+        for (const op of ["Reject", "Accept"]) {
+          const b = el("button", op, actions);
+          if (op === "Accept") b.className = "primary";
+          const id = run;
+          b.onclick = async () => {
+            if (busy || !confirm(op + " " + a.agent + " in " + id + "?")) return;
+            busy = true;
+            b.disabled = true;
+            try {
+              await request("/" + op.toLowerCase(), {
+                method: "POST",
+                body: JSON.stringify({ agent: a.agent, run: id }),
+              });
+            } catch (e) {
+              $("error").textContent = e.message;
+              b.disabled = false;
+              return;
+            } finally {
+              busy = false;
+            }
+            await refresh();
+          };
+        }
+      else el("span", a.status, actions).className = "state " + a.status;
+      if (a.error) el("p", a.error, panel);
+      const table = el("table", "", panel),
+        head = el("tr", "", table);
+      for (const k of ["Path", "Change", "Base", "Result"]) el("th", k, head);
+      for (const entry of a.changes || []) {
+        const tr = el("tr", "", table);
+        for (const v of [entry.path, entry.kind, bytes(entry.left_size), bytes(entry.right_size)])
+          el("td", v, tr);
+      }
+      if (!a.changes?.length) el("p", "No file changes", panel);
+    }
+    async function refresh() {
+      if (busy) return;
+      busy = true;
+      try {
+        const next = await request("/state");
+        if (JSON.stringify(next) !== JSON.stringify(state) || !$("health").className) render(next);
+        $("error").textContent = "";
+      } catch (e) {
+        $("health").textContent = "Disconnected";
+        $("health").className = "";
+        $("error").textContent = e.message;
+      } finally {
+        busy = false;
+      }
+    }
+    refresh();
+    setInterval(refresh, 10000);
+  </script>
+</html>
