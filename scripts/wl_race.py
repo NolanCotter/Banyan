@@ -15,6 +15,218 @@ from wl_project import HOME, atomic, command, export, load, lock, mount
 CANCEL = threading.Event()
 SANDBOX = Path(__file__).with_name("wl_sandbox.py")
 
+# Providers that `race setup` may offer. Templates are starting points only:
+# setup never executes a candidate, so argv tails are the documented
+# noninteractive forms and should be checked against `<cli> --help`.
+# No template adds a permission-bypass flag (e.g. --yolo, --auto).
+PROVIDER_TEMPLATES = (
+    dict(name="codex", argv=("exec", "--skip-git-repo-check"), env=("OPENAI_API_KEY",),
+         config=(".codex",),
+         note="Codex file auth/config under ~/.codex is invisible inside the race "
+              "sandbox (fresh HOME); an exported OPENAI_API_KEY is the supported path."),
+    dict(name="claude", argv=("-p",), input="stdin", env=("ANTHROPIC_API_KEY",),
+         config=(".claude",),
+         note="Claude file credentials/config under ~/.claude are invisible inside "
+              "the race sandbox (fresh HOME); an exported ANTHROPIC_API_KEY is the "
+              "supported path."),
+    dict(name="opencode", argv=("run",), env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+         config=(".config/opencode",),
+         note="OpenCode provider/model config under ~/.config/opencode is invisible "
+              "inside the race sandbox (fresh HOME); use a built-in model or a "
+              "forwarded API-key env var."),
+    dict(name="gemini", argv=("-p",), env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+         config=(".gemini",),
+         note="No approval-mode flag is added; a headless run may still stop for "
+              "tool approval depending on version and settings."),
+    dict(name="aider", argv=("--message",),
+         env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"),
+         config=(".aider.conf.yml",),
+         note="The default model depends on a forwarded API-key env var; "
+              "~/.aider.conf.yml is invisible inside the race sandbox (fresh HOME)."),
+)
+TEMPLATE_NAMES = tuple(t["name"] for t in PROVIDER_TEMPLATES)
+# Mirrors the read/execute grants in wl_sandbox.py. A resolved binary
+# outside these prefixes cannot be executed inside the Landlock sandbox.
+SANDBOX_READ_PREFIXES = tuple(Path(p) for p in
+                              ("/usr", "/bin", "/lib", "/lib64", "/nix/store", "/etc/ssl"))
+
+
+def _executable_file(path):
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def detect_provider(template, environ, search_path, user_home, prefixes):
+    """Locate one CLI by PATH/filesystem checks only; never executes it."""
+    name = template["name"]
+    dirs = []
+    for entry in search_path.split(os.pathsep):
+        raw = Path(entry or ".")
+        dirs.append(raw if raw.is_absolute() else Path.cwd()/raw)
+    dirs += [Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"),
+             user_home/".local/bin", user_home/".npm-global/bin",
+             user_home/".nix-profile/bin"]
+    candidates, seen, seen_resolved = [], set(), set()
+    for folder in dirs:
+        cand = folder/name
+        if str(cand) in seen:
+            continue
+        seen.add(str(cand))
+        if _executable_file(cand):
+            try:
+                resolved = cand.resolve()
+            except (OSError, RuntimeError):
+                resolved = cand.absolute()
+            if str(resolved) not in seen_resolved:
+                seen_resolved.add(str(resolved))
+                candidates.append((cand, resolved))
+    readable = lambda p: any(p == prefix or prefix in p.parents for prefix in prefixes)
+    ready = [pair for pair in candidates if readable(pair[1])]
+    chosen = ready[0] if ready else (candidates[0] if candidates else None)
+    env_present = [k for k in template["env"] if k in environ]
+    env_missing = [k for k in template["env"] if k not in environ]
+    config_present = [hint for hint in template["config"] if (user_home/hint).exists()]
+    warnings = []
+    if chosen:
+        if not readable(chosen[1]):
+            warnings.append(
+                "resolved path is outside the Landlock-readable prefixes "
+                "(" + ", ".join(str(p) for p in prefixes) + "); install it under "
+                "one of those prefixes (or a symlink resolving there) before "
+                "racing with it")
+        if template["env"] and not env_present:
+            warnings.append(
+                "none of " + ", ".join(template["env"]) + " is set in this shell; "
+                "export one before `forkweave race` if you rely on it, because "
+                "file-based auth under HOME is invisible in the sandbox")
+        if config_present:
+            warnings.append(
+                "found " + ", ".join("~/" + hint for hint in config_present) +
+                " under the real HOME; race agents run with a fresh HOME, so "
+                "config/auth there is invisible inside the sandbox")
+        warnings.append(template["note"])
+        warnings.append(
+            "detection checks the executable path only and does not run the "
+            "provider, so a script interpreter or runtime outside the sandbox "
+            "prefixes/PATH may still fail at race time")
+    spec = None
+    if chosen and readable(chosen[1]):
+        spec = {"argv": [str(chosen[1]), *template["argv"]]}
+        if template.get("input") == "stdin":
+            spec["input"] = "stdin"
+        if env_present:
+            spec["env"] = env_present
+    return dict(name=name, command=name, found=chosen is not None,
+                path=str(chosen[0]) if chosen else None,
+                resolved_path=str(chosen[1]) if chosen else None,
+                executable=bool(candidates), sandbox_readable=bool(ready),
+                candidates=[str(c) for c, _ in candidates],
+                env_present=env_present, env_missing=env_missing,
+                config_present=config_present, warnings=warnings, template=spec)
+
+
+def _write_providers_new(path, config):
+    """Create providers.json exclusively; an existing file is never replaced."""
+    data = (json.dumps(config, indent=2) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def setup_providers(args, environ=None, user_home=None, search_path=None, prefixes=None):
+    """Report detected providers; write only on explicit --write, only if absent."""
+    environ = os.environ if environ is None else environ
+    user_home = Path.home() if user_home is None else Path(user_home)
+    prefixes = SANDBOX_READ_PREFIXES if prefixes is None else tuple(Path(p) for p in prefixes)
+    selected = list(getattr(args, "provider", None) or TEMPLATE_NAMES)
+    unknown = [n for n in selected if n not in TEMPLATE_NAMES]
+    if unknown:
+        raise ValueError("unknown provider(s): " + ", ".join(unknown) +
+                         "; choose from " + ", ".join(TEMPLATE_NAMES))
+    path_value = environ.get("PATH", "") if search_path is None else search_path
+    reports = [detect_provider(t, environ, path_value, user_home, prefixes)
+               for t in PROVIDER_TEMPLATES if t["name"] in selected]
+    target = HOME/"providers.json"
+    exists = os.path.lexists(target)
+    existing = None
+    if exists:
+        existing = dict(path=str(target), valid_json=False, providers=[], default=None)
+        try:
+            data = json.loads(target.read_text())
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            existing["valid_json"] = True
+            if isinstance(data.get("providers"), dict):
+                existing["providers"] = sorted(data["providers"])
+            if isinstance(data.get("default"), str):
+                existing["default"] = data["default"]
+    ready = [r for r in reports if r["sandbox_readable"]]
+    default = getattr(args, "default", None) or (ready[0]["name"] if ready else None)
+    write = bool(getattr(args, "write", False))
+    if getattr(args, "default", None) and default not in [r["name"] for r in ready]:
+        raise ValueError("--default must name a detected sandbox-ready provider: " +
+                         (", ".join(r["name"] for r in ready) or "none detected"))
+    report = dict(providers_file=str(target), exists=exists, existing=existing,
+                  mode="write" if write else "check", providers=reports,
+                  written=[], default=default, error=None)
+    if exists:
+        if write:
+            report["error"] = (str(target) + " already exists; refusing to overwrite "
+                               "or merge it (edit it manually)")
+            return report, 1
+        return report, 0
+    if not write:
+        return report, 0
+    if not ready:
+        report["error"] = ("no detected provider is executable from a "
+                           "Landlock-readable path; nothing written")
+        return report, 1
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = {"default": default,
+              "providers": {r["name"]: r["template"] for r in ready},
+              "benchmarks": {}}
+    _write_providers_new(target, config)
+    report["written"] = [r["name"] for r in ready]
+    return report, 0
+
+
+def setup_main(argv):
+    parser = argparse.ArgumentParser(
+        prog=Path(sys.argv[0]).name + " race setup",
+        description="Detect installed coding CLIs and optionally write a new "
+                    "providers.json. Detection never executes a provider; "
+                    "without --write nothing is written, and an existing "
+                    "providers.json is never overwritten or merged.")
+    parser.add_argument("--write", action="store_true",
+                        help="write providers.json (only if absent, and only "
+                             "sandbox-ready providers)")
+    parser.add_argument("--provider", action="append", choices=TEMPLATE_NAMES,
+                        help="repeat to limit detection to these providers")
+    parser.add_argument("--default", choices=TEMPLATE_NAMES,
+                        help="default provider for a written file")
+    report, code = setup_providers(parser.parse_args(argv))
+    print(json.dumps(report, indent=2))
+    return code
+
 
 def provider(config, name):
     spec = config[name]
@@ -134,9 +346,14 @@ def start(directory, state, args):
 def main(argv):
     os.umask(0o077)
     op = argv[0]
+    # `setup` is a reserved race word (like status/cancel/recover) and is
+    # handled before load(): providers.json is global, so easy setup must
+    # work before `forkweave init` and outside any Git checkout.
+    if op == "race" and len(argv) > 1 and argv[1] == "setup":
+        return setup_main(argv[2:])
     parser = argparse.ArgumentParser(prog=Path(sys.argv[0]).name+" "+op, description=__doc__)
     if op == "race":
-        parser.add_argument("task", help="task text, status, cancel or recover")
+        parser.add_argument("task", help="task text, status, cancel, recover or setup")
         parser.add_argument("--agents", type=int, default=2)
         parser.add_argument("--provider", action="append", help="repeat to rotate providers")
         parser.add_argument("--benchmark", help="named benchmark in providers.json")

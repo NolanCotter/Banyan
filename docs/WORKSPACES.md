@@ -25,8 +25,52 @@ also verifies that a failed worker cannot be accepted.
   tool lookups on macOS under sandbox restrictions. Its command startup
   benchmark measures a different operation.
 
-Only ordinary Git worktrees were timed below. These results establish no
-performance ranking among the other tools.
+## First synced edit with a persistent client
+
+Each row shows the median time in milliseconds to create a workspace,
+read a file, replace it and sync it, across 100 serial creations. All
+workspaces stayed open. Each cell is the median of three trial medians.
+
+| Fixture | Forkweave session | Git worktree | simgit overlay | Riftri OverlayFS |
+|---|---:|---:|---:|---:|
+| With asset | 18.39 | 17.79 | 54.42 | 81.05 |
+| Small files | 20.08 | 34.08 | 126.25 | 80.14 |
+
+Forkweave reused a Python client and the running daemon. Git, simgit and
+Riftri launched a CLI per workspace and created real linked Git worktrees.
+Forkweave mounts have no private Git index. The timings cover different
+amounts of Git functionality. Separate Forkweave CLI invocations still pay
+interpreter startup. See the original [two-command baseline](#keeping-workspaces-open).
+
+Budget 1.46 seconds with the asset or 9.68 seconds with small files for
+initial Forkweave import and session launch. The other tools started from
+the existing Git repo and paid any base creation cost on the first add.
+For example, at 100 small-file workspaces, median serial creation and edit
+time was 2.10 seconds for Forkweave plus 9.68 seconds setup, versus 3.64
+seconds for Git. Daemon RSS at 100 was 67.4 and 108.5 MiB respectively for
+the asset and small-file fixtures, excluding the client and kernel.
+
+[Raw results](benchmarks/session-wsl2.jsonl) used non-root WSL2 ext4,
+Git 2.53.0, release builds of [simgit 0.5.0](https://github.com/abendrothj/simgit/commit/4d4ff48e08febb623c77a355797cd969a44b1804)
+with fuse-overlayfs and [Riftri 0.7.2](https://github.com/assistant-ui/riftri/commit/7737e297e60326dd2c92222246beb3ac08368ef5)
+in a private user and mount namespace. Both overlay modes were checked.
+The tools ran in separate batches on a shared host. Rival disk and RSS
+were unmeasured. Forkweave measurements preceded the unmount timeout fix.
+A WSL service retained mounts during cleanup of small-file trial 2.
+The workload finished before cleanup. Detached synthetic FUSE connections
+were released manually. Neither teardown nor recovery is timed.
+
+With all binaries on PATH, run the following on a disposable Linux test
+host with FUSE and unprivileged user namespaces enabled.
+
+```sh
+export TMPDIR=/var/tmp
+python3 scripts/bench_workspaces.py --session > session.jsonl
+python3 scripts/bench_workspaces.py --rival simgit > simgit.jsonl
+unshare --user --map-current-user --mount --keep-caps python3 scripts/bench_workspaces.py --rival riftri > riftri.jsonl
+cat session.jsonl simgit.jsonl riftri.jsonl > comparison.jsonl
+python3 scripts/bench_workspaces.py --session --summarize comparison.jsonl
+```
 
 ## Keeping workspaces open
 
@@ -86,3 +130,33 @@ The timer measures elapsed time through fsync. It provides no power-loss
 evidence. These small synthetic trials measure sparse edits. Larger changes,
 builds and concurrent agent throughput require separate measurements.
 A single race supports up to 32 agents.
+
+## Reuse one client across workspaces
+
+For a program creating many workspaces, start `forkweave session` once.
+Wait for `{"ready": 1}` on stdout, then send one JSON array per line.
+Each reply arrives on one line. This example assumes an existing drive
+named `dev` and two unused workspace names.
+
+```sh
+printf '%s\n' '["dev","try1","./try1"]' '["dev","try2","./try2"]' | forkweave session
+# Workspaces remain mounted after EOF. When finished, run
+forkweave unmount try1
+forkweave unmount try2
+```
+
+Each request uses the usual fork and mount operations. Inspect the
+`result.mount` path before writing. On `error`, inspect the workspace
+before retrying. A successful fork survives a failed mount. A disconnect
+can leave either operation committed. Use the standalone commands for
+custom quotas or native caches. The race coordinator also reuses its
+own client process for workspace operations.
+
+If unmount reports that FUSE is still active after local detachment,
+another mount namespace may hold a reference. The daemon keeps the branch
+and path reserved while that session runs. Close the other reference before
+reusing the workspace. A retry will not unmount a new filesystem at that path.
+
+A separate rerun after the lifecycle fix completed the small-file trial
+and cleanup without intervention (19.51 ms through the first synced edit,
+111,104 KiB daemon RSS at 100). It is excluded from the three-trial medians.

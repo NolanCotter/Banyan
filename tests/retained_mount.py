@@ -1,0 +1,63 @@
+"""A second Linux mount namespace must not freeze unrelated daemon requests."""
+
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+cli = Path(__file__).resolve().parents[1] / "scripts/forkweave"
+with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+    root = Path(folder)
+    env = dict(os.environ, FORKWEAVE_HOME=str(root / "state"))
+    point = root / "mount"
+
+    def fw(*args, check=True):
+        return subprocess.run(
+            [cli, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=check,
+        )
+
+    fw("create", "dev")
+    try:
+        fw("mount", "dev", point)
+        with subprocess.Popen(
+            [
+                "unshare",
+                "--user",
+                "--map-current-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "sh",
+                "-c",
+                "echo ready; read line || exit 0",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as keeper:
+            try:
+                assert keeper.stdout.readline().strip() == "ready"
+                result = fw("unmount", "dev", check=False)
+                assert result.returncode and "still active" in result.stderr, result
+                assert not point.is_mount()
+                assert "main" in json.loads(fw("status", "dev").stdout)["mounts"]
+                assert fw("mount", "dev", point, check=False).returncode
+                assert "still active" in fw("unmount", "dev", check=False).stderr
+            finally:
+                keeper.stdin.close()
+                keeper.wait(timeout=5)
+        for _ in range(20):
+            if not json.loads(fw("status", "dev").stdout)["mounts"]:
+                break
+        fw("mount", "dev", point)
+    finally:
+        if point.is_mount():
+            fw("unmount", "dev")
+        fw("stop", "dev")
+print("PASS retained mount reserves its branch and leaves daemon responsive")

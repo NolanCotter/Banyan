@@ -14,7 +14,12 @@ CLI = Path(__file__).resolve().with_name("forkweave")
 HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home()/".local/share/worldline")).resolve()
 
 
+local_dispatch = None
+
+
 def command(*args):
+    if local_dispatch is not None:
+        return local_dispatch([os.fspath(arg) for arg in args])
     return json.loads(subprocess.check_output([CLI, *args]))
 
 

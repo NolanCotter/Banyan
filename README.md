@@ -37,7 +37,8 @@ available. The size limits apply to logical files, not total disk use.
 
 ## Run parallel experiments
 
-From a clean Git checkout, configure [command adapters](docs/AGENT-RACES.md)
+Run `forkweave race setup` to discover coding CLIs. Use `forkweave race setup --write`
+to create a new provider configuration or configure [command adapters](docs/AGENT-RACES.md)
 outside the project. The Linux runner requires Landlock ABI 3 or newer and
 a working FUSE mount. Use trusted adapters and an isolated environment for
 untrusted code.
@@ -59,7 +60,8 @@ Use `forkweave dashboard` for a local review session or
 
 In [two Linux workspace benchmarks](docs/WORKSPACES.md), 100 open workspaces
 used about 3% of the disk space of ordinary Git worktrees including setup.
-Git reached the first synced edit 4–7× faster after setup.
+With a persistent client, the median time through the first synced edit was
+18–20 ms after import. Git took 18–34 ms. Separate CLI invocations cost more.
 
 [Platform qualification](docs/PLATFORM.md) · [Backup and restore](docs/BACKUP.md)
 
