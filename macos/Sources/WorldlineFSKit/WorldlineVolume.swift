@@ -13,18 +13,12 @@
     /// this change, so treat every FSKit call below as
     /// documented-but-unverified until first built in Xcode.
     ///
-    /// Deliberate limitations of the CLI-backed build (the storage seam
-    /// is `WorldlineBackend`; an in-process backend can lift them):
-    /// - No directory creation, rename, symlinks, hard links, or xattrs:
-    ///   the `afs` CLI exposes no such verbs (verified in
-    ///   `src/bin/afs.rs`), and AgentFS directories are implicit path
-    ///   prefixes, so those operations reply `ENOTSUP`. Explicit
-    ///   directory-marker objects created by the Linux FUSE mount are
-    ///   recognized as directories on the read/remove side (see
-    ///   `PosixObjectMarker` in WorldlineCore); creating one from macOS
-    ///   still needs marker-attribute write support in the backend.
+    /// Storage behavior of the current backend:
+    /// - Directory creation, rename, symlinks, hard links, and xattrs use
+    ///   the atomic namespace/metadata verbs exposed by the paired `afs`
+    ///   binary. FIFOs and other special files remain unsupported.
     /// - Writes use one engine range transaction per callback.
-    final class WorldlineVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler {
+    final class WorldlineVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVolume.XattrHandler {
         let worldline: String
         let backend: any WorldlineBackend
         /// Host directory holding the AgentFS volume (capacity source).
@@ -48,7 +42,7 @@
 
         // MARK: - PathConf
 
-        var maximumLinkCount: Int { 1 }
+        var maximumLinkCount: Int { 65000 }
         var maximumNameLength: Int { 255 }
         var restrictsOwnershipChanges: Bool { true }
         var truncatesLongNames: Bool { false }
@@ -87,8 +81,8 @@
             // Document IDs are the Spotlight/CoreServices hook FSKit
             // offers; see SpotlightPolicy in WorldlineCore.
             capabilities.supportsDocumentID = true
-            capabilities.supportsSymbolicLinks = false
-            capabilities.supportsHardLinks = false
+            capabilities.supportsSymbolicLinks = true
+            capabilities.supportsHardLinks = true
             capabilities.supportsSparseFiles = false
             capabilities.supportsHiddenFiles = true
             capabilities.supportsFastStatFS = false
@@ -155,38 +149,44 @@
                 reply(nil, POSIXError(.EINVAL))
                 return
             }
-            switch type {
-            case .file:
-                do {
-                    // A lookup failure must not be treated as permission to overwrite.
-                    let entries = try backend.list(worldline: worldline, prefix: child)
-                    if entries.contains(where: { $0.path.hasPrefix(child + "/") || ($0.path == child && $0.isDirectoryMarker) }) {
-                        reply(nil, POSIXError(.EISDIR))
-                        return
-                    }
-                    if entries.contains(where: { $0.path == child }) {
-                        reply(nil, POSIXError(.EEXIST))
-                        return
-                    }
-                    try backend.put(worldline: worldline, path: child, data: Data())
-                    let item = WorldlineItem(path: child, isDirectory: false, objectID: 0)
-                    // Re-stat so the returned item carries the real object ID.
-                    let resolved = resolve(path: child) ?? item
-                    reply(
-                        FSCreateItemResult(
-                            newItem: resolved,
-                            newItemName: name,
-                            newItemAttributes: attributes(for: resolved),
-                            directoryAttributes: attributes(for: dir),
-                            freeSpace: nil
-                        ), nil)
-                } catch {
-                    reply(nil, error)
+            do {
+                if let collision = try collisionError(for: child) {
+                    reply(nil, collision)
+                    return
                 }
-            default:
-                // Directories are implicit prefixes in AgentFS and the
-                // CLI has no mkdir verb; see file header.
-                reply(nil, POSIXError(.ENOTSUP))
+                switch type {
+                case .file:
+                    try backend.put(worldline: worldline, path: child, data: Data())
+                case .directory:
+                    try backend.createDirectory(worldline: worldline, path: child)
+                default:
+                    reply(nil, POSIXError(.ENOTSUP))
+                    return
+                }
+                invalidateStatisticsCache()
+                guard let resolved = resolve(path: child) else {
+                    reply(nil, POSIXError(.EIO))
+                    return
+                }
+                let consumed = try applyPosixAttributes(
+                    newAttributes,
+                    to: resolved,
+                    includeSize: false
+                )
+                newAttributes.consumedAttributes = newAttributes.consumedAttributes.union(consumed)
+                if let result = FSCreateItemResult(
+                    newItem: resolved,
+                    newItemName: name,
+                    newItemAttributes: attributes(for: resolved),
+                    directoryAttributes: attributes(for: dir),
+                    freeSpace: nil
+                ) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
             }
         }
 
@@ -221,21 +221,152 @@
         }
 
         func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName, to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?, context: FSContext, replyHandler reply: @escaping @Sendable (FSRenameItemResult?, (any Error)?) -> Void) {
-            // The CLI backend has no rename verb and a read-copy-delete
-            // composition would not be atomic; see file header.
-            reply(nil, POSIXError(.ENOTSUP))
+            guard let sourceItem = item as? WorldlineItem,
+                let sourceDir = sourceDirectory as? WorldlineItem,
+                let destinationDir = destinationDirectory as? WorldlineItem,
+                let destinationNameString = destinationName.string,
+                let destination = WorldlinePath.child(of: destinationDir.path, name: destinationNameString)
+            else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                if let overwritten = overItem as? WorldlineItem {
+                    if sourceItem.isDirectory && !overwritten.isDirectory {
+                        reply(nil, POSIXError(.ENOTDIR))
+                        return
+                    }
+                    if !sourceItem.isDirectory && overwritten.isDirectory {
+                        reply(nil, POSIXError(.EISDIR))
+                        return
+                    }
+                }
+                // AgentFS performs the namespace rewrite as one journal
+                // transaction. For a directory this is an atomic prefix
+                // rename; file bytes are never copied. An exact existing
+                // target is replaced in that transaction, while nonempty
+                // target directories are rejected by the engine.
+                try backend.rename(worldline: worldline, source: sourceItem.path, target: destination)
+                invalidateStatisticsCache()
+                guard let renamed = resolve(path: destination) else {
+                    reply(nil, POSIXError(.EIO))
+                    return
+                }
+                let overAttributes = overItem.flatMap { over -> FSItem.Attributes? in
+                    guard let over = over as? WorldlineItem else { return nil }
+                    return attributes(for: over)
+                }
+                if let result = FSRenameItemResult(
+                    newName: destinationName,
+                    renamedItemAttributes: attributes(for: renamed),
+                    sourceDirectoryAttributes: attributes(for: sourceDir),
+                    destinationDirectoryAttributes: attributes(for: destinationDir),
+                    overItemAttributes: overAttributes,
+                    freeSpace: nil
+                ) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
         }
 
         func createLink(to item: FSItem, named name: FSFileName, in directory: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSCreateLinkResult?, (any Error)?) -> Void) {
-            reply(nil, POSIXError(.ENOTSUP))
+            guard let source = item as? WorldlineItem,
+                let dir = directory as? WorldlineItem,
+                let linkName = name.string,
+                let target = WorldlinePath.child(of: dir.path, name: linkName)
+            else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            guard !source.isDirectory else {
+                reply(nil, POSIXError(.EPERM))
+                return
+            }
+            do {
+                try backend.hardLink(worldline: worldline, source: source.path, target: target)
+                invalidateStatisticsCache()
+                guard let linked = resolve(path: target) else {
+                    reply(nil, POSIXError(.EIO))
+                    return
+                }
+                if let result = FSCreateLinkResult(
+                    linkName: name,
+                    linkAttributes: attributes(for: linked),
+                    directoryAttributes: attributes(for: dir),
+                    freeSpace: nil
+                ) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
         }
 
         func createSymbolicLink(named name: FSFileName, in directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, linkContents: FSFileName, context: FSContext, replyHandler reply: @escaping @Sendable (FSCreateSymlinkResult?, (any Error)?) -> Void) {
-            reply(nil, POSIXError(.ENOTSUP))
+            guard let dir = directory as? WorldlineItem,
+                let linkName = name.string,
+                let targetPath = WorldlinePath.child(of: dir.path, name: linkName),
+                let contents = linkContents.string
+            else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                if let collision = try collisionError(for: targetPath) {
+                    reply(nil, collision)
+                    return
+                }
+                try backend.createSymbolicLink(worldline: worldline, path: targetPath, target: contents)
+                invalidateStatisticsCache()
+                guard let linked = resolve(path: targetPath) else {
+                    reply(nil, POSIXError(.EIO))
+                    return
+                }
+                if let result = FSCreateSymlinkResult(
+                    newItem: linked,
+                    newItemName: name,
+                    newItemAttributes: attributes(for: linked),
+                    directoryAttributes: attributes(for: dir),
+                    freeSpace: nil
+                ) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
         }
 
         func readSymbolicLink(_ item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSReadSymlinkResult?, (any Error)?) -> Void) {
-            reply(nil, POSIXError(.ENOTSUP))
+            guard let item = item as? WorldlineItem, item.isSymbolicLink else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                let size = try backend.stat(worldline: worldline, path: item.path).size
+                let data = try backend.read(worldline: worldline, path: item.path, offset: 0, length: Int(size))
+                guard let contents = String(data: data, encoding: .utf8) else {
+                    reply(nil, POSIXError(.EINVAL))
+                    return
+                }
+                if let result = FSReadSymlinkResult(
+                    contents: FSFileName(string: contents),
+                    symlinkAttributes: attributes(for: item)
+                ) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
         }
 
         // MARK: - Attributes
@@ -253,10 +384,169 @@
                 reply(nil, POSIXError(.EINVAL))
                 return
             }
-            // No attribute is consumed: the CLI backend exposes no
-            // chmod/truncate-at verb. Truncation arrives via write at
-            // EOF semantics in the in-process backend (README).
-            reply(FSSetAttributesResult(attributes: attributes(for: item), freeSpace: nil), nil)
+            // AgentFS range writes preserve the tail, so O_TRUNC-style
+            // resizing must be its own atomic engine transaction. POSIX
+            // mode/uid/gid are stored in the same attrs namespace used by
+            // the Linux FUSE projection. Timestamps and BSD flags are not
+            // consumed here; leave them out of consumedAttributes rather
+            // than faking success.
+            do {
+                let consumed = try applyPosixAttributes(
+                    newAttributes,
+                    to: item,
+                    includeSize: true
+                )
+                newAttributes.consumedAttributes = newAttributes.consumedAttributes.union(consumed)
+                let resolved = resolve(path: item.path) ?? item
+                reply(FSSetAttributesResult(attributes: attributes(for: resolved), freeSpace: nil), nil)
+            } catch {
+                reply(nil, error)
+            }
+        }
+
+        /// Applies the POSIX metadata this projection can persist and
+        /// returns the FSKit bits that were actually consumed. Each backend
+        /// attribute update is atomic at the AgentFS journal layer; mode,
+        /// uid, gid, and size are separate transactions because the CLI
+        /// compatibility backend exposes single-key metadata updates.
+        private func applyPosixAttributes(
+            _ request: FSItem.SetAttributesRequest,
+            to item: WorldlineItem,
+            includeSize: Bool
+        ) throws -> FSItem.Attribute {
+            var consumed: FSItem.Attribute = []
+            if request.isValid(.mode) {
+                try backend.setAttribute(
+                    worldline: worldline,
+                    path: item.path,
+                    key: PosixMetadata.modeAttributeKey,
+                    value: PosixMetadata.encodeMode(request.mode)
+                )
+                consumed.insert(.mode)
+            }
+            if request.isValid(.uid) {
+                try backend.setAttribute(
+                    worldline: worldline,
+                    path: item.path,
+                    key: PosixMetadata.uidAttributeKey,
+                    value: String(request.uid)
+                )
+                consumed.insert(.uid)
+            }
+            if request.isValid(.gid) {
+                try backend.setAttribute(
+                    worldline: worldline,
+                    path: item.path,
+                    key: PosixMetadata.gidAttributeKey,
+                    value: String(request.gid)
+                )
+                consumed.insert(.gid)
+            }
+            if includeSize, request.isValid(.size), !item.isDirectory, !item.isSymbolicLink {
+                try backend.truncate(
+                    worldline: worldline,
+                    path: item.path,
+                    size: request.size
+                )
+                consumed.insert(.size)
+                invalidateStatisticsCache()
+            }
+            return consumed
+        }
+
+        // MARK: - Extended attributes
+
+        var xattrOperationsInhibited: Bool { false }
+
+        func getXattr(named name: FSFileName, of item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSGetXattrResult?, (any Error)?) -> Void) {
+            guard let item = item as? WorldlineItem,
+                let xattrName = name.string,
+                let storageKey = PosixXattr.storageKey(forName: xattrName)
+            else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                let attrs = try backend.stat(worldline: worldline, path: item.path)
+                guard let encoded = attrs.attrs[storageKey], let value = PosixXattr.decode(encoded) else {
+                    reply(nil, POSIXError(.ENODATA))
+                    return
+                }
+                if let result = FSGetXattrResult(xattrValue: value) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
+        }
+
+        func listXattrs(of item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSListXattrsResult?, (any Error)?) -> Void) {
+            guard let item = item as? WorldlineItem else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                let attrs = try backend.stat(worldline: worldline, path: item.path)
+                let names = attrs.attrs.keys.compactMap { PosixXattr.name(forStorageKey: $0) }.sorted()
+                    .map { FSFileName(string: $0) }
+                if let result = FSListXattrsResult(xattrNames: names) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
+        }
+
+        func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy, context: FSContext, replyHandler reply: @escaping @Sendable (FSSetXattrResult?, (any Error)?) -> Void) {
+            guard let item = item as? WorldlineItem,
+                let xattrName = name.string,
+                let storageKey = PosixXattr.storageKey(forName: xattrName)
+            else {
+                reply(nil, POSIXError(.EINVAL))
+                return
+            }
+            do {
+                let attrs = try backend.stat(worldline: worldline, path: item.path)
+                let exists = attrs.attrs[storageKey] != nil
+                if policy == .mustCreate && exists {
+                    reply(nil, POSIXError(.EEXIST))
+                    return
+                }
+                if (policy == .mustReplace || policy == .delete) && !exists {
+                    reply(nil, POSIXError(.ENODATA))
+                    return
+                }
+                if policy == .delete {
+                    guard value == nil else {
+                        reply(nil, POSIXError(.EINVAL))
+                        return
+                    }
+                    try backend.removeAttribute(worldline: worldline, path: item.path, key: storageKey)
+                } else {
+                    guard let value else {
+                        reply(nil, POSIXError(.EINVAL))
+                        return
+                    }
+                    try backend.setAttribute(
+                        worldline: worldline,
+                        path: item.path,
+                        key: storageKey,
+                        value: PosixXattr.encode(value)
+                    )
+                }
+                invalidateStatisticsCache()
+                if let result = FSSetXattrResult(freeSpace: nil) {
+                    reply(result, nil)
+                } else {
+                    reply(nil, POSIXError(.EIO))
+                }
+            } catch {
+                reply(nil, error)
+            }
         }
 
         // MARK: - Directory enumeration
@@ -326,6 +616,20 @@
 
         // MARK: - Resolution helpers
 
+        /// POSIX collision classification for a would-be created path.
+        /// AgentFS directories can be explicit marker objects or implicit
+        /// path prefixes; both forms must reject file creation with EISDIR.
+        private func collisionError(for path: String) throws -> POSIXError? {
+            let entries = try backend.list(worldline: worldline, prefix: path)
+            if entries.contains(where: { $0.path.hasPrefix(path + "/") || ($0.path == path && $0.isDirectoryMarker) }) {
+                return POSIXError(.EISDIR)
+            }
+            if entries.contains(where: { $0.path == path }) {
+                return POSIXError(.EEXIST)
+            }
+            return nil
+        }
+
         private func rootItem() -> WorldlineItem {
             WorldlineItem(path: WorldlinePath.root, isDirectory: true, objectID: 1)
         }
@@ -340,14 +644,19 @@
                 return nil
             }
             if let attrs = try? backend.stat(worldline: worldline, path: path) {
-                // Explicit directory markers (created by the Linux FUSE
-                // mount) are real AgentFS objects of size 0. Without this
+                // Explicit directory markers (created by either POSIX
+                // projection) are real AgentFS objects of size 0. Without this
                 // check they resolve as empty files: Finder cannot open
                 // them as folders and enumeration treats them as files.
                 if attrs.isDirectoryMarker {
                     return WorldlineItem(path: path, isDirectory: true, objectID: attrs.objectID)
                 }
-                return WorldlineItem(path: path, isDirectory: false, objectID: attrs.objectID)
+                return WorldlineItem(
+                    path: path,
+                    isDirectory: false,
+                    objectID: attrs.objectID,
+                    isSymbolicLink: attrs.isSymlink
+                )
             }
             // Implicit directory: any entry under `path/`.
             let prefix = path + "/"
@@ -387,7 +696,10 @@
                         path: entry.path, isDirectory: true, objectID: entry.objectID)
                 } else {
                     files[entry.path] = WorldlineItem(
-                        path: entry.path, isDirectory: false, objectID: entry.objectID)
+                        path: entry.path,
+                        isDirectory: false,
+                        objectID: entry.objectID,
+                        isSymbolicLink: entry.isSymlink)
                 }
             }
             let all = Array(files.values) + Array(directories.values)
@@ -409,11 +721,38 @@
         private func attributes(for item: WorldlineItem) -> FSItem.Attributes {
             let attributes = FSItem.Attributes()
             var size: UInt64 = 0
-            if !item.isDirectory, let attrs = try? backend.stat(worldline: worldline, path: item.path) {
-                size = attrs.size
+            var posixAttrs: [String: String] = [:]
+            if let stat = try? backend.stat(worldline: worldline, path: item.path) {
+                if !item.isDirectory {
+                    size = stat.size
+                }
+                posixAttrs = stat.attrs
             }
-            item.fillAttributes(attributes, size: size)
+            item.fillAttributes(
+                attributes,
+                size: size,
+                linkCount: linkCount(for: item),
+                posixAttrs: posixAttrs
+            )
             return attributes
+        }
+
+        /// POSIX link count matching the Linux FUSE projection: directories
+        /// are `2 + immediate subdirectory count`, symlinks are 1, and files
+        /// sharing one AgentFS object ID are hard links.
+        private func linkCount(for item: WorldlineItem) -> UInt32 {
+            if item.isSymbolicLink { return 1 }
+            if item.isDirectory {
+                let subdirectories = immediateChildren(of: item.path).filter(\.isDirectory).count
+                return UInt32(clamping: subdirectories + 2)
+            }
+            guard item.objectID != 0,
+                let entries = try? backend.list(worldline: worldline, prefix: "")
+            else { return 1 }
+            let count = entries.filter {
+                !$0.isDirectoryMarker && !$0.isSymlink && $0.objectID == item.objectID
+            }.count
+            return UInt32(clamping: max(count, 1))
         }
 
         private func invalidateStatisticsCache() {

@@ -29,6 +29,34 @@ public enum AfsCLICommand {
         ["rm", volume] + paths + ["--worldline", worldline]
     }
 
+    public static func mkdir(volume: String, path: String, worldline: String) -> [String] {
+        ["mkdir", volume, path, "--worldline", worldline]
+    }
+
+    public static func rename(volume: String, source: String, target: String, worldline: String) -> [String] {
+        ["rename", volume, source, target, "--worldline", worldline]
+    }
+
+    public static func hardLink(volume: String, source: String, target: String, worldline: String) -> [String] {
+        ["hard-link", volume, source, target, "--worldline", worldline]
+    }
+
+    public static func symlink(volume: String, path: String, target: String, worldline: String) -> [String] {
+        ["symlink", volume, path, target, "--worldline", worldline]
+    }
+
+    public static func tag(volume: String, path: String, key: String, value: String, worldline: String) -> [String] {
+        ["tag", volume, path, key, value, "--worldline", worldline]
+    }
+
+    public static func untag(volume: String, path: String, key: String, worldline: String) -> [String] {
+        ["untag", volume, path, key, "--worldline", worldline]
+    }
+
+    public static func truncate(volume: String, path: String, size: UInt64, worldline: String) -> [String] {
+        ["truncate", volume, path, String(size), "--worldline", worldline]
+    }
+
     public static func readRange(
         volume: String,
         path: String,
@@ -190,9 +218,37 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
                      "--worldline", worldline], stdin: data)
     }
 
+    public func truncate(worldline: String, path: String, size: UInt64) throws {
+        _ = try run(AfsCLICommand.truncate(volume: volumePath, path: path, size: size, worldline: worldline))
+    }
+
     public func delete(worldline: String, paths: [String]) throws {
         guard !paths.isEmpty else { return }
         _ = try run(AfsCLICommand.remove(volume: volumePath, paths: paths, worldline: worldline))
+    }
+
+    public func createDirectory(worldline: String, path: String) throws {
+        _ = try run(AfsCLICommand.mkdir(volume: volumePath, path: path, worldline: worldline))
+    }
+
+    public func rename(worldline: String, source: String, target: String) throws {
+        _ = try run(AfsCLICommand.rename(volume: volumePath, source: source, target: target, worldline: worldline))
+    }
+
+    public func hardLink(worldline: String, source: String, target: String) throws {
+        _ = try run(AfsCLICommand.hardLink(volume: volumePath, source: source, target: target, worldline: worldline))
+    }
+
+    public func createSymbolicLink(worldline: String, path: String, target: String) throws {
+        _ = try run(AfsCLICommand.symlink(volume: volumePath, path: path, target: target, worldline: worldline))
+    }
+
+    public func setAttribute(worldline: String, path: String, key: String, value: String) throws {
+        _ = try run(AfsCLICommand.tag(volume: volumePath, path: path, key: key, value: value, worldline: worldline))
+    }
+
+    public func removeAttribute(worldline: String, path: String, key: String) throws {
+        _ = try run(AfsCLICommand.untag(volume: volumePath, path: path, key: key, worldline: worldline))
     }
 
     public func logicalOccupancy(worldline: String) throws -> (bytes: UInt64, files: UInt64) {

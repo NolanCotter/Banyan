@@ -21,28 +21,43 @@
         /// Root-relative normalized path (`""` for the volume root).
         let path: String
         let isDirectory: Bool
+        let isSymbolicLink: Bool
         /// AgentFS object ID for files and explicit directory markers;
         /// path-derived for implicit directories.
         let objectID: UInt64
 
-        init(path: String, isDirectory: Bool, objectID: UInt64) {
+        init(path: String, isDirectory: Bool, objectID: UInt64, isSymbolicLink: Bool = false) {
             self.path = path
             self.isDirectory = isDirectory
             self.objectID = objectID
+            self.isSymbolicLink = isSymbolicLink
             super.init()
         }
 
         var itemType: FSItem.ItemType {
-            isDirectory ? .directory : .file
+            if isSymbolicLink { return .symlink }
+            return isDirectory ? .directory : .file
         }
 
-        func fillAttributes(_ attributes: FSItem.Attributes, size: UInt64) {
+        func fillAttributes(
+            _ attributes: FSItem.Attributes,
+            size: UInt64,
+            linkCount: UInt32,
+            posixAttrs: [String: String]
+        ) {
             // `FSItem.Identifier.init(_:)` takes a UInt64 raw value
             // (documented); UNVERIFIED-SDK assignment shape.
             attributes.fileID = FSItem.Identifier(objectID)
             attributes.type = itemType
             attributes.size = size
-            attributes.linkCount = 1
+            attributes.linkCount = linkCount
+            let defaultMode: UInt32 = isDirectory ? 0o755 : (isSymbolicLink ? 0o777 : 0o644)
+            attributes.mode = posixAttrs[PosixMetadata.modeAttributeKey]
+                .flatMap(PosixMetadata.decodeMode) ?? defaultMode
+            attributes.uid = posixAttrs[PosixMetadata.uidAttributeKey]
+                .flatMap(UInt32.init) ?? getuid()
+            attributes.gid = posixAttrs[PosixMetadata.gidAttributeKey]
+                .flatMap(UInt32.init) ?? getgid()
         }
     }
 #endif

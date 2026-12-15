@@ -256,6 +256,37 @@ final class PosixDirectoryMarkerTests: XCTestCase {
     }
 }
 
+
+final class PosixMetadataTests: XCTestCase {
+    func testModeEncodingMatchesLinuxFuseOctalStrings() {
+        XCTAssertEqual(PosixMetadata.encodeMode(0o755), "755")
+        XCTAssertEqual(PosixMetadata.encodeMode(0o100644), "644")
+        XCTAssertEqual(PosixMetadata.decodeMode("750"), 0o750)
+        XCTAssertNil(PosixMetadata.decodeMode("888"))
+    }
+}
+
+final class PosixXattrTests: XCTestCase {
+    func testHexEncodingRoundTripAndRejectsOddInput() {
+        let bytes = Data([0x00, 0x01, 0xaf, 0xff])
+        let encoded = PosixXattr.encode(bytes)
+        XCTAssertEqual(encoded, "0001afff")
+        XCTAssertEqual(PosixXattr.decode(encoded), bytes)
+        XCTAssertNil(PosixXattr.decode("abc"))
+        XCTAssertNil(PosixXattr.decode("zz"))
+    }
+
+    func testStorageKeysUseLinuxFusEPrefix() {
+        XCTAssertEqual(PosixXattr.storageKey(forName: "note"), "agentfs.xattr.user.note")
+        XCTAssertEqual(PosixXattr.name(forStorageKey: "agentfs.xattr.user.note"), "note")
+        XCTAssertEqual(PosixXattr.storageKey(forName: "com.apple.test"), "agentfs.xattr.user.com.apple.test")
+        XCTAssertNil(PosixXattr.storageKey(forName: ""))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.xattr."))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.xattr.trusted.note"))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.posix.type"))
+    }
+}
+
 final class AfsCLICommandTests: XCTestCase {
     func testArgvShapes() {
         XCTAssertEqual(
@@ -270,6 +301,27 @@ final class AfsCLICommandTests: XCTestCase {
         XCTAssertEqual(
             AfsCLICommand.remove(volume: "/v", paths: ["a", "b"], worldline: "main"),
             ["rm", "/v", "a", "b", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.mkdir(volume: "/v", path: "dir", worldline: "main"),
+            ["mkdir", "/v", "dir", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.rename(volume: "/v", source: "a", target: "b", worldline: "main"),
+            ["rename", "/v", "a", "b", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.hardLink(volume: "/v", source: "a", target: "b", worldline: "main"),
+            ["hard-link", "/v", "a", "b", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.symlink(volume: "/v", path: "l", target: "a", worldline: "main"),
+            ["symlink", "/v", "l", "a", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.tag(volume: "/v", path: "a", key: "k", value: "ff", worldline: "main"),
+            ["tag", "/v", "a", "k", "ff", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.untag(volume: "/v", path: "a", key: "k", worldline: "main"),
+            ["untag", "/v", "a", "k", "--worldline", "main"])
+        XCTAssertEqual(
+            AfsCLICommand.truncate(volume: "/v", path: "a", size: 9, worldline: "main"),
+            ["truncate", "/v", "a", "9", "--worldline", "main"])
         XCTAssertEqual(
             AfsCLICommand.readRange(volume: "/v", path: "a", offset: 5, length: 7, worldline: "m"),
             ["read-range", "/v", "a", "--offset", "5", "--len", "7", "--worldline", "m"])
