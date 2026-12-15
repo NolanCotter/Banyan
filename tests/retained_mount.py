@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 cli = Path(__file__).resolve().parents[1] / "scripts/forkweave"
@@ -43,7 +45,15 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
         ) as keeper:
             try:
                 assert keeper.stdout.readline().strip() == "ready"
-                result = fw("unmount", "dev", check=False)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(fw, "unmount", "dev", check=False)
+                    deadline = time.monotonic() + 5
+                    while point.is_mount() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    status = json.loads(fw("status", "dev").stdout)
+                    assert "main" in status["detached"]
+                    assert not pending.done(), "status blocked behind retained mount"
+                    result = pending.result()
                 assert result.returncode and "still active" in result.stderr, result
                 assert not point.is_mount()
                 assert "main" in json.loads(fw("status", "dev").stdout)["mounts"]
