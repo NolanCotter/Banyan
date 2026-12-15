@@ -35,15 +35,20 @@ try:
                 failures.append(f"cycle {cycles}: {name} content mismatch")
                 break
         if failures: break
+        if cycles % 25 == 1:
+            sample = f"cycle{cycles}/file0"
+            sample_data = expected[sample]
         # fork + merge cycle every 10 iterations
         if cycles%10==0:
             branch=f"scratch{cycles}"
+            run("unmount","dev")
             run("fork","dev",branch)
             run("mount",branch,base/"mnt2")
             (base/"mnt2"/"scratch-marker").write_text(f"cycle{cycles}")
             run("unmount",branch)
             run("merge",branch)
             run("destroy",branch,"--confirm")
+            run("mount","dev",mnt)
             if (mnt/"scratch-marker").read_text()!=f"cycle{cycles}":
                 failures.append(f"cycle {cycles}: merge content lost")
                 break
@@ -52,9 +57,8 @@ try:
             run("unmount","dev")
             run("stop","dev")
             run("mount","dev",base/"mnt")
-            sample=f"cycle{max(1,cycles-24)}/file0"
-            if not (mnt/sample).exists() and cycles>25:
-                failures.append(f"cycle {cycles}: earlier data missing after restart")
+            if (mnt/sample).read_bytes() != sample_data:
+                failures.append(f"cycle {cycles}: earlier data changed after restart")
                 break
         # resource leak check: daemon RSS should not grow unboundedly
         if cycles%10==0:
@@ -65,8 +69,8 @@ try:
                 break
 finally:
     try:
-        if "main" in run("status","dev").get("mounts",{}):
-            run("unmount","dev")
+        for mounted in run("status","dev")["mounts"]:
+            run("unmount","dev" if mounted == "main" else mounted)
     except Exception: pass
     try: run("stop","dev")
     except Exception: pass
