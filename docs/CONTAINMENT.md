@@ -222,8 +222,21 @@ its current test anchors (all in `src/bin/afs.rs` unless noted):
   bare exit, or silent merge. Tests: the containment batteries and
   fuzzers above.
 - **G3 — Gather is deterministic:** byte-identical to the top committed
-  generation, stable across repeats, never an under-quorum file.
-  Tests: `erasure_containment_battery_commit_paths`,
+  generation, stable across repeats, never an under-quorum file, and
+  never a torn tree. Completeness is judged per generation, not per
+  file: a spread announces its intended file set with content keys in a
+  pre-commit intent, and a generation with a visible intent is servable
+  only when every planned file's content is replicated on at least
+  `data` distinct sites (at any seniority — an adopted file's bytes
+  legitimately live under an older generation's name). A writer that
+  dies mid-commit leaves a residual intent whose generation fails this
+  judgment, so its committed prefix cannot win arbitration — serving it
+  would mix generations in one tree. The partial generation's copies
+  still count as physical replication evidence for their content key,
+  because complete generations adopting the same content rely on those
+  bytes. Generations without visible intents completed (the intent is
+  withdrawn post-confirm) or predate intents. Tests:
+  `erasure_containment_battery_commit_paths`,
   `erasure_containment_battery_recovery_paths`,
   `erasure_fault_gather_pre_publish_no_partial_output`,
   `erasure_concurrent_reader_battery`,
