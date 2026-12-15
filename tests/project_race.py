@@ -21,6 +21,7 @@ git("init","-q")
 git("config","user.name","Race Test")
 git("config","user.email","test@example.invalid")
 (repo/"hello").write_text("base")
+(repo/"large.bin").write_bytes(os.urandom(4<<20))
 git("add",".")
 git("commit","-qm","initial")
 state=wl("init",".")
@@ -43,11 +44,25 @@ providers = {"default":"a","providers":{
  "fail":{"argv":["/bin/sh","-c","exit 17"]}},
  "benchmarks":{"check":{"argv":["/bin/sh","-c",'test "$(cat hello)" = "$WORLDLINE_AGENT"']}}}
 (home/"providers.json").write_text(json.dumps(providers))
+def physical(path):
+    total=0; seen=set()
+    for parent,dirs,files in os.walk(path):
+        for item in [Path(parent),*(Path(parent)/f for f in files)]:
+            try: meta=item.lstat()
+            except FileNotFoundError: continue
+            key=(meta.st_dev,meta.st_ino)
+            if key not in seen:
+                seen.add(key); total+=meta.st_blocks*512
+    return total
 print(base,flush=True)
 try:
+    before=physical(home/"drives"/state["drive"])
     rows=wl("race","try all","--agents","5","--provider","a","--provider","b","--benchmark","check")
     assert len(rows)==5 and all(row["status"]=="ready" for row in rows)
     print("fork seconds", [r["fork_seconds"] for r in rows],flush=True)
+    growth=physical(home/"drives"/state["drive"])-before
+    assert growth < (4<<20), f"five forks duplicated the unchanged large file: grew {growth}"
+    print(f"copy-on-write growth across five forks: {growth} bytes",flush=True)
     assert wl("race","status")==wl("compare")
     assert wl("inspect","agent-3")["changes"]
     # Mutate the evaluated branch without changing the diff size.
@@ -66,6 +81,6 @@ try:
     assert subprocess.call([cli,"race","fail","--provider","fail","--agents","1"])==1
     assert wl("inspect","agent-1")["run"]["exit"]==17
     assert subprocess.call([cli,"accept","agent-1"])!=0
-    print("PASS five branches, two adapters, isolation, evaluation, selection, export, failure")
+    print("PASS five branches, two adapters, isolation, non-duplication, evaluation, selection, export, failure")
 finally:
     wl("stop",state["drive"])
