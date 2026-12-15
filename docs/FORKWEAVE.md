@@ -107,11 +107,24 @@ with `--max-created`, `--storage`, `--files`, `--rate` and `--expires`.
 Use `--protect` to restrict writes. A new session does not inherit the
 old session's branch grants.
 
+## Brokered file operations
+
+The daemon socket also exposes a small file-I/O protocol intended for
+brokers that cannot or must not open the backing volume directly: list,
+stat, bounded reads, put/write, truncate, delete, mkdir, rename, hard-link,
+symlink, and attribute set/removal. Requests and replies are newline-delimited JSON;
+binary payloads are lowercase hex in `data_hex`/`data` and are capped at
+1 MiB per operation. The frame cap is 4 MiB; large directory listings are
+fetched in bounded pages rather than one unbounded reply. The macOS
+`BrokeredWorldlineBackend` uses this protocol. It is a local convenience
+and privilege-separation seam, not an authentication boundary.
+
 ## Failure boundaries
 
 The socket belongs to the drive owner. All processes running as that user
-are trusted. MCP restrictions do not sandbox a process with shell or
-direct storage access. Put untrusted code in a separate sandbox.
+are trusted, and the file-I/O operations above can mutate writable branches
+without spawning `afs`. MCP restrictions do not sandbox a process with shell,
+socket, or direct storage access. Put untrusted code in a separate sandbox.
 The next request starts the daemon after a crash and replays durable
 transactions. Reopen mounts explicitly. The daemon does not request
 `allow_other`. A crash with active mounts may leave a disconnected FUSE

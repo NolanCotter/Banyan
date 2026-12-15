@@ -1,10 +1,10 @@
 //! One owner-only socket per volume. The FUSE projections share one writer.
-use agentfs::{AgentFuse, BranchLimits, MergePreference, Volume};
+use agentfs::{AgentFuse, BranchLimits, MergePreference, Volume, WriteFile, WriteOptions};
 use anyhow::{bail, ensure, Context, Result};
 use fuser::{BackgroundSession, MountOption};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -17,6 +17,46 @@ use std::time::Duration;
 
 #[path = "worldlined/import_git.rs"]
 mod import_git;
+/// Brokered file payloads are hex-encoded inside newline-delimited JSON.
+/// One MiB keeps a single request well below the four-MiB metadata frame
+/// cap while still amortizing socket round trips for Finder-sized I/O.
+const BROKER_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+const BROKER_MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+const POSIX_TYPE_ATTR: &str = "agentfs.posix.type";
+const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
+const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
+
+fn hex_encode(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for byte in data {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(encoded.len() % 2 == 0, "hex payload has odd length");
+    let mut out = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16);
+        let low = (pair[1] as char).to_digit(16);
+        let (Some(high), Some(low)) = (high, low) else {
+            bail!("hex payload contains non-hex characters");
+        };
+        out.push(((high << 4) | low) as u8);
+    }
+    Ok(out)
+}
+
+fn broker_payload(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(
+        encoded.len() <= BROKER_MAX_PAYLOAD_BYTES * 2,
+        "broker payload exceeds {BROKER_MAX_PAYLOAD_BYTES} bytes"
+    );
+    hex_decode(encoded)
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -62,6 +102,75 @@ enum Request {
     Unmount {
         branch: String,
     },
+    Worldlines,
+    List {
+        branch: String,
+        prefix: String,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Stat {
+        branch: String,
+        path: String,
+    },
+    Read {
+        branch: String,
+        path: String,
+        offset: u64,
+        len: u64,
+    },
+    Put {
+        branch: String,
+        path: String,
+        data_hex: String,
+    },
+    Write {
+        branch: String,
+        path: String,
+        offset: u64,
+        data_hex: String,
+    },
+    Truncate {
+        branch: String,
+        path: String,
+        size: u64,
+    },
+    Delete {
+        branch: String,
+        paths: Vec<String>,
+    },
+    Mkdir {
+        branch: String,
+        path: String,
+    },
+    Rename {
+        branch: String,
+        source: String,
+        target: String,
+    },
+    HardLink {
+        branch: String,
+        source: String,
+        target: String,
+    },
+    Symlink {
+        branch: String,
+        path: String,
+        target: String,
+    },
+    SetAttr {
+        branch: String,
+        path: String,
+        key: String,
+        value: String,
+    },
+    RemoveAttr {
+        branch: String,
+        path: String,
+        key: String,
+    },
 }
 
 struct Projection {
@@ -103,6 +212,25 @@ impl Engine {
             "invalid name"
         );
         Ok(self.root.join("retired").join(name).try_exists()?)
+    }
+
+    fn usable_branch(&self, branch: &str, write: bool) -> Result<()> {
+        ensure!(
+            !branch.is_empty()
+                && branch
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c) || c == b'@'),
+            "invalid branch"
+        );
+        ensure!(!self.retired(branch)?, "workspace retired");
+        ensure!(
+            !self.volume.expired_branches().iter().any(|b| b == branch),
+            "workspace expired"
+        );
+        if write {
+            ensure!(!branch.starts_with('@'), "immutable snapshot");
+        }
+        Ok(())
     }
 
     fn configure(&self, branch: &str, limits: &BranchLimits) -> Result<()> {
@@ -240,6 +368,164 @@ impl Engine {
                 drop(mounts);
                 Ok(serde_json::to_value(v.stats(&branch)?)?)
             }
+            Request::Worldlines => {
+                drop(mounts);
+                Ok(json!(v
+                    .worldlines()
+                    .into_iter()
+                    .filter(|name| matches!(self.retired(name), Ok(false)))
+                    .collect::<Vec<_>>()))
+            }
+            Request::List {
+                branch,
+                prefix,
+                offset,
+                limit,
+            } => {
+                self.usable_branch(&branch, false)?;
+                drop(mounts);
+                let entries = v.list(&branch, &prefix)?;
+                let start = offset.min(entries.len());
+                let end = limit
+                    .map(|limit| start.saturating_add(limit).min(entries.len()))
+                    .unwrap_or(entries.len());
+                Ok(serde_json::to_value(&entries[start..end])?)
+            }
+            Request::Stat { branch, path } => {
+                self.usable_branch(&branch, false)?;
+                drop(mounts);
+                Ok(serde_json::to_value(v.stat(&branch, &path)?)?)
+            }
+            Request::Read {
+                branch,
+                path,
+                offset,
+                len,
+            } => {
+                self.usable_branch(&branch, false)?;
+                ensure!(
+                    len <= BROKER_MAX_PAYLOAD_BYTES as u64,
+                    "read length exceeds {BROKER_MAX_PAYLOAD_BYTES} bytes"
+                );
+                drop(mounts);
+                let data = v.read_range(&branch, &path, offset, len)?;
+                Ok(json!({"data":hex_encode(&data)}))
+            }
+            Request::Put {
+                branch,
+                path,
+                data_hex,
+            } => {
+                self.usable_branch(&branch, true)?;
+                let data = broker_payload(&data_hex)?;
+                drop(mounts);
+                Ok(json!({"tx":v.put(&branch, &path, data)?}))
+            }
+            Request::Write {
+                branch,
+                path,
+                offset,
+                data_hex,
+            } => {
+                self.usable_branch(&branch, true)?;
+                let data = broker_payload(&data_hex)?;
+                drop(mounts);
+                Ok(json!({"tx":v.write_range(&branch, &path, offset, &data)?}))
+            }
+            Request::Truncate { branch, path, size } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                Ok(json!({"tx":v.truncate_file_with_options(
+                    &branch,
+                    &path,
+                    size,
+                    WriteOptions::default(),
+                )?}))
+            }
+            Request::Delete { branch, paths } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                Ok(json!({"tx":v.delete_batch(&branch, &paths)?}))
+            }
+            Request::Mkdir { branch, path } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                ensure!(
+                    v.list(&branch, &path)?.is_empty(),
+                    "mkdir target already exists"
+                );
+                let mut write = WriteFile::new(path, Vec::new());
+                write.attrs.insert(POSIX_TYPE_ATTR.into(), "dir".into());
+                write.attrs.insert(POSIX_MODE_ATTR.into(), "755".into());
+                Ok(json!({"tx":v.put_batch(&branch, vec![write])?}))
+            }
+            Request::Rename {
+                branch,
+                source,
+                target,
+            } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                Ok(json!({"tx":v.rename_prefix(&branch, &source, &target)?}))
+            }
+            Request::HardLink {
+                branch,
+                source,
+                target,
+            } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                ensure!(
+                    v.list(&branch, &target)?.is_empty(),
+                    "hard link target already exists"
+                );
+                Ok(json!({"tx":v.hard_link(&branch, &source, &target)?}))
+            }
+            Request::Symlink {
+                branch,
+                path,
+                target,
+            } => {
+                self.usable_branch(&branch, true)?;
+                ensure!(!target.is_empty(), "symlink target cannot be empty");
+                ensure!(
+                    target.len() <= MAX_SYMLINK_TARGET_BYTES,
+                    "symlink target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+                );
+                ensure!(!target.contains('\0'), "symlink target cannot contain NUL");
+                drop(mounts);
+                ensure!(
+                    v.list(&branch, &path)?.is_empty(),
+                    "symlink path already exists"
+                );
+                let mut write = WriteFile::new(path, target.into_bytes());
+                write.attrs.insert(POSIX_TYPE_ATTR.into(), "symlink".into());
+                write.attrs.insert(POSIX_MODE_ATTR.into(), "777".into());
+                Ok(json!({"tx":v.put_batch(&branch, vec![write])?}))
+            }
+            Request::SetAttr {
+                branch,
+                path,
+                key,
+                value,
+            } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                Ok(json!({"tx":v.update_file_attrs(
+                    &branch,
+                    &path,
+                    BTreeMap::from([(key, Some(value))]),
+                )?}))
+            }
+            Request::RemoveAttr { branch, path, key } => {
+                self.usable_branch(&branch, true)?;
+                drop(mounts);
+                Ok(json!({"tx":v.update_file_attrs(
+                    &branch,
+                    &path,
+                    BTreeMap::from([(key, None)]),
+                )?}))
+            }
             Request::Mount {
                 branch,
                 path,
@@ -335,7 +621,7 @@ impl Engine {
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         let mut line = Vec::new();
         BufReader::new(&stream)
-            .take(65536)
+            .take(BROKER_MAX_FRAME_BYTES)
             .read_until(b'\n', &mut line)?;
         let result = if line.last() == Some(&b'\n') {
             serde_json::from_slice(&line)
@@ -355,7 +641,7 @@ impl Engine {
                 })
         } else {
             Err(anyhow::anyhow!(
-                "expected one newline-terminated request under 64 KiB"
+                "expected one newline-terminated request under the broker frame cap"
             ))
         };
         let reply = match result {
@@ -521,5 +807,157 @@ mod tests {
                 branch: "main".into()
             })
             .is_err());
+    }
+
+    #[test]
+    fn broker_file_operations_round_trip_metadata_and_binary_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            stopping: AtomicBool::new(false),
+            volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
+            mounts: Mutex::default(),
+            root: temp.path().to_owned(),
+        };
+        let payload: Vec<u8> = (0..=255).collect();
+        engine
+            .handle(Request::Put {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                data_hex: hex_encode(&payload),
+            })
+            .unwrap();
+        for index in 0..3 {
+            engine
+                .handle(Request::Put {
+                    branch: "main".into(),
+                    path: format!("bulk/{index}"),
+                    data_hex: hex_encode(&[index as u8]),
+                })
+                .unwrap();
+        }
+        let page = engine
+            .handle(Request::List {
+                branch: "main".into(),
+                prefix: "bulk".into(),
+                offset: 1,
+                limit: Some(1),
+            })
+            .unwrap();
+        assert_eq!(page[0]["path"].as_str().unwrap(), "bulk/1");
+        engine
+            .handle(Request::Mkdir {
+                branch: "main".into(),
+                path: "empty".into(),
+            })
+            .unwrap();
+        engine
+            .handle(Request::Symlink {
+                branch: "main".into(),
+                path: "dir/link".into(),
+                target: "file".into(),
+            })
+            .unwrap();
+        engine
+            .handle(Request::HardLink {
+                branch: "main".into(),
+                source: "dir/file".into(),
+                target: "dir/copy".into(),
+            })
+            .unwrap();
+        engine
+            .handle(Request::SetAttr {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                key: "agentfs.xattr.user.note".into(),
+                value: hex_encode(&[0, 175, 255]),
+            })
+            .unwrap();
+        let stat = engine
+            .handle(Request::Stat {
+                branch: "main".into(),
+                path: "dir/file".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            stat["attrs"]["agentfs.xattr.user.note"].as_str().unwrap(),
+            "00afff"
+        );
+        let read = engine
+            .handle(Request::Read {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                offset: 0,
+                len: payload.len() as u64,
+            })
+            .unwrap();
+        assert_eq!(hex_decode(read["data"].as_str().unwrap()).unwrap(), payload);
+        engine
+            .handle(Request::Truncate {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                size: 4,
+            })
+            .unwrap();
+        engine
+            .handle(Request::Truncate {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                size: 6,
+            })
+            .unwrap();
+        let truncated = engine
+            .handle(Request::Read {
+                branch: "main".into(),
+                path: "dir/file".into(),
+                offset: 0,
+                len: 6,
+            })
+            .unwrap();
+        assert_eq!(
+            hex_decode(truncated["data"].as_str().unwrap()).unwrap(),
+            vec![0, 1, 2, 3, 0, 0]
+        );
+        engine
+            .handle(Request::Rename {
+                branch: "main".into(),
+                source: "dir".into(),
+                target: "renamed".into(),
+            })
+            .unwrap();
+        assert!(engine
+            .handle(Request::Stat {
+                branch: "main".into(),
+                path: "renamed/file".into(),
+            })
+            .is_ok());
+        engine
+            .handle(Request::RemoveAttr {
+                branch: "main".into(),
+                path: "renamed/file".into(),
+                key: "agentfs.xattr.user.note".into(),
+            })
+            .unwrap();
+        engine
+            .handle(Request::Delete {
+                branch: "main".into(),
+                paths: vec!["renamed/file".into()],
+            })
+            .unwrap();
+        assert!(engine
+            .handle(Request::Stat {
+                branch: "main".into(),
+                path: "renamed/file".into(),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn hex_codec_rejects_invalid_input() {
+        assert_eq!(
+            hex_decode(&hex_encode(&[0, 1, 175, 255])).unwrap(),
+            vec![0, 1, 175, 255]
+        );
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
     }
 }

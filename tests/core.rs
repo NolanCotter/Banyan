@@ -8267,3 +8267,80 @@ fn list_children_groups_interleaved_prefix_names() {
         .iter()
         .all(|c| c.file.is_some() && c.descendants == 0));
 }
+
+#[test]
+fn cli_posix_namespace_operations() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let volume_path = temp.path().join("volume");
+    let host_payload = temp.path().join("payload.txt");
+    std::fs::write(&host_payload, b"payload").unwrap();
+    let volume_arg = volume_path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_afs"))
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .expect("run afs");
+        assert!(
+            result.status.success(),
+            "afs {args:?} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8_lossy(&result.stdout).into_owned()
+    };
+
+    run(&["init", volume_arg]);
+    run(&[
+        "put",
+        volume_arg,
+        "file.txt",
+        "--file",
+        host_payload.to_str().unwrap(),
+    ]);
+    run(&["mkdir", volume_arg, "dir", "--mode", "750"]);
+    run(&["symlink", volume_arg, "dir/link", "../moved.txt"]);
+    run(&["hard-link", volume_arg, "file.txt", "copy.txt"]);
+    run(&["rename", volume_arg, "file.txt", "moved.txt"]);
+    run(&["tag", volume_arg, "moved.txt", "kind", "note"]);
+    run(&["untag", volume_arg, "moved.txt", "kind"]);
+    run(&["truncate", volume_arg, "moved.txt", "4"]);
+    run(&["rename", volume_arg, "dir", "dir2"]);
+
+    let volume = Volume::open_read_only(&volume_path).unwrap();
+    assert_eq!(volume.get("main", "moved.txt").unwrap(), b"payl");
+    assert!(volume.stat("main", "file.txt").is_err());
+    assert_eq!(
+        volume.stat("main", "copy.txt").unwrap().object,
+        volume.stat("main", "moved.txt").unwrap().object
+    );
+    assert!(!volume
+        .stat("main", "moved.txt")
+        .unwrap()
+        .attrs
+        .contains_key("kind"));
+
+    let dir = volume.stat("main", "dir2").unwrap();
+    assert_eq!(
+        dir.attrs.get("agentfs.posix.type").map(String::as_str),
+        Some("dir")
+    );
+    assert_eq!(
+        dir.attrs.get("agentfs.posix.mode").map(String::as_str),
+        Some("750")
+    );
+    assert!(volume.stat("main", "dir").is_err());
+    let link = volume.stat("main", "dir2/link").unwrap();
+    assert_eq!(
+        link.attrs.get("agentfs.posix.type").map(String::as_str),
+        Some("symlink")
+    );
+    assert_eq!(volume.get("main", "dir2/link").unwrap(), b"../moved.txt");
+
+    let occupied = Command::new(env!("CARGO_BIN_EXE_afs"))
+        .args(["mkdir", volume_arg, "dir2"])
+        .output()
+        .expect("run duplicate mkdir");
+    assert!(!occupied.status.success(), "duplicate mkdir must fail");
+}

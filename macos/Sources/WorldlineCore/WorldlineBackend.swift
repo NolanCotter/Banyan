@@ -29,6 +29,10 @@ public struct WorldlineEntry: Equatable, Sendable {
     public var isDirectoryMarker: Bool {
         PosixObjectMarker.isDirectory(attrs: attrs)
     }
+
+    public var isSymlink: Bool {
+        PosixObjectMarker.isSymlink(attrs: attrs)
+    }
 }
 
 public struct WorldlineAttributes: Equatable, Sendable {
@@ -58,6 +62,10 @@ public struct WorldlineAttributes: Equatable, Sendable {
     public var isDirectoryMarker: Bool {
         PosixObjectMarker.isDirectory(attrs: attrs)
     }
+
+    public var isSymlink: Bool {
+        PosixObjectMarker.isSymlink(attrs: attrs)
+    }
 }
 
 /// Explicit POSIX object markers stored in AgentFS file attrs.
@@ -66,15 +74,68 @@ public struct WorldlineAttributes: Equatable, Sendable {
 /// represents an explicitly created directory as a real, empty AgentFS
 /// object whose attrs carry `agentfs.posix.type=dir`, so that empty
 /// directories persist (implicit path prefixes alone cannot). Matching
-/// is exact and case-sensitive, mirroring the FUSE check. Other marker
-/// values (`symlink`, `fifo`) are deliberately not classified here:
-/// the FSKit projection does not support those types yet.
+/// is exact and case-sensitive, mirroring the FUSE check. `fifo` is
+/// deliberately not classified here: the FSKit projection does not support
+/// that type yet.
 public enum PosixObjectMarker {
     public static let typeAttributeKey = "agentfs.posix.type"
     public static let directoryValue = "dir"
 
     public static func isDirectory(attrs: [String: String]) -> Bool {
         attrs[typeAttributeKey] == directoryValue
+    }
+
+    public static func isSymlink(attrs: [String: String]) -> Bool {
+        attrs[typeAttributeKey] == symlinkValue
+    }
+
+    public static let symlinkValue = "symlink"
+}
+
+/// POSIX ownership/mode metadata keys shared with the Linux FUSE projection.
+public enum PosixMetadata {
+    public static let modeAttributeKey = "agentfs.posix.mode"
+    public static let uidAttributeKey = "agentfs.posix.uid"
+    public static let gidAttributeKey = "agentfs.posix.gid"
+
+    public static func encodeMode(_ mode: UInt32) -> String {
+        String(mode & 0o7777, radix: 8)
+    }
+
+    public static func decodeMode(_ encoded: String) -> UInt32? {
+        UInt32(encoded, radix: 8)
+    }
+}
+
+/// xattr encoding shared with the Linux FUSE projection. macOS xattr names
+/// are flat, while Linux accepts user xattrs as `user.<name>`; the portable
+/// projection therefore stores every macOS xattr as
+/// `agentfs.xattr.user.<macOS-name>` with lowercase hex-encoded bytes. This
+/// is reversible and lets a macOS xattr named `note` round-trip as the
+/// Linux user xattr `user.note`.
+public enum PosixXattr {
+    public static let attributePrefix = "agentfs.xattr."
+    public static let linuxUserNamespace = "user."
+
+    public static func storageKey(forName name: String) -> String? {
+        guard !name.isEmpty, !name.contains("\0") else { return nil }
+        return attributePrefix + linuxUserNamespace + name
+    }
+
+    public static func name(forStorageKey key: String) -> String? {
+        guard key.hasPrefix(attributePrefix) else { return nil }
+        let namespaced = String(key.dropFirst(attributePrefix.count))
+        guard namespaced.hasPrefix(linuxUserNamespace) else { return nil }
+        let name = String(namespaced.dropFirst(linuxUserNamespace.count))
+        return name.isEmpty ? nil : name
+    }
+
+    public static func encode(_ data: Data) -> String {
+        HexCodec.encode(data)
+    }
+
+    public static func decode(_ encoded: String) -> Data? {
+        HexCodec.decode(encoded)
     }
 }
 
@@ -91,16 +152,23 @@ public enum WorldlineBackendError: Error, Equatable, Sendable {
 /// Implementations are synchronous; FSKit reply-handler callbacks run
 /// on the caller's queue, so the FSKit layer dispatches backend work
 /// off the reply path before calling in. The shipped implementation is
-/// `ProcessWorldlineBackend` (the `afs` CLI); an in-process Rust FFI
-/// backend can replace it without touching the projection — see
-/// README.md, "Integration notes".
+/// `ProcessWorldlineBackend` (the `afs` CLI) is the development backend;
+/// `BrokeredWorldlineBackend` speaks to `worldlined` without touching the
+/// storage directory directly. See README.md, "Integration notes".
 public protocol WorldlineBackend: Sendable {
     func list(worldline: String, prefix: String) throws -> [WorldlineEntry]
     func stat(worldline: String, path: String) throws -> WorldlineAttributes
     func read(worldline: String, path: String, offset: UInt64, length: Int) throws -> Data
     func put(worldline: String, path: String, data: Data) throws
     func write(worldline: String, path: String, offset: UInt64, data: Data) throws
+    func truncate(worldline: String, path: String, size: UInt64) throws
     func delete(worldline: String, paths: [String]) throws
+    func createDirectory(worldline: String, path: String) throws
+    func rename(worldline: String, source: String, target: String) throws
+    func hardLink(worldline: String, source: String, target: String) throws
+    func createSymbolicLink(worldline: String, path: String, target: String) throws
+    func setAttribute(worldline: String, path: String, key: String, value: String) throws
+    func removeAttribute(worldline: String, path: String, key: String) throws
     func logicalOccupancy(worldline: String) throws -> (bytes: UInt64, files: UInt64)
     func worldlines() throws -> [String]
 }
