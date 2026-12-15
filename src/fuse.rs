@@ -1663,7 +1663,7 @@ fn crate_errno(error: &crate::Error) -> i32 {
 fn crate_io_error(error: &crate::Error) -> std::io::Error {
     match error {
         crate::Error::Io(io) => std::io::Error::from_raw_os_error(errno_of(io)),
-        other => std::io::Error::new(std::io::ErrorKind::Other, other.to_string()),
+        other => std::io::Error::other(other.to_string()),
     }
 }
 

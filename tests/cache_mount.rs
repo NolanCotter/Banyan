@@ -141,6 +141,7 @@ fn spawn_mount(
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
+    let _ = child.wait();
     panic!("cache mount helper did not establish the mount in time");
 }
 
@@ -206,6 +207,7 @@ fn writable_native_cache_mount_keeps_caches_out_of_the_volume() {
     let mut toolx = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(true)
         .open(root.join("target/debug/toolx"))
         .unwrap();
     toolx.write_all(b"tool-bytes").unwrap();
@@ -337,6 +339,7 @@ fn writable_native_cache_mount_keeps_caches_out_of_the_volume() {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(true)
             .open(root.join("target/debug/alloc"))
             .unwrap();
         file.write_all(b"0123456789").unwrap();
