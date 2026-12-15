@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Create a Linux release archive from matching, prebuilt engine binaries."""
+import argparse
+from pathlib import Path
+import tempfile
+import tarfile
+from wl_install import bundle
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output",type=Path)
+parser.add_argument("--bin-dir",type=Path,default=Path(__file__).resolve().parents[1]/"target/release")
+args=parser.parse_args()
+with tempfile.TemporaryDirectory() as temp:
+    root=Path(temp)/"worldline-linux"
+    bundle(root,args.bin_dir.resolve())
+    with tarfile.open(args.output,"x:gz") as archive:
+        archive.add(root,arcname=root.name,filter=lambda info: None if "__pycache__" in info.name else info)

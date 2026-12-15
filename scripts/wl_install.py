@@ -1,0 +1,117 @@
+"""Install a self-contained Linux bundle under a user-controlled prefix."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+COMMANDS = ("worldline", "worldline-mcp", "worldline-remote")
+BINARIES = ("afs", "worldlined")
+MODULES = ("wl_install", "wl_project", "wl_race", "wl_sandbox", "wl_dashboard", "wl_backup", "wl_recovery")
+
+
+def diagnostics():
+    return {"linux":sys.platform=="linux","python_3_10":sys.version_info >= (3,10),
+            "git":shutil.which("git"),"fusermount3":shutil.which("fusermount3"),
+            "fuse_device":os.access("/dev/fuse",os.R_OK|os.W_OK)}
+
+
+def bundle(dest, binaries):
+    dest.mkdir(exist_ok=True)
+    for name in BINARIES:
+        source=binaries/name
+        if not os.access(source,os.X_OK):
+            raise RuntimeError(f"missing executable {source}")
+        shutil.copy2(source,dest/name)
+    for name in (*COMMANDS,*(m+".py" for m in MODULES)):
+        shutil.copy2(HERE/name,dest/name)
+    shutil.copytree(HERE/"dashboard",dest/"dashboard")
+    for name in COMMANDS:
+        subprocess.run([dest/name,"--help"],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run([dest/"afs","--version"],check=True,stdout=subprocess.DEVNULL)
+    (dest/".worldline-bundle").write_text("1\n")
+
+
+def install(prefix,remove):
+    library=prefix/"lib/worldline"
+    commands=prefix/"bin"
+    current=library/"current"
+    if remove and not library.exists():
+        return {"removed":False}
+    library.mkdir(parents=True,exist_ok=True)
+    commands.mkdir(parents=True,exist_ok=True)
+    with (library/"install.lock").open("a") as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX)
+        links=[commands/name for name in COMMANDS]
+        for link in links:
+            if os.path.lexists(link) and (not link.is_symlink() or os.readlink(link)!=str(current/link.name)):
+                raise RuntimeError(f"unrelated command at {link}")
+        if os.path.lexists(current) and (not current.is_symlink() or current.resolve().parent!=library.resolve()
+                                         or not current.resolve().name.startswith("build.")):
+            raise RuntimeError("unrecognized current release")
+        if remove:
+            for link in links:
+                link.unlink(missing_ok=True)
+            current.unlink(missing_ok=True)
+            for release in library.glob("build.*"):
+                if not release.is_symlink() and (release/".worldline-bundle").is_file():
+                    shutil.rmtree(release)
+            return {"removed":True,"preserved":"workspace data and unmarked legacy builds"}
+        missing=[key for key,val in diagnostics().items() if not val]
+        if missing:
+            raise RuntimeError("missing "+", ".join(missing)+" — install Git, Python 3.10+, FUSE 3 and allow access to /dev/fuse")
+        binaries=Path(os.environ.get("WORLDLINE_BIN_DIR",HERE))
+        if not (binaries/"worldlined").exists() and "WORLDLINE_BIN_DIR" not in os.environ:
+            forge=Path(os.environ.get("FORGE",Path.home()/".forge/bin/forge"))
+            tool=str(forge) if forge.is_file() else shutil.which("cargo")
+            if not tool:
+                raise RuntimeError("install Forge or Cargo, or use the prebuilt bundle")
+            subprocess.run([tool,"build","--release","--locked","--bin","afs","--bin","worldlined"],
+                           cwd=HERE.parent,check=True)
+            binaries=HERE.parent/"target/release"
+        release=Path(tempfile.mkdtemp(prefix="build.",dir=library))
+        created=[]
+        pending=library/(release.name+".link")
+        try:
+            bundle(release,binaries)
+            pending.symlink_to(release)
+            for link in links:
+                if not link.is_symlink():
+                    link.symlink_to(current/link.name)
+                    created.append(link)
+            os.replace(pending,current)
+        except BaseException:
+            if current.resolve()!=release:
+                for link in created:
+                    link.unlink(missing_ok=True)
+                pending.unlink(missing_ok=True)
+                shutil.rmtree(release)
+            raise
+        return {"installed":str(release),"bin":str(commands),"commands":COMMANDS}
+
+
+def main(argv):
+    op=argv[0]
+    parser=argparse.ArgumentParser(prog="worldline "+op,description=__doc__)
+    if op in ("install","uninstall"):
+        parser.add_argument("--prefix",type=Path,default=Path(os.environ.get("PREFIX",Path.home()/".local")))
+    args=parser.parse_args(argv[1:])
+    if op=="version":
+        engine=HERE/"afs" if (HERE/"afs").exists() else "afs"
+        print("Worldline · "+subprocess.check_output([engine,"--version"],text=True).strip())
+        return 0
+    if op=="doctor":
+        checks=diagnostics()
+        for name in BINARIES:
+            checks[name]=os.access(HERE/name,os.X_OK) or bool(shutil.which(name))
+        print(json.dumps(checks,indent=2))
+        return int(not all(checks.values()))
+    if not args.prefix.is_absolute():
+        raise ValueError("prefix must be absolute")
+    os.umask(0o077)
+    print(json.dumps(install(args.prefix.resolve(), op=="uninstall"),indent=2))

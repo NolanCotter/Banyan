@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Worldline · Project</title>
+<style>
+*{box-sizing:border-box}body{background:#f7f7f2;color:#23251f;font:15px/1.5 system-ui;margin:0}
+main{width:min(1140px,92%);margin:0 auto;padding:36px 0 90px}header,.row{display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap}
+header{border-bottom:1px solid #c9ccc1;padding-bottom:20px;font-size:18px}small,code,select,.meta{font:13px/1.6 monospace;color:#565c53}
+h1{font:normal clamp(42px,6vw,76px)/1.1 Georgia;margin:40px 0 15px;overflow-wrap:anywhere}h2{font-size:19px;font-weight:550;margin:0}
+section{padding:24px 0;border-top:1px solid #c9ccc1;margin-top:32px}button,select{border:1px solid #c6c9c0;background:transparent;padding:9px 14px;border-radius:6px;cursor:pointer;color:inherit}
+button:hover,button[aria-pressed=true],.primary{background:#263b31;color:white}button:disabled{opacity:.48;cursor:default}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:16px;margin:30px 0 42px}
+strong{display:block;font-weight:500;font-size:26px;font-variant-numeric:tabular-nums}
+#agents,#branches{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}#agents button{text-align:left;min-width:150px;flex:1}#agents small{display:block;color:inherit}
+table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:12px 8px;border-bottom:1px solid #dcdfd7;overflow-wrap:anywhere}th{font-size:12px;font-weight:500;color:#555d50}td:first-child{width:50%;font-family:monospace}
+#health{color:#32634b}#error{color:#963b2b;white-space:pre-wrap}#task{font:normal 24px Georgia;margin-top:18px}
+#detail{background:#ededE6;padding:20px;border-radius:8px;overflow:auto}#actions{display:flex;gap:10px}#branches code{border-left:3px solid #89a58b;padding:4px 12px;overflow-wrap:anywhere}
+</style>
+<main><header><b>◩ &nbsp; Worldline</b><span class="meta" id="health">Connecting…</span></header>
+<h1 id="name">Project</h1><div id="error" role="alert"></div><div id="stats"></div>
+<section><div class="row"><h2>Experiments</h2><select id="runs" aria-label="Run history"></select></div>
+<div id="task"></div><div id="agents"></div><div id="detail"></div></section>
+<section><h2>Branches and snapshots</h2><div id="branches"></div></section></main>
+<script>
+const $=id=>document.getElementById(id),token=location.hash.slice(1),headers={Authorization:'Bearer '+token};
+let selected='',run='',busy=false;
+function el(tag,text,parent){let n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+function bytes(n){if(n==null)return '—';let i=0;while(n>=1024&&i<4){n/=1024;i++}return (+n.toFixed(1))+' '+['B','KiB','MiB','GiB','TiB'][i]}
+async function request(path,options={}){let r=await fetch(path,{headers,...options});let data=await r.json();if(!r.ok)throw Error(data.error||'Access denied. Open the full dashboard URL.');return data}
+function render(s){
+ $('name').textContent=s.name;$('health').textContent='Connected · tx '+s.usage.last_tx;
+ $('stats').replaceChildren();for(let [label,value] of [['Files',s.usage.files_in_worldline],['Logical size',bytes(s.usage.logical_bytes_in_worldline)],['Drive allocation',bytes(s.physical)],['Mounted',Object.keys(s.status.mounts).length],['Journal segments',s.usage.journal_segments]]){let d=el('div','',$('stats'));el('small',label,d);el('strong',value,d)}
+ $('branches').replaceChildren();for(let b of s.status.branches)el('code',b+(s.status.mounts[b]?' · mounted':''),$('branches'));
+ $('runs').replaceChildren();$('agents').replaceChildren();$('detail').replaceChildren();
+ if(!s.latest){$('task').textContent='No experiments yet.';$('detail').textContent='Start a race in this project to compare results.';return}
+ run=run||s.latest.id;for(let r of s.history){let opt=el('option',r.id+(r.id===s.latest.id?' · latest':''),$('runs'));opt.value=r.id;opt.selected=r.id===run}
+ $('runs').onchange=()=>{run=$('runs').value;selected='';render(s)};
+ let rows=s.history.find(r=>r.id===run)?.results||[];$('task').textContent=run===s.latest.id?s.latest.task:'Archived experiment';
+ let a=rows.find(x=>x.agent===selected)||rows[0];if(!a)return;
+ for(let r of rows){let btn=el('button',r.agent,$('agents'));btn.setAttribute('aria-pressed',r===a);el('small',r.provider+' · '+r.status,btn);el('small',(r.changes||[]).length+' files · '+(r.benchmark?.seconds??r.run?.seconds??'—')+' s',btn);btn.onclick=()=>{selected=r.agent;render(s)}}
+ let top=el('div','',$('detail'));top.className='row';el('code',a.branch,top);let actions=el('div','',top);actions.id='actions';
+ if(run===s.latest.id&&a.status==='ready')for(let op of ['Reject','Accept']){let b=el('button',op,actions);if(op==='Accept')b.className='primary';b.onclick=async()=>{if(!confirm(op+' '+a.agent+' in '+run+'?'))return;b.disabled=true;try{await request('/'+op.toLowerCase(),{method:'POST',body:JSON.stringify({agent:a.agent,run})});await refresh()}catch(e){$('error').textContent=e.message}finally{b.disabled=false}}}
+ if(a.error)el('p',a.error,$('detail'));let table=el('table','',$('detail'));let head=el('tr','',table);for(let k of ['Path','Change','Base','Result'])el('th',k,head);
+ for(let d of a.changes||[]){let tr=el('tr','',table);for(let v of [d.path,d.kind,bytes(d.left_size),bytes(d.right_size)])el('td',v,tr)}
+}
+async function refresh(){if(busy)return;busy=true;try{render(await request('/state'))}catch(e){$('health').textContent='Disconnected';$('error').textContent=e.message}finally{busy=false}}
+refresh();setInterval(refresh,10000)
+</script></html>

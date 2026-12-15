@@ -1,34 +1,4 @@
 #!/usr/bin/env bash
-# Install a local, versioned tool set without replacing the user's afs.
 set -euo pipefail
-umask 077
-cd "$(dirname "$0")/.."
-prefix=${PREFIX:-$HOME/.local}
-[[ $prefix = /* ]] || { echo "PREFIX must be absolute" >&2; exit 2; }
-for tool in python3 fusermount3; do command -v "$tool" >/dev/null; done
-python3 -c 'import sys; assert sys.version_info >= (3, 9)'
-if [[ -z ${WORLDLINE_BIN_DIR:-} ]]; then
-    "${FORGE:-$HOME/.forge/bin/forge}" build --locked --release --bin afs --bin worldlined
-fi
-bin=${WORLDLINE_BIN_DIR:-target/release}
-mkdir -p "$prefix/lib/worldline" "$prefix/bin"
-commands=(worldline worldline-mcp worldline-remote)
-for name in "${commands[@]}"; do
-    dst=$prefix/bin/$name
-    if [[ -e $dst || -L $dst ]]; then
-        [[ $(readlink "$dst" || true) == "$prefix/lib/worldline/current/$name" ]] ||
-            { echo "Refusing to replace unrelated $dst" >&2; exit 1; }
-    fi
-done
-release=$(mktemp -d "$prefix/lib/worldline/build.XXXXXXXX")
-install -m 755 "$bin/afs" "$bin/worldlined" "$release/"
-for name in "${commands[@]}"; do
-    install -m 755 "scripts/$name" "$release/"
-    "$release/$name" --help >/dev/null
-done
-ln -s "$release" "$release.link"
-mv -T "$release.link" "$prefix/lib/worldline/current"
-for name in "${commands[@]}"; do
-    [[ -L $prefix/bin/$name ]] || ln -s "$prefix/lib/worldline/current/$name" "$prefix/bin/$name"
-done
-echo "Installed ${commands[*]} in $prefix/bin ($release)"
+command -v python3 >/dev/null || { echo 'Install Python 3.10 or newer.' >&2; exit 2; }
+exec "$(dirname "$0")/worldline" install "$@"
