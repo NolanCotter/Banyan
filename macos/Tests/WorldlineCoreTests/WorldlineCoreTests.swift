@@ -209,6 +209,53 @@ final class LoginItemPolicyTests: XCTestCase {
     }
 }
 
+final class PosixDirectoryMarkerTests: XCTestCase {
+    func testMarkerClassificationMatchesFUSEValues() {
+        // Wire values mirror POSIX_DIR_ATTR handling in src/fuse.rs:
+        // exact, case-sensitive match on "dir" only.
+        XCTAssertTrue(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "dir"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "symlink"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "fifo"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "DIR"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: [:]))
+    }
+
+    func testEntryAndAttributesExposeMarker() {
+        let marker = WorldlineEntry(
+            path: "notes", objectID: 9, size: 0, modifiedTx: 2,
+            attrs: ["agentfs.posix.type": "dir"])
+        XCTAssertTrue(marker.isDirectoryMarker)
+
+        // Default attrs keeps pre-existing entry constructions valid and
+        // classifies plain files as files.
+        let plain = WorldlineEntry(path: "notes/readme.txt", objectID: 10, size: 5, modifiedTx: 2)
+        XCTAssertFalse(plain.isDirectoryMarker)
+        XCTAssertEqual(plain.attrs, [:])
+
+        let attrs = WorldlineAttributes(
+            path: "notes", objectID: 9, size: 0, createdTx: 1, modifiedTx: 2,
+            attrs: ["agentfs.posix.type": "dir"])
+        XCTAssertTrue(attrs.isDirectoryMarker)
+    }
+
+    func testDecodeListCarriesMarkerAttrs() throws {
+        // `ls --json` emits every AgentFS object, including the empty
+        // directory-marker objects the Linux FUSE mount creates; the
+        // projection must not drop their attrs (that is what made empty
+        // directories surface as files in Finder).
+        let json = """
+        [{"path":"notes","object":9,"size":0,"chunk_count":0,
+          "attrs":{"agentfs.posix.type":"dir"},"provenance":[],"created_tx":1,"modified_tx":2},
+         {"path":"notes/readme.txt","object":10,"size":5,"chunk_count":1,
+          "attrs":{},"provenance":[],"created_tx":1,"modified_tx":2}]
+        """
+        let entries = try AfsCLIResponse.decodeList(Data(json.utf8))
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries.first { $0.path == "notes" }?.isDirectoryMarker, true)
+        XCTAssertEqual(entries.first { $0.path == "notes/readme.txt" }?.isDirectoryMarker, false)
+    }
+}
+
 final class AfsCLICommandTests: XCTestCase {
     func testArgvShapes() {
         XCTAssertEqual(

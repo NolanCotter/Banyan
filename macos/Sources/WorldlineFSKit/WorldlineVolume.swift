@@ -18,7 +18,11 @@
     /// - No directory creation, rename, symlinks, hard links, or xattrs:
     ///   the `afs` CLI exposes no such verbs (verified in
     ///   `src/bin/afs.rs`), and AgentFS directories are implicit path
-    ///   prefixes, so those operations reply `ENOTSUP`.
+    ///   prefixes, so those operations reply `ENOTSUP`. Explicit
+    ///   directory-marker objects created by the Linux FUSE mount are
+    ///   recognized as directories on the read/remove side (see
+    ///   `PosixObjectMarker` in WorldlineCore); creating one from macOS
+    ///   still needs marker-attribute write support in the backend.
     /// - Writes use one engine range transaction per callback.
     final class WorldlineVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler {
         let worldline: String
@@ -154,6 +158,16 @@
             switch type {
             case .file:
                 do {
+                    // A lookup failure must not be treated as permission to overwrite.
+                    let entries = try backend.list(worldline: worldline, prefix: child)
+                    if entries.contains(where: { $0.path.hasPrefix(child + "/") || ($0.path == child && $0.isDirectoryMarker) }) {
+                        reply(nil, POSIXError(.EISDIR))
+                        return
+                    }
+                    if entries.contains(where: { $0.path == child }) {
+                        reply(nil, POSIXError(.EEXIST))
+                        return
+                    }
                     try backend.put(worldline: worldline, path: child, data: Data())
                     let item = WorldlineItem(path: child, isDirectory: false, objectID: 0)
                     // Re-stat so the returned item carries the real object ID.
@@ -179,17 +193,25 @@
         func removeItem(_ item: FSItem, named name: FSFileName, from directory: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSRemoveItemResult?, (any Error)?) -> Void) {
             guard let dir = directory as? WorldlineItem, let childName = name.string,
                 let child = WorldlinePath.child(of: dir.path, name: childName),
-                resolve(path: child) != nil
+                let resolved = resolve(path: child)
             else {
                 reply(nil, POSIXError(.ENOENT))
                 return
             }
             do {
+                if resolved.isDirectory {
+                    let prefix = child + "/"
+                    let entries = try backend.list(worldline: worldline, prefix: prefix)
+                    if entries.contains(where: { $0.path.hasPrefix(prefix) }) {
+                        reply(nil, POSIXError(.ENOTEMPTY))
+                        return
+                    }
+                }
                 try backend.delete(worldline: worldline, paths: [child])
                 invalidateStatisticsCache()
                 reply(
                     FSRemoveItemResult(
-                        itemAttributes: attributes(for: WorldlineItem(path: child, isDirectory: false, objectID: 0)),
+                        itemAttributes: attributes(for: resolved),
                         directoryAttributes: attributes(for: dir),
                         freeSpace: nil
                     ), nil)
@@ -318,6 +340,13 @@
                 return nil
             }
             if let attrs = try? backend.stat(worldline: worldline, path: path) {
+                // Explicit directory markers (created by the Linux FUSE
+                // mount) are real AgentFS objects of size 0. Without this
+                // check they resolve as empty files: Finder cannot open
+                // them as folders and enumeration treats them as files.
+                if attrs.isDirectoryMarker {
+                    return WorldlineItem(path: path, isDirectory: true, objectID: attrs.objectID)
+                }
                 return WorldlineItem(path: path, isDirectory: false, objectID: attrs.objectID)
             }
             // Implicit directory: any entry under `path/`.
@@ -343,9 +372,19 @@
                 if let slash = remainder.firstIndex(of: "/") {
                     let dirComponent = String(remainder[..<slash])
                     let dirPath = prefix + dirComponent
-                    directories[dirPath] = WorldlineItem(
-                        path: dirPath, isDirectory: true,
-                        objectID: directoryObjectID(for: dirPath))
+                    // Never overwrite an existing entry here: an explicit
+                    // marker for the same directory (handled below) must
+                    // win over this synthesized implicit one, whichever
+                    // order the backend lists them in, so the directory
+                    // keeps the marker's real object ID.
+                    if directories[dirPath] == nil {
+                        directories[dirPath] = WorldlineItem(
+                            path: dirPath, isDirectory: true,
+                            objectID: directoryObjectID(for: dirPath))
+                    }
+                } else if entry.isDirectoryMarker {
+                    directories[entry.path] = WorldlineItem(
+                        path: entry.path, isDirectory: true, objectID: entry.objectID)
                 } else {
                     files[entry.path] = WorldlineItem(
                         path: entry.path, isDirectory: false, objectID: entry.objectID)
