@@ -2267,6 +2267,21 @@ fn drain_pipe_bounded(
     })
 }
 
+struct ProgressClock {
+    bytes: u64,
+    last_move: Instant,
+}
+
+impl ProgressClock {
+    fn stalled(&mut self, now: Instant, bytes: u64, stall: std::time::Duration) -> bool {
+        if bytes != self.bytes {
+            self.bytes = bytes;
+            self.last_move = now;
+        }
+        now.duration_since(self.last_move) >= stall
+    }
+}
+
 /// Poll a spawned child to exit while its pipes drain on side threads.
 /// Byte caps alone cannot bound an exchange — a peer that stops
 /// answering produces no traffic — so liveness is judged by `progress`
@@ -2282,8 +2297,10 @@ fn wait_on_progress(
     context: &str,
 ) -> Result<(std::process::ExitStatus, bool)> {
     let start = Instant::now();
-    let mut last_progress = progress.load(std::sync::atomic::Ordering::Relaxed);
-    let mut last_move = start;
+    let mut clock = ProgressClock {
+        bytes: progress.load(std::sync::atomic::Ordering::Relaxed),
+        last_move: start,
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok((status, false)),
@@ -2292,11 +2309,7 @@ fn wait_on_progress(
         }
         let now = Instant::now();
         let moved = progress.load(std::sync::atomic::Ordering::Relaxed);
-        if moved != last_progress {
-            last_progress = moved;
-            last_move = now;
-        }
-        let stalled = now.duration_since(last_move) >= stall;
+        let stalled = clock.stalled(now, moved, stall);
         let expired = hard.is_some_and(|limit| now.duration_since(start) >= limit);
         if stalled || expired {
             let _ = child.kill();
@@ -7862,6 +7875,18 @@ fn erasure_fault_armed(point: &str) -> bool {
 }
 
 fn erasure_fault(point: &str) {
+    #[cfg(test)]
+    if std::env::var("AGENTFS_TEST_PAUSE").as_deref() == Ok(point) {
+        use std::io::{Read, Write};
+        static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if PAUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // The parent owns stdin: dropping it on failure also releases the child.
+        println!("ready:{point}");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+    }
     if erasure_fault_armed(point) {
         std::process::exit(137);
     }
@@ -7872,7 +7897,7 @@ fn erasure_fault(point: &str) {
     if std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(&format!("{point}-slow")) {
         let ms = std::env::var("AGENTFS_ERASURE_FAULT_SLEEP_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.replace('_', "").parse::<u64>().ok())
             .unwrap_or(1_500);
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
@@ -11059,6 +11084,80 @@ fn erasure_gather_sites(
     if manifests.is_empty() {
         return Err(anyhow!("no erasure manifests found on any reachable site"));
     }
+    // Generation completeness: a spread announces its intended
+    // generation — every planned file mapped to its content key — on
+    // every site before committing anything. A generation with a
+    // visible intent is complete only when every planned file's content
+    // is durably committed; otherwise the writer died mid-commit and
+    // its manifests are residue, not commit evidence. Per-file
+    // arbitration without this check would publish the committed
+    // prefix of a partial generation, tearing the tree across
+    // generation boundaries. Generations with no visible intent either
+    // completed (the intent is withdrawn after the confirm) or predate
+    // intents — their manifests are the durable evidence.
+    let mut generation_intents: BTreeMap<(u64, String), Vec<Option<ErasureIntent>>> =
+        BTreeMap::new();
+    for slot in sites.iter().flatten() {
+        let (_, site) = slot;
+        let Ok(names) = site.list_intent_names() else {
+            continue;
+        };
+        for name in names {
+            let Some((epoch, writer)) = erasure_intent_name(&name) else {
+                continue;
+            };
+            let parsed = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+                Ok(Some(bytes)) => serde_json::from_slice::<ErasureIntent>(&bytes).ok(),
+                _ => None,
+            };
+            generation_intents
+                .entry((epoch, writer))
+                .or_default()
+                .push(parsed);
+        }
+    }
+    let mut incomplete_generations: std::collections::BTreeSet<(u64, String)> =
+        std::collections::BTreeSet::new();
+    for ((epoch, writer), evidence) in &generation_intents {
+        // An intent object named but unreadable is unverifiable evidence
+        // of the generation's shape — refuse to trust its files rather
+        // than guess completeness.
+        if evidence.iter().any(Option::is_none) {
+            incomplete_generations.insert((*epoch, writer.clone()));
+            continue;
+        }
+        let Some(intent) = evidence.iter().flatten().next() else {
+            continue;
+        };
+        let mut complete = true;
+        for (relative, planned_key) in &intent.files {
+            let required = planned_key
+                .get("data")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::MAX) as usize;
+            // Replication of the planned *content* on distinct sites,
+            // at any seniority: a later spread adopting the file leaves
+            // the bytes durable under an older generation's name, which
+            // is exactly what adoption means.
+            let mut positions = std::collections::BTreeSet::new();
+            if let Some(entries) = manifests.get(relative) {
+                for (_, _, position, entry) in entries {
+                    if let Some(manifest) = &entry.manifest {
+                        if erasure_manifest_key(manifest) == *planned_key {
+                            positions.insert(*position);
+                        }
+                    }
+                }
+            }
+            if positions.len() < required {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            incomplete_generations.insert((*epoch, writer.clone()));
+        }
+    }
     fs::create_dir_all(output)?;
     let mut files = 0usize;
     let mut files_incomplete = 0usize;
@@ -11067,6 +11166,7 @@ fn erasure_gather_sites(
     'file: for (relative, locations) in &manifests {
         validate_erasure_relative(relative)
             .map_err(|detail| anyhow!("manifest tree produced {detail}"))?;
+
         // Fencing resolution: the highest-epoch manifest wins; a stale
         // writer's late commit under a lower epoch is shadowed, never
         // able to overwrite the winner. Two writers can land in the SAME
@@ -11133,6 +11233,17 @@ fn erasure_gather_sites(
             let Some(manifest) = &parsed[index] else {
                 continue;
             };
+            // A generation proven incomplete by its own residual intent
+            // never became commit evidence: its manifests cannot win
+            // here. They still counted toward their content key's
+            // physical replication above — a complete generation
+            // adopting the same content relies on exactly those bytes —
+            // but the partial generation itself must never serve.
+            if let Some(w) = &locations[index].1 {
+                if incomplete_generations.contains(&(locations[index].0, w.clone())) {
+                    continue;
+                }
+            }
             // Arithmetic validity is a candidacy requirement, not a
             // post-winner filter: a manifest whose shard counts can
             // never decode must not shadow the next committed
@@ -15077,12 +15188,22 @@ mod tests {
         output
     }
 
+    // A concurrent build can replace the pathname returned by current_exe.
+    // Direct exec on Linux can reopen the running image even after unlink.
+    fn stable_child_exe() -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/self/exe").exists() {
+            return "/proc/self/exe".into();
+        }
+        std::env::current_exe().unwrap()
+    }
+
     fn erasure_spawn_child(
         test_name: &str,
         root: &std::path::Path,
         envs: &[(&str, &str)],
     ) -> std::process::Child {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut command = std::process::Command::new(stable_child_exe());
         command
             .args([
                 format!("tests::{test_name}"),
@@ -15098,8 +15219,46 @@ mod tests {
             .stderr(std::process::Stdio::piped());
         for (key, value) in envs {
             command.env(key, value);
+            if *key == "AGENTFS_TEST_PAUSE" {
+                command.stdin(std::process::Stdio::piped());
+            }
         }
         command.spawn().unwrap()
+    }
+
+    fn await_phase(child: &mut std::process::Child, phase: &str) {
+        use std::io::{BufRead, BufReader, Read};
+        let marker = format!("ready:{phase}");
+        // libtest may prefix the first line with the test name.
+        for line in BufReader::new(child.stdout.as_mut().unwrap()).lines() {
+            if line.unwrap().ends_with(&marker) {
+                return;
+            }
+        }
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        panic!("child exited before {phase}: {:?}: {err}", child.wait());
+    }
+
+    fn resume_phase(child: &mut std::process::Child) {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(b"+").unwrap();
+    }
+
+    fn assert_fault_exit(child: std::process::Child, seconds: u64, phase: &str) {
+        let out = erasure_wait_bounded(child, std::time::Duration::from_secs(seconds));
+        assert_eq!(
+            out.status.code(),
+            Some(137),
+            "missed {phase}: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// Child arm for the racing-claim tests: spread the input named by
@@ -15193,7 +15352,7 @@ mod tests {
         root: &std::path::Path,
         fault: &str,
     ) -> std::process::ExitStatus {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(stable_child_exe())
             .args([
                 format!("tests::{test_name}"),
                 "--exact".to_string(),
@@ -15771,7 +15930,7 @@ mod tests {
         // Child spreads with a 1.5s pause after every manifest commit —
         // a wide deterministic window where a.txt is committed on fewer
         // than data sites.
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(stable_child_exe())
             .args([
                 "tests::erasure_gather_during_live_spread_sees_committed_snapshot",
                 "--exact",
@@ -17349,15 +17508,15 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         erasure_seed_expired_lease(&root, &sites, 4);
 
-        // alpha commits generation e5 (input a) cleanly.
+        // These live writers test visibility, not expiry. Use the normal
+        // coordination lease: a loaded host can spend >2s in arbitration.
+        // Alpha commits generation e5 (input a) cleanly.
         let alpha = erasure_spawn_child(
             "erasure_containment_battery_commit_paths",
             &root,
             &[
                 ("AGENTFS_CHILD_WRITER", "w-alpha"),
                 ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
             ],
         );
         let out_alpha = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -17376,8 +17535,6 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-beta"),
                 ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
             ],
         );
@@ -17455,8 +17612,6 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-alpha"),
                 ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
             ],
         );
         let out_alpha2 = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
@@ -17467,8 +17622,6 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-beta"),
                 ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:3:w-alpha"),
             ],
         );
@@ -17513,22 +17666,18 @@ mod tests {
         let third = erasure_divergent_input(&root, "third");
         let sites = erasure_fault_local_sites(&root);
         erasure_seed_expired_lease(&root, &sites, 4);
-        let zombie = erasure_spawn_child(
+        let mut zombie = erasure_spawn_child(
             "erasure_containment_battery_recovery_paths",
             &root,
             &[
                 ("AGENTFS_CHILD_WRITER", "w-zombie"),
                 ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+                ("AGENTFS_TEST_PAUSE", "confirm-mid"),
             ],
         );
-        assert!(
-            erasure_wait_epoch_manifests(&root, 5, std::time::Duration::from_secs(120)),
-            "zombie must commit e5 manifests before suspension"
-        );
+        await_phase(&mut zombie, "confirm-mid");
         let beta = erasure_spawn_child(
             "erasure_containment_battery_recovery_paths",
             &root,
@@ -17541,8 +17690,9 @@ mod tests {
                 ("AGENTFS_CHILD_WAIT_MS", "60_000"),
             ],
         );
-        let out_zombie = erasure_wait_bounded(zombie, std::time::Duration::from_secs(240));
         let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
+        resume_phase(&mut zombie);
+        let out_zombie = erasure_wait_bounded(zombie, std::time::Duration::from_secs(240));
         let oks = [out_zombie.status.success(), out_beta.status.success()]
             .iter()
             .filter(|ok| **ok)
@@ -17590,14 +17740,13 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-alpha"),
                 ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
             ],
         );
+        let output = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
         assert!(
-            erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240))
-                .status
-                .success()
+            output.status.success(),
+            "partial scenario setup: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         // beta (blind to alpha) claims e6, then dies after the first
         // manifest commit: a.txt's newest claim is e6 on one site only —
@@ -17608,14 +17757,13 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-beta"),
                 ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
                 ("AGENTFS_ERASURE_FAULT", "post-manifest"),
             ],
         );
-        let out_beta2 = erasure_wait_bounded(beta2, std::time::Duration::from_secs(240));
-        assert_eq!(out_beta2.status.code(), Some(137));
+        assert_fault_exit(beta2, 240, "post-manifest");
         let output = root2.join("g");
         let report =
             super::erasure_gather_sites(&erasure_fault_mapped_sites(&root2), &output).unwrap();
@@ -17642,7 +17790,9 @@ mod tests {
             format!("{err:#}").contains("Fenced"),
             "prune over live residue must refuse Fenced, got {err:#}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // The dead writer's lease stays live for its full TTL (10s above):
+        // prune must keep refusing until that deadline actually passes.
+        std::thread::sleep(std::time::Duration::from_millis(11_000));
         // After expiry the shadowed generations still survive: e6's
         // under-replicated residue is kept-shadowed, and e5's sealed
         // manifests are the quorate winner.
@@ -18750,7 +18900,7 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         erasure_seed_expired_lease(&root, &sites, 4);
         // Zombie: commits e5 manifests, suspends mid-confirm.
-        let alpha = erasure_spawn_child(
+        let mut alpha = erasure_spawn_child(
             "erasure_triple_fault_battery",
             &root,
             &[
@@ -18758,13 +18908,10 @@ mod tests {
                 ("AGENTFS_CHILD_INPUT", "a"),
                 ("AGENTFS_CHILD_TTL_MS", "2_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "9_000"),
+                ("AGENTFS_TEST_PAUSE", "confirm-mid"),
             ],
         );
-        // Loaded-host bound: the zombie child's confirm-mid-slow sleep is
-        // 9s, but a full spread of SSH-free local ops under heavy gate load
-        // can stretch minutes (observed: 120s bound exceeded at load ~9).
+        await_phase(&mut alpha, "confirm-mid");
         assert!(erasure_wait_epoch_manifests(
             &root,
             5,
@@ -18777,18 +18924,13 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-beta"),
                 ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
                 ("AGENTFS_ERASURE_FAULT", "confirm-pre"),
             ],
         );
-        assert_eq!(
-            erasure_wait_bounded(beta, std::time::Duration::from_secs(240))
-                .status
-                .code(),
-            Some(137)
-        );
+        assert_fault_exit(beta, 240, "confirm-pre");
         // Torn coordination object on one site.
         for dir in std::fs::read_dir(root.join("s1")).unwrap().flatten() {
             let name = dir.file_name().to_string_lossy().into_owned();
@@ -18832,6 +18974,7 @@ mod tests {
                 },
             )
         });
+        resume_phase(&mut alpha);
         let out_prune = erasure_wait_bounded(prune_child, std::time::Duration::from_secs(120));
         let rep = repair.join().unwrap();
         let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -19494,18 +19637,13 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-alpha"),
                 ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
+                ("AGENTFS_CHILD_TTL_MS", "10_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_FAULT", "post-manifest"),
             ],
         );
-        assert_eq!(
-            erasure_wait_bounded(killed, std::time::Duration::from_secs(120))
-                .status
-                .code(),
-            Some(137)
-        );
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_fault_exit(killed, 120, "post-manifest");
+        std::thread::sleep(std::time::Duration::from_secs(11));
         // Prune child with backwards clock dies mid-apply (or finishes —
         // the kill point may not be reached if it refuses first).
         let prune = erasure_spawn_child(
@@ -19970,7 +20108,7 @@ mod tests {
 
         // ---- backwards-clock contender + parent-side manifest tear on
         // an SSH-managed dir + honest holder over mixed sites.
-        let holder = erasure_spawn_child(
+        let mut holder = erasure_spawn_child(
             "erasure_mixed_step_battery",
             root,
             &[
@@ -19978,11 +20116,10 @@ mod tests {
                 ("AGENTFS_CHILD_INPUT", "a"),
                 ("AGENTFS_CHILD_TTL_MS", "60_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "15_000"),
+                ("AGENTFS_TEST_PAUSE", "intent-settle"),
             ],
         );
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        await_phase(&mut holder, "intent-settle");
         let started = std::time::Instant::now();
         let stepped = erasure_spawn_child(
             "erasure_mixed_step_battery",
@@ -19997,12 +20134,14 @@ mod tests {
             ],
         );
         let out_s = erasure_wait_bounded(stepped, std::time::Duration::from_secs(300));
+        resume_phase(&mut holder);
         let elapsed = started.elapsed();
         assert!(
             out_s.status.success()
                 || erasure_is_typed_refusal(&String::from_utf8_lossy(&out_s.stderr))
                 || out_s.status.code() == Some(137),
-            "mixed backwards contender must be typed: {}",
+            "mixed backwards contender must be typed: {}: {}",
+            out_s.status,
             String::from_utf8_lossy(&out_s.stderr)
         );
         assert!(
@@ -20383,38 +20522,57 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         erasure_fault_fixture(&root);
         let sites = erasure_fault_local_sites(&root);
-        let root_w = root.clone();
-        let spread = std::thread::spawn(move || {
-            let sites = erasure_fault_local_sites(&root_w);
-            super::erasure_spread_opts(
-                &root_w.join("tree"),
-                &sites,
-                3,
-                2,
-                &erasure_coord_opts("w-alpha"),
-            )
-        });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // Take s4 down mid-spread.
+        let mut spread = erasure_spawn_child(
+            "erasure_quorum_boundary_battery",
+            &root,
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-alpha"),
+                ("AGENTFS_TEST_PAUSE", "pre-commit"),
+            ],
+        );
+        await_phase(&mut spread, "pre-commit");
+        // All sites have published intent. Remove access before placement,
+        // not during setup or after a fast writer has already finished.
         use std::os::unix::fs::PermissionsExt;
         let s4 = root.join("s4");
-        let _ = std::fs::set_permissions(&s4, std::fs::Permissions::from_mode(0o000));
-        let res = spread.join().unwrap();
-        let _ = std::fs::set_permissions(&s4, std::fs::Permissions::from_mode(0o755));
-        match &res {
-            Ok(_) => {}
-            Err(err) => assert!(
-                erasure_is_typed_refusal(&format!("{err:#}")),
-                "(d) spread over a lost site must refuse typed, got {err:#}"
-            ),
-        }
+        let permissions = std::fs::metadata(&s4).unwrap().permissions();
+        std::fs::set_permissions(&s4, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let inaccessible = std::fs::read_dir(&s4).is_err();
+        resume_phase(&mut spread);
+        let out = erasure_wait_bounded(spread, std::time::Duration::from_secs(120));
+        std::fs::set_permissions(&s4, permissions).unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            (!inaccessible && out.status.success())
+                || (out.status.code() == Some(2) && erasure_is_typed_refusal(&err)),
+            "(d) spread over a lost site must refuse typed, got {}: {err}",
+            out.status
+        );
         // Gather must stay lawful with s4 back: sealed bytes or absent.
+        // The faulted generation never completed — its residual intent
+        // proves sub/b.bin was planned but never committed — so no file
+        // from it may serve. Lawful outcomes: a gather error, or an
+        // output without the partial generation's files (a.txt absent
+        // and reported blocked). Serving a.txt alone would be the torn
+        // tree this assertion exists to forbid.
         let output = root.join("g");
-        if super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output).is_ok() {
-            assert_eq!(
-                erasure_tree_map(&output),
-                erasure_tree_map(&root.join("tree"))
-            );
+        if let Ok(report) = super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output)
+        {
+            let tree = erasure_tree_map(&output);
+            if tree == erasure_tree_map(&root.join("tree")) {
+                // The generation somehow completed despite the loss —
+                // serving it whole is the other lawful outcome.
+            } else {
+                assert!(
+                    !tree.contains_key("a.txt"),
+                    "(d) partial generation must not serve: a.txt present without sub/b.bin"
+                );
+                assert_eq!(
+                    report["files_blocked"],
+                    serde_json::json!(["a.txt"]),
+                    "(d) a.txt must be reported blocked, not silently served or dropped"
+                );
+            }
         }
         // Clean spread after the loss converges byte-identically.
         super::erasure_spread_opts(
@@ -23252,10 +23410,12 @@ mod tests {
     /// survive while silent stalls die.
     #[test]
     fn remote_progressing_exchange_is_not_killed() {
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("i=0; while [ $i -lt 6 ]; do echo tick; i=$((i+1)); sleep 0.4; done")
-            .stdin(std::process::Stdio::null())
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -23266,20 +23426,34 @@ mod tests {
             4096,
             progress.clone(),
         );
-        // Runs ~2.4s total with output every 0.4s — never idle for the
-        // 1s stall bound.
-        let (status, timed_out) = super::wait_on_progress(
-            &mut child,
-            &progress,
-            std::time::Duration::from_secs(1),
-            None,
-            "progressing test child",
-        )
-        .unwrap();
+        // Drive a real pipe, but advance the watchdog's clock only after
+        // each byte count is observed. Scheduler latency is not peer silence.
+        let mut input = child.stdin.take().unwrap();
+        let start = Instant::now();
+        let mut clock = super::ProgressClock {
+            bytes: 0,
+            last_move: start,
+        };
+        let stall = Duration::from_secs(1);
+        for tick in 1..=6 {
+            input.write_all(b"tick\n").unwrap();
+            while progress.load(Ordering::Relaxed) < tick * 5 {
+                assert!(start.elapsed() < Duration::from_secs(30), "pipe stalled");
+                std::thread::yield_now();
+            }
+            let now = start + Duration::from_millis(tick * 400);
+            assert!(!clock.stalled(now, progress.load(Ordering::Relaxed), stall));
+            assert!(!clock.stalled(now + Duration::from_millis(399), tick * 5, stall));
+        }
+        assert!(clock.stalled(start + Duration::from_millis(3400), 30, stall));
+        drop(input);
+        let (status, timed_out) =
+            super::wait_on_progress(&mut child, &progress, stall, None, "progressing test child")
+                .unwrap();
         let (bytes, _) = drain.join().unwrap_or_default();
         assert!(!timed_out, "moving traffic must never trip the stall bound");
         assert!(status.success());
-        assert!(!bytes.is_empty(), "progress bytes must be collected");
+        assert_eq!(bytes, b"tick\n".repeat(6));
     }
 
     /// Forged/corrupt coordination metadata under rotation and respread
@@ -25257,7 +25431,11 @@ mod tests {
             &[
                 ("AGENTFS_CHILD_WRITER", "w-alpha"),
                 ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
+                // The 12s confirm-mid stall must not outlast the lease:
+                // correct fencing forfeits a writer whose deadline passes
+                // between renewals, so a live-collision scenario needs
+                // TTL comfortably above the stall.
+                ("AGENTFS_CHILD_TTL_MS", "30_000"),
                 ("AGENTFS_CHILD_WAIT_MS", "30_000"),
                 ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
                 ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
