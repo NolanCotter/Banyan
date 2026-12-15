@@ -7644,6 +7644,36 @@ impl ErasureSite {
     /// Top-level `intent-*.json` names — the pre-commit announcements.
     /// Names only; callers read the objects they care about.
     fn list_intent_names(&self) -> Result<Vec<String>> {
+        self.list_prefixed_coord_names("intent-")
+    }
+
+    /// Keep the plan visible to gather after removing it from arbitration.
+    /// A failed publication leaves the source intact. Never overwrite
+    /// differing evidence from an earlier incarnation of the same name.
+    fn retire_intent(&self, name: &str, observed: Option<&[u8]>) -> Result<()> {
+        let tombstone = format!("tombstone-{name}");
+        let body = observed.unwrap_or(br#"{"unreadable":true}"#);
+        match self.read_object_bounded(&tombstone, MAX_COORD_OBJECT_BYTES)? {
+            None => self.write_object_atomic("reaper", &tombstone, body)?,
+            Some(previous) if previous == body => {}
+            Some(_) => return Ok(()),
+        }
+        // A renewal during publication invalidates the reaper's observation.
+        if let Ok(current) = self.read_object_bounded(name, MAX_COORD_OBJECT_BYTES) {
+            if current.as_deref() != observed {
+                return Ok(());
+            }
+        } else if observed.is_some() {
+            return Ok(());
+        }
+        self.remove_object(name)
+    }
+
+    fn list_tombstone_names(&self) -> Result<Vec<String>> {
+        self.list_prefixed_coord_names("tombstone-intent-")
+    }
+
+    fn list_prefixed_coord_names(&self, prefix: &str) -> Result<Vec<String>> {
         match self {
             ErasureSite::Local(root) => {
                 let mut names = Vec::new();
@@ -7660,7 +7690,7 @@ impl ErasureSite {
                             })?;
                             let name = entry.file_name();
                             let Some(name) = name.to_str() else { continue };
-                            if name.starts_with("intent-") && name.ends_with(".json") {
+                            if name.starts_with(prefix) && name.ends_with(".json") {
                                 names.push(name.to_string());
                             }
                         }
@@ -7679,9 +7709,10 @@ impl ErasureSite {
             }
             ErasureSite::Remote { path, .. } => {
                 let script = format!(
-                    "if [ -d {p} ]; then cd {p} && find . -maxdepth 1 -type f -name 'intent-*.json' -printf '%f
+                    "if [ -d {p} ]; then cd {p} && find . -maxdepth 1 -type f -name '{prefix}*.json' -printf '%f
 '; fi",
-                    p = shell_quote(path)
+                    p = shell_quote(path),
+                    prefix = prefix
                 );
                 let reply = self.remote_reply_capped(&script, MAX_LISTING_REPLY_BYTES)?;
                 if reply.truncated || !reply.status.success() {
@@ -9050,17 +9081,17 @@ fn claim_lease_set(
                                                 .state
                                                 == DeadlineState::Dead
                                             {
-                                                let _ = site.remove_object(&name);
+                                                let _ = site.retire_intent(&name, Some(&bytes));
                                             }
                                         }
                                         Err(_) if unverifiable(tracker) => {
-                                            let _ = site.remove_object(&name);
+                                            let _ = site.retire_intent(&name, Some(&bytes));
                                         }
                                         Err(_) => {}
                                     }
                                 }
                                 Err(_) if unverifiable(tracker) => {
-                                    let _ = site.remove_object(&name);
+                                    let _ = site.retire_intent(&name, None);
                                 }
                                 _ => {}
                             }
@@ -9273,6 +9304,9 @@ fn release_coordination(
         if ours {
             let _ = site.remove_object(&intent_rel);
         }
+        // Tombstones belong to earlier, potentially different plans.
+        // Even a pre-publication failure calls this cleanup. Gather can
+        // independently establish quorum for a retained plan.
     }
 }
 
@@ -10285,6 +10319,8 @@ fn erasure_spread_inner(
             });
             erasure_fault("post-manifest");
         }
+        #[cfg(test)]
+        erasure_fault("post-file");
     }
     // Site index markers let `erasure-gather --site` map each site back to
     // its shard index even when given a subset or a different order.
@@ -10781,6 +10817,15 @@ fn erasure_prune_sites(
     // must join the keep set so a verdict cannot orphan its own proof.
     let mut justified_shards: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    // Prune must not delete a fallback that gather still needs. A
+    // decodable file alone does not establish a complete generation.
+    let (scan_failed, incomplete) = incomplete_erasure_generations(sites.iter(), |relative| {
+        by_rel
+            .get(relative)
+            .into_iter()
+            .flatten()
+            .map(|(index, entry)| (*index, entry))
+    });
     // Shadowed generations: per file, every manifest that is not the
     // winning (epoch, writer) pair — but only removable when the winner
     // is reconstructable without them.
@@ -10918,19 +10963,24 @@ fn erasure_prune_sites(
             let file = name.rsplit('/').next().unwrap_or("");
             file.starts_with("shard-") && !winner_declared.contains(file)
         });
-        let reconstructable = match elected {
-            Some(m) if has_losers || has_unnamed_objects => {
-                match erasure_prune_publishable(sites, &site_data, relative, m) {
-                    Some(names) => {
-                        justified_shards.extend(names);
-                        true
+        let blocked = scan_failed
+            || winner_writer
+                .as_ref()
+                .is_some_and(|writer| incomplete.contains(&(winner_epoch, writer.clone())));
+        let reconstructable = !blocked
+            && match elected {
+                Some(m) if has_losers || has_unnamed_objects => {
+                    match erasure_prune_publishable(sites, &site_data, relative, m) {
+                        Some(names) => {
+                            justified_shards.extend(names);
+                            true
+                        }
+                        None => false,
                     }
-                    None => false,
                 }
-            }
-            Some(_) => true,
-            None => false,
-        };
+                Some(_) => true,
+                None => false,
+            };
         for (index, entry) in group {
             if entry.epoch == winner_epoch && entry.writer == winner_writer {
                 continue;
@@ -10951,7 +11001,9 @@ fn erasure_prune_sites(
             if reconstructable {
                 shadowed.push(record);
             } else {
-                let reason = if elected.is_none() {
+                let reason = if blocked {
+                    "winning generation has unverifiable or incomplete intent evidence".to_string()
+                } else if elected.is_none() {
                     format!(
                         "no content key under the winning name reaches its required \
                          replication (strongest key on {winner_replication} site(s), \
@@ -11052,6 +11104,121 @@ fn erasure_prune_sites(
     }))
 }
 
+fn incomplete_erasure_generations<'a, 'b, I>(
+    sites: impl Iterator<Item = &'a ErasureSite>,
+    entries_for: impl Fn(&str) -> I,
+) -> (bool, std::collections::BTreeSet<(u64, String)>)
+where
+    I: Iterator<Item = (usize, &'b SiteManifestEntry)>,
+{
+    // Generation completeness: a spread announces its intended
+    // generation — every planned file mapped to its content key — on
+    // every site before committing anything. A generation with a
+    // visible intent is complete only when every planned file's content
+    // is durably committed; otherwise the writer died mid-commit and
+    // its manifests are residue, not commit evidence. Per-file
+    // arbitration without this check would publish the committed
+    // prefix of a partial generation, tearing the tree across
+    // generation boundaries. Generations with no visible intent either
+    // completed (the intent is withdrawn after the confirm) or predate
+    // intents — their manifests are the durable evidence.
+    let mut generation_intents: BTreeMap<(u64, String), Vec<Option<ErasureIntent>>> =
+        BTreeMap::new();
+    let mut intent_scan_failed = false;
+    for site in sites {
+        // A failed listing must not read as "no intent anywhere": that
+        // conclusion is what proves a generation completed and withdrew.
+        let names = match site.list_intent_names() {
+            Ok(names) => names,
+            Err(_) => {
+                intent_scan_failed = true;
+                Vec::new()
+            }
+        };
+        let tombstones = match site.list_tombstone_names() {
+            Ok(names) => names,
+            Err(_) => {
+                intent_scan_failed = true;
+                Vec::new()
+            }
+        };
+        for name in names.into_iter().chain(tombstones) {
+            let stripped = name.strip_prefix("tombstone-").unwrap_or(name.as_str());
+            let Some((epoch, writer)) = erasure_intent_name(stripped) else {
+                continue;
+            };
+            let parsed = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
+                Ok(Some(bytes)) => {
+                    serde_json::from_slice::<ErasureIntent>(&bytes)
+                        .ok()
+                        .filter(|intent| {
+                            intent.writer == writer
+                                && intent.epoch == epoch
+                                && !intent.files.is_empty()
+                        })
+                }
+                _ => None,
+            };
+            generation_intents
+                .entry((epoch, writer))
+                .or_default()
+                .push(parsed);
+        }
+    }
+    let mut incomplete_generations: std::collections::BTreeSet<(u64, String)> =
+        std::collections::BTreeSet::new();
+    for ((epoch, writer), evidence) in &generation_intents {
+        // An intent object named but unreadable is unverifiable evidence
+        // of the generation's shape — refuse to trust its files rather
+        // than guess completeness.
+        if evidence.iter().any(Option::is_none) {
+            incomplete_generations.insert((*epoch, writer.clone()));
+            continue;
+        }
+        // Copies of one intent object must agree about the planned file
+        // set: disagreeing bodies mean the generation's shape is ambiguous
+        // (re-entered incarnations or corruption), which is unjudgeable —
+        // refuse rather than pick a winner.
+        let mut bodies = evidence.iter().flatten();
+        let Some(intent) = bodies.next() else {
+            continue;
+        };
+        if bodies.any(|other| other.files != intent.files) {
+            incomplete_generations.insert((*epoch, writer.clone()));
+            continue;
+        }
+        let mut complete = true;
+        for (relative, planned_key) in &intent.files {
+            let required = planned_key
+                .get("data")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::MAX) as usize;
+            // Replication of the planned *content* on distinct sites,
+            // at any seniority: a later spread adopting the file leaves
+            // the bytes durable under an older generation's name, which
+            // is exactly what adoption means.
+            let mut positions = std::collections::BTreeSet::new();
+            for (position, entry) in entries_for(relative) {
+                if let Some(manifest) = &entry.manifest {
+                    if erasure_layout_total(manifest).is_some()
+                        && erasure_manifest_key(manifest) == *planned_key
+                    {
+                        positions.insert(position);
+                    }
+                }
+            }
+            if positions.len() < required {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            incomplete_generations.insert((*epoch, writer.clone()));
+        }
+    }
+    (intent_scan_failed, incomplete_generations)
+}
+
 fn erasure_gather_sites(
     sites: &[Option<(usize, ErasureSite)>],
     output: &Path,
@@ -11084,80 +11251,14 @@ fn erasure_gather_sites(
     if manifests.is_empty() {
         return Err(anyhow!("no erasure manifests found on any reachable site"));
     }
-    // Generation completeness: a spread announces its intended
-    // generation — every planned file mapped to its content key — on
-    // every site before committing anything. A generation with a
-    // visible intent is complete only when every planned file's content
-    // is durably committed; otherwise the writer died mid-commit and
-    // its manifests are residue, not commit evidence. Per-file
-    // arbitration without this check would publish the committed
-    // prefix of a partial generation, tearing the tree across
-    // generation boundaries. Generations with no visible intent either
-    // completed (the intent is withdrawn after the confirm) or predate
-    // intents — their manifests are the durable evidence.
-    let mut generation_intents: BTreeMap<(u64, String), Vec<Option<ErasureIntent>>> =
-        BTreeMap::new();
-    for slot in sites.iter().flatten() {
-        let (_, site) = slot;
-        let Ok(names) = site.list_intent_names() else {
-            continue;
-        };
-        for name in names {
-            let Some((epoch, writer)) = erasure_intent_name(&name) else {
-                continue;
-            };
-            let parsed = match site.read_object_bounded(&name, MAX_COORD_OBJECT_BYTES) {
-                Ok(Some(bytes)) => serde_json::from_slice::<ErasureIntent>(&bytes).ok(),
-                _ => None,
-            };
-            generation_intents
-                .entry((epoch, writer))
-                .or_default()
-                .push(parsed);
-        }
-    }
-    let mut incomplete_generations: std::collections::BTreeSet<(u64, String)> =
-        std::collections::BTreeSet::new();
-    for ((epoch, writer), evidence) in &generation_intents {
-        // An intent object named but unreadable is unverifiable evidence
-        // of the generation's shape — refuse to trust its files rather
-        // than guess completeness.
-        if evidence.iter().any(Option::is_none) {
-            incomplete_generations.insert((*epoch, writer.clone()));
-            continue;
-        }
-        let Some(intent) = evidence.iter().flatten().next() else {
-            continue;
-        };
-        let mut complete = true;
-        for (relative, planned_key) in &intent.files {
-            let required = planned_key
-                .get("data")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(u64::MAX) as usize;
-            // Replication of the planned *content* on distinct sites,
-            // at any seniority: a later spread adopting the file leaves
-            // the bytes durable under an older generation's name, which
-            // is exactly what adoption means.
-            let mut positions = std::collections::BTreeSet::new();
-            if let Some(entries) = manifests.get(relative) {
-                for (_, _, position, entry) in entries {
-                    if let Some(manifest) = &entry.manifest {
-                        if erasure_manifest_key(manifest) == *planned_key {
-                            positions.insert(*position);
-                        }
-                    }
-                }
-            }
-            if positions.len() < required {
-                complete = false;
-                break;
-            }
-        }
-        if !complete {
-            incomplete_generations.insert((*epoch, writer.clone()));
-        }
-    }
+    let (intent_scan_failed, incomplete_generations) =
+        incomplete_erasure_generations(sites.iter().flatten().map(|(_, site)| site), |relative| {
+            manifests
+                .get(relative)
+                .into_iter()
+                .flatten()
+                .map(|(_, _, position, entry)| (*position, entry))
+        });
     fs::create_dir_all(output)?;
     let mut files = 0usize;
     let mut files_incomplete = 0usize;
@@ -11240,7 +11341,9 @@ fn erasure_gather_sites(
             // adopting the same content relies on exactly those bytes —
             // but the partial generation itself must never serve.
             if let Some(w) = &locations[index].1 {
-                if incomplete_generations.contains(&(locations[index].0, w.clone())) {
+                if intent_scan_failed
+                    || incomplete_generations.contains(&(locations[index].0, w.clone()))
+                {
                     continue;
                 }
             }
@@ -12700,6 +12803,29 @@ mod tests {
     /// or intent under our writer name whose body cannot be judged may
     /// be a successor incarnation's live evidence — the nonce guard
     /// must never be bypassed by an unverifiable read.
+    #[test]
+    fn erasure_retire_intent_preserves_evidence_and_renewals() {
+        let temp = tempfile::tempdir().unwrap();
+        let site = super::ErasureSite::Local(temp.path().to_owned());
+        let name = super::erasure_intent_rel(4, "w-ours");
+        let source = temp.path().join(&name);
+        let marker = temp.path().join(format!("tombstone-{name}"));
+        std::fs::write(&source, b"plan").unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(site.retire_intent(&name, Some(b"plan")).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"plan");
+        std::fs::remove_dir(&marker).unwrap();
+        site.retire_intent(&name, Some(b"plan")).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"plan");
+        assert!(site.list_intent_names().unwrap().is_empty());
+        std::fs::write(&source, b"renewed").unwrap();
+        site.retire_intent(&name, Some(b"plan")).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"renewed");
+        super::release_coordination(&[site], &erasure_fault_opts("w-ours"), 4, 1);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"plan");
+    }
+
     #[test]
     fn erasure_release_never_removes_unverifiable_incarnation() {
         let temp = tempfile::tempdir().unwrap();
@@ -18687,21 +18813,25 @@ mod tests {
             Some(137),
             "beta must die entering confirm, leaving a complete e6 generation"
         );
-        // Torn coordination object on one site — unparseable, skipped.
-        for dir in std::fs::read_dir(root4.join("s0")).unwrap().flatten() {
-            let name = dir.file_name().to_string_lossy().into_owned();
-            if name.starts_with("intent-") || name.starts_with("lease-holder") {
-                let path = dir.path();
-                let len = std::fs::metadata(&path).unwrap().len();
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_len(len / 2)
-                    .unwrap();
-                break;
-            }
-        }
+        // Exercise both cases deterministically. With a torn intent the
+        // earlier tree must survive prune. Repairing the intent from its
+        // intact copy makes beta eligible for the interrupted prune below.
+        let intent = root4
+            .join("s0")
+            .join(super::erasure_intent_rel(6, "w-beta"));
+        let saved = std::fs::read(&intent).unwrap();
+        std::fs::write(&intent, &saved[..saved.len() / 2]).unwrap();
+        let preview = super::erasure_prune_sites(&sites4, false, 1_500).unwrap();
+        assert_eq!(preview["shadowed_manifests"], serde_json::json!([]));
+        let fallback = root4.join("fallback");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root4), &fallback).unwrap();
+        assert_eq!(
+            erasure_tree_map(&fallback),
+            erasure_tree_map(&root4.join("tree"))
+        );
+        std::fs::write(&intent, saved).unwrap();
+        let lease = root4.join("s0").join(super::erasure_lease_rel("w-beta"));
+        std::fs::write(lease, b"{").unwrap();
         // Let the dead writer's lease pass its TTL so prune reaches the
         // deletion phase (it freezes-proves the expired residue instead
         // of refusing outright).
@@ -25679,16 +25809,10 @@ mod tests {
         let output = root3.join("g");
         let report =
             super::erasure_gather_sites(&erasure_fault_mapped_sites(&root3), &output).unwrap();
-        assert_eq!(report["files_incomplete"].as_u64().unwrap(), 0);
-        let gathered = erasure_tree_map(&output);
-        assert!(
-            !gathered.contains_key("a.txt"),
-            "lost-manifest generation must not publish a.txt"
-        );
-        assert_eq!(
-            gathered["sub/b.bin"],
-            std::fs::read(root3.join("tree/sub/b.bin")).unwrap()
-        );
+        // Losing every manifest for one planned file invalidates
+        // the whole generation, even its fully replicated sibling.
+        assert_eq!(report["files_blocked"], serde_json::json!(["sub/b.bin"]));
+        assert!(erasure_tree_map(&output).is_empty());
         super::erasure_spread_opts(
             &root3.join("tree"),
             &sites3,
