@@ -72,7 +72,16 @@ VOL=/tmp/agentfs-demo
 printf 'hello agents\n' | ./target/release/afs put "$VOL" notes/hello.txt
 ./target/release/afs get "$VOL" notes/hello.txt
 ./target/release/afs tag "$VOL" notes/hello.txt kind note
-./target/release/afs query "$VOL" --contains hello --tag kind=note
+./target/release/afs untag "$VOL" notes/hello.txt kind
+./target/release/afs query "$VOL" --contains hello
+
+# Portable namespace and metadata operations used by the macOS backend.
+./target/release/afs mkdir "$VOL" notes/empty-dir --mode 755
+./target/release/afs symlink "$VOL" notes/hello-link hello.txt
+printf 'x' | ./target/release/afs write-range "$VOL" notes/hello.txt --offset 6
+./target/release/afs hard-link "$VOL" notes/hello.txt notes/hello-copy.txt
+./target/release/afs truncate "$VOL" notes/hello.txt 5
+./target/release/afs rename "$VOL" notes/hello.txt notes/moved.txt
 
 # Submit a whole dependency-aware workspace transformation as one graph.
 cat >/tmp/agentfs-dag.json <<'JSON'

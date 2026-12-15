@@ -109,6 +109,14 @@ enum Commands {
         #[arg(long, default_value = "main")]
         worldline: String,
     },
+    /// Resize one file with copy-on-write chunk semantics.
+    Truncate {
+        volume: PathBuf,
+        path: String,
+        size: u64,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
     /// Read a byte range to a host path or stdout.
     ReadRange {
         volume: PathBuf,
@@ -179,6 +187,48 @@ enum Commands {
         path: String,
         key: String,
         value: String,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Remove an attribute from a file.
+    Untag {
+        volume: PathBuf,
+        path: String,
+        key: String,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Create a persistent empty POSIX directory marker.
+    Mkdir {
+        volume: PathBuf,
+        path: String,
+        /// POSIX mode in octal, stored as metadata for filesystem projections.
+        #[arg(long, default_value = "755", value_parser = parse_octal_mode)]
+        mode: u32,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Atomically rename a file or directory prefix.
+    Rename {
+        volume: PathBuf,
+        source: String,
+        target: String,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Create a hard link sharing one object identity.
+    HardLink {
+        volume: PathBuf,
+        source: String,
+        target: String,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Create a symlink object containing TARGET.
+    Symlink {
+        volume: PathBuf,
+        path: String,
+        target: String,
         #[arg(long, default_value = "main")]
         worldline: String,
     },
@@ -1015,6 +1065,21 @@ fn main() -> Result<()> {
                 mount_result?;
             }
         }
+        Commands::Truncate {
+            volume,
+            path,
+            size,
+            worldline,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let tx = volume.truncate_file_with_options(
+                &worldline,
+                &path,
+                size,
+                WriteOptions::default(),
+            )?;
+            println!("tx {tx}");
+        }
         Commands::WriteRange {
             volume,
             path,
@@ -1125,6 +1190,87 @@ fn main() -> Result<()> {
         } => {
             let volume = open_volume(&volume, at, &options)?;
             let tx = volume.set_attr(&worldline, &path, key, value)?;
+            println!("tx {tx}");
+        }
+        Commands::Untag {
+            volume,
+            path,
+            key,
+            worldline,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let tx = volume.update_file_attrs(&worldline, &path, BTreeMap::from([(key, None)]))?;
+            println!("tx {tx}");
+        }
+        Commands::Mkdir {
+            volume,
+            path,
+            mode,
+            worldline,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            if !volume.list(&worldline, &path)?.is_empty() {
+                return Err(anyhow!("mkdir target already exists: {path}"));
+            }
+            let mut write = WriteFile::new(path, Vec::new());
+            write
+                .attrs
+                .insert(POSIX_TYPE_ATTR.to_string(), "dir".to_string());
+            write
+                .attrs
+                .insert(POSIX_MODE_ATTR.to_string(), format!("{mode:o}"));
+            let tx = volume.put_batch(&worldline, vec![write])?;
+            println!("tx {tx}");
+        }
+        Commands::Rename {
+            volume,
+            source,
+            target,
+            worldline,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            let tx = volume.rename_prefix(&worldline, &source, &target)?;
+            println!("tx {tx}");
+        }
+        Commands::HardLink {
+            volume,
+            source,
+            target,
+            worldline,
+        } => {
+            let volume = open_volume(&volume, at, &options)?;
+            if !volume.list(&worldline, &target)?.is_empty() {
+                return Err(anyhow!("hard link target already exists: {target}"));
+            }
+            let tx = volume.hard_link(&worldline, &source, &target)?;
+            println!("tx {tx}");
+        }
+        Commands::Symlink {
+            volume,
+            path,
+            target,
+            worldline,
+        } => {
+            if target.is_empty() {
+                return Err(anyhow!("symlink target cannot be empty"));
+            }
+            if target.len() > MAX_SYMLINK_TARGET_BYTES as usize {
+                return Err(anyhow!(
+                    "symlink target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+                ));
+            }
+            if target.contains('\0') {
+                return Err(anyhow!("symlink target cannot contain NUL"));
+            }
+            let volume = open_volume(&volume, at, &options)?;
+            if !volume.list(&worldline, &path)?.is_empty() {
+                return Err(anyhow!("symlink path already exists: {path}"));
+            }
+            let mut write = WriteFile::new(path, target.into_bytes());
+            write
+                .attrs
+                .insert(POSIX_TYPE_ATTR.to_string(), "symlink".to_string());
+            let tx = volume.put_batch(&worldline, vec![write])?;
             println!("tx {tx}");
         }
         Commands::Query {
@@ -11667,6 +11813,15 @@ fn gather_arg_sites(
         by_index[slot] = Some((index, site));
     }
     Ok(by_index)
+}
+
+fn parse_octal_mode(value: &str) -> std::result::Result<u32, String> {
+    let mode =
+        u32::from_str_radix(value, 8).map_err(|_| format!("invalid octal mode `{value}`"))?;
+    if mode > 0o7777 {
+        return Err(format!("mode `{value}` exceeds 7777"));
+    }
+    Ok(mode)
 }
 
 fn parse_attrs(attrs: &[String]) -> Result<BTreeMap<String, String>> {
