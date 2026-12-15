@@ -22,7 +22,7 @@ worldline diff experiment
 The example assumes `$HOME/.local/bin` is on `PATH` and Linux FUSE 3 is
 available. The size limits apply to logical files, not total disk use.
 
-[Workspaces and MCP](docs/WORLDLINE.md) · [Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
+[Installation](docs/INSTALL.md) · [Workspaces and MCP](docs/WORLDLINE.md) · [Development drives and Rust builds](docs/DRIVES.md) · [Agent skill](skills/agentfs/SKILL.md)
 
 [Download the latest release](https://github.com/NolanCotter/agentfs/releases/latest) · [Version history](CHANGELOG.md) · [CLI and API reference](REFERENCE.md) · [Operations](docs/OPERATIONS.md)
 
@@ -31,6 +31,29 @@ available. The size limits apply to logical files, not total disk use.
 > Starting with **v0.1.161**, opening a volume for writing upgrades its journal
 > to `.journal2`. Older binaries refuse upgraded volumes. Before upgrading,
 > [verify a backup](docs/OPERATIONS.md) and keep the old binary for rollback.
+
+## Run parallel experiments
+
+From a clean Git checkout, configure [command adapters](docs/AGENT-RACES.md)
+outside the project. The Linux runner requires Landlock ABI 3 or newer and
+a working FUSE mount. Use trusted adapters and an isolated environment for
+untrusted code.
+
+```sh
+worldline init .
+worldline race "Optimize the database" --agents 5
+worldline compare
+worldline inspect agent-3
+worldline accept agent-3
+worldline commit agent-3
+```
+
+Each agent starts from the same snapshot. Acceptance merges into the
+Worldline drive. Export creates a new Git branch without switching your
+checkout. Use `worldline dashboard` for a local review session or
+`worldline race status` in a second terminal.
+
+[Platform qualification](docs/PLATFORM.md) · [Backup and restore](docs/BACKUP.md)
 
 ## Using the engine directly
 
