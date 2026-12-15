@@ -1,5 +1,6 @@
 """Run against an isolated, synthetic Linux daemon with working FUSE."""
 import concurrent.futures
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,8 @@ env = dict(os.environ, WORLDLINE_HOME=str(base / "data"))
 def run(*args, reject=False):
     result = subprocess.run([cli, *args], env=env, text=True, capture_output=True)
     if reject:
-        assert result.returncode and "unmount" in result.stderr, result
+        expected = "unmount" if reject is True else reject
+        assert result.returncode and expected in result.stderr, result
         return
     assert result.returncode == 0, result
     return json.loads(result.stdout)
@@ -74,6 +76,7 @@ try:
         list(pool.map(write, ["red", "blue"]))
     assert set(run("status", "dev")["mounts"]) == {"red", "blue"}
     run("merge", "red", reject=True)
+    run("stop", "dev", reject=True)
     run("fork", "red", "retry", reject=True)
     run("mount", "blue", base / "duplicate", reject=True)
     for name in ("red", "blue"):
@@ -103,13 +106,19 @@ try:
         assert (base / "recovered/shared").read_text() == "red"
         try:
             (base / "recovered/third").touch()
-        except OSError:
+        except OSError as error:
+            assert error.errno == errno.EDQUOT, error
             assert not (base / "recovered/third").exists()
         else:
             raise AssertionError("restored file quota lost on restart")
     finally:
         run("unmount", "recovered")
-    print("PASS: parallel mounts, isolation, busy refusal, merge, crash replay", base)
+    run("stop", "red", reject="drive name")
+    assert run("stop", "dev")["stopped"]
+    assert not run("stop", "dev")["stopped"]
+    assert run("status", "dev")["pid"] != status["pid"]
+    assert run("diff", "red") == []
+    print("PASS: parallel mounts, isolation, busy refusal, merge, crash replay, stop/restart", base)
 finally:
     for name in ("red", "blue"):
         if (base / name).is_mount():
