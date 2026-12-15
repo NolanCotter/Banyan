@@ -7,7 +7,8 @@ Branches share unchanged file data.
 Worldline is the developer interface to this repository's AgentFS storage
 engine. It is not Turso's AgentFS. The Rust crate, storage format and `afs`
 maintenance commands keep their existing names. The signed v0.1.161 release
-contains the engine only; build from source for the daemon and MCP server.
+contains the engine only; later releases bundle the Worldline CLI, daemon
+and MCP server alongside it.
 
 ```sh
 scripts/install-worldline
