@@ -212,8 +212,22 @@ pre-upgrade backup during rollback.
   majority of the old set is epoch-fenced; a refusal naming the previous
   set means the transition is not yet installed on a reachable majority
   — finish the begin (or heal the partition), do not work around it by
-  pointing the writer at fresh disjoint replicas. `--joint-finalize`
-  per replica only after the new primary is acknowledging writes.
+  pointing the writer at fresh disjoint replicas. Upgrade all peers before
+  using `--adopt-sync-membership`. Adoption also enters joint state. Until
+  finalization, restarts require both majorities and further membership
+  changes are blocked. Plan a maintenance window.
+  1. Confirm the new primary has fenced both majorities and acknowledged
+     writes. Never finalize a failed startup.
+  2. Quiesce writers, cleanly unmount the primary and verify lease release.
+     Keep all writers stopped. If a lease remains, wait for expiry and
+     investigate any ongoing renewal. Never break a lease to finalize.
+  3. On each joint replica run `afs replication-claim "$volume" --joint-finalize`
+     with one `--member` per destination in the exact new set. Skip replicas
+     already bound to the plain new set. If interrupted, inspect membership
+     again and resume only on replicas still joint.
+  4. Wait for the standalone claims to expire (60 seconds by default),
+     verify membership and lease state, then remount with the new set.
+     Check replication health before resuming traffic.
 - **Pruning.** Journal pruning refuses while a synchronous coordinator
   is installed on the handle. Prune only from a plain writable open
   after lagging replicas have caught up or been reseeded; pruned
