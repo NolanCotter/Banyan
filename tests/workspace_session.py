@@ -39,6 +39,16 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
             )
             assert (blocked / "keep").read_text() == "original"
             assert "partial" in fw("status", "dev")["branches"]
+            receipts = root / "registry/drives/dev/mounts"
+            receipts.mkdir(exist_ok=True)
+            receipt = receipts / "broken.json"
+            receipt.write_text("{}")
+            failure = request(["dev", "broken", str(point)])
+            assert failure["created"] == "broken" and "error" in failure
+            receipt.unlink()
+            retry = request({"mount": "broken", "path": str(point)})
+            assert "result" in retry and point.is_mount()
+            fw("unmount", "broken")
             assert "result" in request(["dev", "one", str(point)])
             assert point.is_mount()
             (point / "edit").write_text("one")

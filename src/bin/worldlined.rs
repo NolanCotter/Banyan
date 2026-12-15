@@ -65,6 +65,7 @@ struct Projection {
     path: PathBuf,
     session: BackgroundSession,
     detached: bool,
+    waiting: bool,
 }
 
 struct Engine {
@@ -135,7 +136,7 @@ impl Engine {
             .mounts
             .lock()
             .map_err(|_| anyhow::anyhow!("mount registry unavailable"))?;
-        mounts.retain(|_, mount| !mount.session.guard.is_finished());
+        mounts.retain(|_, mount| mount.waiting || !mount.session.guard.is_finished());
         ensure!(!self.stopping.load(Ordering::Acquire), "daemon stopping");
         let retiring = matches!(&request, Request::Destroy { .. });
         let idle = |name: &str| -> Result<()> {
@@ -290,6 +291,7 @@ impl Engine {
                         path: path.clone(),
                         session,
                         detached: false,
+                        waiting: false,
                     },
                 );
                 Ok(json!({"mount":path,"native_caches":native_caches}))
@@ -304,16 +306,27 @@ impl Engine {
                     ensure!(status.success(), "unmount failed; close open handles");
                     mount.detached = true;
                 }
-                // Another namespace may retain the kernel mount indefinitely.
-                // Keep the path and branch reserved, never detach a replacement
-                // on retry, and bound time holding the global registry lock.
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
-                while !mount.session.guard.is_finished() {
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "detached {branch} locally but FUSE is still active; check other mount namespaces"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
+                // Keep this exact session reserved until its waiter joins it.
+                // Other branches must remain usable when another namespace
+                // retains a mount after it disappears from our own namespace.
+                ensure!(!mount.waiting, "unmount already in progress");
+                mount.waiting = true;
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mount = mounts.get_mut(&branch).context("lost mount reservation")?;
+                    if mount.session.guard.is_finished() {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        mount.waiting = false;
+                        bail!("detached {branch} locally but FUSE is still active; check for slow I/O or other mount namespaces");
+                    }
+                    drop(mounts);
+                    std::thread::sleep(Duration::from_millis(2));
+                    mounts = self
+                        .mounts
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("mount registry unavailable"))?;
                 }
                 mounts
                     .remove(&branch)

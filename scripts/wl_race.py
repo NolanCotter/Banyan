@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import threading
+import tempfile
 import uuid
 from wl_project import HOME, atomic, command, export, load, lock, mount
 
@@ -85,11 +86,15 @@ def detect_provider(template, environ, search_path, user_home, prefixes):
     readable = lambda p: any(p == prefix or prefix in p.parents for prefix in prefixes)
     ready = [pair for pair in candidates if readable(pair[1])]
     chosen = ready[0] if ready else (candidates[0] if candidates else None)
-    env_present = [k for k in template["env"] if k in environ]
-    env_missing = [k for k in template["env"] if k not in environ]
+    env_present = [k for k in template["env"] if environ.get(k)]
+    env_missing = [k for k in template["env"] if not environ.get(k)]
     config_present = [hint for hint in template["config"] if (user_home/hint).exists()]
     warnings = []
     if chosen:
+        if chosen != candidates[0]:
+            warnings.append("Using a later sandbox-readable candidate instead of the first PATH match.")
+        if chosen[0] != chosen[1]:
+            warnings.append("The template invokes the resolved path directly. Check wrapper behavior before use.")
         if not readable(chosen[1]):
             warnings.append(
                 "resolved path is outside the Landlock-readable prefixes "
@@ -129,21 +134,13 @@ def detect_provider(template, environ, search_path, user_home, prefixes):
 
 def _write_providers_new(path, config):
     """Create providers.json exclusively; an existing file is never replaced."""
-    data = (json.dumps(config, indent=2) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        raise
-    os.close(fd)
+    # Publish a complete file with no overwrite window for concurrent setup.
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w") as temporary:
+        json.dump(config, temporary, indent=2)
+        temporary.write("\n")
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, path)
     dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dir_fd)
@@ -223,7 +220,14 @@ def setup_main(argv):
                         help="repeat to limit detection to these providers")
     parser.add_argument("--default", choices=TEMPLATE_NAMES,
                         help="default provider for a written file")
-    report, code = setup_providers(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    try:
+        report, code = setup_providers(args)
+    except (OSError, ValueError) as exc:
+        path = HOME / "providers.json"
+        report = dict(error=str(exc), providers_file=str(path),
+                      exists=os.path.lexists(path), written=[])
+        code = 1
     print(json.dumps(report, indent=2))
     return code
 

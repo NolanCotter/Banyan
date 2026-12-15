@@ -202,6 +202,15 @@ def archive_reference(ref):
     return {"workspace": ref.name, "state": "unreserved", "backup": str(backup / ref.name)}
 
 
+def cleanup_owned(root, branch, code):
+    try:
+        rpc(root, "unmount", branch=branch)
+    except (RuntimeError, OSError, ValueError) as exc:
+        if code == 0:
+            raise
+        print(f"{PROGRAM}: unmount {branch}: {exc}", file=sys.stderr)
+
+
 def dispatch(args):
     inherited_mask = os.umask(0o077)
     refs = HOME / "refs"
@@ -239,6 +248,12 @@ def dispatch(args):
         recovery = reconcile(root, branch)
         if args.op == "recover-mount":
             return {"workspace": args.workspace, "state": recovery}
+    if args.op == "run":
+        helper = binary(PROGRAM + "-remote")
+        if not shutil.which(helper):
+            raise RuntimeError(f"{PROGRAM}-remote is not installed")
+        if not args.command:
+            raise RuntimeError("provide a command after --")
     if args.op in ("dev", "run"):
         status = rpc(root, "status")
         if branch in status.get("detached", []):
@@ -282,6 +297,7 @@ def dispatch(args):
             path.mkdir(parents=True, exist_ok=True)
             point = rpc(root, "mount", branch=branch, path=str(path.resolve()),
                         native_caches=True)["mount"]
+        code = None
         try:
             if not os.path.ismount(point):
                 raise RuntimeError("workspace is not mounted")
@@ -297,14 +313,9 @@ def dispatch(args):
             code = subprocess.call(command, cwd=point, env=env, umask=inherited_mask)
         finally:
             if owned:
-                rpc(root, "unmount", branch=branch)
+                cleanup_owned(root, branch, code)
         raise SystemExit(code if code >= 0 else 128 - code)
     if args.op == "run":
-        helper = binary(PROGRAM + "-remote")
-        if not shutil.which(helper):
-            raise RuntimeError(f"{PROGRAM}-remote is not installed")
-        if not args.command:
-            raise RuntimeError("provide a command after --")
         # The transfer helper keys its mirror by canonical mount path. A
         # user-selected mountpoint can be reused by unrelated branches.
         point = HOME / "remote-mounts" / root.name / branch
@@ -313,6 +324,7 @@ def dispatch(args):
         if owned:
             point.mkdir(parents=True, exist_ok=True)
             path = rpc(root, "mount", branch=branch, path=str(point.resolve()))["mount"]
+        returncode = None
         try:
             if not os.path.ismount(path):
                 raise RuntimeError("workspace is not mounted")
@@ -320,7 +332,7 @@ def dispatch(args):
                                           str(point), path, "--", *args.command])
         finally:
             if owned:
-                rpc(root, "unmount", branch=branch)
+                cleanup_owned(root, branch, returncode)
         raise SystemExit(returncode if returncode >= 0 else 128 - returncode)
     if args.op == "destroy" and not args.confirm:
         raise RuntimeError("pass --confirm to retire this branch; history is retained")
@@ -336,9 +348,18 @@ def dispatch(args):
 def session(parser):
     """One request per line. Keep normal reservation and recovery semantics."""
     print(json.dumps({"ready": 1}), flush=True)
+    errors = (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError,
+              subprocess.CalledProcessError, KeyError, TypeError)
     for line in sys.stdin:
         try:
             request = json.loads(line)
+            if isinstance(request, dict) and set(request) == {"mount", "path"}:
+                target, path = request["mount"], request["path"]
+                if not isinstance(target, str) or not isinstance(path, str) or not path or "\0" in path:
+                    raise ValueError("expected workspace name and mount path")
+                args = parser.parse_args(["mount", name(target), str(Path(path).absolute())])
+                print(json.dumps({"result": dispatch(args)}), flush=True)
+                continue
             if not isinstance(request, list) or len(request) != 3:
                 raise ValueError("expected [source, target, mount_path]")
             source, target, path = request
@@ -350,10 +371,12 @@ def session(parser):
             fork = dispatch(parser.parse_args(["fork", source, target]))
             try:
                 mounted = dispatch(parser.parse_args(["mount", target, point]))
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise RuntimeError(f"created {target}, mount failed: {exc}") from exc
+            except errors as exc:
+                print(json.dumps({"error": f"created {target}, mount failed: {exc}",
+                                  "created": target, "tx": fork["tx"]}), flush=True)
+                continue
             response = {"result": {**fork, **mounted}}
-        except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError) as exc:
+        except errors as exc:
             response = {"error": str(exc)}
         print(json.dumps(response), flush=True)
 
@@ -414,7 +437,18 @@ def main():
             # A race already owns a Python process. Reuse the validated CLI
             # dispatch path across workers instead of spawning one per RPC.
             os.umask(0o077)
-            wl_project.local_dispatch = lambda args: dispatch(parser.parse_args(args))
+            import threading
+            parse_lock = threading.Lock()
+
+            def local_command(args):
+                with parse_lock:
+                    try:
+                        parsed = parser.parse_args(args)
+                    except SystemExit as exc:
+                        raise ValueError("invalid workspace arguments") from exc
+                return dispatch(parsed)
+
+            wl_project.local_dispatch = local_command
             return wl_race.main(argv)
         if argv == ["status"]:
             import wl_project
