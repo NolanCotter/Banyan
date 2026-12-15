@@ -44,3 +44,10 @@ The new CLI mounts under `~/Forkweave` by default. The legacy CLI keeps
 `~/Worldline`. Git exports retain `refs/heads/worldline/` so existing
 automation continues to work. The engine commands remain `afs` and
 `worldlined`. Older RC2 archives contain only the Worldline launchers.
+
+Empty `FORKWEAVE_*` overrides fall back to the corresponding legacy settings.
+Before installing an older Worldline bundle, stop all drives and uninstall
+with the **current** Forkweave CLI. The old installer cannot remove newer
+command links. This only rolls back launchers. Follow the journal compatibility
+and backup requirements in the [operations guide](OPERATIONS.md) before
+changing engine versions.

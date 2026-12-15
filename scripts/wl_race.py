@@ -134,7 +134,7 @@ def start(directory, state, args):
 def main(argv):
     os.umask(0o077)
     op = argv[0]
-    parser = argparse.ArgumentParser(prog="forkweave "+op, description=__doc__)
+    parser = argparse.ArgumentParser(prog=Path(sys.argv[0]).name+" "+op, description=__doc__)
     if op == "race":
         parser.add_argument("task", help="task text, status, cancel or recover")
         parser.add_argument("--agents", type=int, default=2)

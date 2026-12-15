@@ -66,8 +66,11 @@ class RemoteError(Exception):
     """The remote side reported a failure or an inconsistent state."""
 
 
+PROGRAM = "worldline-remote" if Path(sys.argv[0]).name.startswith("worldline-remote") else "forkweave-remote"
+
+
 def log(message):
-    print(f"forkweave-remote: {message}", file=sys.stderr, flush=True)
+    print(f"{PROGRAM}: {message}", file=sys.stderr, flush=True)
 
 
 def sha256_hex(data):
@@ -212,7 +215,7 @@ def _scan_tree_once(root, chunk_size, excludes, store):
                 }
             else:
                 raise RemoteError(
-                    f"{path}: unsupported file type for forkweave-remote "
+                    f"{path}: unsupported file type for {PROGRAM} "
                     "(only regular files, directories and symlinks can be "
                     "transferred; fifos/devices/sockets are refused)")
 
@@ -823,7 +826,7 @@ def pull_chunks(transport, remote_tree, chunk_size, files, wanted, local_store):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        prog="forkweave-remote",
+        prog=PROGRAM,
         description="Run a command on a build host against a mirrored "
                     "copy of a local mount, then reconcile changes back.")
     parser.add_argument("mount", help="absolute path of the local mount/tree")
@@ -903,7 +906,7 @@ def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     mount = Path(args.mount)
     if not mount.is_dir() or mount.is_symlink():
-        print(f"forkweave-remote: mount {args.mount} is not a directory",
+        print(f"{PROGRAM}: mount {args.mount} is not a directory",
               file=sys.stderr)
         return 2
     mount_resolved = str(mount.resolve())
@@ -925,7 +928,7 @@ def main(argv=None):
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("forkweave-remote: another forkweave-remote run already holds "
+        print(f"{PROGRAM}: another {PROGRAM} run already holds "
               f"the lock for mount {mount_resolved}", file=sys.stderr)
         lock_handle.close()
         return 1
@@ -1150,7 +1153,7 @@ def main(argv=None):
             return command_rc
         return 0
     except (RaceError, RemoteError, OSError, ValueError) as exc:
-        print(f"forkweave-remote: error: {exc}", file=sys.stderr)
+        print(f"{PROGRAM}: error: {exc}", file=sys.stderr)
         return 1
     finally:
         if remote_token is not None and remote_root_str is not None:
@@ -1180,9 +1183,9 @@ if __name__ == "__main__":
         try:
             sys.exit(helper_main(sys.argv[1:]))
         except RaceError as exc:
-            print(f"forkweave-remote helper: race: {exc}", file=sys.stderr)
+            print(f"{PROGRAM} helper: race: {exc}", file=sys.stderr)
             sys.exit(4)
         except (RemoteError, OSError, ValueError, tarfile.TarError) as exc:
-            print(f"forkweave-remote helper: error: {exc}", file=sys.stderr)
+            print(f"{PROGRAM} helper: error: {exc}", file=sys.stderr)
             sys.exit(1)
     sys.exit(main())

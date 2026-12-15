@@ -38,6 +38,10 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     output = subprocess.check_output([server, "dev"], input=b"".join(requests), env=env)
     replies = [json.loads(line) for line in output.splitlines()]
+    legacy_env=dict(env,FORKWEAVE_HOME="",WORLDLINE_HOME=directory)
+    legacy_out=subprocess.check_output([server.with_name("worldline-mcp"), "dev"],
+        input=message("initialize", 2, protocolVersion="2025-06-18"),env=legacy_env)
+    assert json.loads(legacy_out)["result"]["serverInfo"]["name"] == "worldline"
     assert len(replies) == 11, replies
     assert all("error" in replies[i - 1] for i in (1, 3, 5, 6, 7, 8))
     assert replies[1]["result"]["protocolVersion"] == "2025-06-18"

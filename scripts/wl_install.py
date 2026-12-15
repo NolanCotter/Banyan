@@ -101,13 +101,14 @@ def install(prefix,remove):
 
 def main(argv):
     op=argv[0]
-    parser=argparse.ArgumentParser(prog="forkweave "+op,description=__doc__)
+    program = "worldline" if Path(sys.argv[0]).name == "worldline" else "forkweave"
+    parser=argparse.ArgumentParser(prog=program+" "+op,description=__doc__)
     if op in ("install","uninstall"):
         parser.add_argument("--prefix",type=Path,default=Path(os.environ.get("PREFIX",Path.home()/".local")))
     args=parser.parse_args(argv[1:])
     if op=="version":
         engine=HERE/"afs" if (HERE/"afs").exists() else "afs"
-        print("Forkweave · "+subprocess.check_output([engine,"--version"],text=True).strip())
+        print(program.capitalize()+" · "+subprocess.check_output([engine,"--version"],text=True).strip())
         return 0
     if op=="doctor":
         checks=diagnostics()

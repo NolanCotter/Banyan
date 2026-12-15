@@ -9,9 +9,10 @@ import subprocess
 import sys
 
 
-if "FORKWEAVE_HOME" in os.environ:
+if os.environ.get("FORKWEAVE_HOME"):
     os.environ["WORLDLINE_HOME"] = os.environ["FORKWEAVE_HOME"]
-CLI = Path(__file__).resolve().with_name("forkweave")
+SERVER = "worldline" if Path(sys.argv[0]).name == "worldline-mcp" else "forkweave"
+CLI = Path(__file__).resolve().with_name(SERVER)
 TOOLS = {
     "fork": "Fork the configured base into a new isolated workspace.",
     "diff": "List committed changes compared with the base.",
@@ -102,7 +103,7 @@ class Session:
                 raise ValueError("protocolVersion required")
             self.negotiated = True
             return {"protocolVersion": offered if offered in VERSIONS else VERSIONS[0],
-                    "serverInfo": {"name": "forkweave", "version": "0.1.0"},
+                    "serverInfo": {"name": SERVER, "version": "0.1.0"},
                     "capabilities": {"tools": {}}}
         if method == "ping":
             return {}

@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 import secrets
 import subprocess
@@ -42,7 +43,7 @@ def summary():
 
 
 def serve(argv):
-    parser=argparse.ArgumentParser(prog="forkweave dashboard", description=__doc__)
+    parser=argparse.ArgumentParser(prog=Path(sys.argv[0]).name+" dashboard", description=__doc__)
     parser.add_argument("--port", type=int, default=0)
     args=parser.parse_args(argv)
     load()

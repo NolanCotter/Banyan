@@ -400,7 +400,7 @@ def execute_run(settings, volume, state):
         if not watch:
             return code
         if code != 0 and state.data.get("last_error"):
-            print(f"forkweave backup: round failed ({state.data['last_error']}); "
+            print(f"{Path(sys.argv[0]).name} backup: round failed ({state.data['last_error']}); "
                   f"watch continues", file=sys.stderr)
         time.sleep(watch)
 
@@ -655,7 +655,7 @@ def finish_restore(settings, drive, volume, fresh, report):
     }
     print(json.dumps(result, indent=2))
     if not result["healthy"]:
-        print(f"forkweave backup: restore published to {fresh} but post-restore "
+        print(f"{Path(sys.argv[0]).name} backup: restore published to {fresh} but post-restore "
               "verification failed; the directory is preserved for inspection "
               "and must not be promoted yet", file=sys.stderr)
         return 1
@@ -702,7 +702,7 @@ def add_common(parser):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="forkweave backup",
+        prog=Path(sys.argv[0]).name+" backup",
         description="Incremental offsite replication of a Forkweave drive "
                     "over SSH (see docs/BACKUP.md).")
     sub = parser.add_subparsers(dest="op")
@@ -766,7 +766,7 @@ def main(argv=None):
         parser.print_help(sys.stderr)
         return 2
     except BackupError as exc:
-        print(f"forkweave backup: {exc}", file=sys.stderr)
+        print(f"{Path(sys.argv[0]).name} backup: {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:
         return 1
