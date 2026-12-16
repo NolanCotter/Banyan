@@ -2601,6 +2601,25 @@ impl Volume {
         batches: Vec<WorldlineBatch>,
         options: WriteOptions,
     ) -> Result<u64> {
+        self.commit_group_checked(batches, options, false)
+    }
+
+    /// Create one entry without overwriting an existing object. A directory
+    /// marker can materialize a prefix that already has children.
+    pub fn create_entry(&self, worldline: &str, write: WriteFile) -> Result<u64> {
+        self.commit_group_checked(
+            vec![WorldlineBatch::new(worldline, vec![write], Vec::new())],
+            WriteOptions::default(),
+            true,
+        )
+    }
+
+    fn commit_group_checked(
+        &self,
+        batches: Vec<WorldlineBatch>,
+        options: WriteOptions,
+        create_only: bool,
+    ) -> Result<u64> {
         self.ensure_writable()?;
         if batches.is_empty() {
             return Err(Error::EmptyBatch);
@@ -2659,11 +2678,32 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
-            for (worldline, _, deletes) in &prepared_batches {
+            for (worldline, prepared, deletes) in &prepared_batches {
                 let world = state
                     .worldlines
                     .get(worldline)
                     .ok_or_else(|| Error::WorldlineNotFound(worldline.clone()))?;
+                if create_only {
+                    for file in prepared {
+                        let directory = file
+                            .attrs
+                            .get("agentfs.posix.type")
+                            .is_some_and(|v| v == "dir");
+                        let prefix = format!("{}/", file.path);
+                        if world.files.contains_key(&file.path)
+                            || (!directory
+                                && world
+                                    .files
+                                    .get_next(&prefix)
+                                    .is_some_and(|(key, _)| key.starts_with(&prefix)))
+                        {
+                            return Err(Error::InvalidInput(format!(
+                                "target already exists: {}",
+                                file.path
+                            )));
+                        }
+                    }
+                }
                 for path in deletes {
                     if !world.files.contains_key(path) {
                         return Err(Error::FileNotFound(path.clone(), worldline.clone()));
