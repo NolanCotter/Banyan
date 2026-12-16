@@ -145,6 +145,13 @@ enum Request {
         branch: String,
         path: String,
     },
+    CreateSpecial {
+        branch: String,
+        path: String,
+        #[serde(rename = "type")]
+        kind: String,
+        rdev: u32,
+    },
     Rename {
         branch: String,
         source: String,
@@ -450,14 +457,30 @@ impl Engine {
             Request::Mkdir { branch, path } => {
                 self.usable_branch(&branch, true)?;
                 drop(mounts);
-                ensure!(
-                    v.list(&branch, &path)?.is_empty(),
-                    "mkdir target already exists"
-                );
                 let mut write = WriteFile::new(path, Vec::new());
                 write.attrs.insert(POSIX_TYPE_ATTR.into(), "dir".into());
                 write.attrs.insert(POSIX_MODE_ATTR.into(), "755".into());
-                Ok(json!({"tx":v.put_batch(&branch, vec![write])?}))
+                Ok(json!({"tx":v.create_entry(&branch, write)?}))
+            }
+            Request::CreateSpecial {
+                branch,
+                path,
+                kind,
+                rdev,
+            } => {
+                self.usable_branch(&branch, true)?;
+                ensure!(
+                    matches!(kind.as_str(), "fifo" | "socket" | "block" | "char"),
+                    "special file type must be fifo, socket, block, or char"
+                );
+                drop(mounts);
+                let mut write = WriteFile::new(path, Vec::new());
+                write.attrs.insert(POSIX_TYPE_ATTR.into(), kind);
+                write.attrs.insert(POSIX_MODE_ATTR.into(), "644".into());
+                write
+                    .attrs
+                    .insert("agentfs.posix.rdev".into(), rdev.to_string());
+                Ok(json!({"tx":v.create_entry(&branch, write)?}))
             }
             Request::Rename {
                 branch,
@@ -872,6 +895,22 @@ mod tests {
                 value: hex_encode(&[0, 175, 255]),
             })
             .unwrap();
+        engine
+            .handle(Request::CreateSpecial {
+                branch: "main".into(),
+                path: "dev/fifo0".into(),
+                kind: "fifo".into(),
+                rdev: 0,
+            })
+            .unwrap();
+        engine
+            .handle(Request::CreateSpecial {
+                branch: "main".into(),
+                path: "dev/sda".into(),
+                kind: "block".into(),
+                rdev: 259,
+            })
+            .unwrap();
         let stat = engine
             .handle(Request::Stat {
                 branch: "main".into(),
@@ -882,6 +921,22 @@ mod tests {
             stat["attrs"]["agentfs.xattr.user.note"].as_str().unwrap(),
             "00afff"
         );
+        let fifo = engine
+            .handle(Request::Stat {
+                branch: "main".into(),
+                path: "dev/fifo0".into(),
+            })
+            .unwrap();
+        assert_eq!(fifo["attrs"]["agentfs.posix.type"].as_str(), Some("fifo"));
+        assert_eq!(fifo["attrs"]["agentfs.posix.rdev"].as_str(), Some("0"));
+        let block = engine
+            .handle(Request::Stat {
+                branch: "main".into(),
+                path: "dev/sda".into(),
+            })
+            .unwrap();
+        assert_eq!(block["attrs"]["agentfs.posix.type"].as_str(), Some("block"));
+        assert_eq!(block["attrs"]["agentfs.posix.rdev"].as_str(), Some("259"));
         let read = engine
             .handle(Request::Read {
                 branch: "main".into(),

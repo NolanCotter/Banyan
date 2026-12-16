@@ -77,6 +77,9 @@ printf 'hello agents\n' | ./target/release/afs put "$VOL" notes/hello.txt
 
 # Portable namespace and metadata operations used by the macOS backend.
 ./target/release/afs mkdir "$VOL" notes/empty-dir --mode 755
+# Materialize a directory prefix even when notes/ already contains keys.
+./target/release/afs mkdir "$VOL" notes --mode 755
+./target/release/afs mknod "$VOL" notes/pipe fifo --mode 600
 ./target/release/afs symlink "$VOL" notes/hello-link hello.txt
 printf 'x' | ./target/release/afs write-range "$VOL" notes/hello.txt --offset 6
 ./target/release/afs hard-link "$VOL" notes/hello.txt notes/hello-copy.txt
