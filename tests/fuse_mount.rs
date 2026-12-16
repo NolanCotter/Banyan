@@ -865,3 +865,120 @@ fn mount_creation_records_owner_and_setgid_inheritance() {
         "regular files inherit the group but not the directory setgid bit"
     );
 }
+
+fn set_times(path: &Path, atime_secs: i64, atime_nanos: i64, mtime_secs: i64, mtime_nanos: i64) {
+    let c_path = path_cstring(path);
+    let times = [
+        libc::timespec { tv_sec: atime_secs, tv_nsec: atime_nanos },
+        libc::timespec { tv_sec: mtime_secs, tv_nsec: mtime_nanos },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0, "utimensat failed: {}", std::io::Error::last_os_error());
+}
+
+fn read_attr_string(volume: &agentfs::Volume, worldline: &str, path: &str, key: &str) -> Option<String> {
+    volume
+        .list(worldline, path)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path == path)
+        .and_then(|f| f.attrs.get(key).cloned())
+}
+
+#[test]
+fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization_and_orphan_attrs() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount unavailable");
+        return;
+    }
+    let (_temp, volume_path) = init_volume();
+    {
+        let volume = Volume::open(&volume_path).unwrap();
+        // Implicit directory `dir` comes from this file only.
+        volume.put("main", "dir/file.txt", b"payload".to_vec()).unwrap();
+        // Pre-populate archival special files.
+        let mut fifo = agentfs::WriteFile::new("nodes/fifo", Vec::new());
+        fifo.attrs.insert("agentfs.posix.type".into(), "fifo".into());
+        fifo.attrs.insert("agentfs.posix.mode".into(), "640".into());
+        fifo.attrs.insert("agentfs.posix.atime".into(), "10.000000001".into());
+        fifo.attrs.insert("agentfs.posix.mtime".into(), "20.000000002".into());
+        fifo.attrs.insert("agentfs.posix.ctime".into(), "30.000000003".into());
+        fifo.attrs.insert("agentfs.posix.btime".into(), "40.000000004".into());
+        let mut sock = agentfs::WriteFile::new("nodes/sock", Vec::new());
+        sock.attrs.insert("agentfs.posix.type".into(), "socket".into());
+        sock.attrs.insert("agentfs.posix.mode".into(), "755".into());
+        let mut blk = agentfs::WriteFile::new("nodes/blk", Vec::new());
+        blk.attrs.insert("agentfs.posix.type".into(), "block".into());
+        blk.attrs.insert("agentfs.posix.rdev".into(), "259".into());
+        blk.attrs.insert("agentfs.posix.mode".into(), "660".into());
+        let mut chr = agentfs::WriteFile::new("nodes/chr", Vec::new());
+        chr.attrs.insert("agentfs.posix.type".into(), "char".into());
+        chr.attrs.insert("agentfs.posix.rdev".into(), "1029".into());
+        chr.attrs.insert("agentfs.posix.mode".into(), "666".into());
+        volume.put_batch("main", vec![fifo, sock, blk, chr]).unwrap();
+
+        // Open-unlink orphan attr preservation source file.
+        let mut doomed = agentfs::WriteFile::new("doomed", b"bye".to_vec());
+        doomed.attrs.insert("agentfs.posix.mode".into(), "751".into());
+        doomed.attrs.insert("agentfs.posix.mtime".into(), "50.000000005".into());
+        volume.put_batch("main", vec![doomed]).unwrap();
+    }
+
+    let mountpoint = tempfile::tempdir().unwrap();
+    let Some(_mount) = mount(&volume_path, mountpoint.path()) else {
+        eprintln!("skipping: FUSE mount could not be established");
+        return;
+    };
+    let root = mountpoint.path();
+
+    // Special file projection: metadata only, no host device access.
+    let fifo_meta = fs::symlink_metadata(root.join("nodes/fifo")).unwrap();
+    assert!(fifo_meta.file_type().is_fifo());
+    assert_eq!(fifo_meta.permissions().mode() & 0o777, 0o640);
+    let sock_meta = fs::symlink_metadata(root.join("nodes/sock")).unwrap();
+    assert!(sock_meta.file_type().is_socket());
+    let blk_meta = fs::symlink_metadata(root.join("nodes/blk")).unwrap();
+    assert!(blk_meta.file_type().is_block_device());
+    assert_eq!(blk_meta.rdev(), 259);
+    let chr_meta = fs::symlink_metadata(root.join("nodes/chr")).unwrap();
+    assert!(chr_meta.file_type().is_char_device());
+    assert_eq!(chr_meta.rdev(), 1029);
+
+    // Archival timestamps: utimensat stores agentfs.posix.atime/mtime and updates ctime.
+    let file_path = root.join("dir/file.txt");
+    set_times(&file_path, 100, 1, 200, 2);
+    let meta = fs::metadata(&file_path).unwrap();
+    assert_eq!(meta.atime(), 100);
+    assert_eq!(meta.atime_nsec(), 1);
+    assert_eq!(meta.mtime(), 200);
+    assert_eq!(meta.mtime_nsec(), 2);
+
+    // Implicit directory xattr/chmod materialization.
+    let dir_path = root.join("dir");
+    set_user_xattr(&dir_path, "user.dir-note", b"kept");
+    assert_eq!(get_user_xattr(&dir_path, "user.dir-note"), b"kept");
+    fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o705)).unwrap();
+    assert_eq!(fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777, 0o705);
+
+    // Orphan attr preservation: open, unlink, fstat retains projected attrs.
+    let doomed_path = root.join("doomed");
+    let doomed = OpenOptions::new().read(true).open(&doomed_path).unwrap();
+    let before = doomed.metadata().unwrap();
+    assert_eq!(before.permissions().mode() & 0o777, 0o751);
+    fs::remove_file(&doomed_path).unwrap();
+    let after = doomed.metadata().unwrap();
+    assert_eq!(after.permissions().mode() & 0o777, 0o751);
+    assert_eq!(after.mtime(), 50);
+    assert_eq!(after.mtime_nsec(), 5);
+    drop(doomed);
+
+    // Persisted attrs should be visible in the volume after unmount/flush.
+    drop(_mount);
+    let volume = Volume::open(&volume_path).unwrap();
+    assert_eq!(read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.atime").as_deref(), Some("100.000000001"));
+    assert_eq!(read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.mtime").as_deref(), Some("200.000000002"));
+    let dir_mode = read_attr_string(&volume, "main", "dir", "agentfs.posix.mode");
+    assert_eq!(dir_mode.as_deref(), Some("705"));
+    let dir_xattr = read_attr_string(&volume, "main", "dir", "agentfs.xattr.user.dir-note");
+    assert!(dir_xattr.is_some(), "implicit dir xattr should materialize");
+}
