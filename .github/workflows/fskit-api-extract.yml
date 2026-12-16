@@ -11,12 +11,13 @@ jobs:
     steps:
       - name: Extract FSKit API surface
         run: |
-          SDK="$(xcrun --show-sdk-path)/System/Library/Frameworks/FSKit.framework"
+          SDKROOT="$(xcrun --show-sdk-path)/System/Library/Frameworks/FSKit.framework"
+          echo "== raw tree of framework =="
+          find "$SDKROOT" | head -100
           mkdir -p fskit-api
-          cp -R "$SDK/Headers" fskit-api/Headers 2>/dev/null || echo no-objc-headers
-          cp -R "$SDK/Modules" fskit-api/Modules 2>/dev/null || echo no-modules
-          find fskit-api -type f | sort > fskit-api/FILELIST
-          cat fskit-api/FILELIST
+          cp -R "$SDKROOT" fskit-api/FSKit.framework 2>&1 || echo COPY-FAILED
+          echo "== also check for FSKit swiftinterface anywhere in sdk =="
+          find "$(xcrun --show-sdk-path)" -iname "*fskit*" -maxdepth 6 2>/dev/null | head -20
       - uses: actions/upload-artifact@v4
         with:
           name: fskit-api-surface
