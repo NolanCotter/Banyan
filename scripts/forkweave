@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Manage local Forkweave development drives."""
 import argparse
-from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -13,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -122,6 +122,8 @@ def rpc(root, op, **fields):
 
 
 def sync_dir(path):
+    # Directory entries are persisted with fsync: fdatasync has no
+    # contractual meaning for a directory's entries.
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -129,18 +131,91 @@ def sync_dir(path):
         os.close(fd)
 
 
-@contextmanager
+def data_sync(fd):
+    # fdatasync(2) flushes the file data plus the metadata needed to later
+    # read that data back (notably the size); it may omit only
+    # timestamp-class metadata. Every file synced this way (ref tempfiles
+    # here, JSON receipts/state via wl_project.atomic) is consumed purely
+    # by content -- no reader consults atime/mtime/ctime -- so this keeps
+    # the crash-recovery semantics at lower cost than fsync.
+    getattr(os, "fdatasync", os.fsync)(fd)
+
+
+class _Reservation:
+    """Publish a populated, locked ref inode without serialising its syncs.
+
+    The crash-atomic ordering is unchanged and stays inside one publisher
+    thread: write -> data-sync -> link -> directory-sync. The calling
+    thread populates and exclusively locks the temp inode, then the
+    publisher performs that sequence. __enter__ waits only for the link
+    step, so the body (and any daemon RPC, as before) still starts only
+    after the ref names a complete inode -- readers via resolve() block
+    on the shared flock until the temp fd closes at the end of the with
+    block, exactly as before, and a process death mid-body leaves the
+    same recoverable ref it left before. The directory sync (the costly
+    second sync) runs concurrently with the body; __exit__ joins the
+    publisher and closes the temp fd before the caller returns, so no
+    command returns before both the body and the full sync sequence
+    have completed. A pre-link publisher failure is raised from
+    __enter__ before the body runs (no ref published, no RPC sent). A
+    directory-sync failure after a successful body raises from __exit__
+    (the command fails); if the body itself failed, its error wins.
+    """
+
+    def __init__(self, ref, drive, snapshot=False):
+        self._ref = ref
+        self._payload = (("@" if snapshot else "") + drive).encode()
+        self._tmp = None
+        self._thread = None
+        self._started = False
+        self._linked = threading.Event()
+        self._link_error = None
+        self._sync_error = None
+
+    def _publish(self):
+        try:
+            data_sync(self._tmp.fileno())
+            os.link(self._tmp.name, self._ref)
+        except BaseException as exc:
+            self._link_error = exc
+        finally:
+            self._linked.set()
+        if self._link_error is not None:
+            return
+        try:
+            sync_dir(self._ref.parent)
+        except BaseException as exc:
+            self._sync_error = exc
+
+    def __enter__(self):
+        self._tmp = tempfile.NamedTemporaryFile(dir=self._ref.parent, prefix=".ref-")
+        try:
+            fcntl.flock(self._tmp, fcntl.LOCK_EX)
+            self._tmp.write(self._payload)
+            self._tmp.flush()
+            self._thread = threading.Thread(target=self._publish, name="ref-publish", daemon=True)
+            self._thread.start()
+            self._started = True
+            self._linked.wait()
+            if self._link_error is not None:
+                raise self._link_error
+        except BaseException:
+            if self._started:
+                self._thread.join()
+            self._tmp.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, _exc, _tb):
+        self._thread.join()
+        self._tmp.close()
+        if exc_type is None and self._sync_error is not None:
+            raise self._sync_error
+        return False
+
+
 def reserve(ref, drive, snapshot=False):
-    # Publish a populated, locked inode in one link. Readers never observe
-    # an empty file, even if the creating process dies before the RPC.
-    with tempfile.NamedTemporaryFile(dir=ref.parent, prefix=".ref-") as tmp:
-        fcntl.flock(tmp, fcntl.LOCK_EX)
-        tmp.write((("@" if snapshot else "") + drive).encode())
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        os.link(tmp.name, ref)
-        sync_dir(ref.parent)
-        yield
+    return _Reservation(ref, drive, snapshot)
 
 
 def reference(label, file):

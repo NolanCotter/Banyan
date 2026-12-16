@@ -33,10 +33,19 @@ def git(repo, *args, data=None, index=None):
 
 
 def atomic(path, obj):
+    # The file sync is fdatasync, not fsync: fdatasync(2) flushes the data
+    # plus the metadata needed to later read it (notably size) and may omit
+    # only timestamp-class metadata. Audited callers -- project.json here,
+    # mount receipts in wl_recovery.remember, and result/latest JSON in
+    # wl_race -- are all consumed by JSON content only; no reader consults
+    # this file's timestamps (wl_dashboard sorts run *directories*, whose
+    # durability still comes from the fsync of the parent directory below).
+    # The rename + parent-directory fsync are unchanged, so publication
+    # and crash atomicity are unchanged.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         out.write(json.dumps(obj, ensure_ascii=True).encode())
         out.flush()
-        os.fsync(out.fileno())
+        getattr(os, "fdatasync", os.fsync)(out.fileno())
     os.replace(out.name, path)
     fd = os.open(path.parent, os.O_DIRECTORY)
     try:
