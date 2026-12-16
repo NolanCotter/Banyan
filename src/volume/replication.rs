@@ -208,6 +208,11 @@ impl Volume {
 
         let mut report = self.ingest_replication_chunks(&frame.chunks)?;
         report.tx = frame.tx;
+        // Gate the durable prepare record too. Chunk ingest has already
+        // enforced its own per-entry ceiling, so this scan includes any new
+        // chunk bytes before charging the exact prepare-file growth.
+        let prepare_bytes = 16 + bincode::serialize(frame)?.len() as u64;
+        self.check_physical_ceiling(prepare_bytes, "volume")?;
         write_prepared_frame(&self.root, frame)?;
         Ok(report)
     }
@@ -332,6 +337,14 @@ impl Volume {
 
         let mut report = self.ingest_replication_chunks(&frame.chunks)?;
         report.tx = frame.tx;
+        // Replication publishes through append_journal directly rather than
+        // the ordinary commit path, so it must carry the same physical
+        // ceiling gate before publication. Chunk ingest is already reflected
+        // in this scan; if the journal gate refuses, those bytes remain
+        // counted unreferenced chunks and no transaction is published.
+        if self.physical_limit().is_some() && !event_is_pure_delete(&event) {
+            self.check_physical_ceiling(canonical_event.len() as u64 + 8, &event_scope(&event))?;
+        }
         // Chunk bytes were already fdatasynced by ingest; the journal
         // fsync is still resolved through the sync group so ordering
         // matches ordinary commits.
@@ -472,6 +485,12 @@ impl Volume {
             let mut active = self.active_slab.lock().expect("slab lock poisoned");
             for chunk in missing {
                 let entry_len = ENTRY_HEADER_LEN + chunk.payload.len() as u64;
+                let rotation_bytes = if active.len + entry_len > active.max_bytes {
+                    SLAB_HEADER_LEN
+                } else {
+                    0
+                };
+                self.check_physical_ceiling(entry_len + rotation_bytes, "volume")?;
                 if active.len + entry_len > active.max_bytes {
                     self.rotate_active_slab(&mut active)?;
                 }

@@ -8392,3 +8392,551 @@ print("policy-ok")
     );
 }
 
+/// Deterministic incompressible bytes (xorshift), so chunk payloads
+/// stay WAL/slab-sized rather than compressing away.
+fn physical_test_bytes(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = seed.max(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+fn physical_dir_bytes(dir: &Path, suffixes: &[&str]) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if suffixes
+                .iter()
+                .any(|suffix| path.to_string_lossy().ends_with(suffix))
+            {
+                total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+/// Physical accounting must see slabs, journal, manifests, and root
+/// metadata on disk — categories logical branch quotas never charge —
+/// and agree with an independent directory walk.
+#[test]
+fn physical_usage_accounts_volume_owned_disk_categories() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    // Streaming ingest always slab-writes (memory puts of this size would
+    // ride the journal WAL stream instead, leaving slabs unindexed).
+    let mut cursor = std::io::Cursor::new(physical_test_bytes(7, 64 * 1024));
+    volume.put_reader("main", "blob", &mut cursor).unwrap();
+    volume.checkpoint().unwrap();
+
+    let usage = volume.physical_usage().unwrap();
+    let stats = volume.stats("main").unwrap();
+    assert_eq!(stats.physical, usage);
+    assert_eq!(stats.physical_limit_bytes, None);
+    assert_eq!(volume.physical_limit(), None);
+
+    assert!(usage.slab_bytes > 0, "slabs counted: {usage:?}");
+    assert!(usage.journal_bytes > 0, "journal counted: {usage:?}");
+    assert!(usage.journal_anchor_bytes > 0, "anchor counted: {usage:?}");
+    assert!(usage.manifest_bytes > 0, "manifests counted: {usage:?}");
+    assert!(
+        usage.metadata_bytes > 0,
+        "root metadata (VOLUME/key) counted: {usage:?}"
+    );
+    assert_eq!(
+        usage.indexed_slab_bytes + usage.unindexed_slab_bytes,
+        usage.slab_bytes
+    );
+    assert!(usage.indexed_slab_bytes > 0);
+    assert_eq!(usage.unrecognized_entries, 0, "{usage:?}");
+    assert_eq!(
+        usage.total_bytes,
+        usage.slab_bytes
+            + usage.journal_bytes
+            + usage.journal_anchor_bytes
+            + usage.manifest_bytes
+            + usage.index_bytes
+            + usage.metadata_bytes
+    );
+
+    // Independent walk: category totals must match the files on disk.
+    assert_eq!(
+        usage.slab_bytes,
+        physical_dir_bytes(&root.join("slabs"), &[".slab"])
+    );
+    assert_eq!(
+        usage.journal_bytes,
+        physical_dir_bytes(&root.join("journal"), &[".journal", ".journal2"])
+    );
+    assert_eq!(
+        usage.manifest_bytes,
+        physical_dir_bytes(&root.join("manifests"), &[".manifest"])
+    );
+    assert_eq!(
+        usage.journal_anchor_bytes,
+        std::fs::metadata(root.join("journal/journal.anchor"))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    );
+    // Logical accounting still describes the namespace, not the disk:
+    // compression/dedup/history make the two diverge in general.
+    assert_eq!(stats.logical_bytes_in_worldline, 64 * 1024);
+}
+
+/// A slab file with no chunk-index entry is real disk use: physical
+/// accounting charges it (as unindexed), while the legacy open-map
+/// `slab_bytes` stat does not. Unrecognized files are counted as
+/// entries only and never charged bytes.
+#[test]
+fn physical_usage_charges_unindexed_slabs_but_not_unknown_files() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .put("main", "seed", physical_test_bytes(11, 4096))
+        .unwrap();
+
+    let before = volume.physical_usage().unwrap();
+    std::fs::write(root.join("slabs/00000000000000ff.slab"), vec![0x5au8; 5000]).unwrap();
+    std::fs::write(root.join("mystery.bin"), vec![1u8; 123]).unwrap();
+
+    let after = volume.physical_usage().unwrap();
+    assert_eq!(after.slab_bytes, before.slab_bytes + 5000);
+    assert_eq!(
+        after.unindexed_slab_bytes,
+        before.unindexed_slab_bytes + 5000
+    );
+    assert_eq!(after.indexed_slab_bytes, before.indexed_slab_bytes);
+    assert_eq!(after.total_bytes, before.total_bytes + 5000);
+    assert_eq!(after.unrecognized_entries, before.unrecognized_entries + 1);
+    // The unknown root file's bytes are not claimed as volume-owned.
+    assert_eq!(after.metadata_bytes, before.metadata_bytes);
+}
+
+/// The volume-wide ceiling refuses new growth with a typed ENOSPC
+/// error before journal publication, leaves the namespace untouched,
+/// and still lets pure deletes shrink it. Clearing the ceiling
+/// restores writes exactly.
+#[test]
+fn physical_ceiling_refuses_growth_but_allows_pure_deletes() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "seed", physical_test_bytes(3, 4096))
+        .unwrap();
+    let at_seed = volume.physical_usage().unwrap().total_bytes;
+
+    volume.set_physical_limit(Some(at_seed)).unwrap();
+    assert_eq!(volume.physical_limit(), Some(at_seed));
+    assert_eq!(
+        volume.stats("main").unwrap().physical_limit_bytes,
+        Some(at_seed)
+    );
+
+    // Pure-delete journal frames are exempt: shrinking stays possible
+    // at the ceiling, and the frame growth is honestly re-counted.
+    volume.delete_batch("main", &["seed".to_string()]).unwrap();
+    assert!(volume.get("main", "seed").is_err());
+    let after_delete = volume.physical_usage().unwrap().total_bytes;
+    assert!(
+        after_delete > at_seed,
+        "delete frame must be counted: {after_delete} > {at_seed}"
+    );
+
+    // Growth refuses before publication: the file never appears.
+    let error = volume
+        .put("main", "growth", physical_test_bytes(5, 8192))
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("physical storage limit exceeded"),
+        "{error}"
+    );
+    assert!(volume.get("main", "growth").is_err());
+    // Forks journal too, so they refuse at the ceiling as well.
+    assert!(volume.fork("main", "branch").is_err());
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+
+    volume.set_physical_limit(None).unwrap();
+    assert_eq!(volume.physical_limit(), None);
+    volume
+        .put("main", "growth", physical_test_bytes(5, 8192))
+        .unwrap();
+    assert_eq!(
+        volume.get("main", "growth").unwrap(),
+        physical_test_bytes(5, 8192)
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+/// Streaming ingest enforces the ceiling before writing the chunk that
+/// would cross it; with the ceiling cleared the same stream commits
+/// and reads back exactly (no half-written file ever publishes).
+#[test]
+fn physical_ceiling_gates_streaming_ingest() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "seed", physical_test_bytes(13, 2048))
+        .unwrap();
+    let at_seed = volume.physical_usage().unwrap().total_bytes;
+    volume.set_physical_limit(Some(at_seed + 16)).unwrap();
+
+    let mut cursor = std::io::Cursor::new(physical_test_bytes(17, 32 * 1024));
+    assert!(volume.put_reader("main", "streamed", &mut cursor).is_err());
+    assert!(volume.get("main", "streamed").is_err());
+
+    volume.set_physical_limit(None).unwrap();
+    let mut cursor = std::io::Cursor::new(physical_test_bytes(17, 32 * 1024));
+    volume.put_reader("main", "streamed", &mut cursor).unwrap();
+    assert_eq!(
+        volume.get("main", "streamed").unwrap(),
+        physical_test_bytes(17, 32 * 1024)
+    );
+    assert_eq!(volume.verify().unwrap().bad_chunks, 0);
+}
+
+/// Checkpointing a transaction with no manifest yet allocates a new
+/// manifest file, so it is gated; re-checkpointing the same head adds
+/// no net bytes and stays allowed at the ceiling.
+#[test]
+fn physical_ceiling_gates_new_checkpoint_manifests() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "seed", physical_test_bytes(19, 2048))
+        .unwrap();
+    let before = volume.physical_usage().unwrap();
+    assert_eq!(before.manifest_files, 0);
+
+    volume.set_physical_limit(Some(before.total_bytes)).unwrap();
+    assert!(volume.checkpoint().is_err());
+    assert_eq!(
+        volume.physical_usage().unwrap().manifest_bytes,
+        before.manifest_bytes
+    );
+
+    volume.set_physical_limit(None).unwrap();
+    volume.checkpoint().unwrap();
+    let after = volume.physical_usage().unwrap();
+    assert!(after.manifest_files >= 1);
+    assert!(after.manifest_bytes > before.manifest_bytes);
+
+    // Same head, manifest exists: idempotent re-checkpoint is allowed
+    // even with the ceiling exactly at the current total.
+    volume.set_physical_limit(Some(after.total_bytes)).unwrap();
+    volume.checkpoint().unwrap();
+}
+
+fn assert_physical_enospc(error: &Error) {
+    assert!(
+        matches!(error, Error::BranchPolicy(_, _, errno) if *errno == libc::ENOSPC),
+        "expected physical ENOSPC BranchPolicy, got {error:?}"
+    );
+}
+
+/// A replication frame that needs new chunk bytes must not grow the replica
+/// slab files or publish its journal event when the replica is already at
+/// its physical ceiling.
+#[test]
+fn physical_ceiling_gates_replication_chunk_ingest_and_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source
+        .put("main", "replicated", physical_test_bytes(23, 32 * 1024))
+        .unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let before = replica.physical_usage().unwrap();
+    replica
+        .set_physical_limit(Some(before.total_bytes))
+        .unwrap();
+    let error = replica.apply_replication_frame(&frame).unwrap_err();
+    assert_physical_enospc(&error);
+    assert_eq!(replica.head_tx(), 0);
+    assert!(replica.get("main", "replicated").is_err());
+    let after = replica.physical_usage().unwrap();
+    assert_eq!(after.total_bytes, before.total_bytes);
+    assert_eq!(after.slab_bytes, before.slab_bytes);
+    assert_eq!(after.journal_bytes, before.journal_bytes);
+
+    replica.set_physical_limit(None).unwrap();
+    replica.apply_replication_frame(&frame).unwrap();
+    assert_eq!(replica.head_tx(), 1);
+    assert_eq!(replica.state_digest(), source.state_digest());
+}
+
+/// When replication chunks are already indexed (here left as counted
+/// unreferenced chunks by a prepare/abort cycle), prepare and apply must
+/// still gate their own durable prepare-file and journal-frame growth.
+#[test]
+fn physical_ceiling_gates_replication_prepare_record_and_journal_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, replica) = cloned_empty_volumes(&temp);
+    source
+        .put("main", "replicated", physical_test_bytes(29, 32 * 1024))
+        .unwrap();
+    let frame = source
+        .replication_frames_since(0, 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    replica.prepare_replication_frame(&frame).unwrap();
+    replica.abort_prepared_replication_frame().unwrap();
+    assert_eq!(replica.head_tx(), 0);
+    assert!(!replica.root().join("replication.prepare").exists());
+
+    let before = replica.physical_usage().unwrap();
+    replica
+        .set_physical_limit(Some(before.total_bytes))
+        .unwrap();
+
+    let error = replica.prepare_replication_frame(&frame).unwrap_err();
+    assert_physical_enospc(&error);
+    assert!(!replica.root().join("replication.prepare").exists());
+    assert_eq!(replica.head_tx(), 0);
+
+    let journal_before = replica.physical_usage().unwrap().journal_bytes;
+    let error = replica.apply_replication_frame(&frame).unwrap_err();
+    assert_physical_enospc(&error);
+    assert_eq!(replica.head_tx(), 0);
+    assert!(replica.get("main", "replicated").is_err());
+    assert_eq!(
+        replica.physical_usage().unwrap().journal_bytes,
+        journal_before
+    );
+
+    replica.set_physical_limit(None).unwrap();
+    replica.apply_replication_frame(&frame).unwrap();
+    assert_eq!(replica.head_tx(), 1);
+    assert_eq!(replica.state_digest(), source.state_digest());
+}
+
+/// Gated writers on one handle are serialized through the mutation guard:
+/// with room for approximately one commit, two racing commits cannot both
+/// publish or push the scanned total beyond the ceiling.
+#[test]
+fn physical_ceiling_serializes_concurrent_writers() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "seed", b"seed".to_vec()).unwrap();
+    let before_measure = volume.physical_usage().unwrap().total_bytes;
+    volume.put("main", "measure", vec![7u8; 1024]).unwrap();
+    let one_commit_delta = volume
+        .physical_usage()
+        .unwrap()
+        .total_bytes
+        .saturating_sub(before_measure);
+    volume.delete_batch("main", &["measure".into()]).unwrap();
+    let base = volume.physical_usage().unwrap().total_bytes;
+    let ceiling = base + one_commit_delta;
+    volume.set_physical_limit(Some(ceiling)).unwrap();
+
+    let volume = std::sync::Arc::new(volume);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for path in ["a", "b"] {
+        let volume = volume.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            volume.put("main", path, vec![7u8; 1024])
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let successes = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(successes, 1, "results: {results:?}");
+    for result in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert_physical_enospc(result);
+    }
+    assert!(volume.physical_usage().unwrap().total_bytes <= ceiling);
+    let present = ["a", "b"]
+        .iter()
+        .filter(|path| volume.get("main", path).is_ok())
+        .count();
+    assert_eq!(present, 1);
+}
+
+/// Installing/clearing a ceiling is itself serialized with commits. Each
+/// racing operation must be atomic: a successful commit is readable, while
+/// a refused commit leaves no partial namespace entry.
+#[test]
+fn physical_limit_installation_is_serialized_with_commits() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "seed", b"seed".to_vec()).unwrap();
+    let volume = std::sync::Arc::new(volume);
+
+    for round in 0..20 {
+        let current = volume.physical_usage().unwrap().total_bytes;
+        let path = format!("race-{round}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let setter = {
+            let volume = volume.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                volume.set_physical_limit(Some(current + 128))
+            })
+        };
+        let writer = {
+            let volume = volume.clone();
+            let barrier = barrier.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                volume.put("main", &path, vec![9u8; 4096])
+            })
+        };
+        barrier.wait();
+        setter.join().unwrap().unwrap();
+        let write_result = writer.join().unwrap();
+        if write_result.is_ok() {
+            assert_eq!(volume.get("main", &path).unwrap(), vec![9u8; 4096]);
+        } else {
+            assert!(volume.get("main", &path).is_err());
+        }
+        volume.set_physical_limit(None).unwrap();
+    }
+}
+
+/// Small WAL-routed payloads are visible as pending journal payload bytes,
+/// overlap the journal total rather than adding to it, and move into slab
+/// bytes when explicitly backfilled.
+#[test]
+fn physical_accounting_tracks_wal_pending_and_backfill() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "small", physical_test_bytes(31, 8 * 1024))
+        .unwrap();
+    let pending = volume.physical_usage().unwrap();
+    assert!(pending.pending_wal_payload_bytes > 0);
+    assert_eq!(
+        pending.total_bytes,
+        pending.slab_bytes
+            + pending.journal_bytes
+            + pending.journal_anchor_bytes
+            + pending.manifest_bytes
+            + pending.index_bytes
+            + pending.metadata_bytes
+    );
+
+    let slab_before = pending.slab_bytes;
+    volume.backfill_journal().unwrap();
+    let backfilled = volume.physical_usage().unwrap();
+    assert_eq!(backfilled.pending_wal_payload_bytes, 0);
+    assert!(backfilled.slab_bytes > slab_before);
+}
+
+/// The ceiling is deliberately session-only: reopening the volume starts
+/// unlimited even if the prior handle installed a ceiling.
+#[test]
+fn physical_limit_does_not_persist_across_reopen() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume
+        .set_physical_limit(Some(volume.physical_usage().unwrap().total_bytes))
+        .unwrap();
+    assert!(volume.physical_limit().is_some());
+    drop(volume);
+
+    let reopened = Volume::open(&root).unwrap();
+    assert_eq!(reopened.physical_limit(), None);
+    reopened
+        .put("main", "after-reopen", b"allowed".to_vec())
+        .unwrap();
+}
+
+/// A batch large enough to route through slabs must refuse before writing
+/// any slab bytes when the ceiling has no room for it.
+#[test]
+fn physical_ceiling_batch_refusal_writes_no_slab_bytes() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "seed", b"seed".to_vec()).unwrap();
+    let before = volume.physical_usage().unwrap();
+    volume
+        .set_physical_limit(Some(before.total_bytes + 1))
+        .unwrap();
+    let files = vec![WriteFile::new("large", physical_test_bytes(37, 160 * 1024))];
+    let error = volume.put_batch("main", files).unwrap_err();
+    assert_physical_enospc(&error);
+    assert!(volume.get("main", "large").is_err());
+    let after = volume.physical_usage().unwrap();
+    assert_eq!(after.slab_bytes, before.slab_bytes);
+}
+
+/// Symlinks are never byte-charged as slab files, and unknown huge files
+/// inside an owned directory remain unrecognized entries rather than being
+/// attributed to volume-owned slab growth.
+#[test]
+fn physical_accounting_ignores_slab_symlinks_and_unknown_files() {
+    let (temp, volume) = new_volume();
+    let root = temp.path().join("volume");
+    volume.put("main", "seed", b"seed".to_vec()).unwrap();
+    let before = volume.physical_usage().unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/passwd", root.join("slabs/evil.slab")).unwrap();
+    std::fs::write(root.join("slabs/unknown.bin"), vec![1u8; 4096]).unwrap();
+    let after = volume.physical_usage().unwrap();
+    assert_eq!(after.slab_bytes, before.slab_bytes);
+    assert!(after.unrecognized_entries > before.unrecognized_entries);
+}
+
+/// Pure deletes remain available at the ceiling in commit-group form, but
+/// mixed upsert/delete groups and shrink/overwrite operations are not
+/// pseudo-deletes: their journal frames still grow the journal and must be
+/// gated before publication.
+#[test]
+fn physical_ceiling_group_delete_and_shrink_boundaries() {
+    let (_temp, volume) = new_volume();
+    volume
+        .put("main", "victim", physical_test_bytes(41, 4096))
+        .unwrap();
+    volume
+        .put("main", "shrink", physical_test_bytes(43, 4096))
+        .unwrap();
+    let at_ceiling = volume.physical_usage().unwrap().total_bytes;
+    volume.set_physical_limit(Some(at_ceiling)).unwrap();
+
+    volume
+        .commit_group(vec![agentfs::WorldlineBatch::new(
+            "main",
+            Vec::new(),
+            vec!["victim".to_string()],
+        )])
+        .unwrap();
+    assert!(volume.get("main", "victim").is_err());
+
+    let mixed_error = volume
+        .commit_group(vec![agentfs::WorldlineBatch::new(
+            "main",
+            vec![WriteFile::new("replacement", b"new".to_vec())],
+            vec!["shrink".to_string()],
+        )])
+        .unwrap_err();
+    assert_physical_enospc(&mixed_error);
+    assert!(volume.get("main", "replacement").is_err());
+    assert!(volume.get("main", "shrink").is_ok());
+
+    let original = volume.get("main", "shrink").unwrap();
+    let truncate_error = volume
+        .truncate_file_with_options("main", "shrink", 1, WriteOptions::default())
+        .unwrap_err();
+    assert_physical_enospc(&truncate_error);
+    assert_eq!(volume.get("main", "shrink").unwrap(), original);
+
+    let overwrite_error = volume.write_range("main", "shrink", 0, b"x").unwrap_err();
+    assert_physical_enospc(&overwrite_error);
+    assert_eq!(volume.get("main", "shrink").unwrap(), original);
+}

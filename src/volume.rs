@@ -108,11 +108,11 @@ use crate::slab::{
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
-    MergePreference, MergeReport, PromotionReport, Provenance, QueryFilter, QueryHit,
-    RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator,
-    ReplicationFrame, ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport,
-    VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE,
-    REPLICATION_FRAME_VERSION,
+    MergePreference, MergeReport, PhysicalUsage, PromotionReport, Provenance, QueryFilter,
+    QueryHit, RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk,
+    ReplicationCoordinator, ReplicationFrame, ReplicationReport, StreamingWorldlineBatch,
+    StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
+    MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
 use crate::{Error, Result};
 use bincode::Options as _;
@@ -512,6 +512,12 @@ pub struct Volume {
     /// merges on a long-lived volume do not rescan the whole journal.
     ancestry_cache: Mutex<Option<(u64, Arc<AncestryIndex>)>>,
     limits: Mutex<limits::Policies>,
+    /// Session-only volume-wide physical ceiling (apparent on-disk bytes
+    /// of volume-owned files; see `PhysicalUsage`). Deliberately not
+    /// per-branch: slab/journal bytes are shared by deduplication and
+    /// history, so no truthful per-branch physical attribution exists.
+    /// Not persisted; a fresh open starts unlimited.
+    physical_limit: RwLock<Option<u64>>,
     replication_coordinator: RwLock<Option<Arc<dyn ReplicationCoordinator>>>,
     /// Sticky local fence set when a replicated commit failed after the
     /// local journal append: this handle's head may diverge from the
@@ -1387,6 +1393,7 @@ impl Volume {
             enc_keys: RwLock::new(enc_keys),
             ancestry_cache: Mutex::new(None),
             limits: Mutex::default(),
+            physical_limit: RwLock::new(None),
             replication_coordinator: RwLock::new(None),
             replication_commit_poisoned: std::sync::atomic::AtomicBool::new(false),
             _process_lock: process_lock,
@@ -3687,7 +3694,113 @@ impl Volume {
             manifests: manifest_segments(&self.root.join("manifests"))?.len(),
             last_tx: snap.state.last_tx,
             next_object: snap.state.next_object,
+            physical: self.physical_usage_counted(&snap.chunks, &snap.pending)?,
+            physical_limit_bytes: self.physical_limit(),
         })
+    }
+
+    /// Apparent on-disk bytes of the files this volume unambiguously owns,
+    /// by category (slabs, journal segments/anchor, manifests, derived
+    /// indexes, known root metadata). This is a directory scan of the
+    /// volume root: it includes unindexed slab leftovers and retained
+    /// history that logical branch quotas never see. It excludes bytes
+    /// with ambiguous ownership (unrecognized entries are counted, not
+    /// charged), everything outside the volume root (notably native
+    /// build caches under a caller-supplied root), directory entries,
+    /// and filesystem block rounding. A scan racing an in-flight commit
+    /// may also observe that commit's not-yet-journaled slab bytes.
+    pub fn physical_usage(&self) -> Result<PhysicalUsage> {
+        let snap = self.read_snap.load_full();
+        self.physical_usage_counted(&snap.chunks, &snap.pending)
+    }
+
+    fn physical_usage_counted(
+        &self,
+        chunks: &im::HashMap<Hash, ChunkRef>,
+        pending: &PendingMap,
+    ) -> Result<PhysicalUsage> {
+        let indexed_slabs: BTreeSet<u64> = chunks.values().map(|chunk| chunk.slab_id).collect();
+        let pending_bytes = pending.values().fold(0u64, |sum, payload| {
+            sum.saturating_add(payload.bytes.len() as u64)
+        });
+        scan_physical_usage(&self.root, &indexed_slabs, pending_bytes)
+    }
+
+    /// Install (or clear, with `None`) this handle's volume-wide physical
+    /// ceiling, in apparent on-disk bytes of volume-owned files (see
+    /// `physical_usage`). An installed ceiling is session-only and is
+    /// never persisted.
+    ///
+    /// Enforcement is at new-allocation boundaries only: slab appends
+    /// (batch, streaming, and replication chunk ingest), the journal
+    /// append that publishes a local or replicated commit (by exact frame
+    /// size), durable replication prepare records, and creation of a
+    /// checkpoint manifest for a transaction that has none. Refusals are
+    /// typed `ENOSPC` branch-policy errors raised before publication, so
+    /// a refused commit never changes the namespace; slab bytes already
+    /// written for a refused streaming/journal-gated/replicated commit
+    /// stay as counted, unreferenced chunks until GC/repair reclaims
+    /// them. Exempt by design, because gating them could block recovery
+    /// or reclamation itself: pure-delete journal events (so an
+    /// over-limit volume can still delete namespace entries), WAL
+    /// backfill and GC copy-forward (they duplicate already-accounted
+    /// bytes before reclaiming), derived-index saves (accounted, and
+    /// bounded by the indexers' own caps), and everything open/recovery
+    /// writes before a handle exists. Most exempt paths can only
+    /// transiently push the total past the ceiling; derived indexes can
+    /// persistently keep it over the ceiling until repair/reclamation.
+    /// The next gated write refuses until the total is back under it.
+    /// `prune`/`collect_garbage`/`repair_derived_state` remain the
+    /// reclamation paths: the ceiling refuses growth, it does not reclaim.
+    /// Prune can itself remain blocked while the ceiling prevents creation
+    /// of a checkpoint manifest it needs; clearing/raising the ceiling or
+    /// reclaiming space is then the operator's recovery path.
+    ///
+    /// Installing or clearing the ceiling is serialized with in-flight
+    /// commits through the same mutation guard used by writers. Without
+    /// that serialization a commit could pass an older/no ceiling check and
+    /// append after a lower ceiling was installed. This method is therefore
+    /// not re-entrant: do not call it while holding a mutation section open
+    /// on the same thread.
+    pub fn set_physical_limit(&self, limit: Option<u64>) -> Result<()> {
+        self.ensure_writable()?;
+        let _guard = self.mutation_guard()?;
+        *self
+            .physical_limit
+            .write()
+            .expect("physical limit lock poisoned") = limit;
+        Ok(())
+    }
+
+    /// This handle's installed physical ceiling, if any.
+    pub fn physical_limit(&self) -> Option<u64> {
+        *self
+            .physical_limit
+            .read()
+            .expect("physical limit lock poisoned")
+    }
+
+    /// Refuse `additional_bytes` of new volume-owned growth when it would
+    /// push the scanned physical total past this handle's ceiling. The
+    /// scan runs under the caller's mutation serialization (every gated
+    /// writer holds the write lock), and no scan runs at all while no
+    /// ceiling is installed. The error reuses `BranchPolicy` solely so
+    /// the FUSE projection maps it to `ENOSPC`; `scope` names the
+    /// worldline a commit event targets, or `volume` for volume-wide
+    /// allocations (slab appends, checkpoints).
+    fn check_physical_ceiling(&self, additional_bytes: u64, scope: &str) -> Result<()> {
+        let Some(limit) = self.physical_limit() else {
+            return Ok(());
+        };
+        let current = self.physical_usage()?.total_bytes;
+        if current.saturating_add(additional_bytes) > limit {
+            return Err(Error::BranchPolicy(
+                scope.to_string(),
+                "physical storage limit exceeded",
+                libc::ENOSPC,
+            ));
+        }
+        Ok(())
     }
 
     /// Copy live chunks out of slabs containing dead chunks, then reclaim those slabs.
@@ -5359,6 +5472,16 @@ impl Volume {
             let state = self.state.read().expect("state lock poisoned");
             (state.last_tx, manifest_from_state(&state))
         };
+        // Physical-ceiling gate for the new manifest file (payload plus
+        // its CRC trailer). Re-checkpointing a transaction that already
+        // has a manifest adds no net bytes (the `.tmp` duplicate is
+        // transient, like backfill copy-forward), so it stays allowed
+        // at the ceiling; refusal here never touches the journal.
+        if counted_regular_file_len(&manifest_path(&self.root.join("manifests"), last_tx)).is_none()
+        {
+            let manifest_bytes = bincode::serialize(&manifest)?.len() as u64 + 4;
+            self.check_physical_ceiling(manifest_bytes, "volume")?;
+        }
         write_manifest(&self.root, last_tx, &manifest)?;
 
         let mut journal = self.journal.lock().expect("journal lock poisoned");
@@ -6569,6 +6692,17 @@ impl Volume {
         let payload = encode_chunk_payload(data, self.primary_enc_key().as_ref())?;
         let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
+        // Physical-ceiling gate before this entry (and any rotation it
+        // forces) is written. Earlier chunks of a streaming file may
+        // already be written when a later chunk refuses; they remain
+        // indexed-but-unreferenced orphans, counted by `physical_usage`
+        // until GC reclaims their slab. See `set_physical_limit`.
+        let rotation_bytes = if active.len + entry_len > active.max_bytes {
+            SLAB_HEADER_LEN
+        } else {
+            0
+        };
+        self.check_physical_ceiling(entry_len + rotation_bytes, "volume")?;
         if active.len + entry_len > active.max_bytes {
             self.rotate_active_slab(&mut active)?;
         }
@@ -6659,6 +6793,19 @@ impl Volume {
         }
 
         if !slab_entries.is_empty() {
+            // Physical-ceiling gate before any slab byte is written.
+            // WAL-routed payloads are excluded here: they land in the
+            // journal frame, whose exact size the journal gate charges.
+            // The rotation allowance is a conservative upper bound (one
+            // 16-byte slab header per entry; entries are far below the
+            // 1 GiB slab cap, so real rotations are rarer).
+            let slab_bytes: u64 = slab_entries.iter().fold(0u64, |sum, (_, payload)| {
+                sum.saturating_add(ENTRY_HEADER_LEN + payload.len() as u64)
+            });
+            let rotation_allowance = (slab_entries.len() as u64)
+                .saturating_add(1)
+                .saturating_mul(SLAB_HEADER_LEN);
+            self.check_physical_ceiling(slab_bytes.saturating_add(rotation_allowance), "volume")?;
             let mut active = self.active_slab.lock().expect("slab lock poisoned");
             let mut placements = Vec::with_capacity(slab_entries.len());
             let mut start = 0usize;
@@ -6988,6 +7135,16 @@ impl Volume {
         event: &Event,
         durability: Durability,
     ) -> Result<CommitSync> {
+        // Physical-ceiling gate, before branch limits and before any
+        // coordinator prepare: a refused event never reaches a replica
+        // or the journal. The frame size is the exact growth this append
+        // would add (WAL payloads included — their bytes land here, not
+        // in slabs). Pure-delete events are exempt so an over-limit
+        // volume can still shrink its namespace; see `set_physical_limit`.
+        if self.physical_limit().is_some() && !event_is_pure_delete(event) {
+            let frame_bytes = bincode::serialize(event)?.len() as u64 + 8;
+            self.check_physical_ceiling(frame_bytes, &event_scope(event))?;
+        }
         self.limits
             .lock()
             .expect("limits poisoned")
@@ -7986,6 +8143,244 @@ fn canonicalize_with_missing_tail_depth(
         normalized.push(component);
     }
     Ok(normalized)
+}
+
+/// Length of one regular (non-symlink) file, or `None` when absent or
+/// not a regular file. Byte accounting only ever charges files the volume
+/// itself owns; a symlink's target is never counted as volume bytes.
+fn counted_regular_file_len(path: &Path) -> Option<u64> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.file_type().is_file().then_some(metadata.len())
+}
+
+/// Root-level file names the volume itself creates and owns. Anything
+/// else at the root is unrecognized here: counted as an entry, never
+/// charged bytes, because its ownership is ambiguous.
+const PHYSICAL_METADATA_FILES: &[&str] = &[
+    VOLUME_FILE,
+    VOLUME_ID_FILE,
+    "capability.key",
+    "capability.key.prev",
+    "capability.key.next",
+    "capability.key.tmp",
+    "capability.key.prev.tmp",
+    "capability.key.next.tmp",
+    crate::capability::KEY_META_FILE,
+    "key.meta.tmp",
+    PRUNE_WATERMARK_FILE,
+    "prune.watermark.tmp",
+    "writer.lock",
+    SNAPSHOT_LOCK_FILE,
+    REPLICATION_FENCED_FILE,
+    "replication.prepare",
+    "replication.prepare.tmp",
+];
+
+/// Scan `root` for `scan_physical_usage`. Directories the volume owns
+/// (`slabs`, `journal`, `manifests`, `indexes`) and recognized metadata
+/// files are accounted; every other entry increments
+/// `unrecognized_entries`. Like the other directory scans, an
+/// unreadable directory (other than absent) is a loud error, never a
+/// silent zero.
+fn scan_physical_usage(
+    root: &Path,
+    indexed_slabs: &BTreeSet<u64>,
+    pending_wal_payload_bytes: u64,
+) -> Result<PhysicalUsage> {
+    let mut usage = PhysicalUsage {
+        pending_wal_payload_bytes,
+        ..Default::default()
+    };
+
+    // Slabs: every recognized slab file on disk, split by whether the
+    // chunk index names its slab id. Unindexed files are real disk use
+    // (crash leftovers, retired-but-not-deleted slabs) that the logical
+    // namespace cannot see, so they are charged here.
+    if let Some(entries) = read_dir_if_present(&root.join("slabs"))? {
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            match slab_id_from_path(&path) {
+                Some(id) if entry.file_type()?.is_file() => {
+                    let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    usage.slab_bytes = usage.slab_bytes.saturating_add(len);
+                    usage.slab_files += 1;
+                    if indexed_slabs.contains(&id) {
+                        usage.indexed_slab_bytes = usage.indexed_slab_bytes.saturating_add(len);
+                    } else {
+                        usage.unindexed_slab_bytes = usage.unindexed_slab_bytes.saturating_add(len);
+                    }
+                }
+                _ => usage.unrecognized_entries += 1,
+            }
+        }
+    }
+
+    // Journal: segment files plus the anchor (and its transient tmp).
+    if let Some(entries) = read_dir_if_present(&root.join("journal"))? {
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() {
+                usage.unrecognized_entries += 1;
+                continue;
+            }
+            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if crate::journal::journal_id_from_path(&path).is_some()
+                || crate::journal::journal2_id_from_path(&path).is_some()
+            {
+                usage.journal_bytes = usage.journal_bytes.saturating_add(len);
+                usage.journal_files += 1;
+            } else if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("journal.anchor" | "journal.anchor.tmp")
+            ) {
+                usage.journal_anchor_bytes = usage.journal_anchor_bytes.saturating_add(len);
+            } else {
+                usage.unrecognized_entries += 1;
+            }
+        }
+    }
+
+    // Manifests: checkpoint files and their transient `.manifest.tmp`.
+    if let Some(entries) = read_dir_if_present(&root.join("manifests"))? {
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let is_manifest_tmp = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".manifest.tmp"))
+                .is_some_and(|stem| u64::from_str_radix(stem, 16).is_ok());
+            if entry.file_type()?.is_file()
+                && (manifest_tx_from_path(&path).is_some() || is_manifest_tmp)
+            {
+                let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                usage.manifest_bytes = usage.manifest_bytes.saturating_add(len);
+                usage.manifest_files += 1;
+            } else {
+                usage.unrecognized_entries += 1;
+            }
+        }
+    }
+
+    // Derived indexes: exactly the files the indexers save (plus their
+    // transient tmps). Unknown files here are not charged.
+    if let Some(entries) = read_dir_if_present(&root.join("indexes"))? {
+        for entry in entries {
+            let entry = entry?;
+            let counted = entry.file_type()?.is_file()
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some("trigram.bin" | "compute.bin" | "trigram.tmp" | "compute.tmp")
+                );
+            if counted {
+                let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                usage.index_bytes = usage.index_bytes.saturating_add(len);
+                usage.index_files += 1;
+            } else {
+                usage.unrecognized_entries += 1;
+            }
+        }
+    }
+
+    // Root metadata by exact known name (plus the volume-identity tmp
+    // prefix and the owned subdirectory names themselves).
+    let metadata_names: std::collections::HashSet<&str> =
+        PHYSICAL_METADATA_FILES.iter().copied().collect();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_str();
+        if matches!(
+            name_str,
+            Some("slabs" | "journal" | "manifests" | "indexes")
+        ) {
+            if entry.file_type()?.is_dir() {
+                continue;
+            }
+            // A symlink or non-directory squatting on an owned directory
+            // name is not scanned as volume-owned content, but the entry
+            // itself is still visible as unrecognized root state.
+            usage.unrecognized_entries += 1;
+            continue;
+        }
+        let is_identity_tmp = name_str.is_some_and(|value| value.starts_with(".volume.id.tmp-"));
+        if entry.file_type()?.is_file()
+            && (is_identity_tmp || name_str.is_some_and(|value| metadata_names.contains(value)))
+        {
+            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            usage.metadata_bytes = usage.metadata_bytes.saturating_add(len);
+            usage.metadata_files += 1;
+        } else {
+            usage.unrecognized_entries += 1;
+        }
+    }
+
+    usage.total_bytes = usage
+        .slab_bytes
+        .saturating_add(usage.journal_bytes)
+        .saturating_add(usage.journal_anchor_bytes)
+        .saturating_add(usage.manifest_bytes)
+        .saturating_add(usage.index_bytes)
+        .saturating_add(usage.metadata_bytes);
+    Ok(usage)
+}
+
+/// `read_dir` that treats an absent directory as an empty scan (fresh or
+/// legacy volumes may not have created every subdirectory yet) while
+/// propagating every other failure loudly.
+fn read_dir_if_present(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(std::fs::read_dir(dir)?)),
+        // A symlink or non-directory at an owned subdirectory name is not a
+        // volume-owned directory scan target. The root scan still counts the
+        // entry itself as unrecognized; never follow it outside the volume.
+        Ok(_) => Ok(None),
+    }
+}
+
+/// Whether an event only deletes namespace entries (or is empty). Pure
+/// deletes are exempt from the physical ceiling's journal gate so an
+/// over-limit volume can still shrink; their journal frame growth is
+/// real and remains visible in `physical_usage`.
+fn event_is_pure_delete(event: &Event) -> bool {
+    match event {
+        Event::CommitBatch {
+            upserts, deletes, ..
+        } => upserts.is_empty() && !deletes.is_empty(),
+        Event::CommitGroup { batches, .. } => {
+            batches.iter().all(|batch| batch.upserts.is_empty())
+                && batches.iter().any(|batch| !batch.deletes.is_empty())
+        }
+        Event::CommitGroupV2 {
+            batches, payloads, ..
+        } => {
+            payloads.is_empty()
+                && batches.iter().all(|batch| batch.upserts.is_empty())
+                && batches.iter().any(|batch| !batch.deletes.is_empty())
+        }
+        Event::MergeCommit {
+            upserts, deletes, ..
+        } => upserts.is_empty() && !deletes.is_empty(),
+        _ => false,
+    }
+}
+
+/// Worldline a commit event targets (for error scope), or `volume` for
+/// events with no branch attribution (forks, DAG records, revocations).
+fn event_scope(event: &Event) -> String {
+    match event {
+        Event::CommitBatch { worldline, .. } => worldline.clone(),
+        Event::MergeCommit { target, .. } => target.clone(),
+        Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => batches
+            .first()
+            .map(|batch| batch.worldline.clone())
+            .unwrap_or_else(|| "volume".to_string()),
+        _ => "volume".to_string(),
+    }
 }
 
 fn manifest_path(dir: &Path, tx: u64) -> PathBuf {
