@@ -3584,6 +3584,104 @@ impl Volume {
             .collect())
     }
 
+    /// Immediate children of `prefix` (`""`/`"/"` = root) without
+    /// cloning `FileInfo` for deeper descendants. Returns the exact
+    /// entry at `prefix` itself (when non-root) plus one entry per
+    /// immediate child name, sorted by name: `file` is set only for an
+    /// exact depth-1 entry, `descendants` counts entries strictly
+    /// below the child. Uses the sorted map range for non-root
+    /// prefixes so cost tracks the subtree, not the whole worldline.
+    pub fn list_children(
+        &self,
+        worldline: &str,
+        prefix: &str,
+    ) -> Result<(Option<FileInfo>, Vec<crate::ImmediateChild>)> {
+        validate_worldline_name(worldline)?;
+        let prefix = if prefix.is_empty() || prefix == "/" {
+            String::new()
+        } else {
+            normalize_path(prefix)?
+        };
+        let snap = self.read_snap.load();
+        let world = snap
+            .state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        let self_file = if prefix.is_empty() {
+            None
+        } else {
+            world
+                .files
+                .get(&prefix)
+                .map(|meta| file_info(prefix.clone(), meta))
+        };
+        let mut children: std::collections::BTreeMap<String, crate::ImmediateChild> =
+            std::collections::BTreeMap::new();
+        let child_prefix = format!("{prefix}/");
+        let mut visit = |path: &str, meta: &FileMeta| {
+            let rel = if prefix.is_empty() {
+                path
+            } else {
+                match path.strip_prefix(child_prefix.as_str()) {
+                    Some(rest) => rest,
+                    None => return,
+                }
+            };
+            if rel.is_empty() {
+                return;
+            }
+            let (name, deeper) = match rel.find('/') {
+                Some(idx) => (&rel[..idx], true),
+                None => (rel, false),
+            };
+            let entry = children
+                .entry(name.to_string())
+                .or_insert_with(|| crate::ImmediateChild {
+                    name: name.to_string(),
+                    file: None,
+                    descendants: 0,
+                });
+            if deeper {
+                entry.descendants += 1;
+            } else {
+                entry.file = Some(file_info(path.to_string(), meta));
+            }
+        };
+        if prefix.is_empty() {
+            for (path, meta) in world.files.iter() {
+                visit(path, meta);
+            }
+        } else {
+            let start = format!("{prefix}/");
+            for (path, meta) in world.files.range(start.clone()..) {
+                if !path.starts_with(&start) {
+                    break;
+                }
+                visit(path, meta);
+            }
+        }
+        Ok((self_file, children.into_values().collect()))
+    }
+
+    /// Live reference count for `object` in `worldline` (the maintained
+    /// `object_refs` index; 0 when unreferenced). Counts every entry
+    /// referencing the object, so callers that only link files/fifos
+    /// get the exact hard-link count for those kinds.
+    pub fn object_link_count(&self, worldline: &str, object: u64) -> Result<u32> {
+        validate_worldline_name(worldline)?;
+        if object == 0 {
+            return Ok(0);
+        }
+        let snap = self.read_snap.load();
+        let world = snap
+            .state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        Ok(world.object_refs.get(&object).copied().unwrap_or(0) as u32)
+    }
+
     pub fn worldlines(&self) -> Vec<String> {
         self.read_snap
             .load()

@@ -145,6 +145,17 @@ pub struct FileInfo {
     pub modified_tx: u64,
 }
 
+/// One immediate child of a directory prefix, as returned by
+/// [`crate::Volume::list_children`]. `file` is the exact entry at the
+/// child path when one exists (any kind); implicit directories have
+/// `file == None` and `descendants > 0`.
+#[derive(Clone, Debug)]
+pub struct ImmediateChild {
+    pub name: String,
+    pub file: Option<FileInfo>,
+    pub descendants: usize,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackupReport {
     pub last_tx: u64,

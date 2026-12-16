@@ -240,6 +240,20 @@ pub struct AgentFuse {
     /// `.venv` subtrees served from the host instead of the volume).
     /// `None` on every pre-existing construction path.
     native_caches: Option<NativeCacheRoot>,
+    /// Lazy snapshot: only the root node exists at construction;
+    /// directory children materialize on first access to that
+    /// directory. False for `from_files` and native-cache mounts.
+    lazy: bool,
+    /// Inodes of directory nodes whose immediate children are fully
+    /// materialized from the volume. Meaningful only when `lazy`.
+    materialized_dirs: HashSet<u64>,
+    /// True while some directory may still be undiscovered below
+    /// unmaterialized placeholders (file nlink then comes from the
+    /// volume object index instead of the partial node indexes).
+    lazy_incomplete: bool,
+    /// Writable mounts owe one crash-orphan cleanup pass, deferred
+    /// from construction to INIT/first materialization.
+    orphan_cleanup_pending: bool,
 }
 
 #[derive(Debug, Default)]
@@ -455,31 +469,88 @@ fn coalesce_writes(writes: VecDeque<DirtyWrite>) -> VecDeque<DirtyWrite> {
 }
 
 impl AgentFuse {
+    /// Lazy read-only snapshot: construction materializes only the
+    /// root node (plus an O(#worldlines) existence check). Directory
+    /// children materialize on first access to each directory; see
+    /// `materialize_directory`.
     pub fn snapshot(volume: std::sync::Arc<Volume>, worldline: impl Into<String>) -> Result<Self> {
-        let worldline = worldline.into();
-        let files = volume.list(&worldline, "/")?;
-        Ok(Self::from_files(volume, worldline, &files))
+        Self::lazy_snapshot(volume, worldline.into(), false)
     }
 
+    /// Lazy writable snapshot. Orphan cleanup for a crashed previous
+    /// mount is deferred (it is invisible in the projection either
+    /// way) to INIT / first materialization; see
+    /// `cleanup_orphans_pending`.
     pub fn writable_snapshot(
         volume: std::sync::Arc<Volume>,
         worldline: impl Into<String>,
     ) -> Result<Self> {
-        let worldline = worldline.into();
-        // A crashed or killed writable mount can leave orphaned open-unlinked
-        // objects. The single-writer lock means no previous mount can still own
-        // them here, so remove that internal bookkeeping before exposing the tree.
-        let orphans: Vec<String> = volume
-            .list(&worldline, ORPHAN_PREFIX)?
+        Self::lazy_snapshot(volume, worldline.into(), true)
+    }
+
+    fn lazy_snapshot(
+        volume: std::sync::Arc<Volume>,
+        worldline: String,
+        writable: bool,
+    ) -> Result<Self> {
+        if !volume.worldlines().contains(&worldline) {
+            return Err(crate::Error::WorldlineNotFound(worldline));
+        }
+        let mut fs = Self {
+            volume,
+            worldline,
+            nodes: vec![FuseNode::directory(ROOT_INO, ROOT_INO, String::new())],
+            ino_index: HashMap::from([(ROOT_INO, 0usize)]),
+            key_index: HashMap::new(),
+            object_nodes: HashMap::new(),
+            object_link_counts: HashMap::new(),
+            ino_nodes: HashMap::new(),
+            inodes: InodeAllocator::new(),
+            omitted_conflicts: 0,
+            writable,
+            dirty: BTreeMap::new(),
+            dirty_bytes: 0,
+            next_fh: 1,
+            next_orphan: 1,
+            handles: HashMap::new(),
+            directories: HashMap::new(),
+            detached: BTreeMap::new(),
+            inode_overrides: HashMap::new(),
+            native_caches: None,
+            lazy: true,
+            materialized_dirs: HashSet::new(),
+            lazy_incomplete: true,
+            orphan_cleanup_pending: writable,
+        };
+        fs.rebuild_indexes();
+        Ok(fs)
+    }
+
+    /// Run the deferred crash-orphan cleanup once. A crashed or killed
+    /// writable mount can leave orphaned open-unlinked objects; the
+    /// single-writer lock means no previous mount can still own them
+    /// here, so they are deleted before the tree is exposed. Orphan
+    /// keys never appear in the projection, so deferring this past
+    /// mount-return (to INIT, which the kernel completes before any
+    /// other request, or to first materialization) changes only how
+    /// long the internal keys survive in the volume, not any
+    /// user-visible state. A mount that unmounts before either point
+    /// simply leaves the orphans for the next mount, as a crash would.
+    fn cleanup_orphans_pending(&mut self) -> Result<()> {
+        if !self.orphan_cleanup_pending {
+            return Ok(());
+        }
+        let orphans: Vec<String> = self
+            .volume
+            .list(&self.worldline, ORPHAN_PREFIX)?
             .into_iter()
             .map(|file| file.path)
             .collect();
         if !orphans.is_empty() {
-            volume.delete_batch(&worldline, &orphans)?;
+            self.volume.delete_batch(&self.worldline, &orphans)?;
         }
-        let mut fs = Self::snapshot(volume, worldline)?;
-        fs.writable = true;
-        Ok(fs)
+        self.orphan_cleanup_pending = false;
+        Ok(())
     }
 
     /// Directory names served from native disposable caches when opted
@@ -550,6 +621,7 @@ impl AgentFuse {
         self.cache_path(key)
     }
 
+    #[cfg(test)]
     fn from_files(volume: std::sync::Arc<Volume>, worldline: String, files: &[FileInfo]) -> Self {
         let mut inodes = InodeAllocator::new();
         let (nodes, omitted_conflicts, ino_index) = build_nodes(files, &mut inodes, false);
@@ -575,6 +647,10 @@ impl AgentFuse {
             detached: BTreeMap::new(),
             inode_overrides: HashMap::new(),
             native_caches: None,
+            lazy: false,
+            materialized_dirs: HashSet::new(),
+            lazy_incomplete: false,
+            orphan_cleanup_pending: false,
         };
         fs.rebuild_indexes();
         fs
@@ -725,6 +801,9 @@ impl AgentFuse {
 
     fn refresh(&mut self) -> Result<()> {
         self.flush_pending_namespaces()?;
+        // Authoritative full rebuild (the pre-lazy semantics): any
+        // directory it builds is materialized by construction.
+        self.cleanup_orphans_pending()?;
         let files = self.volume.list(&self.worldline, "/")?;
         let skip_native_caches = self.native_caches.is_some();
         let (mut nodes, omitted_conflicts, ino_index) =
@@ -752,11 +831,198 @@ impl AgentFuse {
         // Kernel dentries still refer to native inodes after a volume
         // commit. Prune only once both halves of the tree are present.
         self.inodes.retain_nodes(&self.nodes);
+        self.materialized_dirs = self
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Directory)
+            .map(|node| node.ino)
+            .collect();
+        self.lazy_incomplete = false;
+        if self.native_caches.is_some() {
+            // Native-cache mounts rebuild the host walk wholesale in
+            // refresh(); laziness stays off for them (see
+            // `writable_snapshot_with_native_caches`).
+            self.lazy = false;
+        }
         Ok(())
     }
 
     pub fn omitted_conflicts(&self) -> usize {
         self.omitted_conflicts
+    }
+
+    /// True when `child_key` (a proper ancestor of the orphan prefix,
+    /// e.g. the `\u{1}agentfs` component) has only orphan entries
+    /// below it, so it must not be projected as a directory. Mixed
+    /// subtrees stay visible. Only called for the rare ancestor case.
+    fn subtree_is_all_orphans(&self, child_key: &str) -> bool {
+        if !ORPHAN_PREFIX.starts_with(child_key) || child_key == ORPHAN_PREFIX {
+            return false;
+        }
+        match self.volume.list(&self.worldline, child_key) {
+            Ok(files) => {
+                !files.is_empty() && files.iter().all(|f| f.path.starts_with(ORPHAN_PREFIX))
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Materialize the immediate children of directory `dir_ino` from
+    /// the volume (no-op unless lazy and not yet materialized).
+    /// Deeper entries become placeholder directory nodes; their own
+    /// children materialize on access to them. Conflict handling
+    /// mirrors `build_nodes` sorted-order rules for this level: an
+    /// exact non-directory entry wins over descendants below it
+    /// (counted in `omitted_conflicts`), an exact `dir` marker or an
+    /// implicit directory receives the descendants later.
+    fn materialize_directory(&mut self, dir_ino: u64) -> Result<()> {
+        if !self.lazy || self.materialized_dirs.contains(&dir_ino) {
+            return Ok(());
+        }
+        self.cleanup_orphans_pending()?;
+        let Some(dir_index) = self.ino_index.get(&dir_ino).copied() else {
+            return Ok(());
+        };
+        if self.nodes[dir_index].kind != NodeKind::Directory {
+            return Ok(());
+        }
+        let dir_key = self.nodes[dir_index].key.clone();
+        let (self_file, children) = self.volume.list_children(&self.worldline, &dir_key)?;
+        // Upgrade this directory from its explicit marker when the
+        // placeholder predates it (normally the parent materialization
+        // already used the marker; this covers any other birth path).
+        if let Some(marker) = &self_file {
+            if !dir_key.is_empty()
+                && marker.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir")
+                && (self.nodes[dir_index].object != marker.object
+                    || *self.nodes[dir_index].attrs != marker.attrs)
+            {
+                let node = &self.nodes[dir_index];
+                let (old_key, old_ino, old_object, old_linkable) = (
+                    node.key.clone(),
+                    node.ino,
+                    node.object,
+                    matches!(node.kind, NodeKind::File | NodeKind::Fifo),
+                );
+                let node = &mut self.nodes[dir_index];
+                node.object = marker.object;
+                node.attrs = Arc::new(marker.attrs.clone());
+                node.refresh_posix_cache();
+                self.reindex_replaced_node(dir_index, &old_key, old_ino, old_object, old_linkable);
+            }
+        }
+        let skip_native = self.native_caches.is_some();
+        for child in &children {
+            let child_key = join_key(&dir_key, &child.name);
+            if skip_native && is_native_cache_key(&child_key) {
+                continue;
+            }
+            if child_key.starts_with(ORPHAN_PREFIX) {
+                continue;
+            }
+            if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
+                continue;
+            }
+            if self.nodes[dir_index].children.contains_key(&child.name) {
+                continue;
+            }
+            let parent_ino = self.nodes[dir_index].ino;
+            let index = self.nodes.len();
+            let ino = match &child.file {
+                Some(file) => {
+                    let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+                    let ino = self.inodes.inode_for(&child_key, file.object);
+                    if posix_type == Some("dir") {
+                        let mut node = FuseNode::directory(ino, parent_ino, child_key.clone());
+                        node.object = file.object;
+                        node.attrs = Arc::new(file.attrs.clone());
+                        node.refresh_posix_cache();
+                        self.nodes.push(node);
+                    } else {
+                        let mut node = FuseNode::file(
+                            ino,
+                            parent_ino,
+                            file.object,
+                            file.size,
+                            file.modified_tx,
+                            file.path.clone(),
+                            Arc::new(file.attrs.clone()),
+                        );
+                        if posix_type == Some("symlink") {
+                            node.kind = NodeKind::Symlink;
+                        } else if posix_type == Some("fifo") {
+                            node.kind = NodeKind::Fifo;
+                        }
+                        self.nodes.push(node);
+                        if child.descendants > 0 {
+                            self.omitted_conflicts += child.descendants;
+                        }
+                    }
+                    ino
+                }
+                None => {
+                    let ino = self.inodes.inode_for(&child_key, 0);
+                    self.nodes
+                        .push(FuseNode::directory(ino, parent_ino, child_key.clone()));
+                    ino
+                }
+            };
+            self.nodes[dir_index]
+                .children
+                .insert(child.name.clone(), index);
+            self.index_pushed_node(index);
+            self.ino_index.insert(ino, index);
+        }
+        self.materialized_dirs.insert(dir_ino);
+        Ok(())
+    }
+
+    /// Ensure directory `ino` is materialized when it is a lazy
+    /// directory node. Missing/non-directory inos are left for the
+    /// caller's existing error handling.
+    fn ensure_dir_materialized(&mut self, ino: u64) -> Result<()> {
+        self.materialize_directory(ino)
+    }
+
+    /// Materialize `ino` and every directory below it (used where an
+    /// operation needs subtree completeness, e.g. rename inode
+    /// bookkeeping). No-op for files and in eager mode.
+    fn materialize_subtree(&mut self, ino: u64) -> Result<()> {
+        if !self.lazy {
+            return Ok(());
+        }
+        let mut stack = vec![ino];
+        let mut seen: HashSet<u64> = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            self.materialize_directory(current)?;
+            let child_dir_inos: Vec<u64> = match self.node(current) {
+                Some(node) if node.kind == NodeKind::Directory => node
+                    .children
+                    .values()
+                    .filter_map(|&index| self.nodes.get(index))
+                    .filter(|node| node.kind == NodeKind::Directory)
+                    .map(|node| node.ino)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            stack.extend(child_dir_inos);
+        }
+        Ok(())
+    }
+
+    /// Materialize the whole tree (tests and the native-cache
+    /// constructor's eager path go through `refresh()` instead).
+    #[cfg(test)]
+    fn materialize_all(&mut self) -> Result<()> {
+        if !self.lazy {
+            return Ok(());
+        }
+        self.materialize_subtree(ROOT_INO)?;
+        self.lazy_incomplete = false;
+        Ok(())
     }
 
     fn node(&self, ino: u64) -> Option<&FuseNode> {
@@ -915,42 +1181,6 @@ impl AgentFuse {
             0,
             key.to_string(),
             Arc::new(attrs.clone()),
-        ));
-        self.index_pushed_node(index);
-        Ok(())
-    }
-
-    /// Index a file that was just committed synchronously (the
-    /// admission-limited create path), mirroring the pre-writeback-merge
-    /// create indexing: stat the committed object and project it, with
-    /// `refresh` as the fallback for any projection conflict.
-    fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
-            return self.refresh();
-        }
-        let Some(&dir) = self.ino_index.get(&parent) else {
-            return self.refresh();
-        };
-        let file = self.volume.stat(&self.worldline, key)?;
-        if file.path != key {
-            return self.refresh();
-        }
-        let ino = self.inodes.inode_for(key, file.object);
-        if self.ino_index.contains_key(&ino) {
-            return self.refresh();
-        }
-        let index = self.nodes.len();
-        let name = key.rsplit('/').next().unwrap_or(key);
-        self.nodes[dir].children.insert(name.to_owned(), index);
-        self.ino_index.insert(ino, index);
-        self.nodes.push(FuseNode::file(
-            ino,
-            parent,
-            file.object,
-            file.size,
-            file.modified_tx,
-            file.path,
-            file.attrs,
         ));
         self.index_pushed_node(index);
         Ok(())
@@ -1482,6 +1712,9 @@ impl AgentFuse {
         let overrides = std::mem::take(&mut self.inode_overrides);
         for node in &mut self.nodes {
             if let Some(ino) = overrides.get(&node.key) {
+                if self.materialized_dirs.remove(&node.ino) {
+                    self.materialized_dirs.insert(*ino);
+                }
                 node.ino = *ino;
                 self.inodes.current.insert(node.key.clone(), *ino);
                 if node.object != 0 {
@@ -1595,6 +1828,12 @@ impl AgentFuse {
         newname: &OsStr,
         reply: ReplyEmpty,
     ) {
+        if self.ensure_dir_materialized(parent).is_err()
+            || self.ensure_dir_materialized(newparent).is_err()
+        {
+            reply.error(libc::EIO);
+            return;
+        }
         let Some((source_ino, source_node)) = self.child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -1641,6 +1880,14 @@ impl AgentFuse {
         }
         if self.flush_dirty_prefix(&source_key).is_err()
             || self.flush_dirty_prefix(&target_key).is_err()
+        {
+            reply.error(libc::EIO);
+            return;
+        }
+        // Subtree inode bookkeeping below needs every descendant
+        // materialized, not just the placeholder roots.
+        if self.materialize_subtree(source_ino).is_err()
+            || self.materialize_subtree(target_ino).is_err()
         {
             reply.error(libc::EIO);
             return;
@@ -1749,6 +1996,31 @@ impl AgentFuse {
             .unwrap_or(default)
     }
 
+    /// Immediate subdirectory count for an unmaterialized lazy
+    /// directory, from the volume's immediate-children view (same
+    /// projection rules as materialization). `None` on volume error.
+    fn lazy_subdir_count(&self, dir_key: &str) -> Option<u32> {
+        let (_, children) = self.volume.list_children(&self.worldline, dir_key).ok()?;
+        let mut count = 0u32;
+        for child in &children {
+            let child_key = join_key(dir_key, &child.name);
+            if child_key.starts_with(ORPHAN_PREFIX) {
+                continue;
+            }
+            if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
+                continue;
+            }
+            let is_dir = match &child.file {
+                Some(file) => file.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir"),
+                None => child.descendants > 0,
+            };
+            if is_dir {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
     fn attr(&self, ino: u64, node: &FuseNode) -> FileAttr {
         let default_uid = unsafe { libc::getuid() };
         let default_gid = unsafe { libc::getgid() };
@@ -1767,7 +2039,7 @@ impl AgentFuse {
         let uid = cached_uid.unwrap_or(default_uid);
         let gid = cached_gid.unwrap_or(default_gid);
         let time = node.mtime;
-        let directory_links = node
+        let materialized_links = node
             .children
             .values()
             .filter(|child| {
@@ -1776,6 +2048,19 @@ impl AgentFuse {
                     .is_some_and(|node| node.kind == NodeKind::Directory)
             })
             .count() as u32;
+        // An unmaterialized lazy directory has no visible children
+        // yet; count its immediate subdirectories in the volume
+        // instead so the reported nlink is exact.
+        let directory_links = if node.kind == NodeKind::Directory
+            && self.lazy
+            && !self.materialized_dirs.contains(&node.ino)
+            && !self.is_native_key(&node.key)
+        {
+            self.lazy_subdir_count(&node.key)
+                .unwrap_or(materialized_links)
+        } else {
+            materialized_links
+        };
         let size = if self.is_native_key(&node.key) {
             node.size
         } else {
@@ -1812,6 +2097,20 @@ impl AgentFuse {
                 NodeKind::Symlink => 1,
                 NodeKind::File | NodeKind::Fifo if node.host_nlink != 0 => node.host_nlink,
                 NodeKind::File | NodeKind::Fifo if node.object == 0 => 1,
+                NodeKind::File | NodeKind::Fifo
+                    if self.lazy && self.lazy_incomplete && !self.is_native_key(&node.key) =>
+                {
+                    // Hard-link siblings may sit in directories that
+                    // have not materialized yet; the volume object
+                    // index counts every link regardless.
+                    match self.volume.object_link_count(&self.worldline, node.object) {
+                        Ok(count) if count > 0 => count,
+                        _ => match self.object_link_counts.get(&node.object) {
+                            Some(count) => (*count).max(1),
+                            None => 1,
+                        },
+                    }
+                }
                 NodeKind::File | NodeKind::Fifo => {
                     match self.object_link_counts.get(&node.object) {
                         // The indexed count is maintained at every push /
@@ -2169,6 +2468,8 @@ impl AgentFuse {
             .enumerate()
             .map(|(index, node)| (node.ino, index))
             .collect();
+        let surviving: HashSet<u64> = self.nodes.iter().map(|node| node.ino).collect();
+        self.materialized_dirs.retain(|ino| surviving.contains(ino));
         self.rebuild_indexes();
     }
 
@@ -2186,6 +2487,7 @@ impl AgentFuse {
         if !self.nodes[index].children.is_empty() {
             return;
         }
+        self.materialized_dirs.remove(&self.nodes[index].ino);
         let parent_ino = self.nodes[index].parent;
         let name = key.rsplit('/').next().unwrap_or(key).to_string();
         if let Some(&parent_index) = self.ino_index.get(&parent_ino) {
@@ -2441,6 +2743,18 @@ impl Filesystem for AgentFuse {
         if let Some(root) = &self.native_caches {
             let _ = root.ensure_branch_root();
         }
+        // INIT runs on the session thread before any other request is
+        // dispatched, after the mount syscall has already returned:
+        // the deferred orphan cleanup belongs here (best-effort; a
+        // failure leaves the invisible orphans for the retry at first
+        // materialization rather than killing the mount).
+        if self.orphan_cleanup_pending {
+            if let Err(error) = self.cleanup_orphans_pending() {
+                eprintln!(
+                    "agentfs: orphan cleanup at init failed ({error:#}); retrying at first access"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2453,6 +2767,10 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self.child(parent, name.as_ref()).is_none() && self.native_caches.is_some() {
             // Native cache entries are host-owned and can change
             // between kernel lookups (a disposable cache may be pruned
@@ -2648,6 +2966,10 @@ impl Filesystem for AgentFuse {
         target: &Path,
         reply: ReplyEntry,
     ) {
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self.child(parent, link_name).is_some() {
             reply.error(libc::EEXIST);
             return;
@@ -2876,6 +3198,10 @@ impl Filesystem for AgentFuse {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self.child(parent, name).is_some() {
             reply.error(libc::EEXIST);
             return;
@@ -2960,6 +3286,10 @@ impl Filesystem for AgentFuse {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         let Some((ino, node)) = self.child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -3029,14 +3359,30 @@ impl Filesystem for AgentFuse {
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let Some((_, node)) = self.child(parent, name) else {
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some((child_ino, child_kind)) =
+            self.child(parent, name).map(|(ino, node)| (ino, node.kind))
+        else {
             reply.error(libc::ENOENT);
             return;
         };
-        if node.kind != NodeKind::Directory {
+        if child_kind != NodeKind::Directory {
             reply.error(libc::ENOTDIR);
             return;
         }
+        // A placeholder directory's emptiness is only known once its
+        // own immediate children are materialized.
+        if self.ensure_dir_materialized(child_ino).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some(node) = self.node(child_ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
         if !node.children.is_empty() {
             reply.error(libc::ENOTEMPTY);
             return;
@@ -3201,6 +3547,10 @@ impl Filesystem for AgentFuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        if self.ensure_dir_materialized(newparent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         let Some((source_ino, source_node)) = self.node(ino).map(|node| (ino, node)) else {
             reply.error(libc::ENOENT);
             return;
@@ -3296,6 +3646,12 @@ impl Filesystem for AgentFuse {
             self.rename_exchange(parent, name, newparent, newname, reply);
             return;
         }
+        if self.ensure_dir_materialized(parent).is_err()
+            || self.ensure_dir_materialized(newparent).is_err()
+        {
+            reply.error(libc::EIO);
+            return;
+        }
         let Some((source_ino, source_node)) = self.child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -3312,6 +3668,19 @@ impl Filesystem for AgentFuse {
         {
             reply.error(libc::EEXIST);
             return;
+        }
+        // Directory-onto-directory rename needs the target's true
+        // emptiness, which a placeholder cannot answer.
+        if let Some((target_ino, target_kind)) = self
+            .child(newparent, newname)
+            .map(|(ino, node)| (ino, node.kind))
+        {
+            if target_kind == NodeKind::Directory
+                && self.ensure_dir_materialized(target_ino).is_err()
+            {
+                reply.error(libc::EIO);
+                return;
+            }
         }
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
             match (source_kind, target_node.kind) {
@@ -3380,6 +3749,12 @@ impl Filesystem for AgentFuse {
         } else {
             None
         };
+        // Recorded inode overrides below must cover the whole moved
+        // subtree, including directories not yet descended into.
+        if self.materialize_subtree(source_ino).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         let source_prefix = format!("{source_key}/");
         let mut recorded_overrides: Vec<String> = Vec::new();
         for (old_key, ino) in self.subtree_key_inodes(source_ino) {
@@ -3697,6 +4072,10 @@ impl Filesystem for AgentFuse {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         let Some(key) = self.child_key(parent, name) else {
             reply.error(libc::ENOTDIR);
             return;
@@ -3841,6 +4220,10 @@ impl Filesystem for AgentFuse {
         let is_fifo = file_type == libc::S_IFIFO;
         if file_type != libc::S_IFREG && !is_fifo {
             reply.error(libc::EPERM);
+            return;
+        }
+        if self.ensure_dir_materialized(parent).is_err() {
+            reply.error(libc::EIO);
             return;
         }
         if self.child(parent, name).is_some() {
@@ -4467,6 +4850,16 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOTDIR);
             return;
         }
+        // The name snapshot below is the readdir contract for this
+        // handle: materialize first so it is complete, never partial.
+        if self.ensure_dir_materialized(ino).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
         // Directory cookies must survive deletion of earlier entries during
         // recursive cleanup. Resolve current inodes, not stale node indices.
         let names = node.children.keys().cloned().collect();
@@ -4581,6 +4974,44 @@ impl AgentFuse {
             };
             Some((i, child.ino, name, child))
         })
+    }
+
+    // A new leaf cannot change sibling mappings. Avoid rebuilding every
+    // inode for each compiler output; ambiguous projections still refresh.
+    fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
+        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+            return self.refresh();
+        }
+        // Direct insertion is only safe into a materialized parent;
+        // conflicts in still-unmaterialized directories cannot alias
+        // this name (the parent's immediate children are complete).
+        self.ensure_dir_materialized(parent)?;
+        let Some(&dir) = self.ino_index.get(&parent) else {
+            return self.refresh();
+        };
+        let file = self.volume.stat(&self.worldline, key)?;
+        if file.path != key {
+            return self.refresh();
+        }
+        let ino = self.inodes.inode_for(key, file.object);
+        if self.ino_index.contains_key(&ino) {
+            return self.refresh();
+        }
+        let index = self.nodes.len();
+        let name = key.rsplit('/').next().unwrap_or(key);
+        self.nodes[dir].children.insert(name.to_owned(), index);
+        self.ino_index.insert(ino, index);
+        self.nodes.push(FuseNode::file(
+            ino,
+            parent,
+            file.object,
+            file.size,
+            file.modified_tx,
+            file.path,
+            file.attrs,
+        ));
+        self.index_pushed_node(index);
+        Ok(())
     }
 }
 
@@ -4737,6 +5168,7 @@ mod tests {
         let volume = Volume::open(&root).unwrap();
         volume.put("main", "file", Vec::new()).unwrap();
         let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.materialize_all().unwrap();
         fs.queue_write("file".into(), 0, b"abcdef").unwrap();
         fs.queue_write("file".into(), 6, b"ghij").unwrap();
         fs.queue_write("file".into(), 1, b"XY").unwrap();
@@ -4936,7 +5368,8 @@ mod tests {
 
         // Without the opt-in the committed cache copy is projected.
         let plain_volume = Volume::open_read_only(&root).unwrap();
-        let plain = AgentFuse::snapshot(std::sync::Arc::new(plain_volume), "main").unwrap();
+        let mut plain = AgentFuse::snapshot(std::sync::Arc::new(plain_volume), "main").unwrap();
+        plain.materialize_all().unwrap();
         assert!(plain
             .nodes
             .iter()
@@ -5103,6 +5536,7 @@ mod tests {
         volume.put("main", "src", b"hello".to_vec()).unwrap();
         volume.hard_link("main", "src", "dst").unwrap();
         let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.materialize_all().unwrap();
         assert_indexes_consistent(&fs);
         assert_eq!(fs.object_for_key("src"), fs.object_for_key("dst"));
         assert_ne!(fs.object_for_key("src"), Some(0));
@@ -5208,6 +5642,117 @@ mod tests {
         eprintln!(
             "bench_metadata_hot_paths: nodes={} attr20k={attr_elapsed:?} key20k={key_elapsed:?} total={total}",
             fs.nodes.len()
+        );
+    }
+
+    #[test]
+    fn lazy_snapshot_materializes_directories_on_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "src/main.rs", b"code".to_vec()).unwrap();
+        volume.put("main", "src/lib.rs", b"lib".to_vec()).unwrap();
+        volume.put("main", "README.md", b"hi".to_vec()).unwrap();
+        volume.put("main", "bundle/sub1/x", b"x".to_vec()).unwrap();
+        volume.put("main", "bundle/sub2/y", b"y".to_vec()).unwrap();
+        volume.put("main", "d1/f", b"shared".to_vec()).unwrap();
+        volume.hard_link("main", "d1/f", "d2/g").unwrap();
+        volume.put("main", "a", b"leaf".to_vec()).unwrap();
+        volume.put("main", "a/b", b"under-leaf".to_vec()).unwrap();
+
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        // Mount-time state: root only, nothing discovered yet.
+        assert_eq!(fs.nodes.len(), 1, "only the root node at construction");
+        assert!(fs.nodes[0].children.is_empty());
+        assert_eq!(fs.omitted_conflicts(), 0);
+
+        fs.ensure_dir_materialized(super::ROOT_INO).unwrap();
+        let root_children: Vec<&str> = fs.nodes[0].children.keys().map(String::as_str).collect();
+        assert!(root_children.contains(&"src"));
+        assert!(root_children.contains(&"README.md"));
+        assert!(root_children.contains(&"bundle"));
+        // `a` is an exact file: a/b below it is an omitted conflict,
+        // counted at the level where it is discovered.
+        let a_index = fs.nodes[0].children["a"];
+        assert_eq!(fs.nodes[a_index].kind, super::NodeKind::File);
+        assert_eq!(fs.omitted_conflicts(), 1);
+        // `src` and `bundle` are placeholders: no children yet.
+        let src_index = fs.nodes[0].children["src"];
+        let src_ino = fs.nodes[src_index].ino;
+        assert!(fs.nodes[src_index].children.is_empty());
+        assert!(!fs.materialized_dirs.contains(&src_ino));
+        // Directory nlink is exact even before materialization.
+        let bundle_index = fs.nodes[0].children["bundle"];
+        let bundle_ino = fs.nodes[bundle_index].ino;
+        let bundle_attr = fs.attr(bundle_ino, &fs.nodes[bundle_index]);
+        assert_eq!(bundle_attr.nlink, 4, "bundle + sub1 + sub2");
+
+        // Descending into src materializes exactly src.
+        fs.ensure_dir_materialized(src_ino).unwrap();
+        let src_children: Vec<&str> = fs.nodes[src_index]
+            .children
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(src_children.contains(&"main.rs"));
+        assert!(src_children.contains(&"lib.rs"));
+
+        // Hard-link nlink sees the sibling in unmaterialized d2.
+        let d1_index = fs.nodes[0].children["d1"];
+        let d1_ino = fs.nodes[d1_index].ino;
+        fs.ensure_dir_materialized(d1_ino).unwrap();
+        let f_index = fs.nodes[d1_index].children["f"];
+        let f_ino = fs.nodes[f_index].ino;
+        assert_eq!(fs.attr(f_ino, &fs.nodes[f_index]).nlink, 2);
+
+        fs.materialize_all().unwrap();
+        assert!(!fs.lazy_incomplete);
+        assert!(fs.node_index_for_key("d2/g").is_some());
+        assert!(fs.node_index_for_key("bundle/sub2/y").is_some());
+        assert_indexes_consistent(&fs);
+    }
+
+    #[test]
+    fn lazy_writable_snapshot_defers_orphan_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = std::sync::Arc::new(Volume::open(&root).unwrap());
+        volume.put("main", "keep.txt", b"keep".to_vec()).unwrap();
+        volume
+            .put("main", "crash-victim", b"orphan".to_vec())
+            .unwrap();
+        volume
+            .rename_file("main", "crash-victim", "\u{1}agentfs/orphan/7")
+            .unwrap();
+        assert_eq!(volume.list("main", super::ORPHAN_PREFIX).unwrap().len(), 1);
+
+        let mut fs = AgentFuse::writable_snapshot(volume.clone(), "main").unwrap();
+        // Construction no longer scans or deletes orphans.
+        assert_eq!(
+            volume.list("main", super::ORPHAN_PREFIX).unwrap().len(),
+            1,
+            "orphan cleanup deferred past construction"
+        );
+        fs.ensure_dir_materialized(super::ROOT_INO).unwrap();
+        assert_eq!(
+            volume.list("main", super::ORPHAN_PREFIX).unwrap().len(),
+            0,
+            "orphan cleanup ran at first materialization"
+        );
+        assert!(!fs.orphan_cleanup_pending);
+    }
+
+    #[test]
+    fn lazy_snapshot_rejects_missing_worldline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        assert!(
+            AgentFuse::snapshot(std::sync::Arc::new(volume), "nope").is_err(),
+            "missing worldline still fails at construction"
         );
     }
 
