@@ -50,9 +50,12 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
                     deadline = time.monotonic() + 5
                     while point.is_mount() and time.monotonic() < deadline:
                         time.sleep(0.01)
+                    status_start = time.monotonic()
                     status = json.loads(fw("status", "dev").stdout)
+                    assert time.monotonic() - status_start < 2, (
+                        "status blocked behind retained mount"
+                    )
                     assert "main" in status["detached"]
-                    assert not pending.done(), "status blocked behind retained mount"
                     result = pending.result()
                 assert result.returncode and "still active" in result.stderr, result
                 assert not point.is_mount()
