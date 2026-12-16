@@ -1,16 +1,311 @@
 #!/usr/bin/env python3
-"""Create a Linux release archive from matching, prebuilt engine binaries."""
+"""Create a complete Forkweave bundle archive from matching, prebuilt binaries.
+
+The archive is more than the Rust engine: it contains `afs` and `worldlined`
+plus the Forkweave CLI, MCP and remote helpers, their Python modules, the
+dashboard, Worldline alias symlinks and INSTALL.md. An optional prebuilt
+macOS `Forkweave.app` payload can be included when supplied with
+`--macos-app` (see the signing notes below); this script never builds the
+Swift app itself.
+
+Modes (`--mode`, or AGENTFS_RELEASE_MODE, default `unsigned-local`):
+
+* `unsigned-local` -- a plain local archive. Nothing is signed and the
+  archive must not be published as a release. Verify it locally with
+  `verify_release.sh --unsigned-local`.
+* `signed-release` -- the composition step of the signed pipeline used by
+  `release_gate.sh`. When a macOS `.app` payload is supplied it must pass
+  `codesign` (AGENTFS_MACOS_SIGN_IDENTITY) before any archive is written,
+  and AGENTFS_NOTARIZE=1 additionally requires notarization credentials
+  (AGENTFS_NOTARY_PROFILE, a keychain-stored notarytool credential profile).
+  Missing tools or credentials fail closed: no output file is created.
+  Raw Apple app passwords are deliberately not accepted in process argv,
+  where they would be visible to other local users.
+  Signing of the Linux payload itself is the OpenSSH signature over the
+  gate manifest that binds this archive's SHA-256 (`sign_release.sh`);
+  `package-forkweave` only records the mode so downstream steps can refuse
+  to publish an unsigned-local bundle.
+
+Every archive carries `BUNDLE-MANIFEST.json` at its root listing each
+payload file's SHA-256 (symlinks by target). The file excludes itself
+from its own listing; `verify_release.sh --bundle` recomputes the listing
+and compares it against the signed external manifest.
+"""
 import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
-import tempfile
+import shutil
+import stat
+import subprocess
+import sys
 import tarfile
-from wl_install import bundle
-parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument("output",type=Path)
-parser.add_argument("--bin-dir",type=Path,default=Path(__file__).resolve().parents[1]/"target/release")
-args=parser.parse_args()
-with tempfile.TemporaryDirectory() as temp:
-    root=Path(temp)/("worldline-linux" if Path(__file__).name == "package-worldline" else "forkweave-linux")
-    bundle(root,args.bin_dir.resolve())
-    with tarfile.open(args.output,"x:gz") as archive:
-        archive.add(root,arcname=root.name,filter=lambda info: None if "__pycache__" in info.name else info)
+import tempfile
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wl_install import bundle  # noqa: E402
+
+MODES = ("unsigned-local", "signed-release")
+
+
+def fail(message):
+    raise SystemExit(f"package-forkweave: error: {message}")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def env_bool(name):
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    fail(f"{name} must be 1/true/yes or unset (got {raw!r})")
+
+
+def run_hook(argv, description):
+    # Never print argv: signing identities/profiles are operational metadata,
+    # and keeping this invariant prevents future credential leakage.
+    result = subprocess.run(argv)
+    if result.returncode != 0:
+        fail(f"{description} failed (exit {result.returncode}); "
+             "refusing to create a signed-release bundle")
+
+
+def codesign_app(app, identity, entitlements):
+    codesign = shutil.which("codesign")
+    if not codesign:
+        fail("signed-release macOS payload requires `codesign` on PATH "
+             "(run on macOS); refusing to package an unsigned .app")
+    argv = [codesign, "--force", "--deep", "--sign", identity, "--timestamp"]
+    if entitlements:
+        argv += ["--entitlements", entitlements]
+    argv.append(str(app))
+    run_hook(argv, "codesign")
+    run_hook([codesign, "--verify", "--deep", "--strict", str(app)],
+             "codesign --verify")
+
+
+def notarize_app(app):
+    profile = os.environ.get("AGENTFS_NOTARY_PROFILE", "").strip()
+    if not profile:
+        fail("AGENTFS_NOTARIZE=1 requires AGENTFS_NOTARY_PROFILE naming a "
+             "keychain-stored notarytool credential profile (create one with "
+             "`xcrun notarytool store-credentials`). APPLE_APP_PASSWORD is "
+             "deliberately not accepted because passing it in process argv "
+             "exposes it to other local users; refusing to package")
+    xcrun = shutil.which("xcrun")
+    if not xcrun:
+        fail("AGENTFS_NOTARIZE=1 requires `xcrun` on PATH (run on macOS); "
+             "refusing to package")
+    with tempfile.TemporaryDirectory(prefix="forkweave-notarize-") as temp:
+        archive = Path(temp) / f"{app.name}.zip"
+        ditto = shutil.which("ditto")
+        if ditto:
+            run_hook([ditto, "-c", "-k", "--keepParent", str(app), str(archive)],
+                     "ditto (notarization zip)")
+        else:
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+                for path in sorted(app.rglob("*")):
+                    relative = path.relative_to(app.parent)
+                    if path.is_symlink():
+                        info = zipfile.ZipInfo(str(relative))
+                        info.create_system = 3
+                        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                        zipped.writestr(info, os.readlink(path))
+                    elif path.is_file():
+                        zipped.write(path, relative)
+        argv = [xcrun, "notarytool", "submit", str(archive), "--wait",
+                "--profile", profile]
+        run_hook(argv, "notarytool submit")
+    run_hook([xcrun, "stapler", "staple", str(app)], "stapler staple")
+
+
+def compute_contents(root):
+    contents = []
+    for path in sorted(root.rglob("*")):
+        rel_parts = path.relative_to(root).parts
+        if "__pycache__" in rel_parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            contents.append({"path": rel, "type": "symlink",
+                             "target": os.readlink(path)})
+        elif path.is_dir():
+            contents.append({"path": rel, "type": "directory"})
+        elif path.is_file():
+            contents.append({"path": rel, "type": "file",
+                             "size": path.stat().st_size,
+                             "sha256": sha256_file(path),
+                             "executable": os.access(path, os.X_OK)})
+        else:
+            fail(f"unsupported special file in bundle staging: {rel}")
+    return contents
+
+
+def remove_pycache(root):
+    for path in sorted(root.rglob("__pycache__"), reverse=True):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--bin-dir", type=Path,
+        default=Path(__file__).resolve().parents[1] / "target/release")
+    parser.add_argument("--mode", choices=MODES, default=None,
+                        help="unsigned-local (default) or signed-release; "
+                             "falls back to AGENTFS_RELEASE_MODE")
+    parser.add_argument("--macos-app", type=Path,
+                        default=(Path(os.environ["AGENTFS_MACOS_APP"])
+                                 if os.environ.get("AGENTFS_MACOS_APP") else None),
+                        help="prebuilt .app to include as a payload "
+                             "(or AGENTFS_MACOS_APP)")
+    args = parser.parse_args()
+
+    mode = args.mode or os.environ.get("AGENTFS_RELEASE_MODE", "").strip() \
+        or "unsigned-local"
+    if mode not in MODES:
+        parser.error(f"mode must be one of {', '.join(MODES)} (got {mode!r})")
+
+    bin_dir = args.bin_dir.resolve()
+    for name in ("afs", "worldlined"):
+        if not os.access(bin_dir / name, os.X_OK):
+            parser.error(f"missing executable {bin_dir / name}; build with "
+                         "`forge build --release --bin afs --bin worldlined`")
+
+    mac_app = args.macos_app.resolve() if args.macos_app else None
+    if mac_app is not None and not (mac_app.is_dir()
+                                     and mac_app.name.endswith(".app")):
+        parser.error(f"--macos-app must be an existing .app directory: {mac_app}")
+
+    notarize = env_bool("AGENTFS_NOTARIZE")
+    if notarize and mac_app is None:
+        fail("AGENTFS_NOTARIZE=1 but no macOS .app payload was supplied "
+             "(--macos-app / AGENTFS_MACOS_APP); refusing to package")
+    if notarize and mode != "signed-release":
+        fail("AGENTFS_NOTARIZE=1 requires --mode signed-release; "
+             "refusing to package an unsigned-local bundle")
+
+    entitlements = os.environ.get("AGENTFS_MACOS_ENTITLEMENTS", "").strip() or None
+    if entitlements and not Path(entitlements).is_file():
+        fail(f"AGENTFS_MACOS_ENTITLEMENTS is not a file: {entitlements}")
+
+    output = args.output
+    repo = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory() as temp:
+        root_name = "worldline-linux" if Path(__file__).name == "package-worldline" \
+            else "forkweave-linux"
+        root = Path(temp) / root_name
+        try:
+            bundle(root, bin_dir)
+        except subprocess.CalledProcessError as exc:
+            fail(f"bundle smoke check failed for a staged command "
+                 f"(exit {exc.returncode})")
+        except RuntimeError as exc:
+            fail(str(exc))
+
+        macos = {"app": None, "codesigned": False, "notarized": False,
+                 "sign_identity": None}
+        if mac_app is not None:
+            shutil.copytree(mac_app, root / mac_app.name, symlinks=True)
+            macos["app"] = mac_app.name
+
+        install_doc = repo / "docs" / "INSTALL.md"
+        if install_doc.is_file():
+            shutil.copy2(install_doc, root / "INSTALL.md")
+
+        remove_pycache(root)
+
+        if mac_app is not None and mode == "signed-release":
+            identity = os.environ.get("AGENTFS_MACOS_SIGN_IDENTITY", "").strip()
+            if not identity:
+                fail("signed-release mode with a macOS .app requires "
+                     "AGENTFS_MACOS_SIGN_IDENTITY (Developer ID identity); "
+                     "refusing to package an unsigned .app")
+            codesign_app(root / mac_app.name, identity, entitlements)
+            macos["codesigned"] = True
+            macos["sign_identity"] = identity
+        elif mac_app is not None:
+            print("warning: unsigned-local mode: macOS .app payload is NOT "
+                  "codesigned", file=sys.stderr)
+
+        if notarize:
+            notarize_app(root / mac_app.name)
+            macos["notarized"] = True
+
+        contents = compute_contents(root)
+        source_rev = os.environ.get("AGENTFS_SOURCE_REV", "").strip()
+        if not source_rev:
+            git = shutil.which("git")
+            if git:
+                result = subprocess.run(
+                    [git, "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+                    capture_output=True, text=True)
+                source_rev = result.stdout.strip() if result.returncode == 0 \
+                    else "unknown"
+            else:
+                source_rev = "unknown"
+        internal_manifest = {
+            "format_version": 2,
+            "mode": mode,
+            "platform": "linux",
+            "root": root_name,
+            "build_id": os.environ.get("AGENTFS_BUILD_ID", "").strip()
+                        or "unreleased",
+            "source_revision": source_rev,
+            "macos": macos,
+            "contents": contents,
+        }
+        (root / "BUNDLE-MANIFEST.json").write_text(
+            json.dumps(internal_manifest, indent=2, sort_keys=True) + "\n")
+
+        if output.parent != Path(""):
+            output.parent.mkdir(parents=True, exist_ok=True)
+
+        def normalize(info):
+            if "__pycache__" in info.name:
+                return None
+            info.mtime = 0
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            return info
+
+        output_created = False
+        try:
+            archive = tarfile.open(output, "x:gz")
+            output_created = True
+            with archive:
+                archive.add(root, arcname=root_name, filter=normalize)
+        except BaseException:
+            # Only remove an archive this run created. In particular, mode
+            # "x" must never turn a pre-existing output path into data loss.
+            if output_created:
+                output.unlink(missing_ok=True)
+            raise
+
+    print(f"bundle: {output} mode={mode} contents={len(contents)} "
+          f"macos_app={macos['app']} codesigned={macos['codesigned']} "
+          f"notarized={macos['notarized']}")
+    if mode == "unsigned-local":
+        print("warning: unsigned-local bundle is NOT signed; do not publish "
+              "it as a release (use --mode signed-release via release_gate.sh)",
+              file=sys.stderr)
+    else:
+        print("signed-release bundle composed; the gate manifest binding "
+              "this archive must be signed (sign_release.sh) and verified "
+              "(verify_release.sh --bundle) before publishing")
+
+
+if __name__ == "__main__":
+    main()
