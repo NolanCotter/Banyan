@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Synthetic internal-key/external-key backup/restore smoke. This proves
+# the local backup path on synthetic data only; it is NOT deployment
+# restore evidence. For a named deployment backup/target storage, use
+# scripts/qualification/restore_drill.py with a spec file.
+#
+# Optional: AGENTFS_SMOKE_EVIDENCE=PATH appends one JSON evidence line
+# per mode (internal-key, external-key) to PATH.
 set -euo pipefail
 
 AFS=${1:-./target/release/afs}
@@ -53,6 +60,29 @@ exercise() {
     test -f "$backup/key.meta"
   fi
   printf '%s backup/restore: PASS\n' "$mode"
+  if [[ -n ${AGENTFS_SMOKE_EVIDENCE:-} ]]; then
+    MODE="$mode" AFS_BIN="$AFS" python3 - "$AGENTFS_SMOKE_EVIDENCE" <<'PY'
+import hashlib, json, os, sys
+from datetime import datetime, timezone
+from pathlib import Path
+binary = Path(os.environ["AFS_BIN"])
+record = {
+    "schema_version": 1,
+    "kind": "backup-restore-smoke",
+    "tool": "scripts/backup_restore_smoke.sh",
+    "mode": os.environ["MODE"],
+    "result": "pass",
+    "evidence_class": "synthetic",
+    "note": "synthetic fixture only; not deployment restore evidence",
+    "recorded_at": datetime.now(timezone.utc).isoformat(),
+    "afs_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+}
+target = Path(sys.argv[1])
+target.parent.mkdir(parents=True, exist_ok=True)
+with target.open("a") as handle:
+    handle.write(json.dumps(record, sort_keys=True) + "\n")
+PY
+  fi
 }
 
 exercise internal-key

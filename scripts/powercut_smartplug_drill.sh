@@ -24,6 +24,10 @@
 #
 # Default mode is --dry-run: print the plan, touch nothing. A live run
 # requires BOTH --i-know-this-writes and AGENTFS_POWERDRILL_OK=1.
+#
+# scripts/qualification/powerloss_drill.py --mode smartplug (physical
+# plug) and --mode hypervisor (operator hard-power helper in the same
+# on|off|state role) delegate here unchanged and add an evidence record.
 set -euo pipefail
 
 usage() {
@@ -276,6 +280,10 @@ while IFS=$'\t' read -r seq sha; do
   checked=$((checked+1))
 done <"$led"
 rm -f "$tmpget"
+if [ "$checked" -eq 0 ]; then
+  echo "VERIFY_FAIL empty-ledger checked=0"
+  exit 1
+fi
 echo "VERIFY_OK checked=$checked lost=$lost torn=$torn"
 [ "$lost" -eq 0 ] && [ "$torn" -eq 0 ]
 EOS
@@ -310,6 +318,7 @@ cuts=0
 verified_total=0
 for ((round = 1; round <= rounds; round++)); do
   note "round $round/$rounds: starting writer at seq=$next_seq"
+  acked_before_round=$(wc -l <"$ledger")
 
   # stream the writer; ACK lines append to the controller-side ledger
   writer_script >"$scratch/writer.sh"
@@ -343,6 +352,9 @@ for ((round = 1; round <= rounds; round++)); do
   last_seq=$(tail -1 "$ledger" | cut -f1)
   next_seq=$(( ${last_seq:-0} + 1 ))
   acked=$(wc -l <"$ledger")
+  if [[ $acked -le $acked_before_round ]]; then
+    die "round $round produced no newly acknowledged commit; cannot count a zero-write cut as power-loss evidence"
+  fi
   note "round $round: $acked commits acknowledged through the cut"
 
   booted=0; deadline=$((SECONDS + boot_timeout))
