@@ -920,6 +920,42 @@ impl AgentFuse {
         Ok(())
     }
 
+    /// Index a file that was just committed synchronously (the
+    /// admission-limited create path), mirroring the pre-writeback-merge
+    /// create indexing: stat the committed object and project it, with
+    /// `refresh` as the fallback for any projection conflict.
+    fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
+        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+            return self.refresh();
+        }
+        let Some(&dir) = self.ino_index.get(&parent) else {
+            return self.refresh();
+        };
+        let file = self.volume.stat(&self.worldline, key)?;
+        if file.path != key {
+            return self.refresh();
+        }
+        let ino = self.inodes.inode_for(key, file.object);
+        if self.ino_index.contains_key(&ino) {
+            return self.refresh();
+        }
+        let index = self.nodes.len();
+        let name = key.rsplit('/').next().unwrap_or(key);
+        self.nodes[dir].children.insert(name.to_owned(), index);
+        self.ino_index.insert(ino, index);
+        self.nodes.push(FuseNode::file(
+            ino,
+            parent,
+            file.object,
+            file.size,
+            file.modified_tx,
+            file.path,
+            file.attrs,
+        ));
+        self.index_pushed_node(index);
+        Ok(())
+    }
+
     /// True when no queued write and no pending create stands between
     /// the object and a truncate-to-zero: every dirty entry for the
     /// object (same matching as `flush_object_dirty`) is write-free
@@ -2522,21 +2558,46 @@ impl Filesystem for AgentFuse {
                         reply.error(libc::EROFS);
                         return;
                     }
-                    // Flush prior writes/pending first — unless a
-                    // truncate is already staged cleanly (the kernel
-                    // sends SETATTR(size=0) before OPEN for O_TRUNC),
-                    // which must not be committed early here.
-                    if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                        reply.error(libc::EIO);
-                        return;
+                    if self.volume.allows_native_caches(&self.worldline) {
+                        // Flush prior writes/pending first — unless a
+                        // truncate is already staged cleanly (the kernel
+                        // sends SETATTR(size=0) before OPEN for O_TRUNC),
+                        // which must not be committed early here.
+                        if !self.staged_truncate_clean(&key)
+                            && self.flush_object_dirty(&key).is_err()
+                        {
+                            reply.error(libc::EIO);
+                            return;
+                        }
+                        // Stage the truncate instead of committing it now:
+                        // it merges into this handle's first writeback flush
+                        // (or commits at flush/release when nothing is
+                        // written). The local size drops to 0 immediately,
+                        // so reads and getattr through any handle on this
+                        // mount already see the truncated file.
+                        self.stage_pending_truncate(&key);
+                    } else {
+                        // Admission-limited branches truncate
+                        // synchronously: policy failures surface at the
+                        // operation that causes them.
+                        if self.flush_object_dirty(&key).is_err() {
+                            reply.error(libc::EIO);
+                            return;
+                        }
+                        let tx = match self.volume.truncate_file_with_options(
+                            &self.worldline,
+                            &key,
+                            0,
+                            Default::default(),
+                        ) {
+                            Ok(tx) => tx,
+                            Err(_) => {
+                                reply.error(libc::EIO);
+                                return;
+                            }
+                        };
+                        self.update_object_nodes(&key, 0, tx);
                     }
-                    // Stage the truncate instead of committing it now:
-                    // it merges into this handle's first writeback flush
-                    // (or commits at flush/release when nothing is
-                    // written). The local size drops to 0 immediately,
-                    // so reads and getattr through any handle on this
-                    // mount already see the truncated file.
-                    self.stage_pending_truncate(&key);
                 }
                 let fh = self.allocate_handle(key, flags, None);
                 reply.opened(fh, 0);
@@ -2735,7 +2796,7 @@ impl Filesystem for AgentFuse {
             // would defeat the merged first-write commit. It lands at
             // the next writeback flush instead; nonzero sizes below
             // keep the direct synchronous truncate.
-            if size == 0 {
+            if size == 0 && self.volume.allows_native_caches(&self.worldline) {
                 if !self.writable {
                     reply.error(libc::EROFS);
                     return;
@@ -3460,7 +3521,7 @@ impl Filesystem for AgentFuse {
         }
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -3703,18 +3764,49 @@ impl Filesystem for AgentFuse {
                 format!("{:o}", (mode & !umask) & 0o7777),
             );
             self.insert_owner_attrs(&mut attrs, req, parent);
-            self.stage_pending_create(parent, &key, &attrs)
+            if self.volume.allows_native_caches(&self.worldline) {
+                self.stage_pending_create(parent, &key, &attrs)
+            } else {
+                // Admission-limited branches commit synchronously: their
+                // contract is that policy failures (quota, rate) surface
+                // at the operation that causes them, errno intact.
+                let mut write = WriteFile::new(&key, Vec::new());
+                write.attrs = attrs;
+                if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
+                    reply.error(crate_errno(&error));
+                    return;
+                }
+                self.index_created_file(parent, &key)
+            }
         } else if flags & libc::O_TRUNC != 0 {
             if !self.writable {
                 reply.error(libc::EROFS);
                 return;
             }
-            if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                reply.error(libc::EIO);
-                return;
+            if self.volume.allows_native_caches(&self.worldline) {
+                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                self.stage_pending_truncate(&key);
+                Ok(())
+            } else {
+                // Admission-limited branches truncate synchronously (see
+                // the create path above).
+                if self.flush_object_dirty(&key).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                if self
+                    .volume
+                    .truncate_file_with_options(&self.worldline, &key, 0, Default::default())
+                    .is_err()
+                {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                self.refresh()
             }
-            self.stage_pending_truncate(&key);
-            Ok(())
         } else {
             self.refresh()
         };
@@ -4520,11 +4612,14 @@ pub fn mount_readonly(
 /// caching and is committed through atomic journaled copy-on-write transactions
 /// at flush, fsync, release, or memory-pressure boundaries. Namespace mutations
 /// are committed synchronously before success is returned, with one exception:
-/// CREATE and `open(O_TRUNC)` stage their mutation in the writeback queue and
-/// merge it into the first flush/fsync/release commit for the file, so a
-/// create/truncate followed by a write and fsync costs one durable commit.
-/// Until that flush the staged creation/truncation is visible only through
-/// this mount; other mounts of the branch observe it at the flush.
+/// on branches without admission limits, CREATE and `open(O_TRUNC)` stage their
+/// mutation in the writeback queue and merge it into the first
+/// flush/fsync/release commit for the file, so a create/truncate followed by a
+/// write and fsync costs one durable commit. Until that flush the staged
+/// creation/truncation is visible only through this mount; other mounts of the
+/// branch observe it at the flush. Admission-limited branches always commit
+/// synchronously: quota and rate-limit failures surface at the operation that
+/// causes them.
 pub fn mount_writable(
     volume: std::sync::Arc<Volume>,
     worldline: impl Into<String>,
