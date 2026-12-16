@@ -9023,3 +9023,35 @@ fn physical_ceiling_group_delete_and_shrink_boundaries() {
     assert_physical_enospc(&overwrite_error);
     assert_eq!(volume.get("main", "shrink").unwrap(), original);
 }
+
+#[test]
+fn create_entry_serializes_competing_creators_and_preserves_children() {
+    let (_dir, volume) = new_volume();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let create = |size| {
+            start.wait();
+            volume.create_entry("main", WriteFile::new("dir/child", vec![1; size]))
+        };
+        let first = scope.spawn(move || create(1));
+        let second = scope.spawn(move || create(2));
+        assert_ne!(
+            first.join().unwrap().is_ok(),
+            second.join().unwrap().is_ok()
+        );
+    });
+    let child = volume.list("main", "dir/child").unwrap().remove(0);
+    let mut marker = WriteFile::new("dir", Vec::new());
+    marker
+        .attrs
+        .insert("agentfs.posix.type".into(), "fifo".into());
+    assert!(volume.create_entry("main", marker.clone()).is_err());
+    marker
+        .attrs
+        .insert("agentfs.posix.type".into(), "dir".into());
+    volume.create_entry("main", marker.clone()).unwrap();
+    assert!(volume.create_entry("main", marker).is_err());
+    let after = volume.list("main", "dir/child").unwrap().remove(0);
+    assert_eq!(after.object, child.object);
+    assert_eq!(after.size, child.size);
+}
