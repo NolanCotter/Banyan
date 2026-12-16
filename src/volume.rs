@@ -2489,6 +2489,57 @@ impl Volume {
         data: &[u8],
         options: WriteOptions,
     ) -> Result<u64> {
+        self.write_range_inner(
+            worldline,
+            path,
+            offset,
+            data,
+            options,
+            false,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Overwrite a byte range starting from an empty file in ONE durable
+    /// commit: any existing content is discarded (truncate-to-zero
+    /// semantics) and a missing file is created with `attrs` applied
+    /// (attrs merge over any existing attrs, preserving unrelated ones).
+    /// A gap before `offset` reads as zeros. Slab/WAL bytes are written
+    /// before the journal commit exactly as in `write_range`, and the
+    /// commit reuses the same `CommitBatch`/`CommitGroupV2` events — no
+    /// new on-disk event type. Empty `data` is a no-op returning the
+    /// last transaction, matching `write_range`; use `put`/truncate for
+    /// an empty fresh file.
+    pub fn write_range_fresh(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        attrs: BTreeMap<String, String>,
+    ) -> Result<u64> {
+        self.write_range_inner(
+            worldline,
+            path,
+            offset,
+            data,
+            WriteOptions::default(),
+            true,
+            attrs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_range_inner(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        options: WriteOptions,
+        fresh: bool,
+        attrs: BTreeMap<String, String>,
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let path = normalize_path(path)?;
@@ -2505,7 +2556,11 @@ impl Volume {
                 .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
             world.files.get(&path).cloned()
         };
-        let old_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
+        let old_size = if fresh {
+            0
+        } else {
+            existing.as_ref().map(|meta| meta.size).unwrap_or(0)
+        };
         if data.is_empty() {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
@@ -2520,32 +2575,40 @@ impl Volume {
             .is_journal2();
         let existing_end = end.min(old_size);
         let mut logical_start = 0u64;
-        if let Some(meta) = &existing {
-            for desc in &meta.chunks {
-                let logical_end = logical_start + desc.len as u64;
-                let overlaps_write = logical_end > offset && logical_start < existing_end;
-                if overlaps_write {
-                    let mut replacement = self.read_chunk(desc)?;
-                    let overwrite_start = offset.max(logical_start);
-                    let overwrite_end = end.min(logical_end);
-                    let source_start = (overwrite_start - offset) as usize;
-                    let source_end = (overwrite_end - offset) as usize;
-                    let target_start = (overwrite_start - logical_start) as usize;
-                    let target_end = target_start + (source_end - source_start);
-                    replacement[target_start..target_end]
-                        .copy_from_slice(&data[source_start..source_end]);
-                    chunks.push(self.ingest_stream_chunk(
-                        &replacement,
-                        options.durability,
-                        &mut touched_slabs,
-                        &mut wal,
-                        wal_enabled,
-                    )?);
-                } else {
-                    chunks.push(desc.clone());
-                }
-                logical_start = logical_end;
+        // A fresh write discards any existing content (truncate-to-zero
+        // or create semantics): no existing chunks carry over.
+        let existing_chunks: &[ChunkDesc] = if fresh {
+            &[]
+        } else {
+            existing
+                .as_ref()
+                .map(|meta| meta.chunks.as_slice())
+                .unwrap_or(&[])
+        };
+        for desc in existing_chunks {
+            let logical_end = logical_start + desc.len as u64;
+            let overlaps_write = logical_end > offset && logical_start < existing_end;
+            if overlaps_write {
+                let mut replacement = self.read_chunk(desc)?;
+                let overwrite_start = offset.max(logical_start);
+                let overwrite_end = end.min(logical_end);
+                let source_start = (overwrite_start - offset) as usize;
+                let source_end = (overwrite_end - offset) as usize;
+                let target_start = (overwrite_start - logical_start) as usize;
+                let target_end = target_start + (source_end - source_start);
+                replacement[target_start..target_end]
+                    .copy_from_slice(&data[source_start..source_end]);
+                chunks.push(self.ingest_stream_chunk(
+                    &replacement,
+                    options.durability,
+                    &mut touched_slabs,
+                    &mut wal,
+                    wal_enabled,
+                )?);
+            } else {
+                chunks.push(desc.clone());
             }
+            logical_start = logical_end;
         }
 
         if end > old_size {
@@ -2603,7 +2666,7 @@ impl Volume {
             path,
             size: end.max(old_size),
             chunks,
-            attrs: BTreeMap::new(),
+            attrs,
             provenance: Vec::new(),
         }];
         let drafts = vec![(worldline.to_string(), files, Vec::new())];

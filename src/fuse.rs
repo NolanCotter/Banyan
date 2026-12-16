@@ -145,10 +145,45 @@ impl DirtyWrite {
     }
 }
 
+/// A namespace mutation staged in userspace instead of committed to
+/// the volume at CREATE / `open(O_TRUNC)` time. It is merged into the
+/// first durable commit for the file (the first writeback flush, or
+/// the flush at fsync/flush/release/destroy when no write intervenes),
+/// so create+write+fsync and trunc+write+fsync cost one durable commit
+/// instead of two. Until that commit lands the mutation is visible
+/// only through this mount's projection (its local nodes and dirty
+/// overlay); other mounts and the volume still show the old state.
+#[derive(Debug, Clone)]
+enum PendingNamespace {
+    /// File does not exist in the volume yet. `attrs` are the exact
+    /// attrs the synchronous CREATE commit used to store (POSIX
+    /// mode/uid/gid), applied by the merged commit.
+    Create { attrs: BTreeMap<String, String> },
+    /// Existing file logically truncated to zero; volume content is
+    /// discarded by the merged commit.
+    TruncateZero,
+}
+
+impl PendingNamespace {
+    /// Draft attrs for the merged fresh write: create attrs for a
+    /// pending create, empty (preserve existing attrs) for a truncate.
+    fn fresh_attrs(&self) -> BTreeMap<String, String> {
+        match self {
+            PendingNamespace::Create { attrs } => attrs.clone(),
+            PendingNamespace::TruncateZero => BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct DirtyFile {
     writes: VecDeque<DirtyWrite>,
     bytes: usize,
+    /// Staged CREATE/O_TRUNC namespace mutation awaiting its merged
+    /// durable commit (see `PendingNamespace`). Present even when
+    /// `writes` is empty, which is why this entry can be the only
+    /// reason the file is in the dirty map at all.
+    pending: Option<PendingNamespace>,
 }
 
 #[derive(Debug)]
@@ -667,7 +702,29 @@ impl AgentFuse {
         }
     }
 
+    /// Commit every staged CREATE/O_TRUNC namespace mutation (with any
+    /// writes queued behind it) before a node rebuild. `refresh`
+    /// reconstructs nodes from the volume alone, so a pending create
+    /// would vanish and a pending truncate would resurrect the old
+    /// size; flushing first makes the rebuild observe both. Pure dirty
+    /// writes without a pending namespace are left queued, exactly as
+    /// before — their files already exist in the volume and the dirty
+    /// overlay survives the rebuild.
+    fn flush_pending_namespaces(&mut self) -> Result<()> {
+        let keys: Vec<String> = self
+            .dirty
+            .iter()
+            .filter(|(_, dirty)| dirty.pending.is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.flush_dirty(&key)?;
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self) -> Result<()> {
+        self.flush_pending_namespaces()?;
         let files = self.volume.list(&self.worldline, "/")?;
         let skip_native_caches = self.native_caches.is_some();
         let (mut nodes, omitted_conflicts, ino_index) =
@@ -794,6 +851,150 @@ impl AgentFuse {
             .unwrap_or(0)
     }
 
+    /// The pending namespace entry behind `key`, if any: the entry for
+    /// `key` itself, or (for a nonzero object) the entry staged through
+    /// a hard-link sibling of the same object. A pending create always
+    /// matches its own key exactly (its object is still 0 locally).
+    fn pending_for_key(&self, key: &str) -> Option<&PendingNamespace> {
+        if self.dirty.is_empty() {
+            return None;
+        }
+        let object = self.object_for_key(key);
+        self.dirty.iter().find_map(|(dirty_key, dirty)| {
+            let same = match object {
+                Some(object) if object != 0 => self.object_for_key(dirty_key) == Some(object),
+                _ => dirty_key == key,
+            };
+            if same {
+                dirty.pending.as_ref()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn has_pending_namespace(&self, key: &str) -> bool {
+        self.pending_for_key(key).is_some()
+    }
+
+    /// Stage a CREATE namespace mutation for `key` and project its node
+    /// locally. The volume commit is deferred to the file's first
+    /// writeback flush (see `PendingNamespace`); the local node —
+    /// object 0 until that commit assigns the real object — makes the
+    /// file visible to this mount's lookup/getattr/readdir at once.
+    /// Projection conflicts fall back to `refresh`, which flushes the
+    /// pending create first and then rebuilds from the volume.
+    fn stage_pending_create(
+        &mut self,
+        parent: u64,
+        key: &str,
+        attrs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.dirty.entry(key.to_string()).or_default().pending = Some(PendingNamespace::Create {
+            attrs: attrs.clone(),
+        });
+        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+            return self.refresh();
+        }
+        let Some(&dir) = self.ino_index.get(&parent) else {
+            return self.refresh();
+        };
+        let ino = self.inodes.inode_for(key, 0);
+        if self.ino_index.contains_key(&ino) {
+            return self.refresh();
+        }
+        let index = self.nodes.len();
+        let name = key.rsplit('/').next().unwrap_or(key);
+        self.nodes[dir].children.insert(name.to_owned(), index);
+        self.ino_index.insert(ino, index);
+        self.nodes.push(FuseNode::file(
+            ino,
+            parent,
+            0,
+            0,
+            0,
+            key.to_string(),
+            Arc::new(attrs.clone()),
+        ));
+        self.index_pushed_node(index);
+        Ok(())
+    }
+
+    /// True when no queued write and no pending create stands between
+    /// the object and a truncate-to-zero: every dirty entry for the
+    /// object (same matching as `flush_object_dirty`) is write-free
+    /// with pending `None`/`TruncateZero`. Truncate staging points
+    /// (open `O_TRUNC`, CREATE|O_TRUNC, setattr size 0) skip their
+    /// pre-flush in this state, so an already-staged truncate — e.g.
+    /// the kernel's SETATTR(size=0) that precedes OPEN(O_TRUNC) — is
+    /// not committed early. Queued writes or a pending create still
+    /// force the flush that orders them before the truncate.
+    fn staged_truncate_clean(&self, key: &str) -> bool {
+        let object = self.object_for_key(key);
+        self.dirty.iter().all(|(dirty_key, dirty)| {
+            let same = match object {
+                Some(object) if object != 0 => self.object_for_key(dirty_key) == Some(object),
+                _ => dirty_key == key,
+            };
+            !same
+                || (dirty.writes.is_empty()
+                    && matches!(dirty.pending, None | Some(PendingNamespace::TruncateZero)))
+        })
+    }
+
+    /// Stage an `O_TRUNC` namespace mutation for an existing file and
+    /// project size 0 locally. Callers flush the object's dirty state
+    /// first (unless `staged_truncate_clean`), so no queued write can
+    /// be reordered behind the truncate.
+    fn stage_pending_truncate(&mut self, key: &str) {
+        self.dirty.entry(key.to_string()).or_default().pending =
+            Some(PendingNamespace::TruncateZero);
+        let modified_tx = self
+            .node_index_for_key(key)
+            .map(|index| self.nodes[index].modified_tx)
+            .unwrap_or(0);
+        self.update_object_nodes(key, 0, modified_tx);
+    }
+
+    /// Flush staged namespace state for `key`'s object before a direct
+    /// volume metadata operation (chmod/xattr/link) that requires the
+    /// file to exist in the volume. No-op when nothing is pending, so
+    /// ordinary dirty-write behavior is unchanged.
+    fn flush_pending_for(&mut self, key: &str) -> Result<()> {
+        if self.has_pending_namespace(key) {
+            self.flush_object_dirty(key)?;
+        }
+        Ok(())
+    }
+
+    /// Adopt the real object id assigned by the volume commit that just
+    /// materialized a pending create. The local node was projected
+    /// with object 0; without this, hard-link/content sharing keyed by
+    /// object would never see the file. Best-effort: on any mismatch
+    /// the next `refresh` rebuilds the true object from the volume.
+    fn adopt_committed_object(&mut self, key: &str) {
+        let Ok(file) = self.volume.stat(&self.worldline, key) else {
+            return;
+        };
+        if file.object == 0 {
+            return;
+        }
+        let Some(index) = self.node_index_for_key(key) else {
+            return;
+        };
+        let (ino, old_object) = {
+            let node = &mut self.nodes[index];
+            if node.object != 0 {
+                return;
+            }
+            node.object = file.object;
+            (node.ino, 0)
+        };
+        self.inodes.object_inodes.insert(file.object, ino);
+        let linkable = matches!(self.nodes[index].kind, NodeKind::File | NodeKind::Fifo);
+        self.reindex_replaced_node(index, key, ino, old_object, linkable);
+    }
+
     fn logical_size(&self, key: &str, committed_size: u64) -> u64 {
         if self.is_native_key(key) {
             // Native writes land on the host immediately; there is no
@@ -803,6 +1004,14 @@ impl AgentFuse {
         if self.dirty.is_empty() {
             return committed_size;
         }
+        // A staged create/truncate resets the logical base to zero,
+        // regardless of the size still committed in the volume (or
+        // resurrected in a node by a rebuild that raced the flush).
+        let committed_size = if self.has_pending_namespace(key) {
+            0
+        } else {
+            committed_size
+        };
         // Sibling hard links share one object: dirty writes staged through
         // any of its paths count toward the logical size seen via all.
         let object = self.object_for_key(key);
@@ -825,6 +1034,13 @@ impl AgentFuse {
         if len == 0 {
             return Ok(Vec::new());
         }
+        // Behind a staged create/truncate the volume content is not
+        // part of the logical file yet: only the dirty overlay reads.
+        let size = if self.has_pending_namespace(key) {
+            0
+        } else {
+            size
+        };
         let committed_len = len.min(size.saturating_sub(offset));
         let mut output = if committed_len == 0 {
             Vec::new()
@@ -890,12 +1106,47 @@ impl AgentFuse {
         // Reject restricted writes before acknowledging them to the kernel.
         // A denied buffered write could otherwise become visible on retry.
         if !self.volume.allows_native_caches(&self.worldline) {
-            let tx = self
-                .volume
-                .write_range(&self.worldline, &key, offset, data)?;
-            let size = self
-                .committed_file_size(&key)
-                .max(offset + data.len() as u64);
+            // Limited branches keep per-write durability: this write is
+            // committed before the reply either way. A staged
+            // create/truncate rides along in that same commit (fresh
+            // base) instead of costing a second commit before it; the
+            // pending entry is consumed only once the commit lands, so
+            // a failed write leaves it staged for the retry.
+            let pending = self.dirty.get(&key).and_then(|dirty| dirty.pending.clone());
+            let tx = match &pending {
+                Some(pending) => self.volume.write_range_fresh(
+                    &self.worldline,
+                    &key,
+                    offset,
+                    data,
+                    pending.fresh_attrs(),
+                )?,
+                None => self
+                    .volume
+                    .write_range(&self.worldline, &key, offset, data)?,
+            };
+            let was_create = matches!(pending, Some(PendingNamespace::Create { .. }));
+            if pending.is_some() {
+                let drained = match self.dirty.get_mut(&key) {
+                    Some(dirty) => {
+                        dirty.pending = None;
+                        dirty.writes.is_empty()
+                    }
+                    None => false,
+                };
+                if drained {
+                    self.dirty.remove(&key);
+                }
+            }
+            if was_create {
+                self.adopt_committed_object(&key);
+            }
+            let base = if pending.is_some() {
+                0
+            } else {
+                self.committed_file_size(&key)
+            };
+            let size = base.max(offset + data.len() as u64);
             self.update_object_nodes(&key, size, tx);
             return Ok(());
         }
@@ -1028,27 +1279,103 @@ impl AgentFuse {
         let Some(mut dirty) = self.dirty.remove(key) else {
             return Ok(());
         };
-        let mut logical_size = self
-            .node_index_for_key(key)
-            .map(|index| self.nodes[index].size)
-            .unwrap_or(0);
+        // A staged create/truncate (if any) is consumed by this flush:
+        // it rides the first write's commit, or — with no queued
+        // writes — commits on its own exactly as the synchronous
+        // CREATE/O_TRUNC commit did. It is restored untouched on any
+        // failed commit so a retry replays the same merged flush.
+        let mut pending = dirty.pending.take();
+        let mut logical_size = if pending.is_some() {
+            0
+        } else {
+            self.node_index_for_key(key)
+                .map(|index| self.nodes[index].size)
+                .unwrap_or(0)
+        };
         let mut modified_tx = 0u64;
         let mut merged = coalesce_writes(dirty.writes);
+        if merged.is_empty() {
+            // Restore the (empty) write queue so `dirty` is whole again
+            // on the error paths below that reinsert it.
+            dirty.writes = merged;
+            match pending.take() {
+                Some(PendingNamespace::Create { attrs }) => {
+                    let mut write = WriteFile::new(key, Vec::new());
+                    write.attrs = attrs.clone();
+                    match self.volume.put_batch(&self.worldline, vec![write]) {
+                        Ok(tx) => {
+                            modified_tx = tx;
+                            self.adopt_committed_object(key);
+                        }
+                        Err(error) => {
+                            dirty.pending = Some(PendingNamespace::Create { attrs });
+                            self.dirty.insert(key.to_string(), dirty);
+                            return Err(error);
+                        }
+                    }
+                }
+                Some(PendingNamespace::TruncateZero) => {
+                    match self.volume.truncate_file_with_options(
+                        &self.worldline,
+                        key,
+                        0,
+                        Default::default(),
+                    ) {
+                        Ok(tx) => {
+                            modified_tx = tx;
+                        }
+                        Err(error) => {
+                            dirty.pending = Some(PendingNamespace::TruncateZero);
+                            self.dirty.insert(key.to_string(), dirty);
+                            return Err(error);
+                        }
+                    }
+                }
+                None => {}
+            }
+            self.update_object_nodes(key, logical_size, modified_tx);
+            return Ok(());
+        }
+        let mut first_write = true;
         while let Some(write) = merged.pop_front() {
             let len = write.data.len();
             logical_size = logical_size.max(write.end());
-            match self
-                .volume
-                .write_range(&self.worldline, key, write.offset, &write.data)
-            {
+            let result = if first_write {
+                match &pending {
+                    Some(pending) => self.volume.write_range_fresh(
+                        &self.worldline,
+                        key,
+                        write.offset,
+                        &write.data,
+                        pending.fresh_attrs(),
+                    ),
+                    None => {
+                        self.volume
+                            .write_range(&self.worldline, key, write.offset, &write.data)
+                    }
+                }
+            } else {
+                self.volume
+                    .write_range(&self.worldline, key, write.offset, &write.data)
+            };
+            match result {
                 Ok(tx) => {
                     modified_tx = tx;
                     dirty.bytes = dirty.bytes.saturating_sub(len);
                     self.dirty_bytes = self.dirty_bytes.saturating_sub(len);
+                    if first_write && pending.is_some() {
+                        let was_create = matches!(pending, Some(PendingNamespace::Create { .. }));
+                        pending = None;
+                        if was_create {
+                            self.adopt_committed_object(key);
+                        }
+                    }
+                    first_write = false;
                 }
                 Err(error) => {
                     merged.push_front(write);
                     dirty.writes = merged;
+                    dirty.pending = pending;
                     self.dirty.insert(key.to_string(), dirty);
                     return Err(error);
                 }
@@ -2146,7 +2473,9 @@ impl Filesystem for AgentFuse {
     fn destroy(&mut self) {
         // Native-cache handles hold host files and are closed when the
         // handle map drops; their bytes are already on the host, so
-        // only volume writeback can be stranded here.
+        // only volume writeback (including staged create/truncate
+        // namespace state, flushed via the same per-key path) can be
+        // stranded here.
         // destroy() has no reply channel, so a failed commit cannot be
         // returned to the kernel — but it must never be silent: name every
         // discarded file on stderr. Each key is attempted independently so
@@ -2189,23 +2518,25 @@ impl Filesystem for AgentFuse {
         match kind {
             NodeKind::File => {
                 if flags & libc::O_TRUNC != 0 && flags & libc::O_ACCMODE != libc::O_RDONLY {
-                    if self.flush_object_dirty(&key).is_err() {
+                    if !self.writable {
+                        reply.error(libc::EROFS);
+                        return;
+                    }
+                    // Flush prior writes/pending first — unless a
+                    // truncate is already staged cleanly (the kernel
+                    // sends SETATTR(size=0) before OPEN for O_TRUNC),
+                    // which must not be committed early here.
+                    if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
                         reply.error(libc::EIO);
                         return;
                     }
-                    let tx = match self.volume.truncate_file_with_options(
-                        &self.worldline,
-                        &key,
-                        0,
-                        Default::default(),
-                    ) {
-                        Ok(tx) => tx,
-                        Err(_) => {
-                            reply.error(libc::EIO);
-                            return;
-                        }
-                    };
-                    self.update_object_nodes(&key, 0, tx);
+                    // Stage the truncate instead of committing it now:
+                    // it merges into this handle's first writeback flush
+                    // (or commits at flush/release when nothing is
+                    // written). The local size drops to 0 immediately,
+                    // so reads and getattr through any handle on this
+                    // mount already see the truncated file.
+                    self.stage_pending_truncate(&key);
                 }
                 let fh = self.allocate_handle(key, flags, None);
                 reply.opened(fh, 0);
@@ -2399,26 +2730,43 @@ impl Filesystem for AgentFuse {
             return;
         }
         if let Some(size) = size {
-            if self.flush_object_dirty(&key).is_err() {
-                reply.error(libc::EIO);
-                return;
-            }
-            let tx = match self.volume.truncate_file_with_options(
-                &self.worldline,
-                &key,
-                size,
-                Default::default(),
-            ) {
-                Ok(tx) => tx,
-                Err(error) => {
-                    reply.error(match error {
-                        crate::Error::FileNotFound(_, _) => libc::ENOENT,
-                        _ => libc::EIO,
-                    });
+            // Truncate-to-zero stages like O_TRUNC: the kernel sends
+            // SETATTR(size=0) ahead of OPEN(O_TRUNC), so committing here
+            // would defeat the merged first-write commit. It lands at
+            // the next writeback flush instead; nonzero sizes below
+            // keep the direct synchronous truncate.
+            if size == 0 {
+                if !self.writable {
+                    reply.error(libc::EROFS);
                     return;
                 }
-            };
-            self.update_object_nodes(&key, size, tx);
+                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                self.stage_pending_truncate(&key);
+            } else {
+                if self.flush_object_dirty(&key).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                let tx = match self.volume.truncate_file_with_options(
+                    &self.worldline,
+                    &key,
+                    size,
+                    Default::default(),
+                ) {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        reply.error(match error {
+                            crate::Error::FileNotFound(_, _) => libc::ENOENT,
+                            _ => libc::EIO,
+                        });
+                        return;
+                    }
+                };
+                self.update_object_nodes(&key, size, tx);
+            }
         }
         let mut changes = BTreeMap::new();
         if let Some(mode) = mode {
@@ -2434,6 +2782,13 @@ impl Filesystem for AgentFuse {
             changes.insert(POSIX_GID_ATTR.to_string(), Some(gid.to_string()));
         }
         if !changes.is_empty() {
+            // A pending create has no volume file to re-attribute yet;
+            // materialize it (with any queued writes) before applying
+            // the attr change to the committed object.
+            if self.flush_pending_for(&key).is_err() {
+                reply.error(libc::EIO);
+                return;
+            }
             if self
                 .volume
                 .update_file_attrs(&self.worldline, &key, changes.clone())
@@ -2834,9 +3189,15 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EXDEV);
             return;
         }
+        // A pending create has no volume object to link yet; a pending
+        // truncate must land before the new path shares the object.
+        if self.flush_pending_for(&source_key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self
             .volume
-            .hard_link(&self.worldline, &source_node.key, &target_key)
+            .hard_link(&self.worldline, &source_key, &target_key)
             .is_err()
         {
             reply.error(libc::EIO);
@@ -3228,9 +3589,12 @@ impl Filesystem for AgentFuse {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        // Namespace mutations are journaled synchronously before their
-        // replies, so a directory sync only needs to drain pending file
-        // writeback beneath it (all of it for the root).
+        // Most namespace mutations are journaled synchronously before
+        // their replies; CREATE/O_TRUNC are staged instead and merge
+        // into the first writeback flush. A directory sync drains both
+        // pending writeback and staged namespace state beneath it (all
+        // of it for the root), so fsync(dir) still makes a creation
+        // beneath it durable.
         let Some(node) = self.node(ino) else {
             reply.error(libc::ENOENT);
             return;
@@ -3320,37 +3684,39 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        if !exists {
-            if let Err(error) = self.volume.put_batch(&self.worldline, {
-                let mut write = WriteFile::new(&key, Vec::new());
-                write.attrs.insert(
-                    POSIX_MODE_ATTR.to_string(),
-                    format!("{:o}", (mode & !umask) & 0o7777),
-                );
-                self.insert_owner_attrs(&mut write.attrs, req, parent);
-                vec![write]
-            }) {
-                reply.error(crate_errno(&error));
+        // CREATE and CREATE|O_TRUNC stage their namespace mutation in
+        // the dirty map instead of committing an empty file / truncate
+        // before replying (see `PendingNamespace`): the first
+        // writeback flush makes it durable together with the data, and
+        // a flush/fsync/release with no intervening write commits it
+        // alone, exactly as durable as before but no sooner. Existing
+        // files without O_TRUNC keep today's refresh (which now
+        // flushes any staged namespace state before rebuilding).
+        let indexed = if !exists {
+            if !self.writable {
+                reply.error(libc::EROFS);
                 return;
             }
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                POSIX_MODE_ATTR.to_string(),
+                format!("{:o}", (mode & !umask) & 0o7777),
+            );
+            self.insert_owner_attrs(&mut attrs, req, parent);
+            self.stage_pending_create(parent, &key, &attrs)
         } else if flags & libc::O_TRUNC != 0 {
-            if self.flush_object_dirty(&key).is_err() {
+            if !self.writable {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
                 reply.error(libc::EIO);
                 return;
             }
-            if self
-                .volume
-                .truncate_file_with_options(&self.worldline, &key, 0, Default::default())
-                .is_err()
-            {
-                reply.error(libc::EIO);
-                return;
-            }
-        }
-        let indexed = if exists {
-            self.refresh()
+            self.stage_pending_truncate(&key);
+            Ok(())
         } else {
-            self.index_created_file(parent, &key)
+            self.refresh()
         };
         if indexed.is_err() {
             reply.error(libc::EIO);
@@ -3615,6 +3981,12 @@ impl Filesystem for AgentFuse {
         }
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), Some(hex_encode(value)));
+        // Materialize a pending create before re-attributing it in the
+        // volume (see `flush_pending_for`).
+        if self.flush_pending_for(&key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self
             .volume
             .update_file_attrs(&self.worldline, &key, changes)
@@ -3823,6 +4195,10 @@ impl Filesystem for AgentFuse {
         let key = node.key.clone();
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
+        if self.flush_pending_for(&key).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
         if self
             .volume
             .update_file_attrs(&self.worldline, &key, changes)
@@ -4114,40 +4490,6 @@ impl AgentFuse {
             Some((i, child.ino, name, child))
         })
     }
-
-    // A new leaf cannot change sibling mappings. Avoid rebuilding every
-    // inode for each compiler output; ambiguous projections still refresh.
-    fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
-            return self.refresh();
-        }
-        let Some(&dir) = self.ino_index.get(&parent) else {
-            return self.refresh();
-        };
-        let file = self.volume.stat(&self.worldline, key)?;
-        if file.path != key {
-            return self.refresh();
-        }
-        let ino = self.inodes.inode_for(key, file.object);
-        if self.ino_index.contains_key(&ino) {
-            return self.refresh();
-        }
-        let index = self.nodes.len();
-        let name = key.rsplit('/').next().unwrap_or(key);
-        self.nodes[dir].children.insert(name.to_owned(), index);
-        self.ino_index.insert(ino, index);
-        self.nodes.push(FuseNode::file(
-            ino,
-            parent,
-            file.object,
-            file.size,
-            file.modified_tx,
-            file.path,
-            file.attrs,
-        ));
-        self.index_pushed_node(index);
-        Ok(())
-    }
 }
 
 /// Mount a blocking read-only POSIX projection. This call owns the FUSE session
@@ -4177,7 +4519,12 @@ pub fn mount_readonly(
 /// Mount a blocking writable POSIX projection. File data uses bounded writeback
 /// caching and is committed through atomic journaled copy-on-write transactions
 /// at flush, fsync, release, or memory-pressure boundaries. Namespace mutations
-/// are committed synchronously before success is returned.
+/// are committed synchronously before success is returned, with one exception:
+/// CREATE and `open(O_TRUNC)` stage their mutation in the writeback queue and
+/// merge it into the first flush/fsync/release commit for the file, so a
+/// create/truncate followed by a write and fsync costs one durable commit.
+/// Until that flush the staged creation/truncation is visible only through
+/// this mount; other mounts of the branch observe it at the flush.
 pub fn mount_writable(
     volume: std::sync::Arc<Volume>,
     worldline: impl Into<String>,
@@ -4302,6 +4649,172 @@ mod tests {
         fs.flush_dirty("file").unwrap();
         let reader = Volume::open_read_only(&root).unwrap();
         assert_eq!(reader.get("main", "file").unwrap(), b"aXYdefghij");
+    }
+
+    fn create_attrs(mode: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([(super::POSIX_MODE_ATTR.to_string(), mode.to_string())])
+    }
+
+    #[test]
+    fn pending_create_merges_into_first_flush() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.stage_pending_create(1, "newfile", &create_attrs("640"))
+            .unwrap();
+        // Visible through this mount immediately, absent from the volume.
+        assert!(fs.child(1, std::ffi::OsStr::new("newfile")).is_some());
+        assert!(fs.volume.stat("main", "newfile").is_err());
+        fs.queue_write("newfile".into(), 0, b"hello").unwrap();
+        fs.queue_write("newfile".into(), 8, b"!").unwrap();
+        assert_eq!(fs.logical_size("newfile", 0), 9);
+        assert_eq!(
+            fs.read_with_dirty("newfile", 0, 9, 0).unwrap(),
+            b"hello\0\0\0!"
+        );
+        assert!(fs.volume.stat("main", "newfile").is_err());
+        fs.flush_dirty("newfile").unwrap();
+        assert!(!fs.has_pending_namespace("newfile"));
+        let committed = fs.volume.stat("main", "newfile").unwrap();
+        assert!(committed.object != 0);
+        assert_eq!(committed.attrs[super::POSIX_MODE_ATTR], "640");
+        assert_eq!(fs.volume.get("main", "newfile").unwrap(), b"hello\0\0\0!");
+        // The projected node adopted the committed object id.
+        let index = fs.node_index_for_key("newfile").unwrap();
+        assert_eq!(fs.nodes[index].object, committed.object);
+    }
+
+    #[test]
+    fn pending_create_without_write_commits_at_flush_and_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.stage_pending_create(1, "empty", &create_attrs("600"))
+            .unwrap();
+        fs.flush_dirty("empty").unwrap();
+        let committed = fs.volume.stat("main", "empty").unwrap();
+        assert_eq!(committed.size, 0);
+        assert_eq!(committed.attrs[super::POSIX_MODE_ATTR], "600");
+
+        // A rebuild must not drop a staged create: refresh flushes it.
+        fs.stage_pending_create(1, "empty2", &create_attrs("644"))
+            .unwrap();
+        fs.refresh().unwrap();
+        assert!(fs.volume.stat("main", "empty2").is_ok());
+        assert!(fs.child(1, std::ffi::OsStr::new("empty2")).is_some());
+    }
+
+    #[test]
+    fn staged_truncate_clean_tracks_writes_and_pending_create() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "file", b"hello".to_vec()).unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        // No dirty state: clean (staging needs no pre-flush).
+        assert!(fs.staged_truncate_clean("file"));
+        // A staged truncate alone stays clean: a following open/setattr
+        // truncate must not flush it early (kernel SETATTR(0) precedes
+        // OPEN(O_TRUNC) for a single logical truncation).
+        fs.stage_pending_truncate("file");
+        assert!(fs.staged_truncate_clean("file"));
+        // A queued write behind the truncate blocks the skip: it must
+        // flush (ordered before the truncate) first.
+        fs.queue_write("file".into(), 0, b"X").unwrap();
+        assert!(!fs.staged_truncate_clean("file"));
+        fs.flush_dirty("file").unwrap();
+        assert!(fs.staged_truncate_clean("file"));
+        // A pending create is never clean: its commit must land first.
+        fs.stage_pending_create(1, "newfile", &create_attrs("644"))
+            .unwrap();
+        assert!(!fs.staged_truncate_clean("newfile"));
+    }
+
+    #[test]
+    fn pending_truncate_merges_into_first_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "file", b"hello world".to_vec()).unwrap();
+        let object = volume.stat("main", "file").unwrap().object;
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        // Mirrors open(O_TRUNC): prior dirty state flushes first.
+        fs.flush_object_dirty("file").unwrap();
+        fs.stage_pending_truncate("file");
+        // This mount sees size 0; the volume (every other mount) does not.
+        assert_eq!(fs.logical_size("file", fs.committed_file_size("file")), 0);
+        assert_eq!(fs.volume.get("main", "file").unwrap(), b"hello world");
+        fs.queue_write("file".into(), 3, b"XY").unwrap();
+        assert_eq!(
+            fs.read_with_dirty("file", 0, 5, fs.committed_file_size("file"))
+                .unwrap(),
+            b"\0\0\0XY"
+        );
+        fs.flush_dirty("file").unwrap();
+        assert_eq!(fs.volume.get("main", "file").unwrap(), b"\0\0\0XY");
+        assert_eq!(fs.volume.stat("main", "file").unwrap().object, object);
+
+        // No-write truncate commits (alone) at flush.
+        fs.flush_object_dirty("file").unwrap();
+        fs.stage_pending_truncate("file");
+        fs.flush_dirty("file").unwrap();
+        assert_eq!(fs.volume.get("main", "file").unwrap(), b"");
+    }
+
+    #[test]
+    fn pending_truncate_is_visible_through_hard_link_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "src", b"hello".to_vec()).unwrap();
+        volume.hard_link("main", "src", "dst").unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.flush_object_dirty("src").unwrap();
+        fs.stage_pending_truncate("src");
+        assert!(fs.has_pending_namespace("dst"));
+        assert_eq!(fs.logical_size("dst", fs.committed_file_size("dst")), 0);
+        assert_eq!(fs.volume.get("main", "src").unwrap(), b"hello");
+        fs.refresh().unwrap();
+        assert_eq!(fs.volume.get("main", "src").unwrap(), b"");
+    }
+
+    #[test]
+    fn limited_branch_write_consumes_pending_create_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        // A non-default policy makes the branch "limited" (the default
+        // policy is unrestricted and removes the limits entry).
+        volume
+            .set_branch_limits(
+                "main",
+                crate::BranchLimits {
+                    files: Some(1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        assert!(!fs.volume.allows_native_caches("main"));
+        fs.stage_pending_create(1, "limited", &create_attrs("600"))
+            .unwrap();
+        // Limited writes commit inside queue_write; the staged create
+        // must land in that same commit, attrs included.
+        fs.queue_write("limited".into(), 0, b"durable").unwrap();
+        assert!(!fs.has_pending_namespace("limited"));
+        let committed = fs.volume.stat("main", "limited").unwrap();
+        assert_eq!(committed.attrs[super::POSIX_MODE_ATTR], "600");
+        assert_eq!(fs.volume.get("main", "limited").unwrap(), b"durable");
+        let index = fs.node_index_for_key("limited").unwrap();
+        assert_eq!(fs.nodes[index].object, committed.object);
     }
 
     #[test]

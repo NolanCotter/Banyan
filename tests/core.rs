@@ -2275,6 +2275,50 @@ fn copy_on_write_range_overwrite_preserves_prefix_suffix_and_extends() {
 }
 
 #[test]
+fn write_range_fresh_creates_and_truncates_in_one_commit() {
+    let (_temp, volume) = new_volume();
+    // Create: fresh write materializes a missing file with its attrs,
+    // gap before the offset reading as zeros, in a single transaction.
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("mode".to_string(), "640".to_string());
+    let tx = volume
+        .write_range_fresh("main", "fresh.bin", 3, b"XY", attrs)
+        .expect("fresh create+write");
+    let created = volume.stat("main", "fresh.bin").unwrap();
+    assert_eq!(created.created_tx, tx);
+    assert_eq!(created.modified_tx, tx);
+    assert_eq!(created.attrs["mode"], "640");
+    assert_eq!(volume.get("main", "fresh.bin").unwrap(), b"\0\0\0XY");
+
+    // Truncate-to-zero base: prior content beyond the write is gone,
+    // object identity and unrelated attrs survive the fresh write.
+    let mut seeded = agentfs::WriteFile::new("seeded.bin", b"hello world".to_vec());
+    seeded.attrs.insert("keep".to_string(), "yes".to_string());
+    let seed_tx = volume.put_batch("main", vec![seeded]).unwrap();
+    let seeded_before = volume.stat("main", "seeded.bin").unwrap();
+    assert!(seeded_before.created_tx <= seed_tx);
+    let tx = volume
+        .write_range_fresh("main", "seeded.bin", 2, b"Z", Default::default())
+        .expect("fresh truncate+write");
+    let after = volume.stat("main", "seeded.bin").unwrap();
+    assert_eq!(after.object, seeded_before.object);
+    assert_eq!(after.created_tx, seeded_before.created_tx);
+    assert_eq!(after.modified_tx, tx);
+    assert_eq!(after.attrs["keep"], "yes");
+    assert_eq!(volume.get("main", "seeded.bin").unwrap(), b"\0\0Z");
+
+    // Empty fresh write is a no-op, matching write_range.
+    let stat_before = volume.stat("main", "seeded.bin").unwrap();
+    volume
+        .write_range_fresh("main", "seeded.bin", 0, b"", Default::default())
+        .unwrap();
+    assert_eq!(
+        volume.stat("main", "seeded.bin").unwrap().modified_tx,
+        stat_before.modified_tx
+    );
+}
+
+#[test]
 fn copy_on_write_range_crosses_chunk_boundary_and_writes_sparse_gap() {
     let (_temp, volume) = new_volume();
     let mut data = vec![0u8; 2 * 1024 * 1024 + 128];
