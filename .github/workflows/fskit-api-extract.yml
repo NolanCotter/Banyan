@@ -9,15 +9,21 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - name: Extract FSKit API surface
+      - name: Dump FSKit interface
         run: |
-          SDKROOT="$(xcrun --show-sdk-path)/System/Library/Frameworks/FSKit.framework"
-          echo "== raw tree of framework =="
-          find "$SDKROOT" | head -100
           mkdir -p fskit-api
-          cp -R "$SDKROOT" fskit-api/FSKit.framework 2>&1 || echo COPY-FAILED
-          echo "== also check for FSKit swiftinterface anywhere in sdk =="
-          find "$(xcrun --show-sdk-path)" -iname "*fskit*" -maxdepth 6 2>/dev/null | head -20
+          SDKROOT="$(xcrun --show-sdk-path)/System/Library/Frameworks/FSKit.framework"
+          echo "== tree =="
+          find -L "$SDKROOT" -type f 2>/dev/null | head -50 | tee fskit-api/tree.txt
+          echo "== headers copied =="
+          find -L "$SDKROOT/Headers" -type f -name "*.h" 2>/dev/null | while read f; do
+            cp "$f" fskit-api/ 2>/dev/null && echo "copied $(basename "$f")"
+          done
+          echo "== swiftmodule interfaces =="
+          find -L "$SDKROOT" -name "*.swiftinterface" 2>/dev/null | while read f; do
+            cp "$f" "fskit-api/$(basename "$f")" 2>/dev/null && echo "copied $(basename "$f")"
+          done
+          ls -la fskit-api/
       - uses: actions/upload-artifact@v4
         with:
           name: fskit-api-surface
