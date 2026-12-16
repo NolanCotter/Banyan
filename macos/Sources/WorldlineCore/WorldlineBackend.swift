@@ -145,13 +145,26 @@ public enum WorldlineBackendError: Error, Equatable, Sendable {
     case invalidPath(String)
     case backendUnavailable(String)
     case corruptResponse(String)
+
+    /// Classifies the stable not-found diagnostics emitted by the paired
+    /// Rust engine while leaving every other backend failure unavailable.
+    public static func failure(_ message: String) -> WorldlineBackendError {
+        if message.contains("was not found in worldline") {
+            return .fileNotFound(message)
+        }
+        if message.contains("worldline `"), message.contains("was not found") {
+            return .worldlineNotFound(message)
+        }
+        return .backendUnavailable(message)
+    }
 }
 
 /// The storage seam behind the FSKit projection.
 ///
-/// Implementations are synchronous; FSKit reply-handler callbacks run
-/// on the caller's queue, so the FSKit layer dispatches backend work
-/// off the reply path before calling in. The shipped implementation is
+/// Implementations are synchronous. The current FSKit layer invokes them
+/// directly from operation callbacks; enumeration avoids the former
+/// process-per-entry amplification, but full asynchronous dispatch remains
+/// a first-Mac performance validation item. The shipped implementation is
 /// `ProcessWorldlineBackend` (the `afs` CLI) is the development backend;
 /// `BrokeredWorldlineBackend` speaks to `worldlined` without touching the
 /// storage directory directly. See README.md, "Integration notes".

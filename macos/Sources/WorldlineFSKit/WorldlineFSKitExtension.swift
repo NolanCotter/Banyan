@@ -1,4 +1,5 @@
 #if canImport(FSKit)
+    import CryptoKit
     import Foundation
     import FSKit
     import WorldlineCore
@@ -14,9 +15,7 @@
     struct WorldlineFSKitExtension: UnaryFileSystemExtension {
         typealias FileSystem = WorldlineFileSystem
 
-        var fileSystem: WorldlineFileSystem {
-            WorldlineFileSystem()
-        }
+        var fileSystem = WorldlineFileSystem()
     }
 
     /// Unary (one resource → one volume) file system.
@@ -28,10 +27,31 @@
     /// brokered worldlined backend, or `afs=<path-to-afs-binary>` for the
     /// process-spawning development backend. When the volume is a Forkweave
     /// `volume` child and the parent `engine.sock` exists, the broker is
-    /// selected automatically. The mounted Finder drive is named
-    /// `Worldline-<worldline>`.
+    /// selected automatically. The mounted Finder drive uses the name
+    /// returned by `WorldlineVolumeName`.
     final class WorldlineFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
+        private let resourceLock = NSLock()
         private var loadedResource: FSPathURLResource?
+        private var loadInProgress = false
+
+        /// Probe and load must present the same container/volume UUID for a
+        /// resource, and distinct volume directories must not share one
+        /// constant identity. SHA-256 gives a deterministic per-path UUID
+        /// without persisting any extra state.
+        private static func canonicalResourcePath(_ url: URL) -> String {
+            url.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
+        private static func stableVolumeUUID(for url: URL) -> UUID {
+            let key = "agentfs-volume://" + canonicalResourcePath(url)
+            let digest = SHA256.hash(data: Data(key.utf8))
+            let bytes = Array(digest.prefix(16))
+            return UUID(uuid: (
+                bytes[0], bytes[1], bytes[2], bytes[3],
+                bytes[4], bytes[5], bytes[6], bytes[7],
+                bytes[8], bytes[9], bytes[10], bytes[11],
+                bytes[12], bytes[13], bytes[14], bytes[15]))
+        }
 
         func probeResource(resource: FSResource, replyHandler reply: @escaping @Sendable (FSProbeResult?, (any Error)?) -> Void) {
             guard let urlResource = resource as? FSPathURLResource else {
@@ -44,8 +64,7 @@
             // FSEntityIdentifier's documented init(uuid:); confirm in
             // the SDK's FSKit.swiftinterface on a Mac.
             let containerID = FSContainerIdentifier(
-                uuid: UUID(uuidString: "77451D2E-57AF-4C0E-9C4A-576F726C646E")!)
-            _ = urlResource
+                uuid: Self.stableVolumeUUID(for: urlResource.url))
             reply(FSProbeResult.usable(name: name, containerID: containerID), nil)
         }
 
@@ -61,6 +80,15 @@
                 reply(nil, POSIXError(.EACCES))
                 return
             }
+            resourceLock.lock()
+            if loadInProgress || loadedResource != nil {
+                resourceLock.unlock()
+                urlResource.url.stopAccessingSecurityScopedResource()
+                reply(nil, POSIXError(.EBUSY))
+                return
+            }
+            loadInProgress = true
+            resourceLock.unlock()
             let parsed = MountOptions.parse(options.taskOptions)
             let inheritedBroker = urlResource.url
                 .deletingLastPathComponent()
@@ -82,35 +110,73 @@
             do {
                 let names = try backend.worldlines()
                 guard names.contains(parsed.worldline) else {
+                    resourceLock.lock()
+                    loadInProgress = false
+                    resourceLock.unlock()
                     urlResource.url.stopAccessingSecurityScopedResource()
-                    reply(nil, WorldlineBackendError.worldlineNotFound(parsed.worldline))
+                    // Kernel-visible errors should be POSIX-domain; a
+                    // missing worldline is most honestly ENOENT.
+                    reply(nil, POSIXError(.ENOENT))
                     return
                 }
             } catch {
+                resourceLock.lock()
+                loadInProgress = false
+                resourceLock.unlock()
                 urlResource.url.stopAccessingSecurityScopedResource()
-                reply(nil, error)
+                reply(nil, posixLoadError(error))
                 return
             }
+            resourceLock.lock()
             loadedResource = urlResource
+            loadInProgress = false
+            resourceLock.unlock()
             containerStatus = .ready
             reply(
                 WorldlineVolume(
                     worldline: parsed.worldline,
                     backend: backend,
-                    volumeDirectory: urlResource.url.path
+                    volumeDirectory: urlResource.url.path,
+                    volumeUUID: Self.stableVolumeUUID(for: urlResource.url)
                 ), nil)
         }
 
         func unloadResource(resource: FSResource, options: FSTaskOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-            guard let urlResource = resource as? FSPathURLResource,
-                let loadedResource, loadedResource.url == urlResource.url
-            else {
+            guard let urlResource = resource as? FSPathURLResource else {
                 reply(POSIXError(.EINVAL))
                 return
             }
-            loadedResource.url.stopAccessingSecurityScopedResource()
-            self.loadedResource = nil
+            resourceLock.lock()
+            if loadInProgress {
+                resourceLock.unlock()
+                reply(POSIXError(.EBUSY))
+                return
+            }
+            guard let loaded = loadedResource,
+                Self.canonicalResourcePath(loaded.url) == Self.canonicalResourcePath(urlResource.url)
+            else {
+                resourceLock.unlock()
+                reply(POSIXError(.EINVAL))
+                return
+            }
+            loadedResource = nil
+            resourceLock.unlock()
+            loaded.url.stopAccessingSecurityScopedResource()
             reply(nil)
+        }
+
+        /// Kernel-visible load failures should be errno-domain rather than
+        /// the projection's internal backend error type.
+        private func posixLoadError(_ error: Error) -> Error {
+            guard let backendError = error as? WorldlineBackendError else { return error }
+            switch backendError {
+            case .worldlineNotFound, .fileNotFound:
+                return POSIXError(.ENOENT)
+            case .invalidPath:
+                return POSIXError(.EINVAL)
+            case .backendUnavailable, .corruptResponse:
+                return POSIXError(.EIO)
+            }
         }
 
         struct MountOptions {

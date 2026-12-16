@@ -285,7 +285,7 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
         guard process.terminationStatus == 0 else {
             let message = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw WorldlineBackendError.backendUnavailable(
+            throw WorldlineBackendError.failure(
                 "\(executablePath) \(arguments.first ?? "") exited \(process.terminationStatus): \(message)")
         }
         return outData
