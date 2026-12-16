@@ -69,15 +69,21 @@ def install(prefix,remove):
         missing=[key for key,val in diagnostics().items() if not val]
         if missing:
             raise RuntimeError("missing "+", ".join(missing)+" — install Git, Python 3.10+, FUSE 3 and allow access to /dev/fuse")
-        binaries=Path(os.environ.get("WORLDLINE_BIN_DIR",HERE))
-        if not (binaries/"worldlined").exists() and "WORLDLINE_BIN_DIR" not in os.environ:
+        override=os.environ.get("FORKWEAVE_BIN_DIR") or os.environ.get("WORLDLINE_BIN_DIR")
+        binaries=Path(override) if override else HERE
+        if not (binaries/"worldlined").exists() and not override:
+            target=os.environ.get("CARGO_TARGET_DIR")
+            target_release=(Path(target) if target and Path(target).is_absolute()
+                            else (HERE.parent/target) if target
+                            else HERE.parent/"target")/"release"
             forge=Path(os.environ.get("FORGE",Path.home()/".forge/bin/forge"))
-            tool=str(forge) if forge.is_file() else shutil.which("cargo")
-            if not tool:
+            tool=str(forge) if forge.is_file() else (shutil.which("forge") or shutil.which("cargo"))
+            if tool:
+                subprocess.run([tool,"build","--release","--locked","--bin","afs","--bin","worldlined"],
+                               cwd=HERE.parent,check=True)
+            elif not (target_release/"worldlined").exists():
                 raise RuntimeError("install Forge or Cargo, or use the prebuilt bundle")
-            subprocess.run([tool,"build","--release","--locked","--bin","afs","--bin","worldlined"],
-                           cwd=HERE.parent,check=True)
-            binaries=HERE.parent/"target/release"
+            binaries=target_release
         release=Path(tempfile.mkdtemp(prefix="build.",dir=library))
         created=[]
         pending=library/(release.name+".link")
