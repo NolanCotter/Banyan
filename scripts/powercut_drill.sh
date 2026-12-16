@@ -11,6 +11,10 @@
 # ever delegated to an operator-supplied helper (see
 # AGENTFS_POWERDRILL_TRANSFORM_CMD) -- the script never edits volume
 # files itself.
+#
+# For a unified evidence record across power-loss tiers, drive this
+# script via scripts/qualification/powerloss_drill.py --mode process-kill
+# (it delegates here unchanged and records prerequisites + outcome).
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

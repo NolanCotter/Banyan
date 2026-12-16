@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -446,7 +447,7 @@ def start_background(settings, drive, volume, lock_fd):
 
 
 def do_run(args):
-    config = load_config(args.config)
+    config = {} if getattr(args, "no_config", False) else load_config(args.config)
     settings = merge_settings(config, args)
     drive = args.drive
     volume = resolve_volume(drive, getattr(args, "volume", None))
@@ -681,6 +682,216 @@ def run_worker(spec_path):
     return code
 
 
+def assess_promotion(report, report_ok, old_primary_fenced):
+    """Pure verdict for `promote-plan` from a live status-ssh report.
+
+    Promotion itself is never performed here (no automatic election):
+    the plan is `ready` only when the published replica is healthy and
+    the operator has explicitly confirmed the old primary is fenced.
+    """
+    blockers = []
+    if not report_ok or not isinstance(report, dict):
+        blockers.append("live status-ssh report unavailable or failed")
+        report = {}
+    else:
+        if not report.get("healthy"):
+            blockers.append("published replica is not healthy")
+        if report.get("published_generation_mutated"):
+            blockers.append("published generation mutated after publication")
+        if report.get("same_height_state_divergent"):
+            blockers.append("replica diverges from source at the same height")
+        if report.get("writer_locked") is not False:
+            blockers.append(
+                "published generation reports a live writer "
+                "(writer_locked is not False); fence the old primary first")
+        if report.get("bad_chunks", 1) != 0:
+            blockers.append(f"replica has bad chunks: {report.get('bad_chunks')}")
+        if report.get("lag_transactions") is None:
+            blockers.append("replica lag is unknown; recovery point cannot be accepted")
+    if not old_primary_fenced:
+        blockers.append(
+            "old primary is not confirmed fenced (--old-primary-fenced "
+            "not given); promotion would risk two writers (see "
+            "docs/OPERATIONS.md incident triage)")
+    return blockers
+
+
+def do_promote_plan(args):
+    """Print a promotion checklist; never promote or fence anything."""
+    config = load_config(args.config)
+    settings = merge_settings(config, args)
+    drive = args.drive
+    volume = resolve_volume(drive, getattr(args, "volume", None))
+    settings["volume"] = str(volume)
+    validate_settings(settings)
+    code, report, stderr = run_afs(
+        settings["afs"],
+        ["status-ssh", str(volume), settings["remote"]] + ssh_args(settings),
+        timeout=settings.get("timeout", 0), key_file=settings.get("key_file"))
+    report_ok = code == 0 and isinstance(report, dict)
+    blockers = assess_promotion(report, report_ok,
+                                getattr(args, "old_primary_fenced", False))
+    replica = report if isinstance(report, dict) else {}
+    steps = [
+        {"n": 1, "action": "Stop writers on the old primary and fence it "
+                           "(unmount/stop the drive; for sync-SSH sets use "
+                           "failover-ssh fencing). Confirm no process holds "
+                           "its writer lock, then re-run this plan with "
+                           "--old-primary-fenced."},
+        {"n": 2, "action": "Accept the recovery point explicitly: record "
+                           "lag_transactions / last_tx below as the data-loss "
+                           "bound you are accepting (async replica)."},
+        {"n": 3, "action": "Restore the published generation to a fresh path",
+         "command": f"forkweave backup restore {drive} <fresh-path> "
+                    f"--remote {settings.get('remote')}"},
+        {"n": 4, "action": "Verify the restored copy (doctor/verify/inspect "
+                           "run by restore) and run application-level checks "
+                           "against it before any writer points at it."},
+        {"n": 5, "action": "Point writers at the restored copy only after "
+                           "steps 1-4. Keep the old primary fenced; reseed "
+                           "it from the promoted copy later, never revive "
+                           "it in place by deleting coordination files."},
+    ]
+    result = {
+        "drive": drive,
+        "volume": str(volume),
+        "remote": settings.get("remote"),
+        "promoted": False,
+        "ready": not blockers,
+        "blockers": blockers,
+        "recovery_point": {
+            "source_last_tx": replica.get("source_last_tx"),
+            "replica_last_tx": replica.get("replica_last_tx"),
+            "lag_transactions": replica.get("lag_transactions"),
+            "state_matches_source": replica.get("state_matches_source"),
+        },
+        "replica": replica if report_ok else None,
+        "status_error": None if report_ok else (stderr or f"status-ssh exited {code}"),
+        "steps": steps,
+    }
+    print(json.dumps(result, indent=2))
+    return 0 if result["ready"] else 1
+
+
+def render_systemd_units(drive, settings, on_calendar):
+    """Pure systemd service+timer text for scheduled one-shot backups."""
+    validate_name(drive)
+    if not on_calendar or not re.fullmatch(r"[A-Za-z0-9:.*,\- ]+", on_calendar):
+        raise BackupError(f"invalid --on-calendar value: {on_calendar!r}")
+    argv = [sys.executable, str(Path(__file__).resolve()), "run", drive,
+            "--no-config"]
+    if settings.get("remote"):
+        argv += ["--remote", str(settings["remote"])]
+    if settings.get("afs"):
+        argv += ["--afs", str(settings["afs"])]
+    if settings.get("volume"):
+        argv += ["--volume", str(settings["volume"])]
+    if settings.get("remote_afs"):
+        argv += ["--remote-afs", str(settings["remote_afs"])]
+    if settings.get("key_file"):
+        argv += ["--key-file", str(settings["key_file"])]
+    if settings.get("remote_key_file"):
+        argv += ["--remote-key-file", str(settings["remote_key_file"])]
+    if settings.get("ssh_port"):
+        argv += ["--ssh-port", str(settings["ssh_port"])]
+    if settings.get("identity_file"):
+        argv += ["--identity-file", str(settings["identity_file"])]
+    if settings.get("keep_generations"):
+        argv += ["--keep-generations", str(settings["keep_generations"])]
+    if settings.get("adopt_unidentified_replica"):
+        argv.append("--adopt-unidentified-replica")
+    if settings.get("require_quiesced"):
+        argv.append("--require-quiesced")
+    if settings.get("state_dir"):
+        argv += ["--state-dir", str(settings["state_dir"])]
+    # Pin every behavior-affecting setting into the rendered unit. In
+    # particular, force watch=0: the timer owns recurrence, and without this
+    # a later/default config file could turn the oneshot service into a
+    # long-running watcher. This intentionally pins the settings as rendered;
+    # regenerate the unit after changing the backup config.
+    argv += ["--timeout", str(int(settings.get("timeout", 0) or 0)),
+             "--retries", str(int(settings.get("retries", 2))),
+             "--retry-delay", str(float(settings.get("retry_delay", 5.0))),
+             "--retry-max-delay", str(float(settings.get("retry_max_delay", 300.0))),
+             "--watch", "0"]
+    exec_start = shlex.join(argv).replace("%", "%%")
+    service = (
+        "[Unit]\n"
+        f"Description=Forkweave offsite backup replication for drive {drive}\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        # Empty fault variables are inert because injection compares exact
+        # non-empty point names. Pin the SSH helper rather than inheriting a
+        # test shim from the user-manager environment.
+        "Environment=AGENTFS_VOLUME_FAULT=\n"
+        "Environment=AGENTFS_VOLUME_FAULT_N=\n"
+        "Environment=AGENTFS_ERASURE_FAULT=\n"
+        "Environment=AGENTFS_ERASURE_FAULT_SLEEP_MS=\n"
+        "Environment=AGENTFS_ERASURE_SCAN_FAULT=\n"
+        "Environment=AGENTFS_SYNC_FAULT=\n"
+        "Environment=AGENTFS_SYNC_FAULT_N=\n"
+        "Environment=AGENTFS_SSH_BINARY=ssh\n"
+        f"ExecStart={exec_start}\n"
+    )
+    timer = (
+        "[Unit]\n"
+        f"Description=Periodic Forkweave backup for drive {drive}\n\n"
+        "[Timer]\n"
+        f"OnCalendar={on_calendar}\n"
+        "Persistent=true\n"
+        f"Unit=forkweave-backup-{drive}.service\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return service, timer
+
+
+def do_timer_plan(args):
+    """Print (and optionally write) systemd units; never installs them."""
+    config = load_config(args.config)
+    settings = merge_settings(config, args)
+    # A unit runs later under systemd's environment, not necessarily the
+    # operator's shell. Resolve and pin the concrete volume and state dir now;
+    # otherwise FORKWEAVE_HOME differences could silently back up (or record)
+    # a different drive. resolve_volume also fails early for a mistyped path.
+    volume = resolve_volume(args.drive, getattr(args, "volume", None))
+    settings["volume"] = str(volume)
+    settings["state_dir"] = str(state_dir_for(args.drive, settings.get("state_dir")))
+    validate_settings(settings, need_remote=True, need_volume_check=False)
+    on_calendar = getattr(args, "on_calendar", "hourly") or "hourly"
+    service, timer = render_systemd_units(args.drive, settings, on_calendar)
+    result = {
+        "drive": args.drive,
+        "on_calendar": on_calendar,
+        "service_name": f"forkweave-backup-{args.drive}.service",
+        "timer_name": f"forkweave-backup-{args.drive}.timer",
+        "service": service,
+        "timer": timer,
+        "written": [],
+        "install_instructions": [
+            "systemctl --user link <output-dir>/forkweave-backup-" + args.drive + ".service <output-dir>/forkweave-backup-" + args.drive + ".timer  # or copy into ~/.config/systemd/user/",
+            "systemctl --user daemon-reload",
+            "systemctl --user enable --now forkweave-backup-" + args.drive + ".timer",
+            "systemctl --user list-timers forkweave-backup-" + args.drive + ".timer",
+        ],
+    }
+    output_dir = getattr(args, "output_dir", None)
+    if output_dir:
+        out = Path(output_dir).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        targets = [out / result["service_name"], out / result["timer_name"]]
+        for target in targets:
+            if target.exists() or target.is_symlink():
+                raise BackupError(f"refusing to overwrite existing unit file: {target}")
+        for target, content in zip(targets, (service, timer)):
+            target.write_text(content)
+            result["written"].append(str(target))
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def add_common(parser):
     parser.add_argument("--remote", "--to", dest="remote",
                         help="[user@]host:/absolute/replica/path")
@@ -710,6 +921,8 @@ def build_parser():
     run = sub.add_parser("run", help="replicate now (default when omitted)")
     run.add_argument("drive", type=drive_type)
     add_common(run)
+    run.add_argument("--no-config", action="store_true",
+                     help="ignore backup config files and use only explicit flags")
     run.add_argument("--background", "-b", action="store_true",
                      help="detach and return immediately; progress in the state file")
     run.add_argument("--watch", type=int,
@@ -732,6 +945,26 @@ def build_parser():
     restore.add_argument("drive", type=drive_type)
     restore.add_argument("fresh", help="fresh destination path (must not exist)")
     add_common(restore)
+
+    promote = sub.add_parser(
+        "promote-plan",
+        help="print a promotion checklist and tested verdict; never promotes")
+    promote.add_argument("drive", type=drive_type)
+    add_common(promote)
+    promote.add_argument("--old-primary-fenced", action="store_true",
+                         help="operator confirms the old primary's writers "
+                              "are stopped and the copy is fenced")
+
+    timer = sub.add_parser(
+        "timer-plan",
+        help="print systemd service/timer units for scheduled backups; "
+             "never installs them")
+    timer.add_argument("drive", type=drive_type)
+    add_common(timer)
+    timer.add_argument("--on-calendar", default="hourly",
+                       help="systemd OnCalendar value (default: hourly)")
+    timer.add_argument("--output-dir",
+                       help="also write the unit files here (refuses overwrite)")
     return parser
 
 
@@ -743,7 +976,8 @@ def main(argv=None):
             return 2
         return run_worker(argv[1])
     # Bare form: `forkweave backup <drive> --remote ...` means `run`.
-    if argv and argv[0] not in ("run", "replicate", "status", "restore", "-h", "--help"):
+    if argv and argv[0] not in ("run", "replicate", "status", "restore",
+                                "promote-plan", "timer-plan", "-h", "--help"):
         argv = ["run"] + argv
     elif argv[:1] in (["replicate"],):
         argv[0] = "run"
@@ -763,6 +997,10 @@ def main(argv=None):
             return do_status(args)
         if args.op == "restore":
             return do_restore(args)
+        if args.op == "promote-plan":
+            return do_promote_plan(args)
+        if args.op == "timer-plan":
+            return do_timer_plan(args)
         parser.print_help(sys.stderr)
         return 2
     except BackupError as exc:

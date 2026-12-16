@@ -1,0 +1,19 @@
+{
+  "afs": "/ABSOLUTE/PATH/TO/afs",
+  "source_mode": "local",
+  "backup_path": "/path/to/deployment/backup",
+  "remote": "user@backup-host:/absolute/replica/path",
+  "remote_key_file": "/secure-keys/on-remote/agentfs-work.key",
+  "destination": "/path/to/fresh/restored-copy",
+  "target_storage_label": "describe the target storage failure domain, e.g. 'backup-disk-2 on host X, separate from primary'",
+  "key_custody": "internal",
+  "key_file": "/secure-keys/agentfs-work.key",
+  "expected_last_tx": null,
+  "expected_state_digest": null,
+  "expected_volume_identity": null,
+  "app_checks": [
+    ["python3", "-c", "import pathlib,sys; p=pathlib.Path(sys.argv[1]); assert (p/'VOLUME').is_file()", "{RESTORED}"]
+  ],
+  "app_check_timeout_seconds": 600,
+  "timeout_seconds": 3600
+}
