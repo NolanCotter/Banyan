@@ -3616,8 +3616,18 @@ impl Volume {
                 .get(&prefix)
                 .map(|meta| file_info(prefix.clone(), meta))
         };
-        let mut children: std::collections::BTreeMap<String, crate::ImmediateChild> =
-            std::collections::BTreeMap::new();
+        // `world.files` is an ordered map and both scans below walk
+        // it in ascending path order, so entries sharing an
+        // immediate-child name arrive in contiguous runs (a run can
+        // only be split by a name whose paths sort between this
+        // name's exact entry and its descendants — e.g. `a`, `a.txt`,
+        // `a/b`, where `.` sorts before `/`). Group runs into a Vec
+        // instead of probing a BTreeMap per file: no allocation or
+        // tree probe on run hits. When group names are not already
+        // strictly increasing, sort by name and merge any split
+        // runs, preserving the sorted-by-name output exactly.
+        let mut children: Vec<crate::ImmediateChild> = Vec::new();
+        let mut names_increasing = true;
         let child_prefix = format!("{prefix}/");
         let mut visit = |path: &str, meta: &FileMeta| {
             let rel = if prefix.is_empty() {
@@ -3635,18 +3645,31 @@ impl Volume {
                 Some(idx) => (&rel[..idx], true),
                 None => (rel, false),
             };
-            let entry = children
-                .entry(name.to_string())
-                .or_insert_with(|| crate::ImmediateChild {
-                    name: name.to_string(),
-                    file: None,
-                    descendants: 0,
-                });
+            if matches!(children.last(), Some(last) if last.name == name) {
+                let last = children.last_mut().expect("checked above");
+                if deeper {
+                    last.descendants += 1;
+                } else {
+                    last.file = Some(file_info(path.to_string(), meta));
+                }
+                return;
+            }
+            if let Some(last) = children.last() {
+                if name < last.name.as_str() {
+                    names_increasing = false;
+                }
+            }
+            let mut entry = crate::ImmediateChild {
+                name: name.to_string(),
+                file: None,
+                descendants: 0,
+            };
             if deeper {
-                entry.descendants += 1;
+                entry.descendants = 1;
             } else {
                 entry.file = Some(file_info(path.to_string(), meta));
             }
+            children.push(entry);
         };
         if prefix.is_empty() {
             for (path, meta) in world.files.iter() {
@@ -3661,7 +3684,26 @@ impl Volume {
                 visit(path, meta);
             }
         }
-        Ok((self_file, children.into_values().collect()))
+        if !names_increasing {
+            children.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut merged: Vec<crate::ImmediateChild> = Vec::with_capacity(children.len());
+            for entry in children {
+                match merged.last_mut() {
+                    Some(last) if last.name == entry.name => {
+                        last.descendants += entry.descendants;
+                        // The exact depth-1 entry is unique per name
+                        // (one map key), so at most one run carries
+                        // `file`; keep whichever run has it.
+                        if last.file.is_none() {
+                            last.file = entry.file;
+                        }
+                    }
+                    _ => merged.push(entry),
+                }
+            }
+            children = merged;
+        }
+        Ok((self_file, children))
     }
 
     /// Live reference count for `object` in `worldline` (the maintained

@@ -104,7 +104,29 @@ impl FuseNode {
         attrs: impl Into<Arc<BTreeMap<String, String>>>,
     ) -> Self {
         let attrs: Arc<BTreeMap<String, String>> = attrs.into();
-        let mut node = Self {
+        let posix = (
+            parse_posix_attr(&attrs, POSIX_MODE_ATTR, 8),
+            parse_posix_attr(&attrs, POSIX_UID_ATTR, 10),
+            parse_posix_attr(&attrs, POSIX_GID_ATTR, 10),
+        );
+        Self::file_with_posix(ino, parent, object, size, modified_tx, path, attrs, posix)
+    }
+
+    /// File node with the POSIX parse precomputed by the caller.
+    /// Batch materialization parses each distinct attrs map once and
+    /// reuses the result for every node sharing that map.
+    #[allow(clippy::too_many_arguments)]
+    fn file_with_posix(
+        ino: u64,
+        parent: u64,
+        object: u64,
+        size: u64,
+        modified_tx: u64,
+        path: String,
+        attrs: Arc<BTreeMap<String, String>>,
+        posix: (Option<u32>, Option<u32>, Option<u32>),
+    ) -> Self {
+        Self {
             ino,
             parent,
             kind: NodeKind::File,
@@ -116,13 +138,11 @@ impl FuseNode {
             attrs,
             children: BTreeMap::new(),
             host_nlink: 0,
-            posix_mode: None,
-            posix_uid: None,
-            posix_gid: None,
-            posix_parsed: false,
-        };
-        node.refresh_posix_cache();
-        node
+            posix_mode: posix.0,
+            posix_uid: posix.1,
+            posix_gid: posix.2,
+            posix_parsed: true,
+        }
     }
 
     fn refresh_posix_cache(&mut self) {
@@ -293,6 +313,35 @@ impl InodeAllocator {
             self.object_inodes.insert(object, ino);
         }
         ino
+    }
+
+    /// Owned-key variant of `inode_for` for batch materialization:
+    /// identical allocation/inode semantics, but returns the caller's
+    /// key string for reuse as the node key instead of forcing a
+    /// second clone for it (the allocator map still takes its own
+    /// copy on insert paths, exactly as `inode_for` does).
+    fn inode_for_owned(&mut self, key: String, object: u64) -> (u64, String) {
+        if let Some(ino) = self.current.get(&key) {
+            let ino = *ino;
+            if object != 0 {
+                self.object_inodes.insert(object, ino);
+            }
+            return (ino, key);
+        }
+        if object != 0 {
+            if let Some(ino) = self.object_inodes.get(&object) {
+                let ino = *ino;
+                self.current.insert(key.clone(), ino);
+                return (ino, key);
+            }
+        }
+        let ino = self.next;
+        self.next += 1;
+        self.current.insert(key.clone(), ino);
+        if object != 0 {
+            self.object_inodes.insert(object, ino);
+        }
+        (ino, key)
     }
 
     fn retain_nodes(&mut self, nodes: &[FuseNode]) {
@@ -710,6 +759,40 @@ impl AgentFuse {
         }
     }
 
+    /// Batch equivalent of `index_pushed_node` + `ino_index` insert
+    /// for the freshly appended range `start..nodes.len()`. Callers
+    /// reserve map capacity up front, so no rehash growth occurs.
+    /// The `contains` guards of the single-node path are provably
+    /// redundant here: every index in the range is brand new (all
+    /// pre-existing index lists hold only indices `< start`, because
+    /// `nodes` only grew by appending this batch), so no list can
+    /// already contain it. Iteration is in ascending index order —
+    /// the same order the single-node path ran — so first-wins key
+    /// insertion, list append order, and last-wins `ino_index`
+    /// overwrite all land identically.
+    fn index_pushed_nodes(&mut self, start: usize) {
+        for index in start..self.nodes.len() {
+            let (key, ino, object, linkable) = {
+                let node = &self.nodes[index];
+                (
+                    node.key.clone(),
+                    node.ino,
+                    node.object,
+                    matches!(node.kind, NodeKind::File | NodeKind::Fifo),
+                )
+            };
+            self.key_index.entry(key).or_insert(index);
+            self.ino_nodes.entry(ino).or_default().push(index);
+            self.ino_index.insert(ino, index);
+            if object != 0 {
+                self.object_nodes.entry(object).or_default().push(index);
+                if linkable {
+                    *self.object_link_counts.entry(object).or_default() += 1;
+                }
+            }
+        }
+    }
+
     /// Repair index contributions after `self.nodes[index]` was
     /// replaced in place. Captures of the old key/ino/object/kind
     /// must be taken before the replacement. Native refresh sites
@@ -912,7 +995,32 @@ impl AgentFuse {
             }
         }
         let skip_native = self.native_caches.is_some();
-        for child in &children {
+        // Batch setup: reserve every map the loop and the closing
+        // index pass will grow, so a large directory (the flat-tree
+        // case) inserts into pre-sized tables instead of paying
+        // incremental rehash growth per node. Over-reservation is
+        // bounded by the child count; skipped children only leave
+        // spare capacity. Node/index construction itself is
+        // unchanged in order and content (see `index_pushed_nodes`).
+        let batch_start = self.nodes.len();
+        let reserve_n = children.len();
+        self.nodes.reserve(reserve_n);
+        self.key_index.reserve(reserve_n);
+        self.ino_index.reserve(reserve_n);
+        self.ino_nodes.reserve(reserve_n);
+        self.object_nodes.reserve(reserve_n);
+        self.object_link_counts.reserve(reserve_n);
+        self.inodes.current.reserve(reserve_n);
+        self.inodes.object_inodes.reserve(reserve_n);
+        let parent_ino = self.nodes[dir_index].ino;
+        // Adjacent children usually share one attrs map (the same
+        // run-length sharing `build_nodes` does): reuse the Arc and
+        // its POSIX parse for equal maps instead of cloning the map
+        // and re-parsing per node. Sharing is safe because every
+        // attrs mutation site goes through `Arc::make_mut`.
+        let mut cached_attrs: Option<Arc<BTreeMap<String, String>>> = None;
+        let mut cached_posix: (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+        for child in children {
             let child_key = join_key(&dir_key, &child.name);
             if skip_native && is_native_cache_key(&child_key) {
                 continue;
@@ -926,27 +1034,54 @@ impl AgentFuse {
             if self.nodes[dir_index].children.contains_key(&child.name) {
                 continue;
             }
-            let parent_ino = self.nodes[dir_index].ino;
             let index = self.nodes.len();
-            let ino = match &child.file {
+            match child.file {
                 Some(file) => {
                     let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
-                    let ino = self.inodes.inode_for(&child_key, file.object);
+                    let (ino, owned_key) = self.inodes.inode_for_owned(child_key, file.object);
+                    let attrs_arc = match &cached_attrs {
+                        Some(prev) if **prev == file.attrs => prev.clone(),
+                        _ => {
+                            cached_posix = (
+                                parse_posix_attr(&file.attrs, POSIX_MODE_ATTR, 8),
+                                parse_posix_attr(&file.attrs, POSIX_UID_ATTR, 10),
+                                parse_posix_attr(&file.attrs, POSIX_GID_ATTR, 10),
+                            );
+                            let shared = Arc::new(file.attrs.clone());
+                            cached_attrs = Some(shared.clone());
+                            shared
+                        }
+                    };
+                    // The volume path and the reconstructed child
+                    // key are the same string for every entry
+                    // `list_children` returns; reuse the owned key
+                    // as the node key when they match (the common
+                    // case), falling back to the exact volume path
+                    // otherwise — the pre-batch behavior.
+                    let node_key = if file.path == owned_key {
+                        owned_key
+                    } else {
+                        file.path.clone()
+                    };
                     if posix_type == Some("dir") {
-                        let mut node = FuseNode::directory(ino, parent_ino, child_key.clone());
+                        let mut node = FuseNode::directory(ino, parent_ino, node_key);
                         node.object = file.object;
-                        node.attrs = Arc::new(file.attrs.clone());
-                        node.refresh_posix_cache();
+                        node.attrs = attrs_arc;
+                        node.posix_mode = cached_posix.0;
+                        node.posix_uid = cached_posix.1;
+                        node.posix_gid = cached_posix.2;
+                        node.posix_parsed = true;
                         self.nodes.push(node);
                     } else {
-                        let mut node = FuseNode::file(
+                        let mut node = FuseNode::file_with_posix(
                             ino,
                             parent_ino,
                             file.object,
                             file.size,
                             file.modified_tx,
-                            file.path.clone(),
-                            Arc::new(file.attrs.clone()),
+                            node_key,
+                            attrs_arc,
+                            cached_posix,
                         );
                         if posix_type == Some("symlink") {
                             node.kind = NodeKind::Symlink;
@@ -958,21 +1093,16 @@ impl AgentFuse {
                             self.omitted_conflicts += child.descendants;
                         }
                     }
-                    ino
                 }
                 None => {
-                    let ino = self.inodes.inode_for(&child_key, 0);
+                    let (ino, owned_key) = self.inodes.inode_for_owned(child_key, 0);
                     self.nodes
-                        .push(FuseNode::directory(ino, parent_ino, child_key.clone()));
-                    ino
+                        .push(FuseNode::directory(ino, parent_ino, owned_key));
                 }
             };
-            self.nodes[dir_index]
-                .children
-                .insert(child.name.clone(), index);
-            self.index_pushed_node(index);
-            self.ino_index.insert(ino, index);
+            self.nodes[dir_index].children.insert(child.name, index);
         }
+        self.index_pushed_nodes(batch_start);
         self.materialized_dirs.insert(dir_ino);
         Ok(())
     }
