@@ -64,13 +64,40 @@ same Linux-compatible user namespace (`note` becomes
 mode metadata use the same `agentfs.posix.*` keys. Explicit
 directory-marker objects use `agentfs.posix.type=dir`, so empty directories
 survive round-trips. FIFOs and other special files remain unsupported, and
-archival-quality POSIX timestamps are still not projected.
+archival-quality POSIX timestamps are still not projected. Open-unlink
+emulation is disabled: the path-keyed backend does not retain an unlinked
+object for still-open handles. Before vnode content/metadata operations and
+directory-context operations the projection validates that the current path
+still carries the same AgentFS object ID, retargets to a surviving hard-link path when one exists, and
+otherwise fails `ENOENT` instead of writing a replacement object at the old
+path. That validation is best-effort rather than atomic: a cross-client
+unlink/recreate that lands between validation and the path-keyed backend
+mutation can still race. Closing that final window requires object-qualified
+backend operations, which remain deferred. Persistent object and document IDs
+are not claimed: implicit-directory IDs are session-scoped synthetic IDs
+(stable across renames within one mount, but never persistent), and the
+projection does not yet provide a stable document-ID namespace. Xattrs can
+be stored on real AgentFS objects; purely implicit directories have no
+object of their own, so xattr mutation there remains unsupported rather
+than being faked.
 
-The FSKit call surface currently follows the macOS 27 `FSVolume.Handler`,
+Directory enumeration takes one backend `list` snapshot per enumeration
+and packs pages from that snapshot (no per-entry `stat`); the reply
+verifier is a nonzero content hash of the snapshot plus a mutation
+generation that increments on every mutation made through the volume, and
+out-of-range or stale-verifier cookies are rejected instead of serving
+skewed indices. `.`/`..` are packed only when FSKit did not request
+attributes. Link counts in enumerated attributes are derived from the
+snapshot listing itself (hard links outside the enumerated subtree are
+not counted there; `getAttributes` still counts worldline-wide).
+
+The FSKit call surface follows the macOS 27 `FSVolume.Handler`,
 `FSVolume.ReadWriteHandler`, and `FSVolume.XattrHandler` result-object APIs.
-That API surface is newer than the package's nominal macOS 15 deployment
-target and still has not been type-checked in Xcode. Before distribution,
-either pin the extension deployment target/SDK to the FSKit Handler API
-version actually used or port the projection back to the macOS 15
-`FSVolume.Operations`/`XattrOperations` callback API. Do not treat the
-Linux SwiftPM build as evidence either way: FSKit is compiled out there.
+The package declares a macOS 27.0 minimum; macOS 15/16/26-era systems are
+intentionally outside the supported product target. The macOS 15.4
+`FSVolume.Operations` compatibility rewrite was considered and rejected for
+this lane. The target still has not been type-checked in Xcode. Do not
+treat the Linux SwiftPM build as evidence either way: FSKit is compiled out
+there, `swift test` validates only `WorldlineCore`, and
+`scripts/check-linux.sh` only parse-checks the macOS-guarded files. None of
+that shows the FSKit sources type-check on macOS 27 or anywhere else.

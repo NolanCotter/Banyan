@@ -18,7 +18,7 @@ import PackageDescription
 let package = Package(
     name: "WorldlineMacOS",
     platforms: [
-        .macOS(.v15)
+        .macOS("27.0")
     ],
     products: [
         .executable(name: "WorldlineApp", targets: ["WorldlineApp"]),
