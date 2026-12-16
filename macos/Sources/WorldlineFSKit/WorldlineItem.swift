@@ -19,19 +19,108 @@
     /// on a Mac before building. Parse-checked on Linux only.
     final class WorldlineItem: FSItem {
         /// Root-relative normalized path (`""` for the volume root).
-        let path: String
+        /// Mutable because FSKit expects one stable item object across a
+        /// rename; access is serialized so handlers never observe a torn
+        /// path while the volume moves its cache entries.
+        private let pathLock = NSLock()
+        private var storedPath: String
+        var path: String {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            return storedPath
+        }
         let isDirectory: Bool
         let isSymbolicLink: Bool
         /// AgentFS object ID for files and explicit directory markers;
-        /// path-derived for implicit directories.
+        /// a session-allocated synthetic ID for implicit directories.
         let objectID: UInt64
+        /// Size/attrs/modification stamp captured by the latest `list`/`stat`
+        /// observation of this stable item, when available. The volume layer
+        /// builds attributes from a snapshot in batch (directory enumeration
+        /// must not re-stat every child); `nil` means "not captured — stat
+        /// on demand". These are mutable because the kernel item outlives
+        /// individual backend observations.
+        private var storedCachedSize: UInt64?
+        private var storedCachedAttrs: [String: String]?
+        private var storedCachedModifiedTx: UInt64?
+        private var storedCachedLinkCount: UInt32?
+        var cachedSize: UInt64? {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            return storedCachedSize
+        }
+        var cachedAttrs: [String: String]? {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            return storedCachedAttrs
+        }
+        var cachedModifiedTx: UInt64? {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            return storedCachedModifiedTx
+        }
+        var cachedLinkCount: UInt32? {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            return storedCachedLinkCount
+        }
+        let usesSyntheticDirectoryID: Bool
 
-        init(path: String, isDirectory: Bool, objectID: UInt64, isSymbolicLink: Bool = false) {
-            self.path = path
+        init(
+            path: String,
+            isDirectory: Bool,
+            objectID: UInt64,
+            isSymbolicLink: Bool = false,
+            cachedSize: UInt64? = nil,
+            cachedAttrs: [String: String]? = nil,
+            cachedModifiedTx: UInt64? = nil,
+            cachedLinkCount: UInt32? = nil,
+            usesSyntheticDirectoryID: Bool = false
+        ) {
+            self.storedPath = path
             self.isDirectory = isDirectory
             self.objectID = objectID
             self.isSymbolicLink = isSymbolicLink
+            self.storedCachedSize = cachedSize
+            self.storedCachedAttrs = cachedAttrs
+            self.storedCachedModifiedTx = cachedModifiedTx
+            self.storedCachedLinkCount = cachedLinkCount
+            self.usesSyntheticDirectoryID = usesSyntheticDirectoryID
             super.init()
+        }
+
+        /// Replaces the lookup-time metadata snapshot after a fresh backend
+        /// observation. Enumeration entries are separate prototype items, so
+        /// updating the interned kernel item cannot mutate an in-flight page.
+        func updateSnapshot(
+            size: UInt64?,
+            attrs: [String: String]?,
+            modifiedTx: UInt64?,
+            linkCount: UInt32?
+        ) {
+            pathLock.lock()
+            storedCachedSize = size
+            storedCachedAttrs = attrs
+            storedCachedModifiedTx = modifiedTx
+            storedCachedLinkCount = linkCount
+            pathLock.unlock()
+        }
+
+        /// Retarget this stable kernel item after a rename. Only the
+        /// volume's cache coordinator calls this, while holding no lock
+        /// that another path reader can invert against.
+        func updatePath(_ newPath: String) {
+            pathLock.lock()
+            storedPath = newPath
+            pathLock.unlock()
+        }
+
+        /// FSKit reserves object IDs 0/1/2 for invalid, parent-of-root,
+        /// and root-directory. AgentFS object IDs start at 1, so real
+        /// objects are shifted above that reserved range; synthetic
+        /// directory IDs already live in the high-bit namespace.
+        var fskitObjectID: UInt64 {
+            usesSyntheticDirectoryID ? objectID : objectID &+ 2
         }
 
         var itemType: FSItem.ItemType {
@@ -43,13 +132,18 @@
             _ attributes: FSItem.Attributes,
             size: UInt64,
             linkCount: UInt32,
-            posixAttrs: [String: String]
+            posixAttrs: [String: String],
+            parentID: UInt64? = nil
         ) {
             // `FSItem.Identifier.init(_:)` takes a UInt64 raw value
             // (documented); UNVERIFIED-SDK assignment shape.
-            attributes.fileID = FSItem.Identifier(objectID)
+            attributes.fileID = FSItem.Identifier(fskitObjectID)
+            if let parentID {
+                attributes.parentID = FSItem.Identifier(parentID)
+            }
             attributes.type = itemType
             attributes.size = size
+            attributes.allocSize = size
             attributes.linkCount = linkCount
             let defaultMode: UInt32 = isDirectory ? 0o755 : (isSymbolicLink ? 0o777 : 0o644)
             attributes.mode = posixAttrs[PosixMetadata.modeAttributeKey]

@@ -68,6 +68,18 @@ final class WorldlinePathTests: XCTestCase {
     }
 }
 
+final class WorldlineBackendErrorTests: XCTestCase {
+    func testClassifiesStableEngineNotFoundDiagnostics() {
+        let fileMessage = "file `missing` was not found in worldline `main`"
+        XCTAssertEqual(WorldlineBackendError.failure(fileMessage), .fileNotFound(fileMessage))
+        let worldlineMessage = "worldline `missing` was not found"
+        XCTAssertEqual(WorldlineBackendError.failure(worldlineMessage), .worldlineNotFound(worldlineMessage))
+        XCTAssertEqual(
+            WorldlineBackendError.failure("socket read: errno 32"),
+            .backendUnavailable("socket read: errno 32"))
+    }
+}
+
 final class CapacityPolicyTests: XCTestCase {
     func testHostBackedStatisticsStayCoherent() {
         let host = HostFileSystemStatistics(
@@ -363,5 +375,83 @@ final class AfsCLICommandTests: XCTestCase {
                 return XCTFail("expected corruptResponse, got \(error)")
             }
         }
+    }
+}
+
+final class DirectoryEnumerationTests: XCTestCase {
+    private func entry(
+        _ name: String,
+        objectID: UInt64,
+        size: UInt64 = 0,
+        modifiedTx: UInt64 = 0,
+        attrs: [String: String] = [:]
+    ) -> DirectoryEnumeration.Entry {
+        DirectoryEnumeration.Entry(
+            name: name, path: name, objectID: objectID,
+            size: size, modifiedTx: modifiedTx, attrs: attrs)
+    }
+
+    func testVerifierIsNonzeroAndStableForIdenticalSnapshots() {
+        let entries = [entry("a.txt", objectID: 7, size: 3), entry("b", objectID: 9, attrs: ["k": "v"])]
+        let first = DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: entries)
+        let second = DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: entries)
+        XCTAssertNotEqual(first, 0)
+        XCTAssertEqual(first, second)
+        // Empty directory still gets a usable nonzero verifier.
+        XCTAssertNotEqual(
+            DirectoryEnumeration.verifier(directoryPath: "empty", generation: 1, entries: []), 0)
+    }
+
+    func testVerifierChangesWhenSnapshotOrGenerationChanges() {
+        let base = [entry("a.txt", objectID: 7, size: 3, modifiedTx: 2)]
+        let baseValue = DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: base)
+        let variants: [[DirectoryEnumeration.Entry]] = [
+            base + [entry("b.txt", objectID: 8)], // added entry
+            [entry("renamed.txt", objectID: 7, size: 3, modifiedTx: 2)], // renamed
+            [entry("a.txt", objectID: 7, size: 4, modifiedTx: 2)], // resized
+            [entry("a.txt", objectID: 7, size: 3, modifiedTx: 3)], // rewritten same size
+            [entry("a.txt", objectID: 7, size: 3, modifiedTx: 2, attrs: ["agentfs.posix.mode": "600"])],
+            [entry("a.txt", objectID: 11, size: 3, modifiedTx: 2)], // replaced object
+        ]
+        for variant in variants {
+            XCTAssertNotEqual(
+                DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: variant),
+                baseValue)
+        }
+        XCTAssertNotEqual(
+            DirectoryEnumeration.verifier(directoryPath: "", generation: 2, entries: base),
+            baseValue)
+        XCTAssertNotEqual(
+            DirectoryEnumeration.verifier(directoryPath: "other", generation: 1, entries: base),
+            baseValue)
+    }
+
+    func testVerifierIgnoresAttrsDictionaryOrder() {
+        let left = [entry("a", objectID: 1, attrs: ["x": "1", "y": "2"])]
+        let right = [entry("a", objectID: 1, attrs: ["y": "2", "x": "1"])]
+        XCTAssertEqual(
+            DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: left),
+            DirectoryEnumeration.verifier(directoryPath: "", generation: 1, entries: right))
+    }
+
+    func testStartIndexAcceptsInitialAndInRangeCookies() {
+        XCTAssertEqual(
+            DirectoryEnumeration.startIndex(cookieRawValue: 0, isInitial: true, snapshotCount: 3), 0)
+        XCTAssertEqual(
+            DirectoryEnumeration.startIndex(cookieRawValue: 2, isInitial: false, snapshotCount: 3), 2)
+        // Raw value equal to the count is the valid end-of-snapshot page.
+        XCTAssertEqual(
+            DirectoryEnumeration.startIndex(cookieRawValue: 3, isInitial: false, snapshotCount: 3), 3)
+        XCTAssertEqual(
+            DirectoryEnumeration.startIndex(cookieRawValue: 0, isInitial: false, snapshotCount: 0), 0)
+    }
+
+    func testStartIndexRejectsOutOfRangeCookies() {
+        XCTAssertNil(
+            DirectoryEnumeration.startIndex(cookieRawValue: 4, isInitial: false, snapshotCount: 3))
+        XCTAssertNil(
+            DirectoryEnumeration.startIndex(cookieRawValue: 1, isInitial: false, snapshotCount: 0))
+        XCTAssertNil(DirectoryEnumeration.startIndex(
+            cookieRawValue: UInt64.max, isInitial: false, snapshotCount: 3))
     }
 }

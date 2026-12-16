@@ -192,7 +192,7 @@ public struct BrokeredWorldlineBackend: WorldlineBackend {
             throw WorldlineBackendError.corruptResponse("broker envelope")
         }
         if let error = envelope["error"] as? String {
-            throw WorldlineBackendError.backendUnavailable(error)
+            throw WorldlineBackendError.failure(error)
         }
         guard let result = envelope["result"] else {
             throw WorldlineBackendError.corruptResponse("broker result missing")
