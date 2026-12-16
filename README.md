@@ -7,8 +7,9 @@ Branches share unchanged file data.
 Forkweave is the developer interface to this repository's AgentFS storage
 engine. It is not Turso's AgentFS. The Rust crate, storage format and `afs`
 maintenance commands keep their existing names. The signed v0.1.161 release
-contains the engine only. Source builds bundle the Forkweave CLI, daemon
-and MCP server alongside it.
+contained the engine only; the release pipeline now produces a complete
+signed bundle. Source builds bundle the Forkweave CLI, daemon and MCP
+server alongside it.
 
 ```sh
 scripts/install-forkweave
@@ -100,21 +101,34 @@ Each branch is called a **worldline**. To bring the edit back to `main`, run
 
 ## Verify a release
 
-From a checkout, use the GitHub CLI and OpenSSH to download the four assets
-and check the binary against the signed manifest.
+From a checkout, use the GitHub CLI and OpenSSH to download the signed
+manifest assets plus the complete bundle when the release provides one.
+`fetch_release.sh` verifies the bundle against the signed manifest; for
+older engine-only releases it falls back to the deprecated `<tag>-afs`
+asset with a clear warning.
 
 ```sh
+# v0.1.161 is the last legacy engine-only release example; use the newer
+# release tag when fetching a complete-bundle release.
+tag=agentfs-v0.1.161
 dest=$(mktemp -d)
-./scripts/fetch_release.sh agentfs-v0.1.161 NolanCotter/agentfs "$dest"
+./scripts/fetch_release.sh "$tag" NolanCotter/agentfs "$dest"
 ```
 
-The helper uses the signer list shipped with the download. To authenticate
-the publisher, repeat verification with a signer list you trust independently.
+The helper uses the signer list shipped with the download as a transport
+convenience. To authenticate the publisher, repeat verification with a
+signer list you trust independently. For a complete-bundle release (after
+substituting that release's tag):
 
 ```sh
-./scripts/verify_release.sh "$dest/manifest.json" --binary "$dest/afs" \
+./scripts/verify_release.sh "$dest/manifest.json" \
+  --bundle "$dest/$tag-forkweave-linux.tar.gz" \
   --identity agentfs-release --allowed-signers /path/to/trusted/allowed_signers
 ```
+
+For a legacy engine-only release, replace `--bundle …` with
+`--binary "$dest/afs"` and treat the result as engine-only evidence, not a
+complete Forkweave installation artifact.
 
 ## Learn more
 
