@@ -261,9 +261,10 @@ binary reads and writes the v1 volume, restored backup opens under the old
 binary with payload equality.
 
 **Service environments must not inherit fault-injection variables.**
-`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`, `AGENTFS_SYNC_FAULT`,
-and `AGENTFS_SSH_BINARY` are test-only hooks. Unset them in any daemon or supervisor environment
-that launches `afs`: a stray export can kill writers mid-commit (exit
+`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
+`AGENTFS_ERASURE_SCAN_FAULT`, `AGENTFS_SYNC_FAULT`, and `AGENTFS_SSH_BINARY`
+are test-only hooks. Unset them in any daemon or supervisor environment that
+launches `afs`: a stray export can kill writers mid-commit (exit
 137) or redirect SSH replication to an unintended binary.
 
 For each drill, record the date, AgentFS version/hash, source and backup

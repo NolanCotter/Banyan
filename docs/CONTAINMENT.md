@@ -45,8 +45,8 @@ replace their `blocked` evidence records (see N3/N4/N7).
   after the old primary is confirmed quiesced. Removing
   `replication.fenced` is a deliberate return-to-service decision.
   Fault-injection env vars (`AGENTFS_VOLUME_FAULT`,
-  `AGENTFS_ERASURE_FAULT`, `AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`)
-  are unset in service
+  `AGENTFS_ERASURE_FAULT`, `AGENTFS_ERASURE_SCAN_FAULT`,
+  `AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`) are unset in service
   environments (see OPERATIONS.md).
 - **A6 — Member identity is the configured destination string.**
   Membership entries and startup-barrier intersection compare the exact

@@ -41,7 +41,8 @@ Guidance:
   the cadence). They invoke `run --no-config`, so later edits to the
   operator's config file cannot silently change a rendered unit; regenerate
   the unit after changing backup intent. They also clear the test-only
-  `AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`, and `AGENTFS_SYNC_FAULT`
+  `AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
+  `AGENTFS_ERASURE_SCAN_FAULT`, and `AGENTFS_SYNC_FAULT`
   variables and pin `AGENTFS_SSH_BINARY=ssh` so a user-manager environment
   cannot inject a test shim into scheduled backups.
 - For local (non-SSH) backups there is no scheduler in the engine:

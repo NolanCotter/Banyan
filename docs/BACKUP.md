@@ -120,8 +120,9 @@ Environment: `FORKWEAVE_HOME` (same meaning as the `forkweave` CLI),
 `WORLDLINE_AFS`, `WORLDLINE_BACKUP_CONFIG`. The child `afs` inherits the
 caller's environment — service units must **not** export the test-only
 fault variables (`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
-`AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`) except the deliberate loopback test harness, which
-sets `AGENTFS_SSH_BINARY` itself.
+`AGENTFS_ERASURE_SCAN_FAULT`, `AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`)
+except the deliberate loopback test harness, which sets `AGENTFS_SSH_BINARY`
+itself.
 
 ## Background jobs and state
 
