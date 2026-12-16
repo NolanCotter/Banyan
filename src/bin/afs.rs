@@ -186,6 +186,7 @@ enum Commands {
         volume: PathBuf,
         path: String,
         key: String,
+        #[arg(allow_hyphen_values = true)]
         value: String,
         #[arg(long, default_value = "main")]
         worldline: String,
@@ -229,6 +230,18 @@ enum Commands {
         volume: PathBuf,
         path: String,
         target: String,
+        #[arg(long, default_value = "main")]
+        worldline: String,
+    },
+    /// Create a special file object (fifo/socket/block/char).
+    Mknod {
+        volume: PathBuf,
+        path: String,
+        kind: String,
+        #[arg(long, default_value_t = 0)]
+        rdev: u32,
+        #[arg(long, default_value = "644", value_parser = parse_octal_mode)]
+        mode: u32,
         #[arg(long, default_value = "main")]
         worldline: String,
     },
@@ -1209,9 +1222,6 @@ fn main() -> Result<()> {
             worldline,
         } => {
             let volume = open_volume(&volume, at, &options)?;
-            if !volume.list(&worldline, &path)?.is_empty() {
-                return Err(anyhow!("mkdir target already exists: {path}"));
-            }
             let mut write = WriteFile::new(path, Vec::new());
             write
                 .attrs
@@ -1219,7 +1229,7 @@ fn main() -> Result<()> {
             write
                 .attrs
                 .insert(POSIX_MODE_ATTR.to_string(), format!("{mode:o}"));
-            let tx = volume.put_batch(&worldline, vec![write])?;
+            let tx = volume.create_entry(&worldline, write)?;
             println!("tx {tx}");
         }
         Commands::Rename {
@@ -1271,6 +1281,32 @@ fn main() -> Result<()> {
                 .attrs
                 .insert(POSIX_TYPE_ATTR.to_string(), "symlink".to_string());
             let tx = volume.put_batch(&worldline, vec![write])?;
+            println!("tx {tx}");
+        }
+        Commands::Mknod {
+            volume,
+            path,
+            kind,
+            rdev,
+            mode,
+            worldline,
+        } => {
+            let kind = kind.to_ascii_lowercase();
+            if !matches!(kind.as_str(), "fifo" | "socket" | "block" | "char") {
+                return Err(anyhow!(
+                    "special file type must be fifo, socket, block, or char"
+                ));
+            }
+            let volume = open_volume(&volume, at, &options)?;
+            let mut write = WriteFile::new(path, Vec::new());
+            write.attrs.insert(POSIX_TYPE_ATTR.to_string(), kind);
+            write
+                .attrs
+                .insert(POSIX_MODE_ATTR.to_string(), format!("{mode:o}"));
+            write
+                .attrs
+                .insert("agentfs.posix.rdev".to_string(), rdev.to_string());
+            let tx = volume.create_entry(&worldline, write)?;
             println!("tx {tx}");
         }
         Commands::Query {
