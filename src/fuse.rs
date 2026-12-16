@@ -5303,6 +5303,9 @@ mod tests {
         volume.put("main", "src", b"hello".to_vec()).unwrap();
         volume.hard_link("main", "src", "dst").unwrap();
         let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        // Object-wide coherence is keyed on materialized nodes; real
+        // access always materializes through lookup first.
+        fs.materialize_all().unwrap();
         fs.flush_object_dirty("src").unwrap();
         fs.stage_pending_truncate("src");
         assert!(fs.has_pending_namespace("dst"));
