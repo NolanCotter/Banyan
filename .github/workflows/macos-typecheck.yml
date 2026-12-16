@@ -1,0 +1,37 @@
+name: macos-typecheck
+on:
+  push:
+    branches: ['mac-ci*']
+  workflow_dispatch:
+
+jobs:
+  probe-and-typecheck:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Probe environment
+        run: |
+          sw_vers || true
+          xcodebuild -version || true
+          xcrun --show-sdk-version || true
+          echo "--- SDKs ---"
+          xcodebuild -showsdks 2>/dev/null | grep -i macos || true
+          echo "--- FSKit framework in SDK ---"
+          SDKPATH="$(xcrun --show-sdk-path 2>/dev/null)"
+          echo "sdk: $SDKPATH"
+          ls "$SDKPATH/System/Library/Frameworks/" 2>/dev/null | grep -i fskit || echo NO-FSKIT-FRAMEWORK
+
+      - uses: actions/checkout@v4
+
+      - name: swift build (real macOS SDK typecheck)
+        working-directory: macos
+        run: |
+          swift --version
+          swift build 2>&1 | tee build.log
+          echo "build-rc=${PIPESTATUS[0]}"
+          exit ${PIPESTATUS[0]}
+
+      - name: swift test (WorldlineCore on macOS)
+        working-directory: macos
+        if: success()
+        run: swift test 2>&1 | tee test.log; exit ${PIPESTATUS[0]}
