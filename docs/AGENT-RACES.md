@@ -95,9 +95,74 @@ Only forward credentials to adapters you trust. The executable must support
 a fresh HOME and a source tree without .git. Linux Landlock ABI 3 or later
 is required. Each process can write its private scratch directory and its
 mounted branch. Common system binaries and libraries are readable. These
-filesystem rules do not isolate networking, IPC or hostile same-user processes.
-Use an independent sandbox for untrusted code. Benchmarks run in the same
-workspace after the agent exits and can affect its diff.
+filesystem rules do not isolate networking, IPC or hostile same-user processes
+(see "Network and IPC isolation" below for what does, and what still does
+not). Use an independent sandbox for untrusted code. Benchmarks run in the
+same workspace after the agent exits and can affect its diff.
+
+### Network and IPC isolation
+
+Landlock never isolates networking or IPC: a sandboxed process can still
+open TCP connections, reach abstract Unix sockets, and use System V IPC.
+That isolation is done with Linux namespaces instead, entered by a small
+helper (`wl_race.py --isolation-exec`) that runs before the Landlock
+sandbox execs the provider. The helper creates a user namespace and maps
+only the coordinator's own uid/gid to themselves, so no root and no
+`unshare` binary are needed, file ownership inside the branch is unchanged,
+and the provider keeps the same pid/session (the deathwatch and timeout
+kill behave as before). Each agent and benchmark gets its own namespaces.
+
+Modes, settable per race (`--network`, `--ipc`), per provider or benchmark
+(`"network"` / `"ipc"` keys in `providers.json`), or for the whole file
+(top-level `"isolation": {"network": "off", "ipc": "private"}`).
+Precedence: CLI > provider > top-level `"isolation"` > default.
+Provider/benchmark specs use a fixed key allowlist; unknown keys — including
+mistyped or case-varied isolation keys — are rejected loudly rather than
+silently downgrading the race to host networking.
+
+- network `host` (default): the host network namespace, unrestricted.
+  This is the legacy behaviour, and hosted provider CLIs that call an API
+  need it. It is recorded as `"enforced": false` in the run result.
+- network `off`: a new, empty network namespace. External connections,
+  loopback connections and host abstract Unix sockets all fail
+  (`ENETUNREACH`/`ECONNREFUSED`); even `lo` stays down.
+- network `loopback`: a new network namespace with only `lo` raised
+  (done by the helper before exec, while it still holds in-namespace
+  capabilities). Loopback inside the agent works; nothing external and no
+  host or sibling-agent abstract socket is reachable.
+- ipc `host` (default) / `private`: `private` adds a new System V IPC
+  namespace (shared memory, semaphores, message queues are the agent's own).
+
+Every run result records the resolved mode and its source
+(`run.isolation`: `network`, `network_source`, `ipc`, `ipc_source`,
+`enforced`). Requested isolation **fails closed**: before a provider
+starts — and again before the race snapshot/scaffolding is created — a
+throwaway probe subprocess with a minimal environment must prove the
+namespaces can be entered (different net/IPC namespace than the coordinator,
+loopback actually connecting when requested). If unprivileged user namespaces are
+disabled, the agent is refused with an error naming the requested mode —
+it is never silently run on the host network. To run unisolated, say so
+explicitly with `--network host` (and `--ipc host`) or remove the keys.
+
+Residual limits, precisely:
+
+- Same-user host processes are **not** isolated by any of this. A hostile
+  process running as you can still signal or (subject to `ptrace_scope`)
+  ptrace a racing agent, because uid/gid are deliberately preserved.
+  Namespaces here isolate the agent *from the host network and IPC*, not
+  the host from a same-uid attacker. Use an independent sandbox (ideally a
+  different user or machine) for untrusted code.
+- Only the primary uid/gid are mapped; supplementary groups are unmapped
+  inside the namespace, and setuid/setgid provider binaries lose their
+  privilege transition. Providers that need either will misbehave under
+  `off`/`loopback`/`private` — another reason `host` stays the default.
+- `off` also removes loopback, so providers that talk to a local sidecar
+  on 127.0.0.1 need `loopback`, and providers that call a hosted API need
+  `host` (or a future proxy endpoint — not provided yet).
+- POSIX shared memory under `/dev/shm` and filesystem Unix sockets in the
+  branch/scratch are governed by the Landlock filesystem grants (denied
+  for `/dev/shm`, allowed inside the writable dirs), as before; `ipc:
+  "private"` covers System V IPC only.
 
 ```sh
 forkweave race "Optimize the database" --agents 5 --provider codex --provider claude --benchmark unit
