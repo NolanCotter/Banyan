@@ -422,8 +422,13 @@ struct MutationGuard<'a> {
 /// lingers (bounded) while the count is nonzero so commits still blocked
 /// on the journal lock land their append inside the covering round
 /// instead of losing the leader's re-lock race — see `join_commit_sync`.
-/// A section's count ends at guard drop, before the committer joins the
-/// sync group, so a lone writer never lingers on itself.
+/// A section's count ends at guard drop, before a deferred committer
+/// joins the sync group, so a lone deferred writer never lingers on
+/// itself. A committer that joins while still holding its guard (the
+/// `append_journal_replicated` paths) counts itself, but no other
+/// section can append meanwhile — they are queued on `write_lock` —
+/// so those joins skip the linger entirely; see
+/// `join_commit_sync_holding_guard`.
 struct InflightCount<'a> {
     count: &'a AtomicUsize,
 }
@@ -7233,6 +7238,12 @@ impl Volume {
     /// a durable prepare opportunity. The caller supplies the state guard
     /// used to construct the event, avoiding a nested state-lock deadlock and
     /// ensuring the frame digest describes exactly the pre-commit state.
+    ///
+    /// Callers must hold a `MutationGuard` for the whole call (every
+    /// current caller does): the in-memory apply and `last_tx` update
+    /// that follow the journal append stay inside the serialized
+    /// section, and the durability join below therefore runs while
+    /// the guard — and the `write_lock` it carries — is still held.
     fn append_journal_replicated(
         &self,
         state: &mut State,
@@ -7240,9 +7251,12 @@ impl Volume {
         durability: Durability,
     ) -> Result<()> {
         let sync = self.append_journal_replicated_deferred(state, event, durability)?;
-        // Callers that keep holding the write lock complete durability
-        // inline — identical ordering to one fdatasync pair per commit.
-        self.join_commit_sync(sync)
+        // Callers keep holding the write lock across the apply that
+        // follows, so durability completes inline — identical ordering
+        // to one fdatasync pair per commit, minus the linger: queued
+        // sections cannot append until this caller drops the guard,
+        // so there is no concurrent append for a round to fold in.
+        self.join_commit_sync_holding_guard(sync)
     }
 
     /// `append_journal_replicated` variant returning the deferred
@@ -7285,8 +7299,11 @@ impl Volume {
             self.record_pending_payloads(event);
             // The local journal — and the slab bytes its frames
             // reference — must be durable before the remote commit may
-            // proceed.
-            self.join_commit_sync(sync)?;
+            // proceed. The caller still holds its `MutationGuard`
+            // (write lock) across the coordinator commit and the
+            // apply that follows, so no concurrent section can append
+            // meanwhile: join without the linger.
+            self.join_commit_sync_holding_guard(sync)?;
             if let Err(error) = coordinator.commit(event.tx()) {
                 self.replication_commit_poisoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7535,11 +7552,41 @@ impl Volume {
         }
     }
 
-    /// Resolve a deferred durable commit: join the sync group, becoming
-    /// the flusher when none is active, and return once this commit's
-    /// journal frame (and every slab byte preceding it) is durable — or
-    /// the covering round's fsync failed.
+    /// Resolve a deferred durable commit whose caller has already
+    /// released its `MutationGuard` (the hot commit paths): join the
+    /// sync group, becoming the flusher when none is active, and
+    /// return once this commit's journal frame (and every slab byte
+    /// preceding it) is durable — or the covering round's fsync
+    /// failed. As flusher, linger boundedly for still-pre-append
+    /// sections so their appends fold into this round.
     fn join_commit_sync(&self, sync: CommitSync) -> Result<()> {
+        self.join_commit_sync_inner(sync, false)
+    }
+
+    /// Resolve a durable commit while the caller still holds its
+    /// `MutationGuard`. Holding the guard means holding `write_lock`,
+    /// so no other mutation section can complete an append before
+    /// this caller drops the guard: queued sections are already
+    /// counted in `inflight_mutations` but are blocked on
+    /// `write_lock`, and the only running section is the caller's
+    /// own, whose append has landed. The deferred join's linger
+    /// would therefore always burn its full 2 ms cap on the caller's
+    /// own count — a count that can only fall after this join
+    /// returns — and could never fold a concurrent append. Skipping
+    /// it loses no batching: waiters already queued are covered by
+    /// the round's journal-length snapshot, and later appends lead
+    /// their own round. `sync_flush_round` is unchanged, so crash
+    /// ordering (slab bytes before journal) is preserved.
+    ///
+    /// Misclassifying a caller that dropped its guard as holding it
+    /// would only forfeit folding (extra rounds), never durability:
+    /// a waiter is resolved only by a round whose length snapshot
+    /// covers its `journal_end`.
+    fn join_commit_sync_holding_guard(&self, sync: CommitSync) -> Result<()> {
+        self.join_commit_sync_inner(sync, true)
+    }
+
+    fn join_commit_sync_inner(&self, sync: CommitSync, holding_guard: bool) -> Result<()> {
         let CommitSync::Pending(rx) = sync else {
             return Ok(());
         };
@@ -7568,13 +7615,20 @@ impl Volume {
                 // leader's own re-lock against those appends and keeps
                 // rounds ~1 commit deep; waiting for in-flight sections
                 // to drain (2 ms cap) folds them into this round. A lone
-                // writer's section already ended before it joined, so
-                // the count reads zero and nothing is delayed.
-                let linger_deadline = Instant::now() + std::time::Duration::from_millis(2);
-                while self.inflight_mutations.load(Ordering::Acquire) != 0
-                    && Instant::now() < linger_deadline
-                {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
+                // deferred writer's section already ended before it
+                // joined, so the count reads zero and nothing is
+                // delayed. Held-guard joins skip this entirely: the
+                // caller still holds `write_lock`, so every other
+                // counted section is queued on it and cannot append
+                // until this join returns (see
+                // `join_commit_sync_holding_guard`).
+                if !holding_guard {
+                    let linger_deadline = Instant::now() + std::time::Duration::from_millis(2);
+                    while self.inflight_mutations.load(Ordering::Acquire) != 0
+                        && Instant::now() < linger_deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
                 }
                 let failed = {
                     let journal = self.journal.lock().expect("journal lock poisoned");
