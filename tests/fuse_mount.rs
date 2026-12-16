@@ -869,14 +869,30 @@ fn mount_creation_records_owner_and_setgid_inheritance() {
 fn set_times(path: &Path, atime_secs: i64, atime_nanos: i64, mtime_secs: i64, mtime_nanos: i64) {
     let c_path = path_cstring(path);
     let times = [
-        libc::timespec { tv_sec: atime_secs, tv_nsec: atime_nanos },
-        libc::timespec { tv_sec: mtime_secs, tv_nsec: mtime_nanos },
+        libc::timespec {
+            tv_sec: atime_secs,
+            tv_nsec: atime_nanos,
+        },
+        libc::timespec {
+            tv_sec: mtime_secs,
+            tv_nsec: mtime_nanos,
+        },
     ];
     let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
-    assert_eq!(rc, 0, "utimensat failed: {}", std::io::Error::last_os_error());
+    assert_eq!(
+        rc,
+        0,
+        "utimensat failed: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
-fn read_attr_string(volume: &agentfs::Volume, worldline: &str, path: &str, key: &str) -> Option<String> {
+fn read_attr_string(
+    volume: &agentfs::Volume,
+    worldline: &str,
+    path: &str,
+    key: &str,
+) -> Option<String> {
     volume
         .list(worldline, path)
         .unwrap()
@@ -886,7 +902,8 @@ fn read_attr_string(volume: &agentfs::Volume, worldline: &str, path: &str, key: 
 }
 
 #[test]
-fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization_and_orphan_attrs() {
+fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization_and_orphan_attrs()
+{
     if !fuse_available() {
         eprintln!("skipping: /dev/fuse or fusermount unavailable");
         return;
@@ -895,32 +912,47 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
     {
         let volume = Volume::open(&volume_path).unwrap();
         // Implicit directory `dir` comes from this file only.
-        volume.put("main", "dir/file.txt", b"payload".to_vec()).unwrap();
+        volume
+            .put("main", "dir/file.txt", b"payload".to_vec())
+            .unwrap();
         // Pre-populate archival special files.
         let mut fifo = agentfs::WriteFile::new("nodes/fifo", Vec::new());
-        fifo.attrs.insert("agentfs.posix.type".into(), "fifo".into());
+        fifo.attrs
+            .insert("agentfs.posix.type".into(), "fifo".into());
         fifo.attrs.insert("agentfs.posix.mode".into(), "640".into());
-        fifo.attrs.insert("agentfs.posix.atime".into(), "10.000000001".into());
-        fifo.attrs.insert("agentfs.posix.mtime".into(), "20.000000002".into());
-        fifo.attrs.insert("agentfs.posix.ctime".into(), "30.000000003".into());
-        fifo.attrs.insert("agentfs.posix.btime".into(), "40.000000004".into());
+        fifo.attrs
+            .insert("agentfs.posix.atime".into(), "10.000000001".into());
+        fifo.attrs
+            .insert("agentfs.posix.mtime".into(), "20.000000002".into());
+        fifo.attrs
+            .insert("agentfs.posix.ctime".into(), "30.000000003".into());
+        fifo.attrs
+            .insert("agentfs.posix.btime".into(), "40.000000004".into());
         let mut sock = agentfs::WriteFile::new("nodes/sock", Vec::new());
-        sock.attrs.insert("agentfs.posix.type".into(), "socket".into());
+        sock.attrs
+            .insert("agentfs.posix.type".into(), "socket".into());
         sock.attrs.insert("agentfs.posix.mode".into(), "755".into());
         let mut blk = agentfs::WriteFile::new("nodes/blk", Vec::new());
-        blk.attrs.insert("agentfs.posix.type".into(), "block".into());
+        blk.attrs
+            .insert("agentfs.posix.type".into(), "block".into());
         blk.attrs.insert("agentfs.posix.rdev".into(), "259".into());
         blk.attrs.insert("agentfs.posix.mode".into(), "660".into());
         let mut chr = agentfs::WriteFile::new("nodes/chr", Vec::new());
         chr.attrs.insert("agentfs.posix.type".into(), "char".into());
         chr.attrs.insert("agentfs.posix.rdev".into(), "1029".into());
         chr.attrs.insert("agentfs.posix.mode".into(), "666".into());
-        volume.put_batch("main", vec![fifo, sock, blk, chr]).unwrap();
+        volume
+            .put_batch("main", vec![fifo, sock, blk, chr])
+            .unwrap();
 
         // Open-unlink orphan attr preservation source file.
         let mut doomed = agentfs::WriteFile::new("doomed", b"bye".to_vec());
-        doomed.attrs.insert("agentfs.posix.mode".into(), "751".into());
-        doomed.attrs.insert("agentfs.posix.mtime".into(), "50.000000005".into());
+        doomed
+            .attrs
+            .insert("agentfs.posix.mode".into(), "751".into());
+        doomed
+            .attrs
+            .insert("agentfs.posix.mtime".into(), "50.000000005".into());
         volume.put_batch("main", vec![doomed]).unwrap();
     }
 
@@ -958,7 +990,10 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
     set_user_xattr(&dir_path, "user.dir-note", b"kept");
     assert_eq!(get_user_xattr(&dir_path, "user.dir-note"), b"kept");
     fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o705)).unwrap();
-    assert_eq!(fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777, 0o705);
+    assert_eq!(
+        fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+        0o705
+    );
 
     // Orphan attr preservation: open, unlink, fstat retains projected attrs.
     let doomed_path = root.join("doomed");
@@ -975,8 +1010,14 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
     // Persisted attrs should be visible in the volume after unmount/flush.
     drop(_mount);
     let volume = Volume::open(&volume_path).unwrap();
-    assert_eq!(read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.atime").as_deref(), Some("100.000000001"));
-    assert_eq!(read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.mtime").as_deref(), Some("200.000000002"));
+    assert_eq!(
+        read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.atime").as_deref(),
+        Some("100.000000001")
+    );
+    assert_eq!(
+        read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.mtime").as_deref(),
+        Some("200.000000002")
+    );
     let dir_mode = read_attr_string(&volume, "main", "dir", "agentfs.posix.mode");
     assert_eq!(dir_mode.as_deref(), Some("705"));
     let dir_xattr = read_attr_string(&volume, "main", "dir", "agentfs.xattr.user.dir-note");
