@@ -99,7 +99,10 @@ keys are rejected. Keys mirror the flags (`remote` or `to`, `remote_afs`,
 `key_file`, `remote_key_file`, `ssh_port`, `identity_file`,
 `keep_generations`, `retries`, `retry_delay`, `retry_max_delay`,
 `timeout`, `watch`, `require_quiesced`, `adopt_unidentified_replica`,
-`afs`, `state_dir`). Flags override the file.
+`afs`, `state_dir`). Flags override the file. `volume` remains a
+per-run/per-drive CLI option rather than a shared config key. `run --no-config`
+ignores config files entirely; generated systemd units use it after pinning
+the render-time settings explicitly.
 
 ```json
 {
@@ -117,7 +120,7 @@ Environment: `FORKWEAVE_HOME` (same meaning as the `forkweave` CLI),
 `WORLDLINE_AFS`, `WORLDLINE_BACKUP_CONFIG`. The child `afs` inherits the
 caller's environment — service units must **not** export the test-only
 fault variables (`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
-`AGENTFS_SSH_BINARY`) except the deliberate loopback test harness, which
+`AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`) except the deliberate loopback test harness, which
 sets `AGENTFS_SSH_BINARY` itself.
 
 ## Background jobs and state

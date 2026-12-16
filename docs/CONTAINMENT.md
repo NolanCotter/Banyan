@@ -12,6 +12,10 @@ Scope of evidence: process-kill fault injection plus file-layer modeled
 power cuts (lost tails, torn entries, lost dentries/renames) on ext4,
 in-tree unit/integration tests, and the seeded interleaving fuzzers.
 Hardware power-loss semantics are **not** validated (see N4).
+Qualification harnesses under `scripts/qualification/` now exist to
+produce hardware, deployment, network-fault, and reproducibility
+evidence; their existence changes nothing above until executed runs
+replace their `blocked` evidence records (see N3/N4/N7).
 
 ## Assumptions
 
@@ -41,7 +45,8 @@ Hardware power-loss semantics are **not** validated (see N4).
   after the old primary is confirmed quiesced. Removing
   `replication.fenced` is a deliberate return-to-service decision.
   Fault-injection env vars (`AGENTFS_VOLUME_FAULT`,
-  `AGENTFS_ERASURE_FAULT`, `AGENTFS_SSH_BINARY`) are unset in service
+  `AGENTFS_ERASURE_FAULT`, `AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`)
+  are unset in service
   environments (see OPERATIONS.md).
 - **A6 — Member identity is the configured destination string.**
   Membership entries and startup-barrier intersection compare the exact
@@ -202,6 +207,7 @@ Hardware power-loss semantics are **not** validated (see N4).
   primary). Tests: `state_digest_matches_exact_replica_and_detects_same_height_divergence`;
   startup/rejoin validation logic is exercised at unit level only —
   see N3.
+
 
 ### Erasure spread/gather coordination
 
@@ -420,11 +426,27 @@ by default and run explicitly per release.
   renewal thread over hours-long mounts (a bounded 3 h hold with a
   mid-hold member cut is in flight — `renewal_hold_e2e.sh`) — those
   invariants continue to rest on the unit-tested
-  claim/lease/membership logic and code review.
+  claim/lease/membership logic and code review. A tc/netem matrix
+  runner now exists (`scripts/qualification/replication_fault_matrix.py`:
+  baseline/delay/loss/reorder/duplicate/rate/blackhole profiles on a
+  dedicated test interface, dry-run and prerequisite-gated with
+  graceful `blocked` evidence when unprivileged); it is unproven
+  until executed under privileges against a real replication workload.
 - **N4 — Hardware power loss is unvalidated.** All crash evidence is
   process-kill plus modeled transforms on the qualification VM's
   storage. Physical power-cut drills (dm-flakey in-guest, hypervisor
-  power cut, PDU cut) remain open and operator-gated.
+  power cut, PDU/smart-plug cut) remain open and operator-gated.
+  Harnesses now exist — `scripts/qualification/powerloss_drill.py`
+  (dm-flakey over a script-created loop file; hypervisor/smart-plug
+  delegation to `powercut_smartplug_drill.sh`; process-kill delegation
+  to `powercut_drill.sh`), each dry-run by default with prerequisite
+  checks and a shared JSON evidence schema — but no executed
+  hardware run is yet recorded in-tree: the dm-flakey tier needs root
+  on the target storage stack, and the plug/hypervisor tiers need a
+  sacrificial device or guest plus its power controller. Harness
+  existence is not evidence; N4 closes only with kept evidence
+  records from executed cuts (`doctor`/`verify` clean, acknowledged
+  ledger intact) on the supported storage.
 - **N5 — No automatic election anywhere.** Erasure takeover is a
   per-command operator rerun; sync-SSH failover is operator-initiated
   `failover-ssh`. Automation must not promote without external
@@ -437,16 +459,28 @@ by default and run explicitly per release.
   digest/lineage validation refuses them at promotion/rejoin and
   `status-sync-ssh` reports same-height divergence — the quorum never
   acknowledges their extra transactions.
-- **N7 — Workload envelope unqualified.** Throughput/latency/file-count
-  support targets are pending the larger durable-load and mixed
-  workload runs; nothing here promises an envelope.
-
+- **N7 — Workload envelope targets ratified; qualification open.**
+  The support-envelope *targets* were adopted by the maintainer on
+  2026-12-14 (table in [REFERENCE.md](../REFERENCE.md#verification):
+  single-writer ≥1500 ops/s p99 ≤5 ms, 8 writers ≥4000 ops/s p99 ≤10 ms,
+  bulk fill ≥2500 ops/s, durable load with 4 readers ≥800 writes/s,
+  ≥100k files at RSS ≤1 GiB, verify/doctor clean under every drill).
+  No in-tree run yet *qualifies* the envelope: the recorded numbers
+  come from the `user-1000.slice`-capped qualification host and are
+  treated as quota-bound floors, and larger durable datasets plus
+  crash/failure injection during load remain open. Ratified targets
+  are not met targets; nothing here promises the envelope is achieved.
 ## What "production-ready" still requires beyond this theorem
 
 Containment is necessary, not sufficient: hardware power-loss
-qualification (N4), induced-partition/cross-version sync-SSH
-coverage beyond the verified loopback+cross-host drills (N3),
-workload-envelope qualification (N7), a maintainer-held
-release signing key with a distribution target, and
-deployment-specific restore drills on target storage remain open per
+qualification (N4; harness landed, executed evidence blocked),
+induced-partition/cross-version sync-SSH coverage beyond the verified
+loopback+cross-host drills including the tc/netem matrix (N3; harness
+landed, privileged runs blocked), workload-envelope qualification
+against the ratified targets (N7; targets adopted 2026-12-14,
+qualification on an uncapped host still open), a maintainer-held
+release signing key with a distribution target, independent release
+reproducibility (comparison harness landed, second clean rebuild
+blocked), and deployment-specific restore drills on target storage
+(runner landed, deployment evidence blocked) remain open per
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).

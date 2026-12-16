@@ -261,8 +261,8 @@ binary reads and writes the v1 volume, restored backup opens under the old
 binary with payload equality.
 
 **Service environments must not inherit fault-injection variables.**
-`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`, and `AGENTFS_SSH_BINARY`
-are test-only hooks. Unset them in any daemon or supervisor environment
+`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`, `AGENTFS_SYNC_FAULT`,
+and `AGENTFS_SSH_BINARY` are test-only hooks. Unset them in any daemon or supervisor environment
 that launches `afs`: a stray export can kill writers mid-commit (exit
 137) or redirect SSH replication to an unintended binary.
 
@@ -288,7 +288,8 @@ is not implied by this script.
 
 The v1 backward-readability and backup-based rollback policy is declared in
 [FORMAT.md](FORMAT.md) and enforced by the immutable fixture test. A
-workload-specific support envelope remains open. Production approval also
-requires qualification of the intended workload and recovery objectives, plus
-power-loss and deployment-specific restore drills under the target storage and
-key-custody conditions.
+workload-specific support-envelope targets are ratified in
+[REFERENCE.md](../REFERENCE.md#verification), but qualification against them
+remains open. Production approval also requires qualification of the intended
+workload and recovery objectives, plus power-loss and deployment-specific
+restore drills under the target storage and key-custody conditions.

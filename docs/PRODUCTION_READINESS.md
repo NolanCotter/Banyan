@@ -202,15 +202,60 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
   v0.1.138 binary also still reads the volume after the current binary added
   `journal.anchor`, beyond what the contract promises.
 
+## Qualification harnesses added after the v0.1.139 audit basis
+
+The runners below landed after this audit's basis commit. They make
+the open evidence *producible* and safe to attempt; none of them
+closes a blocker by existing, and the verdict below is unchanged.
+Each emits a JSON evidence record (`result: blocked` with reasons
+when prerequisites, devices, hosts, or deployments are unavailable);
+hermetic tests (`tests/qualification_harnesses.py`, 84 checks) prove
+dry-run, refusal, and stubbed sequencing only.
+
+- `scripts/qualification/reproducible_build_compare.py` compares two
+  binaries (SHA-256, embedded `build=`/`source=`/`tree=` provenance,
+  release-gate manifests). It never builds; independent
+  reproducibility still needs a second clean rebuild of the tagged
+  source with identical recorded inputs, then a recorded `MATCH`.
+- `scripts/qualification/powerloss_drill.py` wraps the dm-flakey,
+  hypervisor, smart-plug, and process-kill tiers with prerequisite
+  checks and evidence records (delegating to the existing bash
+  drills where they already exist). No executed hardware run is yet
+  recorded; the Real storage power-loss row stays open.
+- `scripts/qualification/restore_drill.py` (spec:
+  `restore_drill_template.json`) runs a named deployment's restore
+  into staging with `doctor`/`verify`/`inspect`, expected-field
+  comparison, application checks, RTO timing, and publish-only-after-
+  pass semantics. `scripts/wl_backup.py` gained plan-only
+  `promote-plan` (tested readiness checklist; never promotes) and
+  `timer-plan` (systemd units; never installs), documented in
+  `scripts/qualification/BACKUP_WORKFLOW.md`. No deployment drill has
+  been executed against a real backup/key path yet.
+- `scripts/qualification/replication_fault_matrix.py` applies
+  tc/netem profiles (delay/loss/reorder/duplicate/rate/blackhole) to
+  a dedicated test interface around an operator workload command,
+  with graceful `blocked` evidence when unprivileged. No privileged
+  matrix run is yet recorded.
+
+Reconciliation note (workload envelope): the envelope *targets* were
+ratified by the maintainer on 2026-12-14 and are adopted in
+[REFERENCE.md](../REFERENCE.md#verification). Earlier text here and in
+[CONTAINMENT.md](CONTAINMENT.md) (N7) described the envelope as
+undefined/pending; that described the pre-ratification state and is
+superseded by the table above. Ratified targets are not qualified
+targets: capped-host numbers are quota-bound floors, and
+qualification on an uncapped host remains open (workload row below).
+
 ## Open release blockers
 
 | Gap | Evidence | What closes it | Decision or evidence needed |
 | --- | --- | --- | --- |
 | New-format evolution | The v1 contract and rollback procedure are declared in [FORMAT.md](FORMAT.md) and [OPERATIONS.md](OPERATIONS.md); a frozen v1 fixture regression is implemented. | For each future on-disk version, add an explicit versioned encoding, immutable fixture, migration/reader tests, and preserve v1 reading. | This is a future release obligation, not a current qualification blocker. |
-| Workload support envelope | Relaxed 10k/100k-file samples and three 10k-file durable single-writer/four-reader runs are recorded above, plus a 30-minute windowed soak that found and fixed a real commit-path O(files²) defect (`object_refs` index; apply now flat ~0.1 ms at ~4k files), and a mixed-workload pass (24k files: small-file, metadata-churn, four concurrent worldlines, near-capacity occupancy). | Define and publish an explicit support envelope; add crash/failure injection during load and larger durable datasets. | The measured profile still covers one writer and four readers at small-file sizes. Availability, RPO/RTO, trust model, latency limits, and service shape still need maintainer targets. |
-| Real storage power-loss evidence | A 44-case matrix now injects process kills at every durable boundary and models power-cut aftermath (lost tails, tears, lost dentries/renames) on the selected VM's ext4; acknowledged-write durability, no uncommitted resurrection, idempotent replay, and loud out-of-model failure all verified. It still does not remove power from physical devices or validate controller flush behavior. | Repeat controlled power-cut testing on the supported storage stack and verify recovery/restore outcomes. | Requires the selected hardware/filesystem configuration and a safe test environment. |
-| Deployment artifact provenance | [v0.1.161](https://github.com/NolanCotter/agentfs/releases/tag/agentfs-v0.1.161) shipped through the signed GitHub release gate. The downloaded binary matched the signed manifest (SHA-256 `04c9a922d6f20718f8d3cce49071fa811cb5f8dc77866119a84206eacfb7bec3`). Both hosts passed write, read and health checks. | Independent build reproducibility remains unproven. | Rebuild the tagged source with the recorded toolchain and build metadata in a clean environment, then compare binary hashes. Verify downloads with an independently trusted signer list. |
-| Deployment-specific recovery proof | The synthetic backup/restore drill and a 19-check clean-environment key/rollback drill (both custody modes, missing/wrong/retired keys, full rollback sequence with a real v0.1.138 binary) pass, but no drill against an actual deployment backup, key store, or target storage is evidenced here. | Restore a representative real backup into an isolated environment and validate the consuming application. | Requires a representative deployment and approval to use its backup/key path. |
+| Workload support envelope | Envelope *targets* are ratified/adopted (maintainer, 2026-12-14; table in [REFERENCE.md](../REFERENCE.md#verification)). Evidence remains capped-host measurements: relaxed 10k/100k-file samples and four 10k-file durable single-writer/four-reader runs recorded above, a 30-minute windowed soak that found and fixed a real commit-path O(files²) defect (`object_refs` index; apply now flat ~0.1 ms at ~4k files), and a mixed-workload pass (24k files: small-file, metadata-churn, four concurrent worldlines, near-capacity occupancy). Per the ratified decision, `.9` numbers are quota-bound floors, not envelope evidence. | Qualify against the ratified targets on an uncapped host; add crash/failure injection during load and larger durable datasets. | Maintainer targets now exist (adopted above); what is missing is measuring them on an uncapped host. Availability, RPO/RTO, trust model, and service shape still need maintainer targets. |
+| Real storage power-loss evidence | A 44-case matrix now injects process kills at every durable boundary and models power-cut aftermath (lost tails, tears, lost dentries/renames) on the selected VM's ext4; acknowledged-write durability, no uncommitted resurrection, idempotent replay, and loud out-of-model failure all verified. It still does not remove power from physical devices or validate controller flush behavior. A gated harness now exists (`scripts/qualification/powerloss_drill.py`: dm-flakey over a script-created loop file; hypervisor/smart-plug delegation; shared evidence schema) but no executed hardware run is recorded. | Execute controlled power-cut drills (dm-flakey in-guest, hypervisor cut, and/or smart-plug cut of a sacrificial device) on the supported storage stack and keep the evidence records showing recovery/restore outcomes. | Requires the selected hardware/filesystem configuration, root in-guest for dm-flakey, and a safe sacrificial test environment. |
+| Deployment artifact provenance | [v0.1.161](https://github.com/NolanCotter/agentfs/releases/tag/agentfs-v0.1.161) shipped through the signed GitHub release gate. The downloaded binary matched the signed manifest (SHA-256 `04c9a922d6f20718f8d3cce49071fa811cb5f8dc77866119a84206eacfb7bec3`). Both hosts passed write, read and health checks. A comparison harness now exists (`scripts/qualification/reproducible_build_compare.py`); no second clean rebuild has been compared yet. | Independent build reproducibility remains unproven. | Rebuild the tagged source with the recorded toolchain and build metadata in a clean environment, then record a `MATCH` from the comparison harness. Verify downloads with an independently trusted signer list. |
+| Deployment-specific recovery proof | The synthetic backup/restore drill and a 19-check clean-environment key/rollback drill (both custody modes, missing/wrong/retired keys, full rollback sequence with a real v0.1.138 binary) pass, but no drill against an actual deployment backup, key store, or target storage is evidenced here. A spec-driven deployment restore runner (`scripts/qualification/restore_drill.py`) and plan-only promotion/scheduling workflow (`wl_backup.py promote-plan`/`timer-plan`, `scripts/qualification/BACKUP_WORKFLOW.md`) now exist; the former is stub-proven only, and promotion remains a manual operator decision (no automatic election). | Restore a representative real backup into an isolated environment on target storage and validate the consuming application; keep the evidence record (recovery point, RTO, checks). | Requires a representative deployment and approval to use its backup/key path. |
+| Replication network-fault matrix (tc/netem) | SSH-relay transport faults (delay/cut/blackhole) and loopback+cross-host sync-SSH drills are evidenced in [CONTAINMENT.md](CONTAINMENT.md) N3; kernel-level packet loss/reorder is not. A tc/netem matrix runner now exists (`scripts/qualification/replication_fault_matrix.py`) with graceful `blocked` evidence when unprivileged; no privileged run is recorded. | Execute the matrix (root, dedicated test interface/veth) around a real replication workload per case and keep the evidence record. | Requires a privileged test host/interface; never apply profiles to a production or default-route interface; the runner refuses default-route interfaces even with exact confirmation. |
 
 ### Persistent-format inventory
 
@@ -238,12 +283,18 @@ read volumes modified by newer releases.
 
 **Not production-ready for general use.** The v1 backward-readability and
 backup-based rollback contract is now explicit and has a frozen regression
-fixture. Workload bounds, hardware durability evidence, signed/reproducible
-release artifacts, and deployment-specific restore proof remain open. The
-workload and recovery objectives still need targets or measured qualification.
+fixture, and the workload envelope targets are adopted (2026-12-14,
+[REFERENCE.md](../REFERENCE.md#verification)). Qualification against those
+targets, hardware durability evidence, signed/reproducible release
+artifacts, tc/netem replication-fault evidence, and deployment-specific
+restore proof remain open; the qualification harnesses added after the
+audit basis produce that evidence safely but do not substitute for it.
+Recovery objectives (RPO/RTO per deployment) still need measured
+qualification.
 
-The next gates are to define the workload envelope and complete durable-mode
-load, controlled storage-failure, and deployment-specific restore
-qualification. The v1 compatibility and rollback policy is adopted; future
-format changes must continue to pass the frozen fixture and add versioned
-fixtures for new encodings.
+The next gates are to qualify the ratified workload envelope on an uncapped
+host and complete durable-mode load, controlled storage-failure,
+network-fault, reproducibility, and deployment-specific restore
+qualification with kept evidence records. The v1 compatibility and rollback
+policy is adopted; future format changes must continue to pass the frozen
+fixture and add versioned fixtures for new encodings.

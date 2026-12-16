@@ -464,9 +464,10 @@ ext4-family backing store; other filesystems and operating systems are
 unsupported until drilled.
 
 The workload support envelope is **adopted** (maintainer-ratified
-2026-12-14, qualified on an uncapped 16-core NVMe host after the N7
-optimization leg — group-commit sync groups, lock-free read snapshots,
-bounded commit linger):
+2026-12-14 after the N7 optimization leg — group-commit sync groups,
+lock-free read snapshots, bounded commit linger). An uncapped host is the
+qualification reference; the targets below are adopted requirements, not yet
+evidence claims:
 
 | Metric | Adopted target |
 |---|---|
