@@ -53,6 +53,22 @@ struct FuseNode {
     /// drives the count to zero and the kernel kills the shared inode
     /// while other hard links still reference it.
     host_nlink: u32,
+    /// Parsed POSIX mode/uid/gid from `attrs` (`None` = absent or
+    /// unparsable, i.e. "use the default"). Valid only when
+    /// `posix_parsed`; `attr()` falls back to parsing the strings
+    /// directly when it is false, so a cache miss can only cost time,
+    /// never correctness. Refreshed by `refresh_posix_cache` at index
+    /// rebuilds, node construction, and attr mutations.
+    posix_mode: Option<u32>,
+    posix_uid: Option<u32>,
+    posix_gid: Option<u32>,
+    posix_parsed: bool,
+}
+
+fn parse_posix_attr(attrs: &BTreeMap<String, String>, key: &str, radix: u32) -> Option<u32> {
+    attrs
+        .get(key)
+        .and_then(|value| u32::from_str_radix(value, radix).ok())
 }
 
 impl FuseNode {
@@ -69,6 +85,12 @@ impl FuseNode {
             attrs: Arc::default(),
             children: BTreeMap::new(),
             host_nlink: 0,
+            posix_mode: None,
+            posix_uid: None,
+            posix_gid: None,
+            // Callers assign `attrs` after construction (explicit dir
+            // markers, native nodes); do not claim the empty map parsed.
+            posix_parsed: false,
         }
     }
 
@@ -81,7 +103,8 @@ impl FuseNode {
         path: String,
         attrs: impl Into<Arc<BTreeMap<String, String>>>,
     ) -> Self {
-        Self {
+        let attrs: Arc<BTreeMap<String, String>> = attrs.into();
+        let mut node = Self {
             ino,
             parent,
             kind: NodeKind::File,
@@ -90,10 +113,23 @@ impl FuseNode {
             modified_tx,
             mtime: SystemTime::now(),
             key: path,
-            attrs: attrs.into(),
+            attrs,
             children: BTreeMap::new(),
             host_nlink: 0,
-        }
+            posix_mode: None,
+            posix_uid: None,
+            posix_gid: None,
+            posix_parsed: false,
+        };
+        node.refresh_posix_cache();
+        node
+    }
+
+    fn refresh_posix_cache(&mut self) {
+        self.posix_mode = parse_posix_attr(&self.attrs, POSIX_MODE_ATTR, 8);
+        self.posix_uid = parse_posix_attr(&self.attrs, POSIX_UID_ATTR, 10);
+        self.posix_gid = parse_posix_attr(&self.attrs, POSIX_GID_ATTR, 10);
+        self.posix_parsed = true;
     }
 }
 
@@ -137,6 +173,23 @@ pub struct AgentFuse {
     worldline: String,
     nodes: Vec<FuseNode>,
     ino_index: HashMap<u64, usize>,
+    /// Derived indexes over `nodes`, rebuilt wholesale by
+    /// `rebuild_indexes` whenever the vec is replaced/shifted and
+    /// updated incrementally at push/replace sites. `key_index` lookups
+    /// verify the indexed node's key and fall back to a linear scan on
+    /// mismatch. The object/link/inode indexes rely on the audited
+    /// maintenance invariant; their scan fallbacks cover missing or
+    /// wholly mismatched entries, not incomplete sibling lists or counts.
+    /// `key_index` keeps the first node per key (matching `iter().find`
+    /// semantics); `object_nodes` lists every node sharing a non-zero
+    /// object (hard-link siblings, any kind); `object_link_counts` counts
+    /// only File/Fifo siblings, matching the historical `attr()` nlink
+    /// scan; `ino_nodes` lists every node sharing an inode (native hard
+    /// links).
+    key_index: HashMap<String, usize>,
+    object_nodes: HashMap<u64, Vec<usize>>,
+    object_link_counts: HashMap<u64, u32>,
+    ino_nodes: HashMap<u64, Vec<usize>>,
     inodes: InodeAllocator,
     omitted_conflicts: usize,
     writable: bool,
@@ -466,11 +519,15 @@ impl AgentFuse {
         let mut inodes = InodeAllocator::new();
         let (nodes, omitted_conflicts, ino_index) = build_nodes(files, &mut inodes, false);
         inodes.retain_nodes(&nodes);
-        Self {
+        let mut fs = Self {
             volume,
             worldline,
             nodes,
             ino_index,
+            key_index: HashMap::new(),
+            object_nodes: HashMap::new(),
+            object_link_counts: HashMap::new(),
+            ino_nodes: HashMap::new(),
             inodes,
             omitted_conflicts,
             writable: false,
@@ -483,6 +540,130 @@ impl AgentFuse {
             detached: BTreeMap::new(),
             inode_overrides: HashMap::new(),
             native_caches: None,
+        };
+        fs.rebuild_indexes();
+        fs
+    }
+
+    /// Rebuild every derived index from `nodes` (and refresh each
+    /// node's parsed-posix cache). Called after wholesale vec
+    /// replacement/shifts (`refresh`, `strip_native_nodes`,
+    /// `remove_leaf_node`, construction); push/replace sites maintain
+    /// the indexes incrementally via `index_pushed_node` /
+    /// `reindex_replaced_node`.
+    fn rebuild_indexes(&mut self) {
+        self.key_index.clear();
+        self.object_nodes.clear();
+        self.object_link_counts.clear();
+        self.ino_nodes.clear();
+        for (index, node) in self.nodes.iter_mut().enumerate() {
+            node.refresh_posix_cache();
+            self.key_index.entry(node.key.clone()).or_insert(index);
+            self.ino_nodes.entry(node.ino).or_default().push(index);
+            if node.object != 0 {
+                self.object_nodes
+                    .entry(node.object)
+                    .or_default()
+                    .push(index);
+                if matches!(node.kind, NodeKind::File | NodeKind::Fifo) {
+                    *self.object_link_counts.entry(node.object).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// Index a freshly pushed node at `index`. First-wins for the key
+    /// map, mirroring `iter().find` semantics if a duplicate key were
+    /// ever pushed.
+    fn index_pushed_node(&mut self, index: usize) {
+        let Some(node) = self.nodes.get(index) else {
+            return;
+        };
+        let key = node.key.clone();
+        let ino = node.ino;
+        let object = node.object;
+        let linkable = matches!(node.kind, NodeKind::File | NodeKind::Fifo);
+        self.key_index.entry(key).or_insert(index);
+        let ino_list = self.ino_nodes.entry(ino).or_default();
+        if !ino_list.contains(&index) {
+            ino_list.push(index);
+        }
+        if object != 0 {
+            let list = self.object_nodes.entry(object).or_default();
+            if !list.contains(&index) {
+                list.push(index);
+                if linkable {
+                    *self.object_link_counts.entry(object).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// Repair index contributions after `self.nodes[index]` was
+    /// replaced in place. Captures of the old key/ino/object/kind
+    /// must be taken before the replacement. Native refresh sites
+    /// keep key/ino/object (0) stable, making this a no-op there;
+    /// the general path keeps any unexpected change correct.
+    fn reindex_replaced_node(
+        &mut self,
+        index: usize,
+        old_key: &str,
+        old_ino: u64,
+        old_object: u64,
+        old_linkable: bool,
+    ) {
+        let Some(node) = self.nodes.get(index) else {
+            return;
+        };
+        let new_key = node.key.clone();
+        let new_ino = node.ino;
+        let new_object = node.object;
+        let new_linkable = matches!(node.kind, NodeKind::File | NodeKind::Fifo);
+        if old_key != new_key {
+            if self.key_index.get(old_key) == Some(&index) {
+                self.key_index.remove(old_key);
+            }
+            self.key_index.entry(new_key).or_insert(index);
+        }
+        if old_ino != new_ino {
+            if let Some(list) = self.ino_nodes.get_mut(&old_ino) {
+                list.retain(|&i| i != index);
+                if list.is_empty() {
+                    self.ino_nodes.remove(&old_ino);
+                }
+            }
+            let list = self.ino_nodes.entry(new_ino).or_default();
+            if !list.contains(&index) {
+                list.push(index);
+            }
+        }
+        if old_object != new_object || old_linkable != new_linkable {
+            if old_object != 0 {
+                if let Some(list) = self.object_nodes.get_mut(&old_object) {
+                    list.retain(|&i| i != index);
+                    if list.is_empty() {
+                        self.object_nodes.remove(&old_object);
+                    }
+                }
+                if old_linkable {
+                    match self.object_link_counts.get_mut(&old_object) {
+                        Some(count) if *count > 1 => *count -= 1,
+                        Some(_) => {
+                            self.object_link_counts.remove(&old_object);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if new_object != 0 {
+                let list = self.object_nodes.entry(new_object).or_default();
+                if !list.contains(&index) {
+                    list.push(index);
+                }
+                if new_linkable {
+                    *self.object_link_counts.entry(new_object).or_default() += 1;
+                }
+            }
         }
     }
 
@@ -502,6 +683,11 @@ impl AgentFuse {
         }
         self.nodes = nodes;
         self.ino_index = ino_index;
+        self.key_index.clear();
+        self.object_nodes.clear();
+        self.object_link_counts.clear();
+        self.ino_nodes.clear();
+        self.rebuild_indexes();
         self.omitted_conflicts = omitted_conflicts;
         self.apply_inode_overrides();
         self.append_detached_nodes();
@@ -582,8 +768,8 @@ impl AgentFuse {
 
     fn committed_file_size(&self, key: &str) -> u64 {
         if self.is_native_key(key) {
-            if let Some(node) = self.nodes.iter().find(|node| node.key == key) {
-                return node.size;
+            if let Some(index) = self.node_index_for_key(key) {
+                return self.nodes[index].size;
             }
             if let Some(path) = self.cache_path(key) {
                 if let Ok(metadata) = std::fs::symlink_metadata(&path) {
@@ -592,10 +778,8 @@ impl AgentFuse {
             }
             return 0;
         }
-        self.nodes
-            .iter()
-            .find(|node| node.key == key)
-            .map(|node| node.size)
+        self.node_index_for_key(key)
+            .map(|index| self.nodes[index].size)
             .or_else(|| {
                 self.volume
                     .list(&self.worldline, key)
@@ -733,10 +917,46 @@ impl AgentFuse {
 
     /// Object identity for `key`, if a node for it currently exists.
     fn object_for_key(&self, key: &str) -> Option<u64> {
-        self.nodes
-            .iter()
-            .find(|node| node.key == key)
-            .map(|node| node.object)
+        self.node_index_for_key(key)
+            .map(|index| self.nodes[index].object)
+    }
+
+    /// Indices of every node sharing the object behind `key`
+    /// (hard-link siblings included), or just `key`'s own node when
+    /// the object is missing/zero — exactly the historical
+    /// `update_object_*` matching rule. Correctness depends on complete
+    /// index maintenance; the full-scan fallback only covers cases where
+    /// the index does not contain `key` itself.
+    fn object_node_indices(&self, key: &str) -> Vec<usize> {
+        let object = self.object_for_key(key);
+        match object {
+            Some(object) if object != 0 => {
+                let own = self.node_index_for_key(key);
+                if let Some(list) = self.object_nodes.get(&object) {
+                    if own.is_some_and(|index| list.contains(&index)) {
+                        return list
+                            .iter()
+                            .copied()
+                            .filter(|&index| {
+                                self.nodes
+                                    .get(index)
+                                    .is_some_and(|node| node.object == object)
+                            })
+                            .collect();
+                    }
+                }
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| node.object == object)
+                    .map(|(index, _)| index)
+                    .collect()
+            }
+            _ => self
+                .node_index_for_key(key)
+                .into_iter()
+                .collect::<Vec<usize>>(),
+        }
     }
 
     /// Apply a size/tx update to every node sharing the object's identity
@@ -744,14 +964,9 @@ impl AgentFuse {
     /// truncate performed through one link is immediately visible through
     /// all of them instead of leaving sibling nodes with stale sizes.
     fn update_object_nodes(&mut self, key: &str, size: u64, modified_tx: u64) {
-        let object = self.object_for_key(key);
         let now = SystemTime::now();
-        for node in &mut self.nodes {
-            let same = match object {
-                Some(object) if object != 0 => node.object == object,
-                _ => node.key == key,
-            };
-            if same {
+        for index in self.object_node_indices(key) {
+            if let Some(node) = self.nodes.get_mut(index) {
                 node.size = size;
                 node.modified_tx = modified_tx;
                 node.mtime = now;
@@ -762,22 +977,24 @@ impl AgentFuse {
     /// Attr counterpart of `update_object_nodes` (chmod/chown/xattr changes
     /// made through one hard link apply to the shared object).
     fn update_object_attrs(&mut self, key: &str, changes: &BTreeMap<String, Option<String>>) {
-        let object = self.object_for_key(key);
-        for node in &mut self.nodes {
-            let same = match object {
-                Some(object) if object != 0 => node.object == object,
-                _ => node.key == key,
+        for index in self.object_node_indices(key) {
+            let Some(node) = self.nodes.get_mut(index) else {
+                continue;
             };
-            if same {
-                for (attr, value) in changes {
-                    match value {
-                        Some(value) => {
-                            Arc::make_mut(&mut node.attrs).insert(attr.clone(), value.clone());
-                        }
-                        None => {
-                            Arc::make_mut(&mut node.attrs).remove(attr);
-                        }
+            for (attr, value) in changes {
+                match value {
+                    Some(value) => {
+                        Arc::make_mut(&mut node.attrs).insert(attr.clone(), value.clone());
                     }
+                    None => {
+                        Arc::make_mut(&mut node.attrs).remove(attr);
+                    }
+                }
+                if matches!(
+                    attr.as_str(),
+                    POSIX_MODE_ATTR | POSIX_UID_ATTR | POSIX_GID_ATTR
+                ) {
+                    node.refresh_posix_cache();
                 }
             }
         }
@@ -812,10 +1029,8 @@ impl AgentFuse {
             return Ok(());
         };
         let mut logical_size = self
-            .nodes
-            .iter()
-            .find(|node| node.key == key)
-            .map(|node| node.size)
+            .node_index_for_key(key)
+            .map(|index| self.nodes[index].size)
             .unwrap_or(0);
         let mut modified_tx = 0u64;
         let mut merged = coalesce_writes(dirty.writes);
@@ -917,6 +1132,10 @@ impl AgentFuse {
             .enumerate()
             .map(|(index, node)| (node.ino, index))
             .collect();
+        // Inodes changed under stable keys/objects: ino_nodes must
+        // follow. A full rebuild is the same cost class as the
+        // ino_index rebuild above and only runs on rename paths.
+        self.rebuild_indexes();
     }
 
     fn subtree_key_inodes(&self, root: u64) -> Vec<(String, u64)> {
@@ -966,6 +1185,7 @@ impl AgentFuse {
                 key,
                 BTreeMap::new(),
             ));
+            self.index_pushed_node(index);
             self.ino_index.insert(ino, index);
         }
     }
@@ -1169,8 +1389,20 @@ impl AgentFuse {
     fn attr(&self, ino: u64, node: &FuseNode) -> FileAttr {
         let default_uid = unsafe { libc::getuid() };
         let default_gid = unsafe { libc::getgid() };
-        let uid = Self::numeric_attr(node, POSIX_UID_ATTR, default_uid, 10);
-        let gid = Self::numeric_attr(node, POSIX_GID_ATTR, default_gid, 10);
+        // Use the parsed-posix cache when present; it is refreshed on
+        // every attr mutation, and the fallback below is the exact
+        // historical parse for nodes built outside those paths.
+        let (cached_mode, cached_uid, cached_gid) = if node.posix_parsed {
+            (node.posix_mode, node.posix_uid, node.posix_gid)
+        } else {
+            (
+                parse_posix_attr(&node.attrs, POSIX_MODE_ATTR, 8),
+                parse_posix_attr(&node.attrs, POSIX_UID_ATTR, 10),
+                parse_posix_attr(&node.attrs, POSIX_GID_ATTR, 10),
+            )
+        };
+        let uid = cached_uid.unwrap_or(default_uid);
+        let gid = cached_gid.unwrap_or(default_gid);
         let time = node.mtime;
         let directory_links = node
             .children
@@ -1210,22 +1442,31 @@ impl AgentFuse {
                     (NodeKind::Fifo, true) => 0o644,
                     (NodeKind::Fifo, false) => 0o444,
                 };
-                Self::numeric_attr(node, POSIX_MODE_ATTR, default, 8) as u16
+                cached_mode.unwrap_or(default) as u16
             },
             nlink: match node.kind {
                 NodeKind::Directory => 2 + directory_links,
                 NodeKind::Symlink => 1,
                 NodeKind::File | NodeKind::Fifo if node.host_nlink != 0 => node.host_nlink,
-                NodeKind::File | NodeKind::Fifo => self
-                    .nodes
-                    .iter()
-                    .filter(|other| {
-                        matches!(other.kind, NodeKind::File | NodeKind::Fifo)
-                            && other.object == node.object
-                            && node.object != 0
-                    })
-                    .count()
-                    .max(1) as u32,
+                NodeKind::File | NodeKind::Fifo if node.object == 0 => 1,
+                NodeKind::File | NodeKind::Fifo => {
+                    match self.object_link_counts.get(&node.object) {
+                        // The indexed count is maintained at every push /
+                        // replace / rebuild site. A missing entry (node
+                        // built outside the tree, e.g. a getattr fallback)
+                        // falls back to the historical full scan.
+                        Some(count) => (*count).max(1),
+                        None => self
+                            .nodes
+                            .iter()
+                            .filter(|other| {
+                                matches!(other.kind, NodeKind::File | NodeKind::Fifo)
+                                    && other.object == node.object
+                            })
+                            .count()
+                            .max(1) as u32,
+                    }
+                }
             },
             uid,
             gid,
@@ -1260,7 +1501,45 @@ impl AgentFuse {
     }
 
     fn node_index_for_key(&self, key: &str) -> Option<usize> {
+        if let Some(&index) = self.key_index.get(key) {
+            if self.nodes.get(index).is_some_and(|node| node.key == key) {
+                return Some(index);
+            }
+            // Stale entry: fall through to the authoritative scan.
+        }
         self.nodes.iter().position(|node| node.key == key)
+    }
+
+    /// Every node index sharing `ino` (native hard links), verified
+    /// against the live nodes. Correctness depends on complete index
+    /// maintenance; the linear-scan fallback only covers a wholly missing
+    /// or mismatched inode entry, not a partially incomplete sibling list.
+    fn node_indices_for_ino(&self, ino: u64) -> Vec<usize> {
+        match self.ino_nodes.get(&ino) {
+            Some(list) if !list.is_empty() => {
+                let verified: Vec<usize> = list
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.nodes.get(index).is_some_and(|node| node.ino == ino))
+                    .collect();
+                if !verified.is_empty() {
+                    return verified;
+                }
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| node.ino == ino)
+                    .map(|(index, _)| index)
+                    .collect()
+            }
+            _ => self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.ino == ino)
+                .map(|(index, _)| index)
+                .collect(),
+        }
     }
 
     fn file_size_for_key(&self, key: &str, fh: u64) -> u64 {
@@ -1290,21 +1569,29 @@ impl AgentFuse {
     /// revalidation receives the truth.
     fn propagate_native_metadata(&mut self, ino: u64, metadata: &std::fs::Metadata, skip: usize) {
         let siblings: Vec<usize> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(position, node)| node.ino == ino && *position != skip)
-            .map(|(position, _)| position)
+            .node_indices_for_ino(ino)
+            .into_iter()
+            .filter(|&position| position != skip)
             .collect();
         for sibling in siblings {
             let sibling_parent = self.nodes[sibling].parent;
             let sibling_children = self.nodes[sibling].children.clone();
             let sibling_key = self.nodes[sibling].key.clone();
+            let sibling_object = self.nodes[sibling].object;
+            let sibling_linkable =
+                matches!(self.nodes[sibling].kind, NodeKind::File | NodeKind::Fifo);
             if let Some(mut refreshed) =
-                native_fuse_node(ino, sibling_parent, sibling_key, metadata)
+                native_fuse_node(ino, sibling_parent, sibling_key.clone(), metadata)
             {
                 refreshed.children = sibling_children;
                 self.nodes[sibling] = refreshed;
+                self.reindex_replaced_node(
+                    sibling,
+                    &sibling_key,
+                    ino,
+                    sibling_object,
+                    sibling_linkable,
+                );
             }
         }
     }
@@ -1330,9 +1617,16 @@ impl AgentFuse {
         if let Some(&existing_index) = self.nodes[parent_index].children.get(name) {
             let ino = self.nodes[existing_index].ino;
             let children = self.nodes[existing_index].children.clone();
+            let old_key = self.nodes[existing_index].key.clone();
+            let old_object = self.nodes[existing_index].object;
+            let old_linkable = matches!(
+                self.nodes[existing_index].kind,
+                NodeKind::File | NodeKind::Fifo
+            );
             if let Some(mut node) = native_fuse_node(ino, parent_ino, key.to_string(), metadata) {
                 node.children = children;
                 self.nodes[existing_index] = node;
+                self.reindex_replaced_node(existing_index, &old_key, ino, old_object, old_linkable);
                 self.propagate_native_metadata(ino, metadata, existing_index);
                 return true;
             }
@@ -1370,6 +1664,7 @@ impl AgentFuse {
         };
         let index = self.nodes.len();
         self.nodes.push(node);
+        self.index_pushed_node(index);
         self.nodes[parent_index]
             .children
             .insert(name.to_string(), index);
@@ -1398,9 +1693,13 @@ impl AgentFuse {
         let ino = self.nodes[index].ino;
         let parent_ino = self.nodes[index].parent;
         let children = self.nodes[index].children.clone();
+        let old_key = self.nodes[index].key.clone();
+        let old_object = self.nodes[index].object;
+        let old_linkable = matches!(self.nodes[index].kind, NodeKind::File | NodeKind::Fifo);
         if let Some(mut node) = native_fuse_node(ino, parent_ino, key.to_string(), metadata) {
             node.children = children;
             self.nodes[index] = node;
+            self.reindex_replaced_node(index, &old_key, ino, old_object, old_linkable);
         }
         // Hard links share one inode and one host file: refresh every
         // sibling, not just the resolved key, so no node can hand the
@@ -1507,6 +1806,7 @@ impl AgentFuse {
             .enumerate()
             .map(|(index, node)| (node.ino, index))
             .collect();
+        self.rebuild_indexes();
     }
 
     fn rebuild_native_nodes(&mut self) {
@@ -1544,6 +1844,8 @@ impl AgentFuse {
             .enumerate()
             .map(|(position, node)| (node.ino, position))
             .collect();
+        // `Vec::remove` shifted every following index.
+        self.rebuild_indexes();
     }
 
     fn rename_native(&self, source: &str, target: &str) -> std::io::Result<()> {
@@ -1759,6 +2061,7 @@ fn native_fuse_node(
     );
     Arc::make_mut(&mut node.attrs).insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
     Arc::make_mut(&mut node.attrs).insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
+    node.refresh_posix_cache();
     Some(node)
 }
 
@@ -2268,10 +2571,9 @@ impl Filesystem for AgentFuse {
                     // revalidation cannot resurrect a stale count.
                     if let Some(shared_ino) = shared_ino {
                         let sibling_keys: Vec<String> = self
-                            .nodes
-                            .iter()
-                            .filter(|node| node.ino == shared_ino)
-                            .map(|node| node.key.clone())
+                            .node_indices_for_ino(shared_ino)
+                            .into_iter()
+                            .map(|index| self.nodes[index].key.clone())
                             .collect();
                         for sibling_key in sibling_keys {
                             self.update_native_node(&sibling_key);
@@ -3843,6 +4145,7 @@ impl AgentFuse {
             file.path,
             file.attrs,
         ));
+        self.index_pushed_node(index);
         Ok(())
     }
 }
@@ -4066,6 +4369,238 @@ mod tests {
             .iter()
             .any(|node| node.key == "crates/foo/node_modules/pkg/index.js"));
         assert!(fs.nodes.iter().any(|node| node.key == "src/main.rs"));
+    }
+
+    fn assert_indexes_consistent(fs: &AgentFuse) {
+        use std::collections::{HashMap, HashSet};
+        let mut first_key: HashMap<&str, usize> = HashMap::new();
+        let mut objects: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut inos: HashMap<u64, HashSet<usize>> = HashMap::new();
+        for (index, node) in fs.nodes.iter().enumerate() {
+            first_key.entry(node.key.as_str()).or_insert(index);
+            inos.entry(node.ino).or_default().insert(index);
+            if node.object != 0 {
+                objects.entry(node.object).or_default().insert(index);
+                if matches!(node.kind, super::NodeKind::File | super::NodeKind::Fifo) {
+                    *counts.entry(node.object).or_default() += 1;
+                }
+            }
+        }
+        assert_eq!(fs.key_index.len(), first_key.len(), "key_index size");
+        for (key, index) in &first_key {
+            assert_eq!(fs.key_index.get(*key), Some(index), "key_index[{key}]");
+            assert_eq!(fs.node_index_for_key(key), Some(*index));
+        }
+        assert_eq!(fs.object_nodes.len(), objects.len(), "object_nodes size");
+        for (object, indices) in &objects {
+            let indexed: HashSet<usize> = fs.object_nodes[object].iter().copied().collect();
+            assert_eq!(&indexed, indices, "object_nodes[{object}]");
+        }
+        assert_eq!(fs.object_link_counts, counts, "object_link_counts");
+        assert_eq!(fs.ino_nodes.len(), inos.len(), "ino_nodes size");
+        for (ino, indices) in &inos {
+            let indexed: HashSet<usize> = fs.ino_nodes[ino].iter().copied().collect();
+            assert_eq!(&indexed, indices, "ino_nodes[{ino}]");
+        }
+    }
+
+    fn posix_file(path: &str, object: u64, mode: &str, uid: &str, gid: &str) -> FileInfo {
+        let mut file = info(path);
+        file.object = object;
+        file.attrs
+            .insert(super::POSIX_MODE_ATTR.to_string(), mode.to_string());
+        file.attrs
+            .insert(super::POSIX_UID_ATTR.to_string(), uid.to_string());
+        file.attrs
+            .insert(super::POSIX_GID_ATTR.to_string(), gid.to_string());
+        file
+    }
+
+    #[test]
+    fn key_and_object_indexes_track_hard_links_and_attrs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let files = vec![
+            posix_file("a", 42, "600", "1234", "2345"),
+            posix_file("b", 42, "600", "1234", "2345"),
+            posix_file("c", 43, "644", "1234", "2345"),
+            posix_file("sub/e", 44, "644", "1234", "2345"),
+        ];
+        let mut fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
+        assert_indexes_consistent(&fs);
+        assert_eq!(fs.object_for_key("a"), Some(42));
+        assert_eq!(fs.object_for_key("b"), Some(42));
+
+        let a_index = fs.node_index_for_key("a").unwrap();
+        let (a_ino, a_node) = (fs.nodes[a_index].ino, &fs.nodes[a_index]);
+        let attr = fs.attr(a_ino, a_node);
+        assert_eq!(attr.nlink, 2, "hard-linked pair");
+        assert_eq!(attr.perm, 0o600);
+        assert_eq!(attr.uid, 1234);
+        assert_eq!(attr.gid, 2345);
+        let c_index = fs.node_index_for_key("c").unwrap();
+        assert_eq!(fs.attr(fs.nodes[c_index].ino, &fs.nodes[c_index]).nlink, 1);
+
+        // Size/tx updates follow the object to every hard link.
+        fs.update_object_nodes("a", 99, 7);
+        for key in ["a", "b"] {
+            let index = fs.node_index_for_key(key).unwrap();
+            assert_eq!(fs.nodes[index].size, 99, "{key} size");
+            assert_eq!(fs.nodes[index].modified_tx, 7, "{key} tx");
+        }
+        assert_eq!(fs.nodes[fs.node_index_for_key("c").unwrap()].size, 1);
+
+        // Attr updates follow too, and refresh the parsed cache:
+        // removing uid must restore the process default, not the
+        // stale cached 1234.
+        let changes = BTreeMap::from([
+            (super::POSIX_MODE_ATTR.to_string(), Some("644".to_string())),
+            (super::POSIX_UID_ATTR.to_string(), None),
+        ]);
+        fs.update_object_attrs("b", &changes);
+        for key in ["a", "b"] {
+            let index = fs.node_index_for_key(key).unwrap();
+            let attr = fs.attr(fs.nodes[index].ino, &fs.nodes[index]);
+            assert_eq!(attr.perm, 0o644, "{key} perm after chmod via sibling");
+            assert_eq!(attr.uid, unsafe { libc::getuid() }, "{key} uid default");
+            assert_eq!(attr.gid, 2345, "{key} gid unchanged");
+        }
+        assert_indexes_consistent(&fs);
+
+        // Leaf removal shifts vec indices; every index must follow.
+        fs.remove_leaf_node("c");
+        assert_eq!(fs.node_index_for_key("c"), None);
+        assert!(fs.node_index_for_key("sub/e").is_some());
+        assert_indexes_consistent(&fs);
+
+        fs.remove_leaf_node("a");
+        let b_index = fs.node_index_for_key("b").unwrap();
+        assert_eq!(
+            fs.attr(fs.nodes[b_index].ino, &fs.nodes[b_index]).nlink,
+            1,
+            "last remaining link"
+        );
+        assert_indexes_consistent(&fs);
+    }
+
+    #[test]
+    fn dirty_writes_visible_through_hard_link_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "src", b"hello".to_vec()).unwrap();
+        volume.hard_link("main", "src", "dst").unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        assert_indexes_consistent(&fs);
+        assert_eq!(fs.object_for_key("src"), fs.object_for_key("dst"));
+        assert_ne!(fs.object_for_key("src"), Some(0));
+
+        fs.queue_write("src".into(), 5, b"!").unwrap();
+        let committed = fs.committed_file_size("dst");
+        assert_eq!(committed, 5);
+        assert_eq!(fs.logical_size("dst", committed), 6);
+        assert_eq!(
+            fs.read_with_dirty("dst", 0, 6, committed).unwrap(),
+            b"hello!"
+        );
+        fs.flush_dirty("src").unwrap();
+        let reader = Volume::open_read_only(&root).unwrap();
+        assert_eq!(reader.get("main", "dst").unwrap(), b"hello!");
+    }
+
+    #[test]
+    fn native_indexes_survive_refresh_and_leaf_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "src/main.rs", b"code".to_vec()).unwrap();
+        drop(volume);
+
+        let cache_root = temp.path().join("caches");
+        let branch = cache_root.join("main");
+        std::fs::create_dir_all(branch.join("target/debug")).unwrap();
+        std::fs::write(branch.join("target/debug/one"), b"12345").unwrap();
+        std::fs::hard_link(
+            branch.join("target/debug/one"),
+            branch.join("target/debug/two"),
+        )
+        .unwrap();
+
+        let volume = Volume::open(&root).unwrap();
+        let mut fs = AgentFuse::writable_snapshot_with_native_caches(
+            std::sync::Arc::new(volume),
+            "main",
+            &cache_root,
+        )
+        .unwrap();
+        assert_indexes_consistent(&fs);
+        let one = fs.node_index_for_key("target/debug/one").unwrap();
+        let ino = fs.nodes[one].ino;
+        assert_eq!(fs.node_indices_for_ino(ino).len(), 2, "host hard links");
+        assert_eq!(fs.attr(ino, &fs.nodes[one]).nlink, 2);
+
+        // External growth propagates to the sibling through the index.
+        std::fs::write(branch.join("target/debug/one"), b"123456789").unwrap();
+        fs.update_native_node("target/debug/one");
+        assert_indexes_consistent(&fs);
+        for key in ["target/debug/one", "target/debug/two"] {
+            let index = fs.node_index_for_key(key).unwrap();
+            assert_eq!(fs.nodes[index].size, 9, "{key} propagated size");
+        }
+
+        fs.remove_leaf_node("target/debug/two");
+        assert_eq!(fs.node_index_for_key("target/debug/two"), None);
+        assert_eq!(fs.node_indices_for_ino(ino).len(), 1);
+        assert!(fs.node_index_for_key("src/main.rs").is_some());
+        assert_indexes_consistent(&fs);
+    }
+
+    /// Ignored micro-benchmark for the metadata hot paths (`attr`
+    /// link-count scan, key->object lookups). Run explicitly:
+    /// `forge test --lib fuse::tests::bench_metadata_hot_paths -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_metadata_hot_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let files: Vec<FileInfo> = (0..20_000u64)
+            .map(|i| {
+                let mut file = info(&format!("dir/file{i}"));
+                file.object = 100_000 + i;
+                file.attrs
+                    .insert(super::POSIX_MODE_ATTR.to_string(), "755".to_string());
+                file.attrs
+                    .insert(super::POSIX_UID_ATTR.to_string(), "1000".to_string());
+                file.attrs
+                    .insert(super::POSIX_GID_ATTR.to_string(), "1000".to_string());
+                file
+            })
+            .collect();
+        let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
+        let inos: Vec<u64> = fs.nodes.iter().map(|node| node.ino).collect();
+        let start = std::time::Instant::now();
+        let mut total = 0u64;
+        for ino in inos.iter().cycle().take(20_000) {
+            let node = fs.node(*ino).unwrap();
+            total += fs.attr(*ino, node).nlink as u64;
+        }
+        let attr_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        for i in 0..20_000u64 {
+            total += fs.object_for_key(&format!("dir/file{i}")).unwrap_or(0);
+        }
+        let key_elapsed = start.elapsed();
+        eprintln!(
+            "bench_metadata_hot_paths: nodes={} attr20k={attr_elapsed:?} key20k={key_elapsed:?} total={total}",
+            fs.nodes.len()
+        );
     }
 
     #[test]
