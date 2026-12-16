@@ -8228,3 +8228,42 @@ fn wal_prune_pins_unbackfilled_journal2_segments() {
     assert_eq!(reopened.get("main", "a").unwrap(), b"two");
     assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
 }
+
+/// `list_children` groups by immediate name in sorted-by-name order even
+/// when path order interleaves runs (`a`, `a.txt`, `a/b` — `.` sorts
+/// before `/`): split runs merge descendant counts and the unique exact
+/// entry survives.
+#[test]
+fn list_children_groups_interleaved_prefix_names() {
+    let (_temp, v) = new_volume();
+    v.put_batch(
+        "main",
+        vec![
+            WriteFile::new("a", b"leaf".to_vec()),
+            WriteFile::new("a.txt", b"text".to_vec()),
+            WriteFile::new("a/b", b"under".to_vec()),
+            WriteFile::new("a/c", b"under2".to_vec()),
+            WriteFile::new("b", b"bee".to_vec()),
+        ],
+    )
+    .unwrap();
+    let (self_file, children) = v.list_children("main", "").unwrap();
+    assert!(self_file.is_none());
+    let summary: Vec<(&str, bool, usize)> = children
+        .iter()
+        .map(|c| (c.name.as_str(), c.file.is_some(), c.descendants))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("a", true, 2), ("a.txt", true, 0), ("b", true, 0)]
+    );
+    assert_eq!(children[0].file.as_ref().unwrap().path, "a");
+
+    let (self_file, children) = v.list_children("main", "a").unwrap();
+    assert_eq!(self_file.unwrap().path, "a");
+    let names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["b", "c"]);
+    assert!(children
+        .iter()
+        .all(|c| c.file.is_some() && c.descendants == 0));
+}
