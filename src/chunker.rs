@@ -169,17 +169,25 @@ impl StreamingChunker {
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut completed = Vec::new();
-        for byte in bytes {
+        // The rolling boundary calculation is inherently byte-serial, but the
+        // input copy is not. Scan positions first and append whole slices to
+        // the current chunk instead of pushing every byte individually.
+        let mut unflushed = 0usize;
+        for (index, byte) in bytes.iter().enumerate() {
             self.rolling.push(*byte);
-            self.current.push(*byte);
-            let len = self.current.len();
+            let len = self.current.len() + (index + 1 - unflushed);
             let boundary = len >= MAX_CHUNK_SIZE
                 || (len >= MIN_CHUNK_SIZE && self.rolling.hash & CDC_MASK == CDC_MASK);
             if boundary {
+                self.current.extend_from_slice(&bytes[unflushed..=index]);
                 completed.push(std::mem::take(&mut self.current));
                 self.rolling = RollingWindow::new();
                 self.current = Vec::with_capacity(CHUNK_SIZE);
+                unflushed = index + 1;
             }
+        }
+        if unflushed < bytes.len() {
+            self.current.extend_from_slice(&bytes[unflushed..]);
         }
         completed
     }

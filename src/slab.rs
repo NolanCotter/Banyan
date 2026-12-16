@@ -219,47 +219,518 @@ pub(crate) fn encode_entry_header(
     header
 }
 
+/// HChaCha20 as used by the XChaCha20 construction. OpenSSL provides a
+/// fast constant-time ChaCha20-Poly1305 implementation but not the
+/// extended-nonce wrapper, so derive the subkey exactly as XChaCha20
+/// specifies and use OpenSSL for the hot data path.
+fn hchacha20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
+    fn quarter_round(a: usize, b: usize, c: usize, d: usize, state: &mut [u32; 16]) {
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] ^= state[a];
+        state[d] = state[d].rotate_left(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] ^= state[c];
+        state[b] = state[b].rotate_left(12);
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] ^= state[a];
+        state[d] = state[d].rotate_left(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] ^= state[c];
+        state[b] = state[b].rotate_left(7);
+    }
+
+    let mut state = [0u32; 16];
+    // The constants are the four little-endian words of "expand 32-byte k".
+    state[0] = u32::from_le_bytes(*b"expa");
+    state[1] = u32::from_le_bytes(*b"nd 3");
+    state[2] = u32::from_le_bytes(*b"2-by");
+    state[3] = u32::from_le_bytes(*b"te k");
+    for (word, chunk) in state[4..12].iter_mut().zip(key.chunks_exact(4)) {
+        *word = u32::from_le_bytes(chunk.try_into().expect("slice len"));
+    }
+    for (word, chunk) in state[12..16].iter_mut().zip(input.chunks_exact(4)) {
+        *word = u32::from_le_bytes(chunk.try_into().expect("slice len"));
+    }
+    for _ in 0..10 {
+        quarter_round(0, 4, 8, 12, &mut state);
+        quarter_round(1, 5, 9, 13, &mut state);
+        quarter_round(2, 6, 10, 14, &mut state);
+        quarter_round(3, 7, 11, 15, &mut state);
+        quarter_round(0, 5, 10, 15, &mut state);
+        quarter_round(1, 6, 11, 12, &mut state);
+        quarter_round(2, 7, 8, 13, &mut state);
+        quarter_round(3, 4, 9, 14, &mut state);
+    }
+    let mut output = [0u8; 32];
+    for (chunk, word) in output[..16].chunks_exact_mut(4).zip(&state[..4]) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    for (chunk, word) in output[16..].chunks_exact_mut(4).zip(&state[12..]) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    output
+}
+
+fn xchacha20_openssl_parts(key: &[u8; 32], nonce: &[u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let subkey = hchacha20(key, nonce[..16].try_into().expect("slice len"));
+    let mut iv = [0u8; 12];
+    iv[4..].copy_from_slice(&nonce[16..]);
+    (subkey, iv)
+}
+
+thread_local! {
+    // EVP context creation dominates small-chunk encryption on OpenSSL 3
+    // (roughly matching the cost of encrypting a 4 KiB chunk). Contexts are
+    // stateful, so cache one per thread and explicitly reinitialize key+nonce
+    // for every chunk. Rayon workers therefore each build at most one context
+    // per batch rather than one per chunk.
+    static XCHACHA_ENCRYPT_CTX: std::cell::RefCell<Option<openssl::cipher_ctx::CipherCtx>> =
+        const { std::cell::RefCell::new(None) };
+    static XCHACHA_DECRYPT_CTX: std::cell::RefCell<Option<openssl::cipher_ctx::CipherCtx>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn openssl_chunk_error(message: &str) -> Error {
+    Error::InvalidInput(message.into())
+}
+
+/// XChaCha20-Poly1305 requires nonce uniqueness, not nonce secrecy or
+/// randomness. Generate one 96-bit process-local random identity, mix in the
+/// live pid (so forked writers cannot continue the same sequence), and use a
+/// process-wide atomic counter for the low 64 bits. Two writers that share one
+/// volume key therefore have the same collision resistance as random nonces
+/// across processes, while a single writer pays one getrandom syscall per
+/// process instead of one per chunk.
+static NONCE_PROCESS_RANDOM: std::sync::OnceLock<std::result::Result<[u8; 12], std::io::Error>> =
+    std::sync::OnceLock::new();
+static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_xchacha_nonce() -> Result<[u8; 24]> {
+    let process_random = NONCE_PROCESS_RANDOM.get_or_init(|| {
+        let mut random = [0u8; 12];
+        let mut filled = 0usize;
+        while filled < random.len() {
+            match rustix::rand::getrandom(
+                &mut random[filled..],
+                rustix::rand::GetRandomFlags::empty(),
+            ) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "getrandom returned no nonce bytes",
+                    ));
+                }
+                Ok(count) => filled += count,
+                Err(error) => return Err(std::io::Error::from(error)),
+            }
+        }
+        Ok(random)
+    });
+    let process_random = process_random
+        .as_ref()
+        .map_err(|error| Error::Io(std::io::Error::new(error.kind(), error.to_string())))?;
+    let mut nonce = [0u8; 24];
+    nonce[..12].copy_from_slice(process_random);
+    nonce[12..16].copy_from_slice(&std::process::id().to_le_bytes());
+    nonce[16..].copy_from_slice(
+        &NONCE_COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    Ok(nonce)
+}
+
+fn evp_len(len: usize) -> Result<std::ffi::c_int> {
+    std::ffi::c_int::try_from(len)
+        .map_err(|_| openssl_chunk_error("chunk too large for OpenSSL EVP"))
+}
+
+/// Write one encryption update into raw spare vector capacity. Keeping this
+/// behind raw pointers avoids the otherwise redundant zero-initialisation of
+/// every ciphertext byte before OpenSSL immediately overwrites it.
+fn evp_encrypt_update_raw(
+    ctx: &mut openssl::cipher_ctx::CipherCtx,
+    input: &[u8],
+    output: *mut u8,
+) -> Result<usize> {
+    use foreign_types::ForeignType;
+    let mut written = 0 as std::ffi::c_int;
+    let input_len = evp_len(input.len())?;
+    // SAFETY: `output` must point at writable capacity large enough for this
+    // input plus the cipher's update slack (the caller reserves that space).
+    // OpenSSL writes through the raw pointer before the Vec length is
+    // advanced; no Rust reference to uninitialised bytes is created.
+    let rc = unsafe {
+        openssl_sys::EVP_EncryptUpdate(
+            ctx.as_ptr(),
+            output,
+            &mut written,
+            input.as_ptr(),
+            input_len,
+        )
+    };
+    if rc != 1 || written < 0 || written as usize > input.len() {
+        return Err(openssl_chunk_error("chunk encryption failed"));
+    }
+    Ok(written as usize)
+}
+
+fn evp_encrypt_final_raw(
+    ctx: &mut openssl::cipher_ctx::CipherCtx,
+    output: *mut u8,
+) -> Result<usize> {
+    use foreign_types::ForeignType;
+    let mut written = 0 as std::ffi::c_int;
+    // SAFETY: same output-capacity contract as `evp_encrypt_update_raw`;
+    // finalization writes at most one cipher block for this AEAD.
+    let rc = unsafe { openssl_sys::EVP_EncryptFinal_ex(ctx.as_ptr(), output, &mut written) };
+    if rc != 1 || written < 0 {
+        return Err(openssl_chunk_error("chunk encryption failed"));
+    }
+    Ok(written as usize)
+}
+
+fn evp_decrypt_update_raw(
+    ctx: &mut openssl::cipher_ctx::CipherCtx,
+    input: &[u8],
+    output: *mut u8,
+) -> Result<usize> {
+    use foreign_types::ForeignType;
+    let mut written = 0 as std::ffi::c_int;
+    let input_len = evp_len(input.len())?;
+    // SAFETY: `output` must point at writable capacity large enough for this
+    // ciphertext plus the cipher's update slack. Authentication failure is
+    // reported before the Vec length is advanced, so plaintext written here is
+    // never exposed after a tag mismatch.
+    let rc = unsafe {
+        openssl_sys::EVP_DecryptUpdate(
+            ctx.as_ptr(),
+            output,
+            &mut written,
+            input.as_ptr(),
+            input_len,
+        )
+    };
+    if rc != 1 || written < 0 || written as usize > input.len() {
+        return Err(openssl_chunk_error("chunk authentication failed"));
+    }
+    Ok(written as usize)
+}
+
+fn evp_decrypt_final_raw(
+    ctx: &mut openssl::cipher_ctx::CipherCtx,
+    output: *mut u8,
+) -> Result<usize> {
+    use foreign_types::ForeignType;
+    let mut written = 0 as std::ffi::c_int;
+    // SAFETY: same output-capacity contract as `evp_decrypt_update_raw`; the
+    // caller advances the Vec length only when this authentication-finalizing
+    // call succeeds.
+    let rc = unsafe { openssl_sys::EVP_DecryptFinal_ex(ctx.as_ptr(), output, &mut written) };
+    if rc != 1 || written < 0 {
+        return Err(openssl_chunk_error("chunk authentication failed"));
+    }
+    Ok(written as usize)
+}
+
+fn xchacha20_encrypt_pieces_openssl_into(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    plaintext_pieces: &[&[u8]],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let (subkey, iv) = xchacha20_openssl_parts(key, nonce);
+    let plaintext_len = plaintext_pieces
+        .iter()
+        .try_fold(0usize, |sum, piece| sum.checked_add(piece.len()))
+        .ok_or_else(|| openssl_chunk_error("chunk plaintext length overflow"))?;
+    let ciphertext_start = output.len();
+    let cipher = openssl::cipher::Cipher::chacha20_poly1305();
+    // Reserve one cipher-block of finalize slack without zeroing it. The raw
+    // EVP calls below publish initialized bytes into spare capacity; advancing
+    // the Vec length only after they succeed removes a full ciphertext-sized
+    // memset from every encrypted chunk.
+    let required = ciphertext_start
+        .checked_add(plaintext_len)
+        .and_then(|len| len.checked_add(cipher.block_size()))
+        .ok_or_else(|| openssl_chunk_error("chunk ciphertext length overflow"))?;
+    output.reserve(required.saturating_sub(output.len()));
+
+    XCHACHA_ENCRYPT_CTX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let mut ctx = openssl::cipher_ctx::CipherCtx::new()
+                .map_err(|_| openssl_chunk_error("chunk encryption unavailable"))?;
+            ctx.encrypt_init(Some(cipher), None, None)
+                .map_err(|_| openssl_chunk_error("chunk encryption key rejected"))?;
+            *slot = Some(ctx);
+        }
+        let ctx = slot.as_mut().expect("initialized encryption context");
+        ctx.encrypt_init(None, Some(&subkey), Some(&iv))
+            .map_err(|_| openssl_chunk_error("chunk encryption key rejected"))?;
+        // Match encrypt_aead's empty-AAD sequence exactly, even though an
+        // empty update is a no-op for the authentication state.
+        ctx.cipher_update(b"", None)
+            .map_err(|_| openssl_chunk_error("chunk encryption failed"))?;
+        let mut offset = ciphertext_start;
+        for piece in plaintext_pieces {
+            // SAFETY: `offset` starts at the existing initialized length and
+            // every preceding EVP write succeeded. `reserve` above provides at
+            // least plaintext_len + cipher.block_size() bytes from
+            // ciphertext_start, and this stream cipher writes no more than its
+            // input length during updates.
+            let out = unsafe { output.as_mut_ptr().add(offset) };
+            offset += evp_encrypt_update_raw(ctx, piece, out)?;
+        }
+        // SAFETY: one cipher block of finalization slack remains inside the
+        // reserved capacity after all update bytes.
+        let finalized = evp_encrypt_final_raw(ctx, unsafe { output.as_mut_ptr().add(offset) })?;
+        if finalized > cipher.block_size() {
+            return Err(openssl_chunk_error(
+                "chunk encryption finalization overflow",
+            ));
+        }
+        let mut tag = [0u8; 16];
+        ctx.tag(&mut tag)
+            .map_err(|_| openssl_chunk_error("chunk encryption failed"))?;
+        // SAFETY: the prefix up to ciphertext_start was already initialized,
+        // and OpenSSL has written exactly offset + finalized - ciphertext_start
+        // bytes into the contiguous spare capacity following it.
+        unsafe { output.set_len(offset + finalized) };
+        output.extend_from_slice(&tag);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+fn xchacha20_encrypt_openssl(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(plaintext.len() + 16);
+    xchacha20_encrypt_pieces_openssl_into(key, nonce, &[plaintext], &mut output)?;
+    Ok(output)
+}
+
+fn xchacha20_decrypt_openssl(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    if ciphertext.len() < 16 {
+        return Err(Error::InvalidInput(
+            "encrypted chunk shorter than tag".into(),
+        ));
+    }
+    let (subkey, iv) = xchacha20_openssl_parts(key, nonce);
+    let body_len = ciphertext.len() - 16;
+    let cipher = openssl::cipher::Cipher::chacha20_poly1305();
+    let capacity = body_len
+        .checked_add(cipher.block_size())
+        .ok_or_else(|| openssl_chunk_error("chunk plaintext length overflow"))?;
+    let mut output = Vec::with_capacity(capacity);
+
+    XCHACHA_DECRYPT_CTX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let mut ctx = openssl::cipher_ctx::CipherCtx::new()
+                .map_err(|_| openssl_chunk_error("chunk decryption unavailable"))?;
+            ctx.decrypt_init(Some(cipher), None, None)
+                .map_err(|_| openssl_chunk_error("chunk decryption key rejected"))?;
+            *slot = Some(ctx);
+        }
+        let ctx = slot.as_mut().expect("initialized decryption context");
+        ctx.decrypt_init(None, Some(&subkey), Some(&iv))
+            .map_err(|_| openssl_chunk_error("chunk decryption key rejected"))?;
+        ctx.cipher_update(b"", None)
+            .map_err(|_| openssl_chunk_error("chunk authentication failed"))?;
+        // SAFETY: output has body_len + cipher.block_size() bytes of spare
+        // capacity. The plaintext length is not exposed unless tag-verifying
+        // finalization below succeeds.
+        let written = evp_decrypt_update_raw(ctx, &ciphertext[..body_len], output.as_mut_ptr())?;
+        ctx.set_tag(&ciphertext[body_len..])
+            .map_err(|_| openssl_chunk_error("chunk authentication failed"))?;
+        // SAFETY: one cipher block of finalization slack remains after the
+        // bytes written by update.
+        let finalized = evp_decrypt_final_raw(ctx, unsafe { output.as_mut_ptr().add(written) })?;
+        if finalized > cipher.block_size() {
+            return Err(openssl_chunk_error(
+                "chunk decryption finalization overflow",
+            ));
+        }
+        // SAFETY: authentication succeeded and OpenSSL initialized exactly
+        // written + finalized contiguous plaintext bytes from output's start.
+        unsafe { output.set_len(written + finalized) };
+        Ok(output)
+    })
+}
+
+pub(crate) static ENCODE_PROBE_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_FULL_COMPRESS_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_RANDOM_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_CRYPT_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_SETUP_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_TOTAL_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ENCODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn encode_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("AFS_TIMING").is_some())
+}
+
+pub(crate) fn encode_timing_snapshot() -> (u64, u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        ENCODE_PROBE_NANOS.load(Relaxed),
+        ENCODE_FULL_COMPRESS_NANOS.load(Relaxed),
+        ENCODE_RANDOM_NANOS.load(Relaxed),
+        ENCODE_CRYPT_NANOS.load(Relaxed),
+        ENCODE_SETUP_NANOS.load(Relaxed),
+        ENCODE_TOTAL_NANOS.load(Relaxed),
+        ENCODE_CALLS.load(Relaxed),
+    )
+}
+
+fn add_encode_timing(counter: &std::sync::atomic::AtomicU64, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        counter.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Decide whether a full LZ4 attempt is likely to pay off from the first
+/// 512 bytes. A byte-frequency entropy estimate is much cheaper than a second
+/// compression implementation: high-entropy ciphertext-like input makes LZ4
+/// scan the whole chunk only to discard the result, while the text and
+/// structured data that dominate agent workspaces have much lower order-zero
+/// entropy. This is only a heuristic; false negatives store a chunk raw and
+/// false positives cost one compression attempt, never correctness.
+fn worth_attempting_full_compression(data: &[u8]) -> bool {
+    if data.len() < MIN_COMPRESS_LEN {
+        return false;
+    }
+    const SAMPLE_LEN: usize = 512;
+    if data.len() < SAMPLE_LEN {
+        return true;
+    }
+
+    static ENTROPY_WEIGHTS: std::sync::OnceLock<[u32; SAMPLE_LEN + 1]> = std::sync::OnceLock::new();
+    let weights = ENTROPY_WEIGHTS.get_or_init(|| {
+        let mut weights = [0u32; SAMPLE_LEN + 1];
+        for (count, weight) in weights.iter_mut().enumerate().skip(1) {
+            // weight[count] = count * log2(SAMPLE_LEN / count), scaled by
+            // 1024. Summing these weights avoids floating-point work and
+            // division in every chunk probe.
+            *weight =
+                (count as f64 * (SAMPLE_LEN as f64 / count as f64).log2() * 1024.0).round() as u32;
+        }
+        weights
+    });
+
+    let mut counts = [0u16; 256];
+    for byte in &data[..SAMPLE_LEN] {
+        counts[usize::from(*byte)] += 1;
+    }
+    let entropy_scaled = counts
+        .iter()
+        .map(|count| weights[usize::from(*count)])
+        .sum::<u32>();
+    // Skip compression above 7 bits/byte of order-zero entropy. Truly random
+    // 512-byte samples measure around 7.5 bits/byte; ordinary text and JSON
+    // are typically below 6, so this leaves substantial margin for structured
+    // compressible input while eliminating the worst wasted LZ4 scans.
+    entropy_scaled <= 7 * SAMPLE_LEN as u32 * 1024
+}
+
 /// Encode one logical chunk as a version-2 tagged payload: codec byte,
 /// 4-byte little-endian logical length, then raw bytes (tag 0) or an
 /// LZ4 block (tag 1) when compression shrinks the data. When `enc_key`
 /// is present the whole tagged payload is additionally wrapped in
 /// XChaCha20-Poly1305 under a fresh random nonce (tag 2).
 pub(crate) fn encode_chunk_payload(data: &[u8], enc_key: Option<&[u8; 32]>) -> Result<Vec<u8>> {
-    let mut inner = Vec::with_capacity(data.len() + PAYLOAD_PREFIX_LEN);
-    let compressed = if data.len() >= MIN_COMPRESS_LEN {
-        lz4_flex::block::compress(data)
-    } else {
-        Vec::new()
-    };
-    if !compressed.is_empty() && compressed.len() + PAYLOAD_PREFIX_LEN < data.len() {
-        inner.push(TAG_LZ4);
-        inner.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        inner.extend_from_slice(&compressed);
-    } else {
-        inner.push(TAG_RAW);
-        inner.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        inner.extend_from_slice(data);
+    // Compress when the entropy probe says the input is likely structured.
+    // For encrypted chunks the codec header and body are then encrypted as
+    // two separate input pieces, so incompressible plaintext never needs a
+    // payload-sized copy before encryption. The emitted tagged byte format
+    // is unchanged.
+    let encrypted = enc_key.is_some();
+    let outer_prefix = if encrypted { ENCRYPTED_PREFIX_LEN } else { 0 };
+    let plaintext_start = outer_prefix;
+    let body_start = plaintext_start + PAYLOAD_PREFIX_LEN;
+    let timing = encode_timing_enabled();
+    if timing {
+        ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let Some(key) = enc_key else {
-        return Ok(inner);
+    let total_start = timing.then(std::time::Instant::now);
+    let probe_start = timing.then(std::time::Instant::now);
+    let attempt_compression = worth_attempting_full_compression(data);
+    add_encode_timing(&ENCODE_PROBE_NANOS, probe_start);
+
+    let compress_start = timing.then(std::time::Instant::now);
+    let compressed_storage = attempt_compression.then(|| lz4_flex::block::compress(data));
+    add_encode_timing(&ENCODE_FULL_COMPRESS_NANOS, compress_start);
+    let compressed_len = compressed_storage.as_ref().map_or(0, Vec::len);
+    let use_compression = compressed_len != 0 && compressed_len + PAYLOAD_PREFIX_LEN < data.len();
+
+    if let Some(key) = enc_key {
+        let random_start = timing.then(std::time::Instant::now);
+        let nonce = next_xchacha_nonce()?;
+        add_encode_timing(&ENCODE_RANDOM_NANOS, random_start);
+        let codec = if use_compression { TAG_LZ4 } else { TAG_RAW };
+        let body_len = if use_compression {
+            compressed_len
+        } else {
+            data.len()
+        };
+        let plaintext_len = PAYLOAD_PREFIX_LEN + body_len;
+        let setup_start = timing.then(std::time::Instant::now);
+        let mut payload = Vec::with_capacity(ENCRYPTED_PREFIX_LEN + plaintext_len + 16);
+        payload.push(TAG_ENCRYPTED);
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&nonce);
+        let mut codec_header = [0u8; PAYLOAD_PREFIX_LEN];
+        codec_header[0] = codec;
+        codec_header[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let body = if use_compression {
+            compressed_storage
+                .as_ref()
+                .expect("compression selected")
+                .as_slice()
+        } else {
+            data
+        };
+        add_encode_timing(&ENCODE_SETUP_NANOS, setup_start);
+        let crypt_start = timing.then(std::time::Instant::now);
+        xchacha20_encrypt_pieces_openssl_into(key, &nonce, &[&codec_header, body], &mut payload)?;
+        add_encode_timing(&ENCODE_CRYPT_NANOS, crypt_start);
+        add_encode_timing(&ENCODE_TOTAL_NANOS, total_start);
+        return Ok(payload);
+    }
+
+    let body: &[u8] = if use_compression {
+        compressed_storage
+            .as_ref()
+            .expect("compression selected")
+            .as_slice()
+    } else {
+        data
     };
-    use chacha20poly1305::aead::{Aead, KeyInit};
-    let mut nonce = [0u8; 24];
-    rustix::rand::getrandom(&mut nonce, rustix::rand::GetRandomFlags::empty())
-        .map_err(std::io::Error::from)?;
-    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-        .map_err(|_| Error::InvalidInput("chunk encryption key rejected".into()))?;
-    let ciphertext = cipher
-        .encrypt(
-            chacha20poly1305::XNonce::from_slice(&nonce),
-            inner.as_slice(),
-        )
-        .map_err(|_| Error::InvalidInput("chunk encryption failed".into()))?;
-    let mut payload = Vec::with_capacity(ENCRYPTED_PREFIX_LEN + ciphertext.len());
-    payload.push(TAG_ENCRYPTED);
-    payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&nonce);
-    payload.extend_from_slice(&ciphertext);
+    let mut payload = Vec::with_capacity(body_start + body.len());
+    payload.resize(body_start, 0);
+    payload[plaintext_start] = if use_compression { TAG_LZ4 } else { TAG_RAW };
+    payload[plaintext_start + 1..plaintext_start + PAYLOAD_PREFIX_LEN]
+        .copy_from_slice(&(data.len() as u32).to_le_bytes());
+    payload.extend_from_slice(body);
+    add_encode_timing(&ENCODE_TOTAL_NANOS, total_start);
     Ok(payload)
 }
 
@@ -290,23 +761,16 @@ pub(crate) fn decode_chunk_payload(
         if stored.len() < ENCRYPTED_PREFIX_LEN {
             return Err(corrupt("encrypted payload shorter than nonce".into()));
         }
-        use chacha20poly1305::aead::{Aead, KeyInit};
         let nonce: [u8; 24] = stored[5..ENCRYPTED_PREFIX_LEN]
             .try_into()
             .expect("slice len");
-        let mut last_error = None;
         for key in enc_keys {
-            let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-                .map_err(|_| corrupt("chunk encryption key rejected".into()))?;
-            match cipher.decrypt(
-                chacha20poly1305::XNonce::from_slice(&nonce),
-                &stored[ENCRYPTED_PREFIX_LEN..],
-            ) {
-                Ok(inner) => return decode_tagged_body(&inner, slab_id, offset),
-                Err(error) => last_error = Some(error),
+            if let Ok(inner) =
+                xchacha20_decrypt_openssl(key, &nonce, &stored[ENCRYPTED_PREFIX_LEN..])
+            {
+                return decode_tagged_body(&inner, slab_id, offset);
             }
         }
-        let _ = last_error;
         return Err(corrupt("chunk authentication failed".into()));
     }
     decode_tagged_body(stored, slab_id, offset)
@@ -435,6 +899,50 @@ mod tests {
     }
 
     #[test]
+    fn openssl_xchacha20_matches_rustcrypto_exactly() {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let key = [7u8; 32];
+        let nonce = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+        ];
+        let plaintext = b"xchacha20 interoperability plaintext; compressibility is irrelevant";
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let expected = cipher
+            .encrypt(
+                chacha20poly1305::XNonce::from_slice(&nonce),
+                plaintext.as_slice(),
+            )
+            .unwrap();
+        let actual = super::xchacha20_encrypt_openssl(&key, &nonce, plaintext).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            super::xchacha20_decrypt_openssl(&key, &nonce, &actual).unwrap(),
+            plaintext
+        );
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        assert!(super::xchacha20_decrypt_openssl(&wrong_key, &nonce, &actual).is_err());
+    }
+
+    #[test]
+    fn hchacha20_matches_published_vector() {
+        let key: [u8; 32] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ];
+        let input: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00, 0x31, 0x41,
+            0x59, 0x27,
+        ];
+        let expected: [u8; 32] = [
+            0x82, 0x41, 0x3b, 0x42, 0x27, 0xb2, 0x7b, 0xfe, 0xd3, 0x0e, 0x42, 0x50, 0x8a, 0x87,
+            0x7d, 0x73, 0xa0, 0xf9, 0xe4, 0xd5, 0x8a, 0x74, 0xa8, 0x53, 0xc1, 0x2e, 0xc4, 0x13,
+            0x26, 0xd3, 0xec, 0xdc,
+        ];
+        assert_eq!(super::hchacha20(&key, &input), expected);
+    }
+
+    #[test]
     fn scan_accepts_v1_raw_and_v2_tagged_entries() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -471,6 +979,66 @@ mod tests {
             decode_chunk_payload(&payload, 1, v2_ref.offset, &[]).unwrap(),
             v2_data
         );
+    }
+
+    #[test]
+    fn reused_openssl_contexts_reset_key_nonce_and_tag_state() {
+        let key_a = [7u8; 32];
+        let key_b = [8u8; 32];
+        let nonce_a = [3u8; 24];
+        let nonce_b = [4u8; 24];
+        let plaintext_a = b"first plaintext body";
+        let plaintext_b = b"different second plaintext body";
+
+        let first_a = super::xchacha20_encrypt_openssl(&key_a, &nonce_a, plaintext_a).unwrap();
+        let encrypted_b = super::xchacha20_encrypt_openssl(&key_b, &nonce_b, plaintext_b).unwrap();
+        let second_a = super::xchacha20_encrypt_openssl(&key_a, &nonce_a, plaintext_a).unwrap();
+        assert_eq!(first_a, second_a);
+        assert_ne!(first_a, encrypted_b);
+        assert_eq!(
+            super::xchacha20_decrypt_openssl(&key_a, &nonce_a, &second_a).unwrap(),
+            plaintext_a
+        );
+        assert_eq!(
+            super::xchacha20_decrypt_openssl(&key_b, &nonce_b, &encrypted_b).unwrap(),
+            plaintext_b
+        );
+        assert!(super::xchacha20_decrypt_openssl(&key_a, &nonce_a, &encrypted_b).is_err());
+        assert_eq!(
+            super::xchacha20_decrypt_openssl(&key_b, &nonce_b, &encrypted_b).unwrap(),
+            plaintext_b,
+            "decryption context must reinitialize cleanly after an authentication failure"
+        );
+    }
+
+    #[test]
+    fn compression_probe_keeps_compressible_data_compressed() {
+        let mut data = Vec::new();
+        while data.len() < 4096 {
+            data.extend_from_slice(b"agentfs repeated source text block\n");
+        }
+        data.truncate(4096);
+        let payload = encode_chunk_payload(&data, None).unwrap();
+        assert_eq!(payload[0], super::TAG_LZ4);
+        assert!(payload.len() < data.len());
+        assert_eq!(decode_chunk_payload(&payload, 1, 0, &[]).unwrap(), data);
+    }
+
+    #[test]
+    fn compression_probe_skips_incompressible_data() {
+        let mut data = Vec::with_capacity(4096);
+        let mut state = 0x9e3779b97f4a7c15u64;
+        while data.len() < 4096 {
+            state = state
+                .wrapping_add(0x9e3779b97f4a7c15)
+                .rotate_left(17)
+                .wrapping_mul(0xbf58476d1ce4e5b9);
+            data.extend_from_slice(&state.to_le_bytes());
+        }
+        data.truncate(4096);
+        let payload = encode_chunk_payload(&data, None).unwrap();
+        assert_eq!(payload[0], super::TAG_RAW);
+        assert_eq!(decode_chunk_payload(&payload, 1, 0, &[]).unwrap(), data);
     }
 
     #[test]
