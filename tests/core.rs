@@ -8344,3 +8344,134 @@ fn cli_posix_namespace_operations() {
         .expect("run duplicate mkdir");
     assert!(!occupied.status.success(), "duplicate mkdir must fail");
 }
+
+/// Race network/IPC isolation seam (docs/AGENT-RACES.md): the Python race
+/// coordinator resolves `host`/`off`/`loopback` + SysV IPC modes from
+/// CLI > provider > providers.json `isolation` > default, and enforces
+/// non-host modes with unprivileged user+network(+IPC) namespaces entered
+/// by its own helper process. Landlock alone never isolates networking.
+/// This test pins the resolution/validation rules and, when this host
+/// permits user namespaces, proves the probe really lands in a different
+/// network/IPC namespace with working loopback. Skipped gracefully (like
+/// the bind-mount dedup probe in afs.rs) when namespaces or python3 are
+/// unavailable; the policy assertions always run when python3 exists.
+#[test]
+fn race_isolation_policy_and_namespace_probe() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("scripts/wl_race.py");
+    assert!(
+        script.exists(),
+        "race coordinator missing: {}",
+        script.display()
+    );
+    let python = "python3";
+    if std::process::Command::new(python)
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping race isolation test: python3 unavailable");
+        return;
+    }
+    let scripts = manifest.join("scripts");
+    let home = std::env::temp_dir().join("agentfs-race-isolation-home");
+    let policy_code = r#"
+import wl_race as w
+cases = [
+    (w.resolve_isolation(), ("host", "default", "host", "default")),
+    (w.resolve_isolation(config_isolation={"network": "off"}),
+     ("off", "config", "host", "default")),
+    (w.resolve_isolation(spec={"network": "loopback", "ipc": "private"},
+                         config_isolation={"network": "off", "ipc": "host"}),
+     ("loopback", "provider", "private", "provider")),
+    (w.resolve_isolation(spec={"network": "loopback"},
+                         config_isolation={"network": "off", "ipc": "private"},
+                         cli={"network": "host"}),
+     ("host", "cli", "private", "config")),
+]
+for got, want in cases:
+    tup = (got["network"], got["network_source"], got["ipc"], got["ipc_source"])
+    assert tup == want, (tup, want)
+assert not w.isolation_enforced(w.resolve_isolation())
+assert w.isolation_enforced(w.resolve_isolation(cli={"network": "off"}))
+for bad in (lambda: w.resolve_isolation(config_isolation={"net": "off"}),
+            lambda: w.resolve_isolation(config_isolation={"network": "none"}),
+            lambda: w.resolve_isolation(spec={"ipc": "off"}),
+            lambda: w.resolve_isolation(spec={"netwrk": "off"}),
+            lambda: w.resolve_isolation(spec={"Network": "loopback"}),
+            lambda: w.provider({"p": {"argv": ["/bin/true"],
+                                      "network": "airgap"}}, "p"),
+            lambda: w.provider({"p": {"argv": ["/bin/true"],
+                                      "unrelated": True}}, "p")):
+    try:
+        bad()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid isolation config accepted")
+print("policy-ok")
+"#;
+    let policy = std::process::Command::new(python)
+        .arg("-c")
+        .arg(policy_code)
+        .env("PYTHONPATH", &scripts)
+        .env("WORLDLINE_HOME", &home)
+        .current_dir(manifest)
+        .output()
+        .expect("run wl_race policy checks");
+    assert!(
+        policy.status.success(),
+        "wl_race isolation policy checks failed: {}",
+        String::from_utf8_lossy(&policy.stderr)
+    );
+    assert!(String::from_utf8_lossy(&policy.stdout).contains("policy-ok"));
+
+    let probe = std::process::Command::new(python)
+        .arg(&script)
+        .args(["--isolation-probe", "loopback", "private"])
+        .env("WORLDLINE_HOME", &home)
+        .output()
+        .expect("run wl_race isolation probe");
+    let stdout = String::from_utf8_lossy(&probe.stdout).into_owned();
+    if !probe.status.success() || !stdout.contains("\"ok\": true") {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        let combined = format!("{stdout}{stderr}");
+        // Skip only when this host denies unprivileged user namespaces
+        // (EPERM/EACCES from unshare or the setgroups/uid_map writes). Every
+        // other failure — import errors, EINVAL from a broken helper, probe
+        // crashes, or enforcement regressions — must make this test red.
+        if combined.contains("[Errno 1]") || combined.contains("[Errno 13]") {
+            eprintln!("skipping namespace probe assertions (userns denied here): {combined}");
+            return;
+        }
+        panic!("race isolation probe failed for a non-permission reason: {combined}");
+    }
+    assert!(
+        stdout.contains("\"loopback_connect\": true"),
+        "loopback probe did not connect inside its namespace: {stdout}"
+    );
+    let field = |name: &str| -> String {
+        let needle = format!("\"{name}\": \"");
+        let start = stdout.find(&needle).expect(name) + needle.len();
+        stdout[start..].split('"').next().unwrap().to_string()
+    };
+    let host_net = std::fs::read_link("/proc/self/ns/net")
+        .expect("host net ns link")
+        .display()
+        .to_string();
+    let host_ipc = std::fs::read_link("/proc/self/ns/ipc")
+        .expect("host ipc ns link")
+        .display()
+        .to_string();
+    assert_ne!(
+        field("net"),
+        host_net,
+        "probe must use a new net ns: {stdout}"
+    );
+    assert_ne!(
+        field("ipc"),
+        host_ipc,
+        "probe must use a new ipc ns: {stdout}"
+    );
+}
+
