@@ -8512,9 +8512,11 @@ fn physical_dir_bytes(dir: &Path, suffixes: &[&str]) -> u64 {
 fn physical_usage_accounts_volume_owned_disk_categories() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");
-    // Streaming ingest always slab-writes (memory puts of this size would
-    // ride the journal WAL stream instead, leaving slabs unindexed).
-    let mut cursor = std::io::Cursor::new(physical_test_bytes(7, 64 * 1024));
+    // Slab writes need a single ingested chunk larger than WAL_MAX_INLINE
+    // (128 KiB): anything smaller rides the journal WAL stream inline and
+    // never reaches a slab until backfill. Two full CHUNK_SIZE payloads
+    // guarantee direct slab entries under the current write path.
+    let mut cursor = std::io::Cursor::new(physical_test_bytes(7, 512 * 1024));
     volume.put_reader("main", "blob", &mut cursor).unwrap();
     volume.checkpoint().unwrap();
 
@@ -8569,7 +8571,7 @@ fn physical_usage_accounts_volume_owned_disk_categories() {
     );
     // Logical accounting still describes the namespace, not the disk:
     // compression/dedup/history make the two diverge in general.
-    assert_eq!(stats.logical_bytes_in_worldline, 64 * 1024);
+    assert_eq!(stats.logical_bytes_in_worldline, 512 * 1024);
 }
 
 /// A slab file with no chunk-index entry is real disk use: physical
