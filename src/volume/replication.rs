@@ -336,7 +336,10 @@ impl Volume {
         // fsync is still resolved through the sync group so ordering
         // matches ordinary commits.
         let sync = self.append_journal(&event, Durability::DataAndJournal)?;
-        self.join_commit_sync(sync)?;
+        // `_guard` (the write lock) stays live until the state apply
+        // below, so no concurrent section can append meanwhile:
+        // join without the linger.
+        self.join_commit_sync_holding_guard(sync)?;
         let mut state = self.state.write().expect("state lock poisoned");
         apply_event(&mut state, &event)?;
         let actual_digest = canonical_state_digest(&state);
