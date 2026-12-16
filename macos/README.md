@@ -63,23 +63,41 @@ same Linux-compatible user namespace (`note` becomes
 `agentfs.xattr.user.note`, with lowercase hex bytes); POSIX ownership and
 mode metadata use the same `agentfs.posix.*` keys. Explicit
 directory-marker objects use `agentfs.posix.type=dir`, so empty directories
-survive round-trips. FIFOs and other special files remain unsupported, and
-archival-quality POSIX timestamps are still not projected. Open-unlink
-emulation is disabled: the path-keyed backend does not retain an unlinked
-object for still-open handles. Before vnode content/metadata operations and
+survive round-trips.
+
+FSKit projects FIFO, socket, character and block markers. These are namespace
+entries. The backend never opens host devices or implements a pipe transport.
+The create callback has no device number field, so new device markers use
+zero. FSKit handles open-unlink emulation through
+[enableOpenUnlinkEmulation](https://developer.apple.com/documentation/fskit/fsvolume/commonoperations/enableopenunlinkemulation).
+Volume callbacks run on a serial queue, including enumeration and sync.
+Resource operations have a separate serial queue. Capacity queries return
+the last sample or host figures while occupancy refreshes asynchronously.
+
+Archive times use signed decimal Unix seconds with nine fractional digits
+under `agentfs.posix.*`. The projection reads atime, mtime, ctime, btime,
+backup and added times and accepts explicit updates except to ctime.
+These are stored metadata values, not a clock derived from transaction IDs.
+The first xattr write or metadata update on a non-root implicit directory
+creates a directory marker without moving its children.
+
+Before vnode content/metadata operations and
 directory-context operations the projection validates that the current path
 still carries the same AgentFS object ID, retargets to a surviving hard-link path when one exists, and
 otherwise fails `ENOENT` instead of writing a replacement object at the old
 path. That validation is best-effort rather than atomic: a cross-client
 unlink/recreate that lands between validation and the path-keyed backend
 mutation can still race. Closing that final window requires object-qualified
-backend operations, which remain deferred. Persistent object and document IDs
-are not claimed: implicit-directory IDs are session-scoped synthetic IDs
-(stable across renames within one mount, but never persistent), and the
-projection does not yet provide a stable document-ID namespace. Xattrs can
-be stored on real AgentFS objects; purely implicit directories have no
-object of their own, so xattr mutation there remains unsupported rather
-than being faked.
+backend operations, which remain deferred.
+
+Real objects have persistent engine IDs. The backend can resolve an ID to
+all its visible paths. The read-only `org.agentfs.document-id` xattr
+combines the resource-path UUID, worldline and object ID. It survives file
+renames and hard links, but moving the backing resource changes the UUID.
+An implicit directory has a mount-local ID until materialized. The native
+persistent-ID and document-revision flags remain off because the entire
+namespace cannot satisfy those contracts. The AgentFS xattr is independent
+of macOS document revisions.
 
 Directory enumeration takes one backend `list` snapshot per enumeration
 and packs pages from that snapshot (no per-entry `stat`); the reply
@@ -101,3 +119,10 @@ treat the Linux SwiftPM build as evidence either way: FSKit is compiled out
 there, `swift test` validates only `WorldlineCore`, and
 `scripts/check-linux.sh` only parse-checks the macOS-guarded files. None of
 that shows the FSKit sources type-check on macOS 27 or anywhere else.
+
+After mounting a disposable volume on macOS, run
+`python3 scripts/check-mounted.py /Volumes/DisposableWorldline`. It creates
+a temporary subtree and checks exact nanosecond timestamps, identity across
+links and renames, open-unlink with immediate name reuse, FIFO type, and
+concurrent reads, writes and listings. Run the engine integration tests
+separately for implicit directories, which require flat backend keys.
