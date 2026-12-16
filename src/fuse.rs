@@ -23,6 +23,11 @@ const POSIX_DIR_ATTR: &str = "agentfs.posix.type";
 const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
 const POSIX_UID_ATTR: &str = "agentfs.posix.uid";
 const POSIX_GID_ATTR: &str = "agentfs.posix.gid";
+const POSIX_ATIME_ATTR: &str = "agentfs.posix.atime";
+const POSIX_MTIME_ATTR: &str = "agentfs.posix.mtime";
+const POSIX_CTIME_ATTR: &str = "agentfs.posix.ctime";
+const POSIX_BTIME_ATTR: &str = "agentfs.posix.btime";
+const POSIX_RDEV_ATTR: &str = "agentfs.posix.rdev";
 const XATTR_ATTR_PREFIX: &str = "agentfs.xattr.";
 const ORPHAN_PREFIX: &str = "\u{1}agentfs/orphan";
 const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
@@ -33,6 +38,9 @@ enum NodeKind {
     File,
     Symlink,
     Fifo,
+    Socket,
+    BlockDevice,
+    CharDevice,
 }
 
 #[derive(Debug)]
@@ -238,8 +246,8 @@ pub struct AgentFuse {
     /// `key_index` keeps the first node per key (matching `iter().find`
     /// semantics); `object_nodes` lists every node sharing a non-zero
     /// object (hard-link siblings, any kind); `object_link_counts` counts
-    /// only File/Fifo siblings, matching the historical `attr()` nlink
-    /// scan; `ino_nodes` lists every node sharing an inode (native hard
+    /// only linkable (File/Fifo/device) siblings, matching the `attr()`
+    /// nlink scan; `ino_nodes` lists every node sharing an inode (native hard
     /// links).
     key_index: HashMap<String, usize>,
     object_nodes: HashMap<u64, Vec<usize>>,
@@ -426,6 +434,7 @@ fn build_nodes(
         if posix_type == Some("dir") {
             let mut node = FuseNode::directory(ino, parent_ino, file.path.clone());
             node.object = file.object;
+            node.mtime = node_time_attr(&node, POSIX_MTIME_ATTR, node.mtime);
             node.attrs = attrs.clone();
             nodes.push(node);
         } else {
@@ -440,9 +449,11 @@ fn build_nodes(
             );
             if posix_type == Some("symlink") {
                 node.kind = NodeKind::Symlink;
-            } else if posix_type == Some("fifo") {
-                node.kind = NodeKind::Fifo;
+            } else if let Some(kind) = posix_type.and_then(special_kind_from_type) {
+                node.kind = kind;
+                node.size = 0;
             }
+            node.mtime = node_time_attr(&node, POSIX_MTIME_ATTR, node.mtime);
             nodes.push(node);
         }
         nodes[directory].children.insert(name.to_string(), index);
@@ -725,7 +736,10 @@ impl AgentFuse {
                     .entry(node.object)
                     .or_default()
                     .push(index);
-                if matches!(node.kind, NodeKind::File | NodeKind::Fifo) {
+                if matches!(
+                    node.kind,
+                    NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
+                ) {
                     *self.object_link_counts.entry(node.object).or_default() += 1;
                 }
             }
@@ -742,7 +756,10 @@ impl AgentFuse {
         let key = node.key.clone();
         let ino = node.ino;
         let object = node.object;
-        let linkable = matches!(node.kind, NodeKind::File | NodeKind::Fifo);
+        let linkable = matches!(
+            node.kind,
+            NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
+        );
         self.key_index.entry(key).or_insert(index);
         let ino_list = self.ino_nodes.entry(ino).or_default();
         if !ino_list.contains(&index) {
@@ -778,7 +795,13 @@ impl AgentFuse {
                     node.key.clone(),
                     node.ino,
                     node.object,
-                    matches!(node.kind, NodeKind::File | NodeKind::Fifo),
+                    matches!(
+                        node.kind,
+                        NodeKind::File
+                            | NodeKind::Fifo
+                            | NodeKind::BlockDevice
+                            | NodeKind::CharDevice
+                    ),
                 )
             };
             self.key_index.entry(key).or_insert(index);
@@ -812,7 +835,10 @@ impl AgentFuse {
         let new_key = node.key.clone();
         let new_ino = node.ino;
         let new_object = node.object;
-        let new_linkable = matches!(node.kind, NodeKind::File | NodeKind::Fifo);
+        let new_linkable = matches!(
+            node.kind,
+            NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
+        );
         if old_key != new_key {
             if self.key_index.get(old_key) == Some(&index) {
                 self.key_index.remove(old_key);
@@ -985,7 +1011,13 @@ impl AgentFuse {
                     node.key.clone(),
                     node.ino,
                     node.object,
-                    matches!(node.kind, NodeKind::File | NodeKind::Fifo),
+                    matches!(
+                        node.kind,
+                        NodeKind::File
+                            | NodeKind::Fifo
+                            | NodeKind::BlockDevice
+                            | NodeKind::CharDevice
+                    ),
                 );
                 let node = &mut self.nodes[dir_index];
                 node.object = marker.object;
@@ -1085,9 +1117,11 @@ impl AgentFuse {
                         );
                         if posix_type == Some("symlink") {
                             node.kind = NodeKind::Symlink;
-                        } else if posix_type == Some("fifo") {
-                            node.kind = NodeKind::Fifo;
+                        } else if let Some(kind) = posix_type.and_then(special_kind_from_type) {
+                            node.kind = kind;
+                            node.size = 0;
                         }
+                        node.mtime = node_time_attr(&node, POSIX_MTIME_ATTR, node.mtime);
                         self.nodes.push(node);
                         if child.descendants > 0 {
                             self.omitted_conflicts += child.descendants;
@@ -1612,11 +1646,15 @@ impl AgentFuse {
     /// all of them instead of leaving sibling nodes with stale sizes.
     fn update_object_nodes(&mut self, key: &str, size: u64, modified_tx: u64) {
         let now = SystemTime::now();
+        let encoded = encode_posix_time(now);
         for index in self.object_node_indices(key) {
             if let Some(node) = self.nodes.get_mut(index) {
                 node.size = size;
                 node.modified_tx = modified_tx;
                 node.mtime = now;
+                let attrs = Arc::make_mut(&mut node.attrs);
+                attrs.insert(POSIX_MTIME_ATTR.to_string(), encoded.clone());
+                attrs.insert(POSIX_CTIME_ATTR.to_string(), encoded.clone());
             }
         }
     }
@@ -1624,25 +1662,38 @@ impl AgentFuse {
     /// Attr counterpart of `update_object_nodes` (chmod/chown/xattr changes
     /// made through one hard link apply to the shared object).
     fn update_object_attrs(&mut self, key: &str, changes: &BTreeMap<String, Option<String>>) {
+        let now = encode_posix_time(SystemTime::now());
         for index in self.object_node_indices(key) {
             let Some(node) = self.nodes.get_mut(index) else {
                 continue;
             };
+            let attrs = Arc::make_mut(&mut node.attrs);
             for (attr, value) in changes {
                 match value {
                     Some(value) => {
-                        Arc::make_mut(&mut node.attrs).insert(attr.clone(), value.clone());
+                        attrs.insert(attr.clone(), value.clone());
                     }
                     None => {
-                        Arc::make_mut(&mut node.attrs).remove(attr);
+                        attrs.remove(attr);
                     }
                 }
-                if matches!(
+            }
+            if !changes.contains_key(POSIX_CTIME_ATTR) {
+                attrs.insert(POSIX_CTIME_ATTR.to_string(), now.clone());
+            }
+            if let Some(mtime) = attrs
+                .get(POSIX_MTIME_ATTR)
+                .and_then(|value| decode_posix_time(value))
+            {
+                node.mtime = mtime;
+            }
+            if changes.keys().any(|attr| {
+                matches!(
                     attr.as_str(),
                     POSIX_MODE_ATTR | POSIX_UID_ATTR | POSIX_GID_ATTR
-                ) {
-                    node.refresh_posix_cache();
-                }
+                )
+            }) {
+                node.refresh_posix_cache();
             }
         }
     }
@@ -1890,28 +1941,36 @@ impl AgentFuse {
             if self.ino_index.contains_key(&ino) || !self.has_open_handles(&key) {
                 continue;
             }
-            let size = self
+            let file = self
                 .volume
                 .list(&self.worldline, &key)
                 .ok()
-                .and_then(|files| {
-                    files
-                        .iter()
-                        .find(|file| file.path == key)
-                        .map(|file| file.size)
-                })
-                .unwrap_or(0);
-            let index = self.nodes.len();
-            self.nodes.push(FuseNode::file(
+                .and_then(|files| files.into_iter().find(|file| file.path == key));
+            let Some(file) = file else {
+                continue;
+            };
+            let mut node = FuseNode::file(
                 ino,
                 ROOT_INO,
-                0,
-                size,
-                1,
+                file.object,
+                file.size,
+                file.modified_tx,
                 key,
-                BTreeMap::new(),
-            ));
+                file.attrs.clone(),
+            );
+            let posix_type = node.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+            if posix_type == Some("symlink") {
+                node.kind = NodeKind::Symlink;
+            } else if let Some(kind) = posix_type.and_then(special_kind_from_type) {
+                node.kind = kind;
+                node.size = 0;
+            }
+            node.mtime = node_time_attr(&node, POSIX_MTIME_ATTR, node.mtime);
+            node.refresh_posix_cache();
+            let index = self.nodes.len();
+            self.nodes.push(node);
             self.index_pushed_node(index);
+
             self.ino_index.insert(ino, index);
         }
     }
@@ -2119,6 +2178,124 @@ impl AgentFuse {
         attrs.insert(POSIX_GID_ATTR.to_string(), gid.to_string());
     }
 
+    fn ensure_implicit_directory(&mut self, parent: u64) -> std::io::Result<()> {
+        let Some(node) = self.node(parent) else {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        };
+        if node.kind != NodeKind::Directory {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        let key = node.key.clone();
+        if key.is_empty() || self.is_native_key(&key) {
+            return Ok(());
+        }
+        let has_marker = self
+            .volume
+            .list(&self.worldline, &key)
+            .map_err(|error| crate_io_error(&error))?
+            .into_iter()
+            .any(|file| {
+                file.path == key && file.attrs.get(POSIX_DIR_ATTR).is_some_and(|v| v == "dir")
+            });
+        if has_marker {
+            return Ok(());
+        }
+        let mut attrs = BTreeMap::new();
+        attrs.insert(POSIX_DIR_ATTR.to_string(), "dir".to_string());
+        for key in [
+            POSIX_MODE_ATTR,
+            POSIX_UID_ATTR,
+            POSIX_GID_ATTR,
+            POSIX_ATIME_ATTR,
+            POSIX_MTIME_ATTR,
+            POSIX_CTIME_ATTR,
+            POSIX_BTIME_ATTR,
+        ] {
+            if let Some(value) = node.attrs.get(key) {
+                attrs.insert(key.to_string(), value.clone());
+            }
+        }
+        let mut write = WriteFile::new(key.clone(), Vec::new());
+        write.attrs = attrs;
+        self.volume
+            .put_batch(&self.worldline, vec![write])
+            .map(|_| ())
+            .map_err(|error| crate_io_error(&error))?;
+        // Keep in-memory projection coherent for subsequent ops in this session.
+        if let Some(index) = self.node_index_for_key(&key) {
+            let node = &mut self.nodes[index];
+            node.object = 0;
+            let attrs = Arc::make_mut(&mut node.attrs);
+            attrs
+                .entry(POSIX_DIR_ATTR.to_string())
+                .or_insert_with(|| "dir".to_string());
+        }
+        Ok(())
+    }
+
+    fn preserved_dir_attrs(node: &FuseNode) -> BTreeMap<String, String> {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(POSIX_DIR_ATTR.to_string(), "dir".to_string());
+        for key in [
+            POSIX_MODE_ATTR,
+            POSIX_UID_ATTR,
+            POSIX_GID_ATTR,
+            POSIX_ATIME_ATTR,
+            POSIX_MTIME_ATTR,
+            POSIX_CTIME_ATTR,
+            POSIX_BTIME_ATTR,
+        ] {
+            if let Some(value) = node.attrs.get(key) {
+                attrs.insert(key.to_string(), value.clone());
+            }
+        }
+        attrs
+    }
+
+    fn current_time_attrs() -> BTreeMap<String, String> {
+        let now = encode_posix_time(SystemTime::now());
+        let mut attrs = BTreeMap::new();
+        attrs.insert(POSIX_ATIME_ATTR.to_string(), now.clone());
+        attrs.insert(POSIX_MTIME_ATTR.to_string(), now.clone());
+        attrs.insert(POSIX_CTIME_ATTR.to_string(), now.clone());
+        attrs.insert(POSIX_BTIME_ATTR.to_string(), now);
+        attrs
+    }
+
+    fn apply_time_change_attrs(
+        &self,
+        changes: &mut BTreeMap<String, Option<String>>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        crtime: Option<SystemTime>,
+        now: SystemTime,
+    ) {
+        let now_encoded = encode_posix_time(now);
+        let resolve = |value: TimeOrNow| match value {
+            TimeOrNow::SpecificTime(time) => encode_posix_time(time),
+            TimeOrNow::Now => now_encoded.clone(),
+        };
+        if let Some(atime) = atime {
+            changes.insert(POSIX_ATIME_ATTR.to_string(), Some(resolve(atime)));
+        }
+        if let Some(mtime) = mtime {
+            changes.insert(POSIX_MTIME_ATTR.to_string(), Some(resolve(mtime)));
+        }
+        if let Some(ctime) = ctime {
+            changes.insert(POSIX_CTIME_ATTR.to_string(), Some(encode_posix_time(ctime)));
+        } else if atime.is_some() || mtime.is_some() || crtime.is_some() {
+            // POSIX ctime updates on inode metadata changes; keep it explicit.
+            changes.insert(POSIX_CTIME_ATTR.to_string(), Some(now_encoded));
+        }
+        if let Some(crtime) = crtime {
+            changes.insert(
+                POSIX_BTIME_ATTR.to_string(),
+                Some(encode_posix_time(crtime)),
+            );
+        }
+    }
+
     fn numeric_attr(node: &FuseNode, key: &str, default: u32, radix: u32) -> u32 {
         node.attrs
             .get(key)
@@ -2168,7 +2345,10 @@ impl AgentFuse {
         };
         let uid = cached_uid.unwrap_or(default_uid);
         let gid = cached_gid.unwrap_or(default_gid);
-        let time = node.mtime;
+        let mtime = node_time_attr(node, POSIX_MTIME_ATTR, node.mtime);
+        let atime = node_time_attr(node, POSIX_ATIME_ATTR, mtime);
+        let ctime = node_time_attr(node, POSIX_CTIME_ATTR, mtime);
+        let crtime = node_time_attr(node, POSIX_BTIME_ATTR, UNIX_EPOCH);
         let materialized_links = node
             .children
             .values()
@@ -2200,15 +2380,18 @@ impl AgentFuse {
             ino,
             size,
             blocks: size.div_ceil(512),
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: UNIX_EPOCH,
+            atime,
+            mtime,
+            ctime,
+            crtime,
             kind: match node.kind {
                 NodeKind::Directory => FileType::Directory,
                 NodeKind::File => FileType::RegularFile,
                 NodeKind::Symlink => FileType::Symlink,
                 NodeKind::Fifo => FileType::NamedPipe,
+                NodeKind::Socket => FileType::Socket,
+                NodeKind::BlockDevice => FileType::BlockDevice,
+                NodeKind::CharDevice => FileType::CharDevice,
             },
             perm: {
                 let default = match (node.kind, self.writable) {
@@ -2217,17 +2400,37 @@ impl AgentFuse {
                     (NodeKind::File, true) => 0o644,
                     (NodeKind::File, false) => 0o444,
                     (NodeKind::Symlink, _) => 0o777,
-                    (NodeKind::Fifo, true) => 0o644,
-                    (NodeKind::Fifo, false) => 0o444,
+                    (
+                        NodeKind::Fifo
+                        | NodeKind::Socket
+                        | NodeKind::BlockDevice
+                        | NodeKind::CharDevice,
+                        true,
+                    ) => 0o644,
+                    (
+                        NodeKind::Fifo
+                        | NodeKind::Socket
+                        | NodeKind::BlockDevice
+                        | NodeKind::CharDevice,
+                        false,
+                    ) => 0o444,
                 };
                 cached_mode.unwrap_or(default) as u16
             },
             nlink: match node.kind {
                 NodeKind::Directory => 2 + directory_links,
-                NodeKind::Symlink => 1,
-                NodeKind::File | NodeKind::Fifo if node.host_nlink != 0 => node.host_nlink,
-                NodeKind::File | NodeKind::Fifo if node.object == 0 => 1,
-                NodeKind::File | NodeKind::Fifo
+                NodeKind::Symlink | NodeKind::Socket => 1,
+                NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
+                    if node.host_nlink != 0 =>
+                {
+                    node.host_nlink
+                }
+                NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
+                    if node.object == 0 =>
+                {
+                    1
+                }
+                NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice
                     if self.lazy && self.lazy_incomplete && !self.is_native_key(&node.key) =>
                 {
                     // Hard-link siblings may sit in directories that
@@ -2241,7 +2444,7 @@ impl AgentFuse {
                         },
                     }
                 }
-                NodeKind::File | NodeKind::Fifo => {
+                NodeKind::File | NodeKind::Fifo | NodeKind::BlockDevice | NodeKind::CharDevice => {
                     match self.object_link_counts.get(&node.object) {
                         // The indexed count is maintained at every push /
                         // replace / rebuild site. A missing entry (node
@@ -2252,8 +2455,14 @@ impl AgentFuse {
                             .nodes
                             .iter()
                             .filter(|other| {
-                                matches!(other.kind, NodeKind::File | NodeKind::Fifo)
-                                    && other.object == node.object
+                                matches!(
+                                    other.kind,
+                                    NodeKind::File
+                                        | NodeKind::Fifo
+                                        | NodeKind::BlockDevice
+                                        | NodeKind::CharDevice
+                                ) && other.object == node.object
+                                    && node.object != 0
                             })
                             .count()
                             .max(1) as u32,
@@ -2262,7 +2471,7 @@ impl AgentFuse {
             },
             uid,
             gid,
-            rdev: 0,
+            rdev: node_rdev(node),
             flags: 0,
             blksize: 4096,
         }
@@ -2775,6 +2984,68 @@ fn c_path(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
 }
 
+fn encode_posix_time(time: SystemTime) -> String {
+    let (negative, duration) = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (false, duration),
+        Err(error) => (true, error.duration()),
+    };
+    let secs = duration.as_secs();
+    let nanos = duration.subsec_nanos();
+    if negative {
+        format!("-{secs}.{nanos:09}")
+    } else {
+        format!("{secs}.{nanos:09}")
+    }
+}
+
+fn decode_posix_time(value: &str) -> Option<SystemTime> {
+    let (negative, rest) = if let Some(rest) = value.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, value)
+    };
+    let (secs_str, nanos_str) = rest.split_once('.')?;
+    if nanos_str.len() != 9 || !nanos_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = secs_str.parse::<u64>().ok()?;
+    let nanos = nanos_str.parse::<u32>().ok()?;
+    let duration = Duration::new(secs, nanos);
+    if negative {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
+}
+
+fn node_time_attr(node: &FuseNode, key: &str, fallback: SystemTime) -> SystemTime {
+    node.attrs
+        .get(key)
+        .and_then(|value| decode_posix_time(value))
+        .unwrap_or(fallback)
+}
+
+fn node_rdev(node: &FuseNode) -> u32 {
+    node.attrs
+        .get(POSIX_RDEV_ATTR)
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0)
+}
+
+fn special_kind_from_type(value: &str) -> Option<NodeKind> {
+    match value {
+        "fifo" => Some(NodeKind::Fifo),
+        "socket" => Some(NodeKind::Socket),
+        "block" | "blockdev" | "blk" => Some(NodeKind::BlockDevice),
+        "char" | "chardev" | "chr" => Some(NodeKind::CharDevice),
+        _ => None,
+    }
+}
+
 fn open_native_file(
     path: &Path,
     flags: i32,
@@ -2848,14 +3119,25 @@ fn native_fuse_node(
     if kind == NodeKind::Directory || kind == NodeKind::Fifo {
         node.size = 0;
     }
-    node.mtime = metadata.modified().unwrap_or_else(|_| SystemTime::now());
+    let mtime = metadata.modified().unwrap_or_else(|_| SystemTime::now());
+    node.mtime = mtime;
+    let atime = metadata.accessed().unwrap_or(mtime);
+    let ctime = UNIX_EPOCH
+        + Duration::new(
+            metadata.ctime().max(0) as u64,
+            metadata.ctime_nsec().max(0) as u32,
+        );
     node.host_nlink = metadata.nlink().max(1) as u32;
-    Arc::make_mut(&mut node.attrs).insert(
+    let attrs = Arc::make_mut(&mut node.attrs);
+    attrs.insert(
         POSIX_MODE_ATTR.to_string(),
         format!("{:o}", metadata.mode() & 0o7777),
     );
-    Arc::make_mut(&mut node.attrs).insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
-    Arc::make_mut(&mut node.attrs).insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
+    attrs.insert(POSIX_UID_ATTR.to_string(), metadata.uid().to_string());
+    attrs.insert(POSIX_GID_ATTR.to_string(), metadata.gid().to_string());
+    attrs.insert(POSIX_ATIME_ATTR.to_string(), encode_posix_time(atime));
+    attrs.insert(POSIX_MTIME_ATTR.to_string(), encode_posix_time(mtime));
+    attrs.insert(POSIX_CTIME_ATTR.to_string(), encode_posix_time(ctime));
     node.refresh_posix_cache();
     Some(node)
 }
@@ -3052,10 +3334,13 @@ impl Filesystem for AgentFuse {
             }
             NodeKind::Directory => reply.error(libc::EISDIR),
             NodeKind::Symlink => reply.error(libc::ELOOP),
-            // Linux normally handles FIFO open/read/write in the pipe layer
-            // without forwarding them to FUSE. If a kernel does forward one,
-            // fail rather than pretending a stored object is a pipe.
-            NodeKind::Fifo => reply.error(libc::ENXIO),
+            // Linux normally handles special-file open/read/write in the
+            // pipe/socket/device layers without forwarding them to FUSE. If a
+            // kernel does forward one, fail rather than pretending a stored
+            // object is a live pipe, socket, or device.
+            NodeKind::Fifo | NodeKind::Socket | NodeKind::BlockDevice | NodeKind::CharDevice => {
+                reply.error(libc::ENXIO)
+            }
         }
     }
 
@@ -3141,6 +3426,9 @@ impl Filesystem for AgentFuse {
             .attrs
             .insert(POSIX_MODE_ATTR.to_string(), "777".to_string());
         self.insert_owner_attrs(&mut write.attrs, req, parent);
+        for (k, v) in Self::current_time_attrs() {
+            write.attrs.insert(k, v);
+        }
         if self.volume.put_batch(&self.worldline, vec![write]).is_err() {
             reply.error(libc::EIO);
             return;
@@ -3164,11 +3452,11 @@ impl Filesystem for AgentFuse {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        _fh: Option<u64>,
-        _crtime: Option<SystemTime>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<u32>,
@@ -3190,7 +3478,7 @@ impl Filesystem for AgentFuse {
             if let Some(size) = size {
                 let result = match self
                     .handles
-                    .get(&_fh.unwrap_or(0))
+                    .get(&fh.unwrap_or(0))
                     .and_then(|handle| handle.native_file.as_ref())
                 {
                     Some(file) => file.set_len(size),
@@ -3241,6 +3529,20 @@ impl Filesystem for AgentFuse {
             };
             reply.attr(&TTL, &self.attr(ino, node));
             return;
+        }
+        if kind == NodeKind::Directory
+            && (mode.is_some()
+                || uid.is_some()
+                || gid.is_some()
+                || atime.is_some()
+                || mtime.is_some()
+                || ctime.is_some()
+                || crtime.is_some())
+        {
+            if let Err(error) = self.ensure_implicit_directory(ino) {
+                reply.error(errno_of(&error));
+                return;
+            }
         }
         if let Some(size) = size {
             // Truncate-to-zero stages like O_TRUNC: the kernel sends
@@ -3294,6 +3596,8 @@ impl Filesystem for AgentFuse {
         if let Some(gid) = gid {
             changes.insert(POSIX_GID_ATTR.to_string(), Some(gid.to_string()));
         }
+        self.apply_time_change_attrs(&mut changes, atime, mtime, ctime, crtime, SystemTime::now());
+        // Truncation already bumped mtime/ctime via update_object_nodes; don't overwrite with only explicit times unless requested.
         if !changes.is_empty() {
             // A pending create has no volume file to re-attribute yet;
             // materialize it (with any queued writes) before applying
@@ -3397,6 +3701,9 @@ impl Filesystem for AgentFuse {
             .attrs
             .insert(POSIX_MODE_ATTR.to_string(), format!("{:o}", effective_mode));
         self.insert_owner_attrs(&mut write.attrs, req, parent);
+        for (k, v) in Self::current_time_attrs() {
+            write.attrs.insert(k, v);
+        }
         if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
             reply.error(match error {
                 crate::Error::ReadOnly => libc::EROFS,
@@ -3429,6 +3736,11 @@ impl Filesystem for AgentFuse {
             return;
         }
         let key = node.key.clone();
+        let parent_key = self.node(parent).map(|n| n.key.clone());
+        let preserved_parent = self.node(parent).and_then(|n| {
+            (n.kind == NodeKind::Directory && !n.key.is_empty())
+                .then(|| Self::preserved_dir_attrs(n))
+        });
         if self.is_native_key(&key) {
             // Host unlink drops the name immediately; an open native
             // handle keeps the host file alive through its fd.
@@ -3465,6 +3777,14 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        if let Some(attrs) = preserved_parent.clone() {
+            if let Err(error) = self.ensure_implicit_directory(parent) {
+                reply.error(errno_of(&error));
+                return;
+            }
+            // keep attrs for re-materialization fallback below
+            let _ = attrs;
+        }
         let result = if self.has_open_handles(&key) {
             let orphan = self.allocate_orphan_key();
             self.volume
@@ -3475,14 +3795,46 @@ impl Filesystem for AgentFuse {
                 })
         } else {
             self.volume
-                .delete_batch(&self.worldline, &[key])
+                .delete_batch(&self.worldline, std::slice::from_ref(&key))
                 .map(|_| ())
         };
         match result {
-            Ok(_) => match self.refresh() {
-                Ok(()) => reply.ok(),
-                Err(_) => reply.error(libc::EIO),
-            },
+            Ok(_) => {
+                // Preserve implicit parent directory metadata across child removal.
+                if let Some(parent_key) = parent_key {
+                    if !parent_key.is_empty() && !self.is_native_key(&parent_key) {
+                        if let Some(parent_node) = self.node(parent) {
+                            let has_marker = self
+                                .volume
+                                .list(&self.worldline, &parent_key)
+                                .ok()
+                                .is_some_and(|files| {
+                                    files.iter().any(|file| {
+                                        file.path == parent_key
+                                            && file
+                                                .attrs
+                                                .get(POSIX_DIR_ATTR)
+                                                .is_some_and(|v| v == "dir")
+                                    })
+                                });
+                            let has_other_children = self
+                                .volume
+                                .list(&self.worldline, &format!("{parent_key}/"))
+                                .ok()
+                                .is_some_and(|files| !files.is_empty());
+                            if !has_marker && has_other_children {
+                                let mut write = WriteFile::new(parent_key, Vec::new());
+                                write.attrs = Self::preserved_dir_attrs(parent_node);
+                                let _ = self.volume.put_batch(&self.worldline, vec![write]);
+                            }
+                        }
+                    }
+                }
+                match self.refresh() {
+                    Ok(()) => reply.ok(),
+                    Err(_) => reply.error(libc::EIO),
+                }
+            }
             Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
             Err(_) => reply.error(libc::EIO),
         }
@@ -3814,11 +4166,27 @@ impl Filesystem for AgentFuse {
         }
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
             match (source_kind, target_node.kind) {
-                (NodeKind::File | NodeKind::Symlink | NodeKind::Fifo, NodeKind::Directory) => {
+                (
+                    NodeKind::File
+                    | NodeKind::Symlink
+                    | NodeKind::Fifo
+                    | NodeKind::Socket
+                    | NodeKind::BlockDevice
+                    | NodeKind::CharDevice,
+                    NodeKind::Directory,
+                ) => {
                     reply.error(libc::EISDIR);
                     return;
                 }
-                (NodeKind::Directory, NodeKind::File | NodeKind::Symlink | NodeKind::Fifo) => {
+                (
+                    NodeKind::Directory,
+                    NodeKind::File
+                    | NodeKind::Symlink
+                    | NodeKind::Fifo
+                    | NodeKind::Socket
+                    | NodeKind::BlockDevice
+                    | NodeKind::CharDevice,
+                ) => {
                     reply.error(libc::ENOTDIR);
                     return;
                 }
@@ -4273,6 +4641,9 @@ impl Filesystem for AgentFuse {
                 format!("{:o}", (mode & !umask) & 0o7777),
             );
             self.insert_owner_attrs(&mut attrs, req, parent);
+            for (k, v) in Self::current_time_attrs() {
+                attrs.insert(k, v);
+            }
             if self.volume.allows_native_caches(&self.worldline) {
                 self.stage_pending_create(parent, &key, &attrs)
             } else {
@@ -4292,13 +4663,13 @@ impl Filesystem for AgentFuse {
                 reply.error(libc::EROFS);
                 return;
             }
-            if self.volume.allows_native_caches(&self.worldline) {
+            let committed_synchronously = if self.volume.allows_native_caches(&self.worldline) {
                 if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
                     reply.error(libc::EIO);
                     return;
                 }
                 self.stage_pending_truncate(&key);
-                Ok(())
+                false
             } else {
                 // Admission-limited branches truncate synchronously (see
                 // the create path above).
@@ -4314,7 +4685,31 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EIO);
                     return;
                 }
+                true
+            };
+            // Archival timestamps: a truncate bumps mtime/ctime. The
+            // in-memory nodes update in every mode so the change is
+            // visible through this mount immediately — matching the
+            // deferred cross-mount visibility of the staged truncate
+            // itself. The volume-side write happens only when the
+            // truncate committed synchronously (admission-limited
+            // branches); for a staged truncate the attrs are best-effort
+            // in memory, exactly as durable as the truncation they
+            // describe.
+            let now = encode_posix_time(SystemTime::now());
+            let mut changes = BTreeMap::new();
+            changes.insert(POSIX_MTIME_ATTR.to_string(), Some(now.clone()));
+            changes.insert(POSIX_CTIME_ATTR.to_string(), Some(now));
+            if committed_synchronously {
+                let _ = self
+                    .volume
+                    .update_file_attrs(&self.worldline, &key, changes.clone());
+            }
+            self.update_object_attrs(&key, &changes);
+            if committed_synchronously {
                 self.refresh()
+            } else {
+                Ok(())
             }
         } else {
             self.refresh()
@@ -4340,15 +4735,19 @@ impl Filesystem for AgentFuse {
         name: &OsStr,
         mode: u32,
         umask: u32,
-        _rdev: u32,
+        rdev: u32,
         reply: ReplyEntry,
     ) {
-        // Regular files and FIFOs are representable. Device and socket
-        // nodes are still refused rather than faked: their device or socket
-        // semantics cannot be honored by stored objects.
+        // Regular files and FIFOs are representable as real native nodes.
+        // Socket/block/char are projected as volume metadata only (no host
+        // device/socket creation) so archival metadata can round-trip.
         let file_type = mode & libc::S_IFMT;
         let is_fifo = file_type == libc::S_IFIFO;
-        if file_type != libc::S_IFREG && !is_fifo {
+        let is_reg = file_type == libc::S_IFREG;
+        let is_socket = file_type == libc::S_IFSOCK;
+        let is_blk = file_type == libc::S_IFBLK;
+        let is_chr = file_type == libc::S_IFCHR;
+        if !(is_reg || is_fifo || is_socket || is_blk || is_chr) {
             reply.error(libc::EPERM);
             return;
         }
@@ -4367,6 +4766,11 @@ impl Filesystem for AgentFuse {
         if self.is_native_key(&key) {
             if !self.writable {
                 reply.error(libc::EROFS);
+                return;
+            }
+            if is_socket || is_blk || is_chr {
+                // Do not create real host device/socket nodes.
+                reply.error(libc::EPERM);
                 return;
             }
             if let Err(error) = self.ensure_native_parent(&key) {
@@ -4416,12 +4820,33 @@ impl Filesystem for AgentFuse {
             write
                 .attrs
                 .insert(POSIX_DIR_ATTR.to_string(), "fifo".to_string());
+        } else if is_socket {
+            write
+                .attrs
+                .insert(POSIX_DIR_ATTR.to_string(), "socket".to_string());
+        } else if is_blk {
+            write
+                .attrs
+                .insert(POSIX_DIR_ATTR.to_string(), "block".to_string());
+            write
+                .attrs
+                .insert(POSIX_RDEV_ATTR.to_string(), rdev.to_string());
+        } else if is_chr {
+            write
+                .attrs
+                .insert(POSIX_DIR_ATTR.to_string(), "char".to_string());
+            write
+                .attrs
+                .insert(POSIX_RDEV_ATTR.to_string(), rdev.to_string());
         }
         write.attrs.insert(
             POSIX_MODE_ATTR.to_string(),
             format!("{:o}", (mode & !umask) & 0o7777),
         );
         self.insert_owner_attrs(&mut write.attrs, req, parent);
+        for (k, v) in Self::current_time_attrs() {
+            write.attrs.insert(k, v);
+        }
         if let Err(error) = self.volume.put_batch(&self.worldline, vec![write]) {
             reply.error(match error {
                 crate::Error::ReadOnly => libc::EROFS,
@@ -4545,6 +4970,14 @@ impl Filesystem for AgentFuse {
             return;
         };
         let key = node.key.clone();
+        let node_kind = node.kind;
+        let xattr_exists = node.attrs.contains_key(&storage_key);
+        if node_kind == NodeKind::Directory && !self.is_native_key(&key) && !key.is_empty() {
+            if let Err(error) = self.ensure_implicit_directory(ino) {
+                reply.error(errno_of(&error));
+                return;
+            }
+        }
         if self.is_native_key(&key) {
             let Some(path) = self.cache_path(&key) else {
                 reply.error(libc::ENOENT);
@@ -4575,7 +5008,7 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        let exists = node.attrs.contains_key(&storage_key);
+        let exists = xattr_exists;
         if flags & libc::XATTR_CREATE != 0 && exists {
             reply.error(libc::EEXIST);
             return;
@@ -4793,11 +5226,21 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
+        let key = node.key.clone();
+        if node.kind == NodeKind::Directory && !key.is_empty() {
+            if let Err(error) = self.ensure_implicit_directory(ino) {
+                reply.error(errno_of(&error));
+                return;
+            }
+        }
+        let Some(node) = self.node(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
         if !node.attrs.contains_key(&storage_key) {
             reply.error(libc::ENODATA);
             return;
         }
-        let key = node.key.clone();
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
         if self.flush_pending_for(&key).is_err() {
@@ -5042,6 +5485,9 @@ impl Filesystem for AgentFuse {
                 NodeKind::File => FileType::RegularFile,
                 NodeKind::Symlink => FileType::Symlink,
                 NodeKind::Fifo => FileType::NamedPipe,
+                NodeKind::Socket => FileType::Socket,
+                NodeKind::BlockDevice => FileType::BlockDevice,
+                NodeKind::CharDevice => FileType::CharDevice,
             };
             if reply.add(entry_ino, (index + 1) as i64, kind, name) {
                 break;
@@ -5206,6 +5652,7 @@ mod tests {
     use super::AgentFuse;
     use crate::{FileInfo, Volume};
     use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn info(path: &str) -> FileInfo {
         FileInfo {
@@ -5898,5 +6345,47 @@ mod tests {
         let files = vec![info("a"), info("a/b")];
         let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         assert_eq!(fs.omitted_conflicts(), 1);
+    }
+
+    #[test]
+    fn posix_time_encoding_uses_signed_decimal_seconds_with_nanos() {
+        let t = UNIX_EPOCH + Duration::new(123, 4);
+        assert_eq!(super::encode_posix_time(t), "123.000000004");
+        assert_eq!(super::decode_posix_time("123.000000004"), Some(t));
+        let before = UNIX_EPOCH - Duration::new(5, 6);
+        assert_eq!(super::encode_posix_time(before), "-5.000000006");
+        assert_eq!(super::decode_posix_time("-5.000000006"), Some(before));
+        assert_eq!(super::decode_posix_time("1.2"), None);
+    }
+
+    #[test]
+    fn special_file_projection_reads_type_and_rdev_attrs() {
+        let mut sock = info("sock");
+        sock.attrs
+            .insert(super::POSIX_DIR_ATTR.to_string(), "socket".to_string());
+        sock.attrs
+            .insert(super::POSIX_MODE_ATTR.to_string(), "755".to_string());
+        let mut blk = info("dev/blk");
+        blk.attrs
+            .insert(super::POSIX_DIR_ATTR.to_string(), "block".to_string());
+        blk.attrs
+            .insert(super::POSIX_RDEV_ATTR.to_string(), "259".to_string());
+        let mut chr = info("dev/chr");
+        chr.attrs
+            .insert(super::POSIX_DIR_ATTR.to_string(), "char".to_string());
+        chr.attrs
+            .insert(super::POSIX_RDEV_ATTR.to_string(), "1029".to_string());
+        let files = vec![sock, blk, chr];
+        let (nodes, conflicts, _) =
+            super::build_nodes(&files, &mut super::InodeAllocator::new(), false);
+        assert_eq!(conflicts, 0);
+        let sock = nodes.iter().find(|n| n.key == "sock").unwrap();
+        assert_eq!(sock.kind, super::NodeKind::Socket);
+        let blk = nodes.iter().find(|n| n.key == "dev/blk").unwrap();
+        assert_eq!(blk.kind, super::NodeKind::BlockDevice);
+        assert_eq!(super::node_rdev(blk), 259);
+        let chr = nodes.iter().find(|n| n.key == "dev/chr").unwrap();
+        assert_eq!(chr.kind, super::NodeKind::CharDevice);
+        assert_eq!(super::node_rdev(chr), 1029);
     }
 }
