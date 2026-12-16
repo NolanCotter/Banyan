@@ -136,6 +136,13 @@ public struct BrokeredWorldlineBackend: WorldlineBackend {
         _ = try rpc(["op": "mkdir", "branch": worldline, "path": path])
     }
 
+    public func createSpecial(worldline: String, path: String, type: String, rdev: UInt32) throws {
+        _ = try rpc([
+            "op": "create_special", "branch": worldline, "path": path,
+            "type": type, "rdev": rdev
+        ])
+    }
+
     public func rename(worldline: String, source: String, target: String) throws {
         _ = try rpc(["op": "rename", "branch": worldline, "source": source, "target": target])
     }

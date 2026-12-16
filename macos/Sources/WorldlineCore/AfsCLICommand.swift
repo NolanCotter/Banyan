@@ -33,6 +33,17 @@ public enum AfsCLICommand {
         ["mkdir", volume, path, "--worldline", worldline]
     }
 
+    public static func createSpecial(
+        volume: String,
+        path: String,
+        type: String,
+        rdev: UInt32,
+        mode: UInt32,
+        worldline: String
+    ) -> [String] {
+        ["mknod", volume, path, type, "--rdev", String(rdev), "--mode", String(mode, radix: 8), "--worldline", worldline]
+    }
+
     public static func rename(volume: String, source: String, target: String, worldline: String) -> [String] {
         ["rename", volume, source, target, "--worldline", worldline]
     }
@@ -229,6 +240,10 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
 
     public func createDirectory(worldline: String, path: String) throws {
         _ = try run(AfsCLICommand.mkdir(volume: volumePath, path: path, worldline: worldline))
+    }
+
+    public func createSpecial(worldline: String, path: String, type: String, rdev: UInt32) throws {
+        _ = try run(AfsCLICommand.createSpecial(volume: volumePath, path: path, type: type, rdev: rdev, mode: 0o644, worldline: worldline))
     }
 
     public func rename(worldline: String, source: String, target: String) throws {
