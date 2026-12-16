@@ -1,8 +1,8 @@
-use crate::types::Event;
+use crate::types::{CommitBatchData, Event, FileMeta};
 use crate::{Error, Result};
 use crc32fast::Hasher as CrcHasher;
 use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Write};
+use std::io::{IoSlice, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_FRAME_LEN: u32 = 512 * 1024 * 1024;
@@ -27,6 +27,314 @@ pub(crate) struct JournalWriter {
     /// at the torn frame and truncates the tail, silently dropping the later
     /// (acknowledged) transactions. Refuse further appends until reopen.
     poisoned: bool,
+}
+
+/// Serialize one journal event. Most events use the canonical bincode
+/// implementation. `CommitGroupV2` can carry megabytes of inline chunk
+/// payloads, and deriving that variant field-by-field makes bincode encode
+/// every payload byte as an individual serde sequence item. The manual
+/// encoder below emits the identical fixed-width bincode layout while
+/// copying byte strings in bulk.
+fn serialize_event(event: &Event) -> bincode::Result<Vec<u8>> {
+    match event {
+        Event::CommitGroupV2 {
+            tx,
+            batches,
+            payloads,
+        } => Ok(serialize_commit_group_v2(*tx, batches, payloads)),
+        _ => bincode::serialize(event),
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_len(out: &mut Vec<u8>, len: usize) {
+    push_u64(out, len as u64);
+}
+
+fn push_str(out: &mut Vec<u8>, value: &str) {
+    push_len(out, value.len());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn push_file_meta(out: &mut Vec<u8>, meta: &FileMeta) {
+    push_u64(out, meta.object);
+    push_u64(out, meta.size);
+    push_len(out, meta.chunks.len());
+    for chunk in &meta.chunks {
+        out.extend_from_slice(&chunk.hash);
+        push_u32(out, chunk.len);
+    }
+    push_len(out, meta.attrs.len());
+    for (key, value) in &meta.attrs {
+        push_str(out, key);
+        push_str(out, value);
+    }
+    push_len(out, meta.provenance.len());
+    for provenance in &meta.provenance {
+        push_str(out, &provenance.kind);
+        push_str(out, &provenance.reference);
+    }
+    push_u64(out, meta.created_tx);
+    push_u64(out, meta.modified_tx);
+}
+
+fn push_commit_batch(out: &mut Vec<u8>, batch: &CommitBatchData) {
+    push_str(out, &batch.worldline);
+    push_len(out, batch.upserts.len());
+    for (path, meta) in &batch.upserts {
+        push_str(out, path);
+        push_file_meta(out, meta);
+    }
+    push_len(out, batch.deletes.len());
+    for path in &batch.deletes {
+        push_str(out, path);
+    }
+}
+
+fn serialize_commit_group_v2_prefix(
+    tx: u64,
+    batches: &[CommitBatchData],
+    payload_count: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 8 + 8 + batches.len() * 64);
+    // CommitGroupV2 is the seventh Event variant. Bincode's fixed-width
+    // encoding uses a little-endian u32 discriminant.
+    push_u32(&mut out, 6);
+    push_u64(&mut out, tx);
+    push_len(&mut out, batches.len());
+    for batch in batches {
+        push_commit_batch(&mut out, batch);
+    }
+    push_len(&mut out, payload_count);
+    out
+}
+
+fn serialize_commit_group_v2(
+    tx: u64,
+    batches: &[CommitBatchData],
+    payloads: &[(crate::types::Hash, Vec<u8>)],
+) -> Vec<u8> {
+    let payload_bytes = payloads
+        .iter()
+        .map(|(_, bytes)| bytes.len() + 32 + 8)
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(4 + 8 + 8 + payload_bytes + batches.len() * 64);
+    out.extend_from_slice(&serialize_commit_group_v2_prefix(
+        tx,
+        batches,
+        payloads.len(),
+    ));
+    for (hash, bytes) in payloads {
+        out.extend_from_slice(hash);
+        push_len(&mut out, bytes.len());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+struct EventCursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+fn event_decode_error(message: impl Into<String>) -> Box<bincode::ErrorKind> {
+    bincode::ErrorKind::Custom(message.into()).into()
+}
+
+impl<'a> EventCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
+
+    fn take(&mut self, len: usize) -> bincode::Result<&'a [u8]> {
+        if len > self.remaining() {
+            return Err(event_decode_error("truncated journal event encoding"));
+        }
+        let start = self.position;
+        self.position += len;
+        Ok(&self.bytes[start..start + len])
+    }
+
+    fn read_u32(&mut self) -> bincode::Result<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("slice len"),
+        ))
+    }
+
+    fn read_u64(&mut self) -> bincode::Result<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("slice len"),
+        ))
+    }
+
+    fn read_len(&mut self) -> bincode::Result<usize> {
+        let len = self.read_u64()?;
+        let len = usize::try_from(len)
+            .map_err(|_| event_decode_error("journal event length overflows usize"))?;
+        if len > self.remaining() {
+            return Err(event_decode_error("journal event length exceeds frame"));
+        }
+        Ok(len)
+    }
+
+    /// Read a serialized element count, bounded by the smallest possible
+    /// wire size of one element. `read_len` alone only bounds the count by
+    /// total remaining bytes; without the element-size divisor a corrupt but
+    /// checksummed frame could ask `Vec::with_capacity` for memory wildly
+    /// disproportionate to the frame.
+    fn read_count(&mut self, minimum_element_bytes: usize) -> bincode::Result<usize> {
+        let count = self.read_len()?;
+        if count > self.remaining() / minimum_element_bytes {
+            return Err(event_decode_error(
+                "journal event element count exceeds frame",
+            ));
+        }
+        Ok(count)
+    }
+
+    fn read_bytes(&mut self) -> bincode::Result<Vec<u8>> {
+        let len = self.read_len()?;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn read_string(&mut self) -> bincode::Result<String> {
+        let len = self.read_len()?;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| event_decode_error("journal event string is not utf-8"))
+    }
+
+    fn finish(self) -> bincode::Result<()> {
+        if self.remaining() != 0 {
+            return Err(event_decode_error("trailing bytes in journal event"));
+        }
+        Ok(())
+    }
+}
+
+fn read_file_meta(cursor: &mut EventCursor<'_>) -> bincode::Result<FileMeta> {
+    let object = cursor.read_u64()?;
+    let size = cursor.read_u64()?;
+    let chunk_count = cursor.read_count(36)?;
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(cursor.take(32)?);
+        let len = cursor.read_u32()?;
+        chunks.push(crate::types::ChunkDesc { hash, len });
+    }
+    let attr_count = cursor.read_count(16)?;
+    let mut attrs = std::collections::BTreeMap::new();
+    for _ in 0..attr_count {
+        let key = cursor.read_string()?;
+        let value = cursor.read_string()?;
+        attrs.insert(key, value);
+    }
+    let provenance_count = cursor.read_count(16)?;
+    let mut provenance = Vec::with_capacity(provenance_count);
+    for _ in 0..provenance_count {
+        provenance.push(crate::types::Provenance {
+            kind: cursor.read_string()?,
+            reference: cursor.read_string()?,
+        });
+    }
+    let created_tx = cursor.read_u64()?;
+    let modified_tx = cursor.read_u64()?;
+    Ok(FileMeta {
+        object,
+        size,
+        chunks,
+        attrs,
+        provenance,
+        created_tx,
+        modified_tx,
+    })
+}
+
+fn read_commit_batch(cursor: &mut EventCursor<'_>) -> bincode::Result<CommitBatchData> {
+    let worldline = cursor.read_string()?;
+    let upsert_count = cursor.read_count(64)?;
+    let mut upserts = Vec::with_capacity(upsert_count);
+    for _ in 0..upsert_count {
+        let path = cursor.read_string()?;
+        let meta = read_file_meta(cursor)?;
+        upserts.push((path, meta));
+    }
+    let delete_count = cursor.read_count(8)?;
+    let mut deletes = Vec::with_capacity(delete_count);
+    for _ in 0..delete_count {
+        deletes.push(cursor.read_string()?);
+    }
+    Ok(CommitBatchData {
+        worldline,
+        upserts,
+        deletes,
+    })
+}
+
+fn deserialize_commit_group_v2(bytes: &[u8]) -> bincode::Result<Event> {
+    let mut cursor = EventCursor::new(bytes);
+    let discriminant = cursor.read_u32()?;
+    if discriminant != 6 {
+        return Err(event_decode_error("not a CommitGroupV2 journal event"));
+    }
+    let tx = cursor.read_u64()?;
+    let batch_count = cursor.read_count(24)?;
+    let mut batches = Vec::with_capacity(batch_count);
+    for _ in 0..batch_count {
+        batches.push(read_commit_batch(&mut cursor)?);
+    }
+    let payload_count = cursor.read_count(40)?;
+    let mut payloads = Vec::with_capacity(payload_count);
+    for _ in 0..payload_count {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(cursor.take(32)?);
+        let bytes = cursor.read_bytes()?;
+        payloads.push((hash, bytes));
+    }
+    cursor.finish()?;
+    Ok(Event::CommitGroupV2 {
+        tx,
+        batches,
+        payloads,
+    })
+}
+
+/// Deserialize one journal event, bulk-copying CommitGroupV2 payload byte
+/// strings rather than walking them one serde byte at a time. All other
+/// variants remain canonical bincode.
+pub(crate) fn deserialize_event(bytes: &[u8]) -> bincode::Result<Event> {
+    if bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().expect("slice len")) == 6 {
+        deserialize_commit_group_v2(bytes)
+    } else {
+        bincode::deserialize(bytes)
+    }
+}
+
+fn write_all_vectored(file: &mut File, pieces: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+    let mut remaining_pieces = pieces;
+    while !remaining_pieces.is_empty() {
+        let written = file.write_vectored(remaining_pieces)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short vectored journal write",
+            ));
+        }
+        IoSlice::advance_slices(&mut remaining_pieces, written);
+    }
+    Ok(())
 }
 
 impl JournalWriter {
@@ -80,7 +388,16 @@ impl JournalWriter {
                 self.id
             )));
         }
-        let payload = bincode::serialize(event)?;
+        if let Event::CommitGroupV2 {
+            tx,
+            batches,
+            payloads,
+        } = event
+        {
+            return self.append_commit_group_v2(*tx, batches, payloads);
+        }
+
+        let payload = serialize_event(event)?;
         if payload.len() > MAX_FRAME_LEN as usize {
             return Err(Error::CorruptJournal(format!(
                 "event payload too large: {} bytes",
@@ -91,15 +408,97 @@ impl JournalWriter {
         crc.update(&payload);
         let checksum = crc.finalize();
 
-        let mut frame = Vec::with_capacity(payload.len() + 8);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&checksum.to_le_bytes());
-        frame.extend_from_slice(&payload);
-        if let Err(error) = self.file.write_all(&frame) {
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&checksum.to_le_bytes());
+        let mut pieces = [IoSlice::new(&header), IoSlice::new(&payload)];
+        if let Err(error) = write_all_vectored(&mut self.file, &mut pieces) {
             self.poisoned = true;
             return Err(error.into());
         }
-        self.len += frame.len() as u64;
+        self.len += payload.len() as u64 + 8;
+        Ok(())
+    }
+
+    /// Append a WAL commit without first materializing one contiguous
+    /// bincode frame. Large inline chunk payloads are already independent
+    /// encrypted vectors; referencing them as iovecs avoids a full
+    /// payload-sized copy while preserving the exact byte format checked by
+    /// `fast_v2_encoding_matches_bincode_exactly`.
+    fn append_commit_group_v2(
+        &mut self,
+        tx: u64,
+        batches: &[CommitBatchData],
+        payloads: &[(crate::types::Hash, Vec<u8>)],
+    ) -> Result<()> {
+        let timing = std::env::var_os("AFS_TIMING").is_some();
+        let detail_start = std::time::Instant::now();
+        let prefix = serialize_commit_group_v2_prefix(tx, batches, payloads.len());
+        let payload_len = prefix.len()
+            + payloads
+                .iter()
+                .map(|(_, bytes)| 32 + 8 + bytes.len())
+                .sum::<usize>();
+        if payload_len > MAX_FRAME_LEN as usize {
+            return Err(Error::CorruptJournal(format!(
+                "event payload too large: {payload_len} bytes"
+            )));
+        }
+
+        let mut payload_headers = Vec::with_capacity(payloads.len());
+        for (hash, bytes) in payloads {
+            let mut header = [0u8; 40];
+            header[..32].copy_from_slice(hash);
+            header[32..].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            payload_headers.push(header);
+        }
+
+        let headers_elapsed = detail_start.elapsed();
+        let crc_start = std::time::Instant::now();
+        let mut crc = CrcHasher::new();
+        crc.update(&prefix);
+        for (header, (_, bytes)) in payload_headers.iter().zip(payloads) {
+            crc.update(header);
+            crc.update(bytes);
+        }
+        let checksum = crc.finalize();
+        let crc_elapsed = crc_start.elapsed();
+
+        let mut frame_header = [0u8; 8];
+        frame_header[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        frame_header[4..8].copy_from_slice(&checksum.to_le_bytes());
+        let mut pieces = Vec::with_capacity(2 + payloads.len() * 2);
+        pieces.push(IoSlice::new(&frame_header));
+        pieces.push(IoSlice::new(&prefix));
+        for (header, (_, bytes)) in payload_headers.iter().zip(payloads) {
+            pieces.push(IoSlice::new(header));
+            pieces.push(IoSlice::new(bytes));
+        }
+
+        // Linux caps one writev at IOV_MAX (1024) pieces. Complete each
+        // bounded group before starting the next; partial writes inside a
+        // group are handled by write_all_vectored, and a crash anywhere in
+        // the sequence leaves the same CRC-invalid torn frame a contiguous
+        // write could leave.
+        const WRITE_VECTOR_LIMIT: usize = 1024;
+        let write_start = std::time::Instant::now();
+        let result = (|| {
+            for pieces in pieces.chunks_mut(WRITE_VECTOR_LIMIT) {
+                write_all_vectored(&mut self.file, pieces)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        if timing {
+            eprintln!(
+                "afs journal detail: payload_len={payload_len} headers={headers_elapsed:?} crc={crc_elapsed:?} write={:?}",
+                write_start.elapsed()
+            );
+        }
+        if let Err(error) = result {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        self.len += payload_len as u64 + 8;
         Ok(())
     }
 
@@ -366,8 +765,9 @@ pub(crate) fn journal_segment_tx_range(path: &Path) -> Result<Option<(u64, u64)>
 pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) -> Result<u64> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(1024 * 1024, file);
     let mut committed_end = 0u64;
+    let mut payload = Vec::new();
     loop {
         let mut header = [0u8; 8];
         if reader.read_exact(&mut header).is_err() {
@@ -380,7 +780,8 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
         if len == 0 || len > MAX_FRAME_LEN as usize || committed_end + 8 + len as u64 > file_len {
             break;
         }
-        let mut payload = vec![0u8; len];
+        payload.clear();
+        payload.resize(len, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
@@ -389,7 +790,7 @@ pub(crate) fn for_each_journal_event<F: FnMut(Event)>(path: &Path, f: &mut F) ->
         if crc.finalize() != checksum {
             break;
         }
-        let event: Event = match bincode::deserialize(&payload) {
+        let event: Event = match deserialize_event(&payload) {
             Ok(event) => event,
             Err(_) => break,
         };
@@ -458,6 +859,83 @@ mod tests {
                 (3, journal2_path(dir, 3)),
             ]
         );
+    }
+
+    #[test]
+    fn fast_v2_encoding_matches_bincode_exactly() {
+        use crate::types::{ChunkDesc, CommitBatchData, Event, FileMeta, Provenance};
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("mode".to_string(), "100644".to_string());
+        attrs.insert("owner".to_string(), "agent".to_string());
+        let meta = FileMeta {
+            object: 42,
+            size: 8192,
+            chunks: vec![
+                ChunkDesc {
+                    hash: [7u8; 32],
+                    len: 4096,
+                },
+                ChunkDesc {
+                    hash: [8u8; 32],
+                    len: 4096,
+                },
+            ],
+            attrs,
+            provenance: vec![Provenance {
+                kind: "test".to_string(),
+                reference: "encoding-compat".to_string(),
+            }],
+            created_tx: 3,
+            modified_tx: 4,
+        };
+        let event = Event::CommitGroupV2 {
+            tx: 4,
+            batches: vec![
+                CommitBatchData {
+                    worldline: "main".to_string(),
+                    upserts: vec![("dir/file".to_string(), meta)],
+                    deletes: vec!["old".to_string()],
+                },
+                CommitBatchData {
+                    worldline: "branch".to_string(),
+                    upserts: Vec::new(),
+                    deletes: Vec::new(),
+                },
+            ],
+            payloads: vec![
+                ([7u8; 32], vec![0u8; 9000]),
+                ([8u8; 32], b"short payload".to_vec()),
+            ],
+        };
+        let encoded = super::serialize_event(&event).unwrap();
+        assert_eq!(encoded, bincode::serialize(&event).unwrap());
+        let decoded = super::deserialize_event(&encoded).unwrap();
+        assert_eq!(super::serialize_event(&decoded).unwrap(), encoded);
+    }
+
+    #[test]
+    fn streamed_v2_frame_bytes_match_contiguous_bincode_encoding() {
+        use crate::types::Event;
+        let temp = tempfile::tempdir().unwrap();
+        let path = journal2_path(temp.path(), 8);
+        let event = Event::CommitGroupV2 {
+            tx: 11,
+            batches: Vec::new(),
+            payloads: vec![([3u8; 32], vec![7u8; 513]), ([4u8; 32], b"abc".to_vec())],
+        };
+        let mut writer = super::JournalWriter::open(8, path.clone()).unwrap();
+        writer.append(&event).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        let payload = bincode::serialize(&event).unwrap();
+        let mut crc = super::CrcHasher::new();
+        crc.update(&payload);
+        let mut expected = Vec::with_capacity(payload.len() + 8);
+        expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&crc.finalize().to_le_bytes());
+        expected.extend_from_slice(&payload);
+        assert_eq!(std::fs::read(path).unwrap(), expected);
     }
 
     #[test]

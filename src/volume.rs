@@ -183,18 +183,19 @@ impl WalCollector {
         self.payloads.contains_key(hash)
     }
 
-    /// Record `payload` if it fits under the cap. Returns false when the
-    /// caller must spill this chunk to the slab path instead.
-    fn try_insert(&mut self, hash: Hash, payload: &[u8]) -> bool {
+    /// Move `payload` into the collector if it fits under the cap. The
+    /// vector is returned to the caller when it must spill to the slab path
+    /// instead, avoiding a payload-sized copy in the common WAL fast path.
+    fn try_insert(&mut self, hash: Hash, payload: Vec<u8>) -> std::result::Result<(), Vec<u8>> {
         if self.contains(&hash) {
-            return true;
+            return Ok(());
         }
         if self.bytes + payload.len() > self.cap && !self.payloads.is_empty() {
-            return false;
+            return Err(payload);
         }
         self.bytes += payload.len();
-        self.payloads.insert(hash, payload.to_vec());
-        true
+        self.payloads.insert(hash, payload);
+        Ok(())
     }
 
     fn into_vec(self) -> Vec<(Hash, Vec<u8>)> {
@@ -246,6 +247,98 @@ pub(crate) struct PendingPayload {
 }
 
 pub(crate) type PendingMap = im::HashMap<Hash, PendingPayload>;
+
+/// Bound on plaintext retained for verified-read and read-after-write reuse.
+/// Chunks are content-addressed and immutable, so entries never need
+/// invalidation; memory pressure is controlled by approximate LRU eviction.
+const VERIFIED_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+struct VerifiedChunkEntry {
+    bytes: Arc<Vec<u8>>,
+    generation: u64,
+}
+
+/// Small plaintext cache for immutable chunks. A chunk's BLAKE3 identity is
+/// verified before insertion (or, for newly written whole-file chunks, the
+/// hash was computed directly from the inserted bytes); because content
+/// addressing makes the bytes immutable, later reads can slice or copy the
+/// verified plaintext without repeating pread + decrypt + decompress + hash
+/// work.
+struct VerifiedChunkCache {
+    entries: HashMap<Hash, VerifiedChunkEntry>,
+    order: VecDeque<(Hash, u64)>,
+    bytes: usize,
+    clock: u64,
+    max_bytes: usize,
+}
+
+impl VerifiedChunkCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            clock: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get_mut(hash)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.generation = self.clock;
+        let bytes = entry.bytes.clone();
+        self.order.push_back((*hash, self.clock));
+        self.compact_order_if_needed();
+        Some(bytes)
+    }
+
+    fn insert(&mut self, hash: Hash, bytes: Arc<Vec<u8>>) {
+        if bytes.len() > self.max_bytes || self.entries.contains_key(&hash) {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let generation = self.clock;
+        self.bytes += bytes.len();
+        self.entries
+            .insert(hash, VerifiedChunkEntry { bytes, generation });
+        self.order.push_back((hash, generation));
+        self.evict_to_limit();
+    }
+
+    fn evict_to_limit(&mut self) {
+        while self.bytes > self.max_bytes {
+            let Some((hash, generation)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&hash)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                if let Some(entry) = self.entries.remove(&hash) {
+                    self.bytes -= entry.bytes.len();
+                }
+            }
+        }
+        self.compact_order_if_needed();
+    }
+
+    /// Hits leave stale generation records behind. Compact occasionally so
+    /// a pure-hit workload cannot grow the queue without bound. Retaining
+    /// live records (rather than rebuilding from the unordered HashMap)
+    /// preserves the approximate least-recently-used order.
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            let entries = &self.entries;
+            self.order.retain(|(hash, generation)| {
+                entries
+                    .get(hash)
+                    .is_some_and(|entry| entry.generation == *generation)
+            });
+        }
+    }
+}
 
 /// Where one chunk's stored bytes live for a read: an immutable slab entry,
 /// or a journal-resident WAL payload that backfill has not yet moved.
@@ -471,7 +564,7 @@ pub struct Volume {
     volume_identity: RwLock<Option<String>>,
     state: RwLock<State>,
     chunks: RwLock<im::HashMap<Hash, ChunkRef>>,
-    trigram_index: RwLock<TrigramIndex>,
+    trigram_index: RwLock<Option<TrigramIndex>>,
     compute_cache: RwLock<ComputeCache>,
     slabs: RwLock<BTreeMap<u64, Arc<File>>>,
     read_snap: arc_swap::ArcSwap<ReadSnapshot>,
@@ -485,6 +578,10 @@ pub struct Volume {
     /// content hash. Published inside `ReadSnapshot` (see there); this
     /// lock-guarded map is the write-side source for publishes.
     pending_payloads: RwLock<PendingMap>,
+    /// Decoded, hash-verified chunks retained for repeated partial reads.
+    /// This is a performance cache only: insertion happens only after the
+    /// whole chunk has satisfied its content hash, and entries are immutable.
+    verified_chunks: Mutex<VerifiedChunkCache>,
     /// Highest `through_tx` of a durably synced Backfill marker this
     /// handle has observed. Journal2 segments at or below it are the
     /// only ones pruning may remove.
@@ -1164,25 +1261,16 @@ impl Volume {
                     return;
                 }
                 let included = at_tx.is_none_or(|limit| event.tx() <= limit);
-                match &event {
-                    Event::Backfill { through_tx, .. } => {
-                        wal_frontier_replayed = wal_frontier_replayed.max(*through_tx);
-                        // entries whose commits are at/below the
-                        // frontier and that the slab scan can already
-                        // serve are no longer journal-resident.
-                        let frontier = *through_tx;
-                        pending.retain(|hash, payload| {
-                            !(payload.tx <= frontier && chunk_index.contains_key(hash))
-                        });
-                        return;
-                    }
-                    Event::CommitGroupV2 {
+                let mut event = event;
+                if included {
+                    if let Event::CommitGroupV2 {
                         tx,
                         batches,
                         payloads,
-                    } if included => {
-                        for (hash, bytes) in payloads {
-                            if !chunk_index.contains_key(hash) {
+                    } = &mut event
+                    {
+                        for (hash, bytes) in payloads.drain(..) {
+                            if !chunk_index.contains_key(&hash) {
                                 // Validate decodability only when no slab
                                 // copy can serve reads: a retained
                                 // pre-rotation segment carries old-key
@@ -1190,12 +1278,12 @@ impl Volume {
                                 // the new key, and the slab copy (plus the
                                 // frontier drop above) is authoritative for
                                 // those.
-                                match decode_chunk_payload(bytes, 0, 0, &enc_keys) {
-                                    Ok(decoded) if blake3::hash(&decoded).as_bytes() == hash => {}
+                                match decode_chunk_payload(&bytes, 0, 0, &enc_keys) {
+                                    Ok(decoded) if blake3::hash(&decoded).as_bytes() == &hash => {}
                                     Ok(_) => {
                                         apply_error = Some(Error::CorruptJournal(format!(
                                             "journal2 payload for chunk {} at tx {} does not hash to its key",
-                                            hex32(hash),
+                                            hex32(&hash),
                                             tx
                                         )));
                                         return;
@@ -1211,7 +1299,7 @@ impl Volume {
                                         if !enc_keys.is_empty() {
                                             apply_error = Some(Error::CorruptJournal(format!(
                                                 "journal2 payload for chunk {} at tx {} is undecodable: {error}",
-                                                hex32(hash),
+                                                hex32(&hash),
                                                 tx
                                             )));
                                             return;
@@ -1221,13 +1309,13 @@ impl Volume {
                             }
                             // Slab-resident payloads are authoritative; never
                             // shadow them with a duplicate pending entry.
-                            if chunk_index.contains_key(hash) {
+                            if chunk_index.contains_key(&hash) {
                                 continue;
                             }
                             pending.insert(
-                                *hash,
+                                hash,
                                 PendingPayload {
-                                    bytes: Arc::new(bytes.clone()),
+                                    bytes: Arc::new(bytes),
                                     tx: *tx,
                                 },
                             );
@@ -1237,7 +1325,7 @@ impl Volume {
                         // payload should have ridden this record (WAL path)
                         // or the chunk should have been slabbed before the
                         // journal sync (slab path). Refuse loudly.
-                        for batch in batches {
+                        for batch in batches.iter() {
                             for (_, meta) in &batch.upserts {
                                 for desc in &meta.chunks {
                                     if !pending.contains_key(&desc.hash)
@@ -1254,6 +1342,20 @@ impl Volume {
                             }
                         }
                     }
+                }
+                match &event {
+                    Event::Backfill { through_tx, .. } => {
+                        wal_frontier_replayed = wal_frontier_replayed.max(*through_tx);
+                        // entries whose commits are at/below the
+                        // frontier and that the slab scan can already
+                        // serve are no longer journal-resident.
+                        let frontier = *through_tx;
+                        pending.retain(|hash, payload| {
+                            !(payload.tx <= frontier && chunk_index.contains_key(hash))
+                        });
+                        return;
+                    }
+                    Event::CommitGroupV2 { .. } if included => {}
                     Event::CommitGroupV2 { .. } => {}
                     _ => {}
                 }
@@ -1351,7 +1453,6 @@ impl Volume {
             journal = JournalWriter::open(next_id, next_path)?;
         }
 
-        let trigram_index = TrigramIndex::load(&root);
         let compute_cache = ComputeCache::load(&root);
         let read_snap = arc_swap::ArcSwap::new(Arc::new(ReadSnapshot {
             state: state.clone(),
@@ -1364,7 +1465,7 @@ impl Volume {
             volume_identity: RwLock::new(volume_identity),
             state: RwLock::new(state),
             chunks: RwLock::new(chunk_index),
-            trigram_index: RwLock::new(trigram_index),
+            trigram_index: RwLock::new(None),
             compute_cache: RwLock::new(compute_cache),
             slabs: RwLock::new(slab_files),
             read_snap,
@@ -1375,6 +1476,7 @@ impl Volume {
             }),
             journal: Mutex::new(journal),
             pending_payloads: RwLock::new(pending),
+            verified_chunks: Mutex::new(VerifiedChunkCache::new(VERIFIED_CHUNK_CACHE_BYTES)),
             wal_backfill_frontier: std::sync::atomic::AtomicU64::new(wal_frontier_replayed),
             dirty_slabs: Mutex::new(BTreeSet::new()),
             sync_group: Mutex::new(SyncGroup::default()),
@@ -1782,10 +1884,21 @@ impl Volume {
         }
 
         let mut touched_slabs = BTreeMap::new();
+        let mut wal = WalCollector::new();
+        let wal_enabled = self
+            .journal
+            .lock()
+            .expect("journal lock poisoned")
+            .is_journal2();
         let mut streamed = Vec::with_capacity(writes.len());
         for write in writes {
-            let (size, chunks) =
-                self.ingest_reader(write.reader, options.durability, &mut touched_slabs)?;
+            let (size, chunks) = self.ingest_reader(
+                write.reader,
+                options.durability,
+                &mut touched_slabs,
+                &mut wal,
+                wal_enabled,
+            )?;
             streamed.push((write.path, size, chunks, write.attrs, write.provenance));
         }
         // Slab fdatasyncs are deferred to the sync-group round covering
@@ -1794,61 +1907,28 @@ impl Volume {
         // length-then-dirty snapshot always observes a completed set.
         self.mark_slabs_dirty(touched_slabs.keys().copied());
 
-        let mut state = self.state.write().expect("state lock poisoned");
-        let tx = state.last_tx + 1;
-        let mut next_object = state.next_object;
-        let current_files = state
-            .worldlines
-            .get(worldline)
-            .expect("validated before streaming")
-            .files
-            .clone();
-        let mut upserts = Vec::with_capacity(streamed.len());
-        for (path, size, chunks, file_attrs, file_provenance) in streamed {
-            let existing = current_files.get(&path).cloned();
-            let object = if let Some(existing) = &existing {
-                existing.object
-            } else {
-                let object = next_object;
-                next_object += 1;
-                object
-            };
-            let mut attrs = existing
-                .as_ref()
-                .map(|meta| meta.attrs.clone())
-                .unwrap_or_default();
-            attrs.extend(file_attrs);
-            let provenance = if file_provenance.is_empty() {
-                existing
-                    .as_ref()
-                    .map(|meta| meta.provenance.clone())
-                    .unwrap_or_default()
-            } else {
-                file_provenance
-            };
-            upserts.push((
+        let files = streamed
+            .into_iter()
+            .map(|(path, size, chunks, attrs, provenance)| GroupFileDraft {
                 path,
-                FileMeta {
-                    object,
-                    size,
-                    chunks,
-                    attrs,
-                    provenance,
-                    created_tx: existing.as_ref().map(|meta| meta.created_tx).unwrap_or(tx),
-                    modified_tx: tx,
-                },
-            ));
-        }
-        let event = Event::CommitBatch {
-            tx,
-            worldline: worldline.into(),
-            upserts: upserts.clone(),
-            deletes: normalized_deletes.clone(),
-        };
-        self.append_journal_replicated(&mut state, &event, options.durability)?;
-        apply_commit_parts(&mut state, worldline, &upserts, &normalized_deletes)?;
-        state.last_tx = tx;
-        state.next_object = next_object;
+                size,
+                chunks,
+                attrs,
+                provenance,
+            })
+            .collect();
+        let drafts = vec![(worldline.to_string(), files, normalized_deletes)];
+        let (tx, sync) = self.journal_commit_group(
+            drafts,
+            wal,
+            options,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )?;
+        // Match memory-resident commits: publish the mutation before waiting
+        // for durability so concurrent durable writers can share one flush.
+        drop(_write_guard);
+        self.join_commit_sync(sync)?;
         Ok(tx)
     }
 
@@ -2246,6 +2326,12 @@ impl Volume {
 
         let mut chunks = Vec::new();
         let mut touched_slabs = BTreeMap::new();
+        let mut wal = WalCollector::new();
+        let wal_enabled = self
+            .journal
+            .lock()
+            .expect("journal lock poisoned")
+            .is_journal2();
         if len < existing.size {
             let mut position = 0u64;
             for desc in &existing.chunks {
@@ -2259,6 +2345,8 @@ impl Volume {
                         &bytes,
                         options.durability,
                         &mut touched_slabs,
+                        &mut wal,
+                        wal_enabled,
                     )?);
                     break;
                 } else {
@@ -2276,6 +2364,8 @@ impl Volume {
                     &zeros,
                     options.durability,
                     &mut touched_slabs,
+                    &mut wal,
+                    wal_enabled,
                 )?);
                 remaining -= zero_len as u64;
             }
@@ -2286,22 +2376,23 @@ impl Volume {
         // their writes and before the journal append so the flusher's
         // length-then-dirty snapshot always observes a completed set.
         self.mark_slabs_dirty(touched_slabs.keys().copied());
-        let mut state = self.state.write().expect("state lock poisoned");
-        let tx = state.last_tx + 1;
-        let mut meta = existing;
-        meta.size = len;
-        meta.chunks = chunks;
-        meta.modified_tx = tx;
-        let upserts = vec![(path, meta)];
-        let event = Event::CommitBatch {
-            tx,
-            worldline: worldline.into(),
-            upserts: upserts.clone(),
-            deletes: Vec::new(),
-        };
-        self.append_journal_replicated(&mut state, &event, options.durability)?;
-        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
-        state.last_tx = tx;
+        let files = vec![GroupFileDraft {
+            path,
+            size: len,
+            chunks,
+            attrs: BTreeMap::new(),
+            provenance: Vec::new(),
+        }];
+        let drafts = vec![(worldline.to_string(), files, Vec::new())];
+        let (tx, sync) = self.journal_commit_group(
+            drafts,
+            wal,
+            options,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )?;
+        drop(_write_guard);
+        self.join_commit_sync(sync)?;
         Ok(tx)
     }
 
@@ -2416,6 +2507,12 @@ impl Volume {
 
         let mut chunks = Vec::new();
         let mut touched_slabs = BTreeMap::new();
+        let mut wal = WalCollector::new();
+        let wal_enabled = self
+            .journal
+            .lock()
+            .expect("journal lock poisoned")
+            .is_journal2();
         let existing_end = end.min(old_size);
         let mut logical_start = 0u64;
         if let Some(meta) = &existing {
@@ -2436,6 +2533,8 @@ impl Volume {
                         &replacement,
                         options.durability,
                         &mut touched_slabs,
+                        &mut wal,
+                        wal_enabled,
                     )?);
                 } else {
                     chunks.push(desc.clone());
@@ -2454,6 +2553,8 @@ impl Volume {
                         &zeros,
                         options.durability,
                         &mut touched_slabs,
+                        &mut wal,
+                        wal_enabled,
                     )?);
                     remaining_gap -= zero_len as u64;
                 }
@@ -2471,6 +2572,8 @@ impl Volume {
                         &chunk,
                         options.durability,
                         &mut touched_slabs,
+                        &mut wal,
+                        wal_enabled,
                     )?);
                 }
                 if let Some(chunk) = chunker.finish() {
@@ -2478,6 +2581,8 @@ impl Volume {
                         &chunk,
                         options.durability,
                         &mut touched_slabs,
+                        &mut wal,
+                        wal_enabled,
                     )?);
                 }
             }
@@ -2489,42 +2594,23 @@ impl Volume {
         // length-then-dirty snapshot always observes a completed set.
         self.mark_slabs_dirty(touched_slabs.keys().copied());
 
-        let mut state = self.state.write().expect("state lock poisoned");
-        let tx = state.last_tx + 1;
-        let mut next_object = state.next_object;
-        let object = if let Some(existing) = &existing {
-            existing.object
-        } else {
-            let object = next_object;
-            next_object += 1;
-            object
-        };
-        let meta = FileMeta {
-            object,
+        let files = vec![GroupFileDraft {
+            path,
             size: end.max(old_size),
             chunks,
-            attrs: existing
-                .as_ref()
-                .map(|meta| meta.attrs.clone())
-                .unwrap_or_default(),
-            provenance: existing
-                .as_ref()
-                .map(|meta| meta.provenance.clone())
-                .unwrap_or_default(),
-            created_tx: existing.as_ref().map(|meta| meta.created_tx).unwrap_or(tx),
-            modified_tx: tx,
-        };
-        let upserts = vec![(path, meta)];
-        let event = Event::CommitBatch {
-            tx,
-            worldline: worldline.into(),
-            upserts: upserts.clone(),
-            deletes: Vec::new(),
-        };
-        self.append_journal_replicated(&mut state, &event, options.durability)?;
-        apply_commit_parts(&mut state, worldline, &upserts, &[])?;
-        state.last_tx = tx;
-        state.next_object = next_object;
+            attrs: BTreeMap::new(),
+            provenance: Vec::new(),
+        }];
+        let drafts = vec![(worldline.to_string(), files, Vec::new())];
+        let (tx, sync) = self.journal_commit_group(
+            drafts,
+            wal,
+            options,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )?;
+        drop(_write_guard);
+        self.join_commit_sync(sync)?;
         Ok(tx)
     }
 
@@ -2602,7 +2688,6 @@ impl Volume {
         let prepare_start = Instant::now();
         let mut seen_worldlines = BTreeSet::new();
         let mut prepared_batches = Vec::with_capacity(batches.len());
-        let mut all_prepared = Vec::new();
 
         for batch in batches {
             let WorldlineBatch {
@@ -2644,7 +2729,6 @@ impl Volume {
             }
 
             let prepared = prepare_files(normalized);
-            all_prepared.extend(prepared.iter().cloned());
             prepared_batches.push((worldline, prepared, normalized_deletes));
         }
         let prepare_elapsed = prepare_start.elapsed();
@@ -2666,6 +2750,10 @@ impl Volume {
         }
 
         let append_start = Instant::now();
+        let all_prepared: Vec<&crate::chunker::PreparedFile> = prepared_batches
+            .iter()
+            .flat_map(|(_, prepared, _)| prepared.iter())
+            .collect();
         let wal = self.append_missing_chunks(&all_prepared, true)?;
         let append_elapsed = append_start.elapsed();
 
@@ -2801,7 +2889,7 @@ impl Volume {
         // the journal (empty collector, or a streaming commit) keep the
         // historical event shapes so v1 readers see byte-identical events.
         let payloads = wal.into_vec();
-        let event = if !payloads.is_empty() {
+        let mut event = if !payloads.is_empty() {
             Event::CommitGroupV2 {
                 tx,
                 batches: commit_batches,
@@ -2825,23 +2913,31 @@ impl Volume {
         let journal_start = Instant::now();
         let sync =
             self.append_journal_replicated_deferred(&mut state, &event, options.durability)?;
+        // In the common non-replicated path the payload vectors still belong
+        // to the local event. Move them into the pending-payload index rather
+        // than cloning every journal-carried chunk a second time. Applying the
+        // event only reads namespace metadata, so emptying the payload list is
+        // safe here; the journal frame has already been written byte-for-byte.
+        let record_start = Instant::now();
+        self.record_pending_payloads_owned(&mut event);
+        let record_elapsed = record_start.elapsed();
         let journal_elapsed = journal_start.elapsed();
 
         let apply_start = Instant::now();
-        match &event {
+        match event {
             Event::CommitBatch {
                 worldline,
                 upserts,
                 deletes,
                 ..
-            } => apply_commit_parts(&mut state, worldline, upserts, deletes)?,
+            } => apply_commit_parts_owned(&mut state, &worldline, upserts, deletes)?,
             Event::CommitGroup { batches, .. } | Event::CommitGroupV2 { batches, .. } => {
                 for batch in batches {
-                    apply_commit_parts(
+                    apply_commit_parts_owned(
                         &mut state,
                         &batch.worldline,
-                        &batch.upserts,
-                        &batch.deletes,
+                        batch.upserts,
+                        batch.deletes,
                     )?;
                 }
             }
@@ -2858,7 +2954,7 @@ impl Volume {
         state.next_object = next_object;
         if timing {
             eprintln!(
-                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} apply={apply_elapsed:?}"
+                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} record={record_elapsed:?} apply={apply_elapsed:?}"
             );
         }
         Ok((tx, sync))
@@ -2940,12 +3036,23 @@ impl Volume {
 
         let ingest_start = Instant::now();
         let mut touched_slabs = BTreeMap::new();
+        let mut wal = WalCollector::new();
+        let wal_enabled = self
+            .journal
+            .lock()
+            .expect("journal lock poisoned")
+            .is_journal2();
         let mut drafts = Vec::with_capacity(normalized.len());
         for (worldline, writes, deletes) in normalized {
             let mut files = Vec::with_capacity(writes.len());
             for write in writes {
-                let (size, chunks) =
-                    self.ingest_reader(write.reader, options.durability, &mut touched_slabs)?;
+                let (size, chunks) = self.ingest_reader(
+                    write.reader,
+                    options.durability,
+                    &mut touched_slabs,
+                    &mut wal,
+                    wal_enabled,
+                )?;
                 files.push(GroupFileDraft {
                     path: write.path,
                     size,
@@ -2966,7 +3073,7 @@ impl Volume {
         let ingest_elapsed = ingest_start.elapsed();
         let (tx, sync) = self.journal_commit_group(
             drafts,
-            WalCollector::new(),
+            wal,
             options,
             std::time::Duration::ZERO,
             ingest_elapsed,
@@ -3249,7 +3356,8 @@ impl Volume {
                 let prepared = prepare_files(vec![WriteFile::new(path.clone(), merged)]);
                 // MergeCommit has no inline-payload form: keep these chunks
                 // slab-first so the merge event alone remains replayable.
-                self.append_missing_chunks(&prepared, false)?;
+                let prepared_refs: Vec<&crate::chunker::PreparedFile> = prepared.iter().collect();
+                self.append_missing_chunks(&prepared_refs, false)?;
                 let prepared = prepared.into_iter().next().expect("one merge file");
                 let mut meta = dst.clone();
                 meta.size = prepared.size;
@@ -3503,34 +3611,27 @@ impl Volume {
 
         if let Some(identifier) = &filter.identifier {
             self.ensure_trigram_indexed(&candidates)?;
-            let allowed = self
-                .trigram_index
-                .read()
-                .expect("index lock poisoned")
-                .identifier_candidates(identifier);
-            let index = self.trigram_index.read().expect("index lock poisoned");
+            let slot = self.trigram_index.read().expect("index lock poisoned");
+            let index = slot.as_ref().expect("trigram index loaded");
+            let allowed = index.identifier_candidates(identifier);
             candidates.retain(|(_, meta)| {
                 let key = content_key(meta.size, &meta.chunks);
                 !index.is_indexed(&key) || allowed.contains(&key)
             });
-            drop(index);
+            drop(slot);
         }
 
         if let Some(needle) = &filter.contains {
             if needle.len() >= 3 {
                 self.ensure_trigram_indexed(&candidates)?;
-                let allowed = self
-                    .trigram_index
-                    .read()
-                    .expect("index lock poisoned")
-                    .candidates(needle)
-                    .unwrap_or_default();
-                let index = self.trigram_index.read().expect("index lock poisoned");
+                let slot = self.trigram_index.read().expect("index lock poisoned");
+                let index = slot.as_ref().expect("trigram index loaded");
+                let allowed = index.candidates(needle).unwrap_or_default();
                 candidates.retain(|(_, meta)| {
                     let key = content_key(meta.size, &meta.chunks);
                     !index.is_indexed(&key) || allowed.contains(&key)
                 });
-                drop(index);
+                drop(slot);
             }
         }
 
@@ -5384,10 +5485,32 @@ impl Volume {
         Ok(last_tx)
     }
 
+    /// Load the derived trigram index on first content/identifier query
+    /// rather than during volume open. The index is a rebuildable cache and
+    /// can grow linearly with corpus size; CLI operations that never query
+    /// content should not pay its deserialize cost.
+    fn ensure_trigram_loaded(&self) {
+        if self
+            .trigram_index
+            .read()
+            .expect("index lock poisoned")
+            .is_some()
+        {
+            return;
+        }
+        let loaded = TrigramIndex::load(&self.root);
+        let mut slot = self.trigram_index.write().expect("index lock poisoned");
+        if slot.is_none() {
+            *slot = Some(loaded);
+        }
+    }
+
     fn ensure_trigram_indexed(&self, candidates: &[(String, FileMeta)]) -> Result<()> {
+        self.ensure_trigram_loaded();
         let mut missing = Vec::new();
         {
-            let index = self.trigram_index.read().expect("index lock poisoned");
+            let slot = self.trigram_index.read().expect("index lock poisoned");
+            let index = slot.as_ref().expect("trigram index loaded");
             for (_, meta) in candidates {
                 let key = content_key(meta.size, &meta.chunks);
                 if !index.is_processed(&key) {
@@ -5406,7 +5529,8 @@ impl Volume {
                     .map(|collection| (*key, meta.size, collection))
             })
             .collect();
-        let mut index = self.trigram_index.write().expect("index lock poisoned");
+        let mut slot = self.trigram_index.write().expect("index lock poisoned");
+        let index = slot.as_mut().expect("trigram index loaded");
         for item in indexed {
             let (key, size, collection) = item?;
             match collection {
@@ -5520,7 +5644,7 @@ impl Volume {
         path: &str,
     ) -> Result<&'a FileMeta> {
         validate_worldline_name(worldline)?;
-        let path = normalize_path(path)?;
+        let path = normalize_path_borrowed(path)?;
         let world = snap
             .state
             .worldlines
@@ -5528,8 +5652,8 @@ impl Volume {
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
         world
             .files
-            .get(&path)
-            .ok_or_else(|| Error::FileNotFound(path, worldline.into()))
+            .get(path.as_ref())
+            .ok_or_else(|| Error::FileNotFound(path.into_owned(), worldline.into()))
     }
 
     fn enc_keys_snapshot(&self) -> Vec<[u8; 32]> {
@@ -6223,6 +6347,7 @@ impl Volume {
         descs: &[ChunkDesc],
         snap: Option<&ReadSnapshot>,
     ) -> Result<Vec<Vec<u8>>> {
+        let enc_keys = self.enc_keys_snapshot();
         let mut resolved: Vec<ResolvedChunk> = Vec::with_capacity(descs.len());
         for desc in descs {
             resolved.push(match snap {
@@ -6281,7 +6406,7 @@ impl Volume {
                                 stored,
                                 chunk_ref.slab_id,
                                 chunk_ref.offset,
-                                &self.enc_keys_snapshot(),
+                                &enc_keys,
                             )?;
                             if decoded.len() != desc.len as usize {
                                 return Err(Error::MissingChunk(format!(
@@ -6416,6 +6541,39 @@ impl Volume {
         self.read_chunk_part_with(desc, start, len, Some(snap))
     }
 
+    fn verified_chunk_cache_get(&self, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+        self.verified_chunks
+            .lock()
+            .expect("verified chunk cache lock poisoned")
+            .get(hash)
+    }
+
+    fn verified_chunk_cache_insert(&self, hash: Hash, bytes: Arc<Vec<u8>>) {
+        self.verified_chunks
+            .lock()
+            .expect("verified chunk cache lock poisoned")
+            .insert(hash, bytes);
+    }
+
+    /// Serve a range from plaintext that has already passed whole-chunk
+    /// verification. Full-chunk readers keep ownership of the freshly decoded
+    /// vector; partial readers publish one shared allocation so subsequent
+    /// ranges avoid the decode/verify path entirely.
+    fn serve_verified_chunk_part(
+        &self,
+        desc: &ChunkDesc,
+        start: u64,
+        len: u64,
+        decoded: Vec<u8>,
+    ) -> Vec<u8> {
+        if len == desc.len as u64 {
+            return decoded;
+        }
+        let decoded = Arc::new(decoded);
+        self.verified_chunk_cache_insert(desc.hash, decoded.clone());
+        decoded[start as usize..(start + len) as usize].to_vec()
+    }
+
     fn read_chunk_part_with(
         &self,
         desc: &ChunkDesc,
@@ -6429,6 +6587,17 @@ impl Volume {
                 end: start + len,
                 len: desc.len as u64,
             });
+        }
+        if let Some(cached) = self.verified_chunk_cache_get(&desc.hash) {
+            if cached.len() != desc.len as usize {
+                return Err(Error::MissingChunk(format!(
+                    "{} (cached decoded length mismatch: cached {}, metadata {})",
+                    hex32(&desc.hash),
+                    cached.len(),
+                    desc.len
+                )));
+            }
+            return Ok(cached[start as usize..(start + len) as usize].to_vec());
         }
         let resolved = match snap {
             Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
@@ -6455,10 +6624,7 @@ impl Volume {
                         hex32(&desc.hash)
                     )));
                 }
-                if len == desc.len as u64 {
-                    return Ok(decoded);
-                }
-                return Ok(decoded[start as usize..(start + len) as usize].to_vec());
+                return Ok(self.serve_verified_chunk_part(desc, start, len, decoded));
             }
         };
         if !chunk_ref.compressed {
@@ -6484,10 +6650,7 @@ impl Volume {
                     reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
                 });
             }
-            if len == desc.len as u64 {
-                return Ok(bytes);
-            }
-            return Ok(bytes[start as usize..(start + len) as usize].to_vec());
+            return Ok(self.serve_verified_chunk_part(desc, start, len, bytes));
         }
         // Tagged entries decode the whole chunk (at most one maximum-size
         // chunk) and slice out the requested logical range.
@@ -6516,10 +6679,7 @@ impl Volume {
                 reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
             });
         }
-        if len == desc.len as u64 {
-            return Ok(decoded);
-        }
-        Ok(decoded[start as usize..(start + len) as usize].to_vec())
+        Ok(self.serve_verified_chunk_part(desc, start, len, decoded))
     }
 
     fn ingest_reader(
@@ -6527,6 +6687,8 @@ impl Volume {
         reader: &mut dyn Read,
         durability: Durability,
         touched_slabs: &mut BTreeMap<u64, Arc<File>>,
+        wal: &mut WalCollector,
+        wal_enabled: bool,
     ) -> Result<(u64, Vec<ChunkDesc>)> {
         let mut chunker = StreamingChunker::new();
         let mut chunk_descs = Vec::new();
@@ -6539,12 +6701,24 @@ impl Volume {
             }
             for chunk in chunker.push(&buffer[..read]) {
                 size += chunk.len() as u64;
-                chunk_descs.push(self.ingest_stream_chunk(&chunk, durability, touched_slabs)?);
+                chunk_descs.push(self.ingest_stream_chunk(
+                    &chunk,
+                    durability,
+                    touched_slabs,
+                    wal,
+                    wal_enabled,
+                )?);
             }
         }
         if let Some(chunk) = chunker.finish() {
             size += chunk.len() as u64;
-            chunk_descs.push(self.ingest_stream_chunk(&chunk, durability, touched_slabs)?);
+            chunk_descs.push(self.ingest_stream_chunk(
+                &chunk,
+                durability,
+                touched_slabs,
+                wal,
+                wal_enabled,
+            )?);
         }
         Ok((size, chunk_descs))
     }
@@ -6554,6 +6728,8 @@ impl Volume {
         data: &[u8],
         durability: Durability,
         touched_slabs: &mut BTreeMap<u64, Arc<File>>,
+        wal: &mut WalCollector,
+        wal_enabled: bool,
     ) -> Result<ChunkDesc> {
         let hash = *blake3::hash(data).as_bytes();
         let len = data.len() as u32;
@@ -6562,12 +6738,25 @@ impl Volume {
             .read()
             .expect("chunk lock poisoned")
             .contains_key(&hash)
+            || self
+                .pending_payloads
+                .read()
+                .expect("pending lock poisoned")
+                .contains_key(&hash)
+            || wal.contains(&hash)
         {
             return Ok(ChunkDesc { hash, len });
         }
 
         let payload = encode_chunk_payload(data, self.primary_enc_key().as_ref())?;
         let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
+        let mut payload = payload;
+        if wal_enabled && entry_len <= WAL_MAX_INLINE as u64 {
+            match wal.try_insert(hash, payload) {
+                Ok(()) => return Ok(ChunkDesc { hash, len }),
+                Err(returned) => payload = returned,
+            }
+        }
         let mut active = self.active_slab.lock().expect("slab lock poisoned");
         if active.len + entry_len > active.max_bytes {
             self.rotate_active_slab(&mut active)?;
@@ -6610,7 +6799,7 @@ impl Volume {
     /// recorded dirty for the covering sync-group round exactly as before.
     fn append_missing_chunks(
         &self,
-        prepared: &[crate::chunker::PreparedFile],
+        prepared: &[&crate::chunker::PreparedFile],
         route_wal: bool,
     ) -> Result<WalCollector> {
         let wal_enabled = route_wal
@@ -6630,7 +6819,7 @@ impl Volume {
                         && !index.contains_key(&chunk.hash)
                         && !pending.contains_key(&chunk.hash)
                     {
-                        missing.push((file, chunk));
+                        missing.push((*file, chunk));
                     }
                 }
             }
@@ -6640,22 +6829,65 @@ impl Volume {
             return Ok(wal);
         }
 
+        // A whole-file chunk has already been hashed from plaintext we still
+        // own. Publish that immutable plaintext in the bounded verified cache
+        // before encoding: immediate read-after-write then avoids a redundant
+        // decrypt/decompress/hash pass without weakening the whole-chunk
+        // verification rule (the hash was computed from these exact bytes).
+        // Multi-chunk files are only slices of one larger allocation here, so
+        // they are left to the ordinary read path rather than copied.
+        {
+            let mut cache = self
+                .verified_chunks
+                .lock()
+                .expect("verified chunk cache lock poisoned");
+            for (file, chunk) in &missing {
+                if chunk.start == 0 && chunk.len as usize == file.data.len() {
+                    cache.insert(chunk.hash, file.data.clone());
+                }
+            }
+        }
+
         // Encode tagged payloads once; routing below uses stored
         // (compressed) lengths so placements match bytes actually written.
-        let payloads: Vec<Vec<u8>> = missing
-            .iter()
-            .map(|(file, chunk)| {
-                encode_chunk_payload(chunk.bytes(file), self.primary_enc_key().as_ref())
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Compression and encryption are CPU-bound and independent per
+        // content-addressed chunk. Keep the output order stable while fanning
+        // the encoder out; journal byte layout does not depend on completion order.
+        let enc_key = self.primary_enc_key();
+        let encode_before = crate::slab::encode_timing_snapshot();
+        let encoded: Vec<Result<Vec<u8>>> = missing
+            .par_iter()
+            .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file), enc_key.as_ref()))
+            .collect();
+        let encode_after = crate::slab::encode_timing_snapshot();
+        if crate::slab::encode_timing_enabled() {
+            let nanos = |after: u64, before: u64| {
+                std::time::Duration::from_nanos(after.saturating_sub(before))
+            };
+            eprintln!(
+                "afs encode detail: calls={} probe={:?} full_compress={:?} random={:?} crypt={:?} setup={:?} total={:?}",
+                encode_after.6.saturating_sub(encode_before.6),
+                nanos(encode_after.0, encode_before.0),
+                nanos(encode_after.1, encode_before.1),
+                nanos(encode_after.2, encode_before.2),
+                nanos(encode_after.3, encode_before.3),
+                nanos(encode_after.4, encode_before.4),
+                nanos(encode_after.5, encode_before.5),
+            );
+        }
+        let payloads: Vec<Vec<u8>> = encoded.into_iter().collect::<Result<Vec<_>>>()?;
 
         let mut slab_entries: Vec<(Hash, Vec<u8>)> = Vec::new();
         for ((_, chunk), payload) in missing.into_iter().zip(payloads) {
             let entry_len = ENTRY_HEADER_LEN as usize + payload.len();
-            if wal_enabled && entry_len <= WAL_MAX_INLINE && wal.try_insert(chunk.hash, &payload) {
-                continue;
+            if wal_enabled && entry_len <= WAL_MAX_INLINE {
+                match wal.try_insert(chunk.hash, payload) {
+                    Ok(()) => continue,
+                    Err(payload) => slab_entries.push((chunk.hash, payload)),
+                }
+            } else {
+                slab_entries.push((chunk.hash, payload));
             }
-            slab_entries.push((chunk.hash, payload));
         }
 
         if !slab_entries.is_empty() {
@@ -6782,12 +7014,48 @@ impl Volume {
                 ENTRY_VERSION_TAGGED,
             ));
         }
-        let mut pieces: Vec<&[u8]> = Vec::with_capacity(entries.len() * 2);
-        for (index, (_, payload)) in entries.iter().enumerate() {
-            pieces.push(&headers[index][..]);
-            pieces.push(&payload[..]);
+        let total_entry_bytes = entries.iter().fold(0u64, |sum, (_, payload)| {
+            sum + ENTRY_HEADER_LEN + payload.len() as u64
+        });
+        if entries.len() > 1 && total_entry_bytes >= 1024 * 1024 {
+            use std::os::unix::fs::FileExt;
+
+            let mut offsets = Vec::with_capacity(entries.len());
+            let mut offset = start_offset;
+            for (_, payload) in entries {
+                offsets.push(offset);
+                offset += ENTRY_HEADER_LEN + payload.len() as u64;
+            }
+            let invalid_magic = [0u8; 4];
+            let results: Vec<std::io::Result<()>> = entries
+                .par_iter()
+                .enumerate()
+                .map(|(index, (_, payload))| {
+                    append_vectored_at(
+                        &file,
+                        &[&invalid_magic[..], &headers[index][4..], &payload[..]],
+                        offsets[index],
+                    )
+                })
+                .collect();
+            for result in results {
+                result?;
+            }
+            // Payloads and header tails reach the kernel before the entry
+            // magic. A valid magic therefore means the whole entry body was
+            // written; residue without it is ignored and truncated as a tail.
+            volume_fault("commit-parallel-slab-body-written");
+            for (index, _) in entries.iter().enumerate() {
+                file.write_all_at(&headers[index][..4], offsets[index])?;
+            }
+        } else {
+            let mut pieces: Vec<&[u8]> = Vec::with_capacity(entries.len() * 2);
+            for (index, (_, payload)) in entries.iter().enumerate() {
+                pieces.push(&headers[index][..]);
+                pieces.push(&payload[..]);
+            }
+            append_vectored_at(&file, &pieces, start_offset)?;
         }
-        append_vectored_at(&file, &pieces, start_offset)?;
         if sync {
             file.sync_data()?;
         }
@@ -7033,8 +7301,37 @@ impl Volume {
             Ok(CommitSync::Done)
         } else {
             let sync = self.append_journal(event, durability)?;
-            self.record_pending_payloads(event);
             Ok(sync)
+        }
+    }
+
+    /// Move a locally generated WAL commit's payload vectors into the
+    /// pending index after their journal frame has been appended. The event
+    /// remains valid for namespace application, whose match arms never read
+    /// `payloads`; this avoids a full payload-sized clone on every fast-path
+    /// commit while preserving the rule that pending entries appear only
+    /// after the corresponding frame exists.
+    fn record_pending_payloads_owned(&self, event: &mut Event) {
+        let Event::CommitGroupV2 { tx, payloads, .. } = event else {
+            return;
+        };
+        let index = self.chunks.read().expect("chunk lock poisoned");
+        let mut pending = self
+            .pending_payloads
+            .write()
+            .expect("pending lock poisoned");
+        for (hash, bytes) in payloads {
+            if index.contains_key(hash) {
+                continue;
+            }
+            let bytes = std::mem::take(bytes);
+            pending.insert(
+                *hash,
+                PendingPayload {
+                    bytes: Arc::new(bytes),
+                    tx: *tx,
+                },
+            );
         }
     }
 
@@ -7299,6 +7596,28 @@ impl Volume {
     }
 }
 
+/// Normalize a path while borrowing the common already-canonical form.
+/// `normalize_path` is correct but always builds a `Vec` of components and a
+/// joined String; hot read paths cannot afford that allocation per lookup.
+fn normalize_path_borrowed(path: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let mut canonical = true;
+    let mut components = 0usize;
+    for component in path.split('/') {
+        if component.is_empty() {
+            canonical = false;
+            break;
+        }
+        if component == "." || component == ".." || component.contains('\0') {
+            return Err(Error::InvalidPath(path.into()));
+        }
+        components += 1;
+    }
+    if canonical && components != 0 {
+        return Ok(std::borrow::Cow::Borrowed(path));
+    }
+    normalize_path(path).map(std::borrow::Cow::Owned)
+}
+
 pub(crate) fn normalize_path(path: &str) -> Result<String> {
     let mut parts = Vec::new();
     for component in path.split('/') {
@@ -7457,6 +7776,61 @@ fn object_refs_of(files: &OrdMap<String, FileMeta>) -> im::HashMap<u64, usize> {
         object_ref_inc(&mut refs, meta.object);
     }
     refs
+}
+
+/// Move one locally generated commit into namespace state. The common
+/// no-hardlink commit moves path strings and metadata directly into the
+/// persistent file map instead of cloning every vector and allocation a
+/// second time. Commits that can affect shared object numbers use the exact
+/// historical borrowing path (including its propagation scan), preserving
+/// hardlink copy-on-write semantics.
+fn apply_commit_parts_owned(
+    state: &mut State,
+    worldline: &str,
+    upserts: Vec<(String, FileMeta)>,
+    deletes: Vec<String>,
+) -> Result<()> {
+    let mut seen_objects = std::collections::HashSet::new();
+    let needs_hardlink_path = {
+        let world = state
+            .worldlines
+            .get(worldline)
+            .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+        upserts.iter().any(|(_, meta)| {
+            world.object_refs.contains_key(&meta.object) || !seen_objects.insert(meta.object)
+        })
+    };
+    if needs_hardlink_path {
+        return apply_commit_parts(state, worldline, &upserts, &deletes);
+    }
+
+    let world = state
+        .worldlines
+        .get_mut(worldline)
+        .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
+    let mut files = world.files.clone();
+    for (path, meta) in upserts {
+        state.next_object = state.next_object.max(meta.object + 1);
+        match files.get(&path) {
+            Some(old) if old.object != meta.object => {
+                object_ref_dec(&mut world.object_refs, old.object);
+                object_ref_inc(&mut world.object_refs, meta.object);
+            }
+            None => object_ref_inc(&mut world.object_refs, meta.object),
+            _ => {}
+        }
+        files.insert(path, meta);
+    }
+    for path in deletes {
+        let old_object = files.get(&path).map(|meta| meta.object);
+        files.remove(&path);
+        if let Some(object) = old_object {
+            object_ref_dec(&mut world.object_refs, object);
+        }
+    }
+    world.files = files;
+    world.generation += 1;
+    Ok(())
 }
 
 fn apply_commit_parts(
@@ -8406,6 +8780,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_partial_reads_reuse_verified_decoded_chunk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        let data = incompressible_bytes(17, 4096);
+        volume
+            .put("main", "cached.bin", data.clone())
+            .expect("write");
+        // Writes now seed the verified cache for whole-file chunks. Clear it
+        // here so this regression continues to exercise the slab/pending
+        // decode-and-publish path rather than the write-time cache entry.
+        {
+            let mut cache = volume.verified_chunks.lock().expect("cache lock");
+            cache.entries.clear();
+            cache.order.clear();
+            cache.bytes = 0;
+        }
+        let desc = ChunkDesc {
+            hash: *blake3::hash(&data).as_bytes(),
+            len: data.len() as u32,
+        };
+
+        assert_eq!(
+            volume
+                .read_chunk_part(&desc, 0, 128)
+                .expect("first partial"),
+            data[..128]
+        );
+        assert_eq!(
+            volume
+                .verified_chunks
+                .lock()
+                .expect("cache lock")
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            volume
+                .read_chunk_part(&desc, 128, 256)
+                .expect("cached partial"),
+            data[128..384]
+        );
+    }
+
+    #[test]
+    fn verified_chunk_cache_evicts_oldest_bytes() {
+        let mut cache = VerifiedChunkCache::new(1024);
+        let a = Arc::new(vec![1u8; 700]);
+        let b = Arc::new(vec![2u8; 700]);
+        let hash_a = [1u8; 32];
+        let hash_b = [2u8; 32];
+        cache.insert(hash_a, a);
+        cache.insert(hash_b, b);
+        assert!(cache.get(&hash_a).is_none());
+        assert!(cache.get(&hash_b).is_some());
+        assert!(cache.bytes <= 1024);
+    }
+
+    #[test]
+    fn verified_chunk_cache_pure_hits_do_not_grow_order_unbounded() {
+        let mut cache = VerifiedChunkCache::new(4096);
+        let hash = [7u8; 32];
+        cache.insert(hash, Arc::new(vec![3u8; 128]));
+        for _ in 0..2048 {
+            assert!(cache.get(&hash).is_some());
+        }
+        assert!(
+            cache.order.len() <= cache.entries.len() * 4 + 64,
+            "hit-only order queue grew to {} records",
+            cache.order.len()
+        );
+    }
+
     /// Regression: duplicate/conflicting paths within one replayed batch
     /// must keep `object_refs` identical to a recount of the final files
     /// map. Live commit constructors validate disjointness, but a crafted
@@ -8488,11 +8937,12 @@ mod tests {
 
         // Force the next write into slab 2 without needing a 1 GiB fixture.
         // Slab 1 then contains both live (`keep`) and dead victim content while
-        // the active slab is not itself a GC victim. Streaming commits keep
-        // the slab-first path, so this is a real slab rotation.
+        // the active slab is not itself a GC victim. Make the spill chunk
+        // too large for WAL inline carrying so streaming keeps the slab-first
+        // path and this is a real slab rotation.
         let slab1_len = volume.active_slab.lock().unwrap().len;
         volume.active_slab.lock().unwrap().max_bytes = slab1_len;
-        let mut spill = std::io::Cursor::new(incompressible_bytes(3, 512));
+        let mut spill = std::io::Cursor::new(incompressible_bytes(3, WAL_MAX_INLINE + 1));
         volume
             .commit_streaming_group_with_options(
                 vec![StreamingWorldlineBatch::new(
@@ -8535,7 +8985,7 @@ mod tests {
         // Exercise the rotation path that previously reused the GC slab id.
         let len = volume.active_slab.lock().unwrap().len;
         volume.active_slab.lock().unwrap().max_bytes = len;
-        let mut post_gc = std::io::Cursor::new(incompressible_bytes(4, 512));
+        let mut post_gc = std::io::Cursor::new(incompressible_bytes(4, WAL_MAX_INLINE + 1));
         volume
             .commit_streaming_group_with_options(
                 vec![StreamingWorldlineBatch::new(
@@ -8554,11 +9004,11 @@ mod tests {
         );
         assert_eq!(
             volume.get("main", "spill.bin").unwrap(),
-            incompressible_bytes(3, 512)
+            incompressible_bytes(3, WAL_MAX_INLINE + 1)
         );
         assert_eq!(
             volume.get("main", "post-gc.bin").unwrap(),
-            incompressible_bytes(4, 512)
+            incompressible_bytes(4, WAL_MAX_INLINE + 1)
         );
 
         drop(volume);
@@ -8566,8 +9016,146 @@ mod tests {
         assert_eq!(reopened.verify().expect("reopened verify").bad_chunks, 0);
         assert_eq!(
             reopened.get("main", "post-gc.bin").unwrap(),
-            incompressible_bytes(4, 512)
+            incompressible_bytes(4, WAL_MAX_INLINE + 1)
         );
+    }
+
+    #[test]
+    fn parallel_slab_group_writes_roundtrip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|seed| incompressible_bytes(seed, WAL_MAX_INLINE + 32 * 1024))
+            .collect();
+        let writes: Vec<WriteFile> = payloads
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, data)| WriteFile::new(format!("large-{index}.bin"), data))
+            .collect();
+        volume
+            .put_batch_with_options(
+                "main",
+                writes,
+                WriteOptions {
+                    durability: Durability::Relaxed,
+                },
+            )
+            .expect("write large batch");
+        assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+        for (index, expected) in payloads.iter().enumerate() {
+            assert_eq!(
+                volume
+                    .get("main", &format!("large-{index}.bin"))
+                    .expect("read large file"),
+                *expected
+            );
+        }
+        drop(volume);
+        let reopened = Volume::open(&root).expect("reopen");
+        assert_eq!(reopened.verify().expect("reopened verify").bad_chunks, 0);
+        for (index, expected) in payloads.iter().enumerate() {
+            assert_eq!(
+                reopened
+                    .get("main", &format!("large-{index}.bin"))
+                    .expect("reopened read large file"),
+                *expected
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_slab_body_without_magic_recovers_as_tail() {
+        if std::env::var_os("AGENTFS_PARALLEL_FAULT_CHILD").is_some() {
+            let root = PathBuf::from(
+                std::env::var("AGENTFS_PARALLEL_FAULT_ROOT").expect("parallel fault root"),
+            );
+            let volume = Volume::open(&root).expect("child open");
+            let writes: Vec<WriteFile> = (0..8)
+                .map(|seed| {
+                    WriteFile::new(
+                        format!("parallel-{seed}.bin"),
+                        incompressible_bytes(seed, WAL_MAX_INLINE + 32 * 1024),
+                    )
+                })
+                .collect();
+            volume
+                .put_batch_with_options(
+                    "main",
+                    writes,
+                    WriteOptions {
+                        durability: Durability::Relaxed,
+                    },
+                )
+                .expect("child parallel commit");
+            std::process::exit(42);
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        {
+            let volume = Volume::create(&root).expect("create volume");
+            volume
+                .put("main", "committed.bin", b"acknowledged".to_vec())
+                .expect("acknowledged commit");
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .args([
+                "volume::tests::parallel_slab_body_without_magic_recovers_as_tail",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("AGENTFS_PARALLEL_FAULT_CHILD", "1")
+            .env("AGENTFS_PARALLEL_FAULT_ROOT", &root)
+            .env("AGENTFS_VOLUME_FAULT", "commit-parallel-slab-body-written")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("spawn parallel fault child");
+        assert_eq!(
+            output.status.code(),
+            Some(137),
+            "child must die after parallel slab bodies and before entry magic: {:?}",
+            output.status
+        );
+
+        let volume = Volume::open(&root).expect("reopen after parallel body crash");
+        assert_eq!(
+            volume.get("main", "committed.bin").expect("committed read"),
+            b"acknowledged"
+        );
+        assert!(volume.get("main", "parallel-0.bin").is_err());
+        assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
+
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|seed| incompressible_bytes(seed, WAL_MAX_INLINE + 32 * 1024))
+            .collect();
+        let writes: Vec<WriteFile> = payloads
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, data)| WriteFile::new(format!("parallel-{index}.bin"), data))
+            .collect();
+        volume
+            .put_batch_with_options(
+                "main",
+                writes,
+                WriteOptions {
+                    durability: Durability::Relaxed,
+                },
+            )
+            .expect("retry parallel batch");
+        assert_eq!(volume.verify().expect("verify retry").bad_chunks, 0);
+        for (index, expected) in payloads.iter().enumerate() {
+            assert_eq!(
+                volume
+                    .get("main", &format!("parallel-{index}.bin"))
+                    .expect("retry read"),
+                *expected
+            );
+        }
     }
 
     #[test]
