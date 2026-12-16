@@ -1,8 +1,11 @@
 # Install Forkweave on Linux
 
 Use Python 3.10 or newer, Git, FUSE 3 and a user account with access to
-/dev/fuse. No system daemon or allow_other setting is needed. From a trusted
-source checkout with Forge or Cargo, run:
+/dev/fuse. No system daemon or allow_other setting is needed. Building from
+source also requires the OpenSSL development files (`libssl-dev` on
+Debian/Ubuntu, `openssl-devel` on Fedora); the built binaries link the
+system OpenSSL 3 runtime. From a trusted source checkout with Forge or
+Cargo, run:
 
 ```sh
 scripts/forkweave install
