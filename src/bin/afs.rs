@@ -9173,6 +9173,17 @@ fn claim_lease_set(
                 }
                 if superseded {
                     withdraw_claim(sites, opts, epoch, nonce);
+                    if erasure_now_unix_ms() >= deadline_at || Instant::now() >= real_deadline {
+                        return Err(ErasureSiteError::new(
+                            ErasureSiteErrorKind::LeaseContended,
+                            "(site set)",
+                            format!(
+                                "a senior writer lease repeatedly superseded this claim at epoch {epoch}; refusing to race its commits"
+                            ),
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
                     continue;
                 }
                 if let Some(site_name) = invisible {
@@ -16649,8 +16660,8 @@ mod tests {
                 ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
-        let a = a.wait_with_output().unwrap();
-        let b = b.wait_with_output().unwrap();
+        let a = erasure_wait_bounded(a, std::time::Duration::from_secs(300));
+        let b = erasure_wait_bounded(b, std::time::Duration::from_secs(300));
         let outcomes = [a, b];
         let oks = outcomes.iter().filter(|o| o.status.success()).count();
         assert_eq!(
@@ -16723,8 +16734,8 @@ mod tests {
                 ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
-        let a = a.wait_with_output().unwrap();
-        let b = b.wait_with_output().unwrap();
+        let a = erasure_wait_bounded(a, std::time::Duration::from_secs(300));
+        let b = erasure_wait_bounded(b, std::time::Duration::from_secs(300));
         assert!(
             a.status.success() && b.status.success(),
             "same-content racing writers must both converge: {:?} / {:?}",
@@ -16783,8 +16794,8 @@ mod tests {
                 ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
-        let a = a.wait_with_output().unwrap();
-        let b = b.wait_with_output().unwrap();
+        let a = erasure_wait_bounded(a, std::time::Duration::from_secs(1800));
+        let b = erasure_wait_bounded(b, std::time::Duration::from_secs(1800));
         let outcomes = [a, b];
         let oks = outcomes.iter().filter(|o| o.status.success()).count();
         assert_eq!(
