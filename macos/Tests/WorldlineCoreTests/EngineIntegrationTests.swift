@@ -3,6 +3,25 @@ import XCTest
 import WorldlineCore
 
 final class EngineIntegrationTests: XCTestCase {
+    private func checkSpecialFiles(_ backend: any WorldlineBackend) throws {
+        for kind in ["fifo", "socket", "block", "char"] {
+            let path = "special/" + kind
+            let number: UInt32 = kind == "char" || kind == "block" ? 259 : 0
+            try backend.createSpecial(worldline: "swift", path: path, type: kind, rdev: number)
+            let entry = try backend.stat(worldline: "swift", path: path)
+            XCTAssertEqual(entry.attrs["agentfs.posix.type"], kind)
+            XCTAssertEqual(entry.attrs["agentfs.posix.rdev"], String(number))
+            XCTAssertThrowsError(try backend.createSpecial(worldline: "swift", path: path, type: "fifo", rdev: 0))
+            XCTAssertEqual(try backend.stat(worldline: "swift", path: path).objectID, entry.objectID)
+        }
+        XCTAssertThrowsError(try backend.createSpecial(worldline: "swift", path: "special", type: "fifo", rdev: 0))
+        XCTAssertThrowsError(try backend.createSpecial(worldline: "swift", path: "bad", type: "dir", rdev: 0))
+        try backend.createDirectory(worldline: "swift", path: "special")
+        XCTAssertThrowsError(try backend.createDirectory(worldline: "swift", path: "special"))
+        XCTAssertTrue(try backend.stat(worldline: "swift", path: "special").isDirectoryMarker)
+        XCTAssertEqual(try backend.stat(worldline: "swift", path: "special/block").attrs["agentfs.posix.rdev"], "259")
+    }
+
     func testRealBranchIO() throws {
         let env = ProcessInfo.processInfo.environment
         guard let executable = env["WORLDLINE_TEST_AFS"] else {
@@ -85,6 +104,7 @@ final class EngineIntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: socket))
 
         let backend = BrokeredWorldlineBackend(socketPath: socket)
+        try checkSpecialFiles(backend)
         XCTAssertEqual(try backend.worldlines().sorted(), ["main", "swift"])
         let payload = Data((0..<2049).map { UInt8(truncatingIfNeeded: $0) })
         try backend.put(worldline: "swift", path: "dir/file", data: payload)
@@ -137,6 +157,7 @@ final class EngineIntegrationTests: XCTestCase {
         }
         let backend = ProcessWorldlineBackend(executablePath: executable, volumePath: volume)
 
+        try checkSpecialFiles(backend)
         try backend.put(worldline: "swift", path: "source.txt", data: Data("payload".utf8))
         try backend.createDirectory(worldline: "swift", path: "folder")
         XCTAssertTrue(try backend.stat(worldline: "swift", path: "folder").isDirectoryMarker)

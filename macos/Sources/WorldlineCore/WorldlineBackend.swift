@@ -142,6 +142,7 @@ public enum PosixXattr {
 public enum WorldlineBackendError: Error, Equatable, Sendable {
     case worldlineNotFound(String)
     case fileNotFound(String)
+    case alreadyExists(String)
     case invalidPath(String)
     case backendUnavailable(String)
     case corruptResponse(String)
@@ -149,6 +150,9 @@ public enum WorldlineBackendError: Error, Equatable, Sendable {
     /// Classifies the stable not-found diagnostics emitted by the paired
     /// Rust engine while leaving every other backend failure unavailable.
     public static func failure(_ message: String) -> WorldlineBackendError {
+        if message.contains("invalid input: target already exists:") {
+            return .alreadyExists(message)
+        }
         if message.contains("was not found in worldline") {
             return .fileNotFound(message)
         }
@@ -161,11 +165,8 @@ public enum WorldlineBackendError: Error, Equatable, Sendable {
 
 /// The storage seam behind the FSKit projection.
 ///
-/// Implementations are synchronous. The current FSKit layer invokes them
-/// directly from operation callbacks; enumeration avoids the former
-/// process-per-entry amplification, but full asynchronous dispatch remains
-/// a first-Mac performance validation item. The shipped implementation is
-/// `ProcessWorldlineBackend` (the `afs` CLI) is the development backend;
+/// FSKit runs these synchronous operations on a serial queue per volume.
+/// `ProcessWorldlineBackend` invokes the development CLI and
 /// `BrokeredWorldlineBackend` speaks to `worldlined` without touching the
 /// storage directory directly. See README.md, "Integration notes".
 public protocol WorldlineBackend: Sendable {
@@ -177,6 +178,7 @@ public protocol WorldlineBackend: Sendable {
     func truncate(worldline: String, path: String, size: UInt64) throws
     func delete(worldline: String, paths: [String]) throws
     func createDirectory(worldline: String, path: String) throws
+    func createSpecial(worldline: String, path: String, type: String, rdev: UInt32) throws
     func rename(worldline: String, source: String, target: String) throws
     func hardLink(worldline: String, source: String, target: String) throws
     func createSymbolicLink(worldline: String, path: String, target: String) throws

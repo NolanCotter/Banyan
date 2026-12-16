@@ -33,7 +33,7 @@
         let isSymbolicLink: Bool
         /// AgentFS object ID for files and explicit directory markers;
         /// a session-allocated synthetic ID for implicit directories.
-        let objectID: UInt64
+        private(set) var objectID: UInt64
         /// Size/attrs/modification stamp captured by the latest `list`/`stat`
         /// observation of this stable item, when available. The volume layer
         /// builds attributes from a snapshot in batch (directory enumeration
@@ -64,7 +64,13 @@
             defer { pathLock.unlock() }
             return storedCachedLinkCount
         }
-        let usesSyntheticDirectoryID: Bool
+        private(set) var usesSyntheticDirectoryID: Bool
+
+        // Called only on the volume queue while rekeying the item cache.
+        func adoptMarker(_ id: UInt64) {
+            objectID = id
+            usesSyntheticDirectoryID = false
+        }
 
         init(
             path: String,
@@ -125,7 +131,14 @@
 
         var itemType: FSItem.ItemType {
             if isSymbolicLink { return .symlink }
-            return isDirectory ? .directory : .file
+            if isDirectory { return .directory }
+            switch cachedAttrs?["agentfs.posix.type"] {
+            case "fifo": return .fifo
+            case "socket": return .socket
+            case "char": return .charDevice
+            case "block": return .blockDevice
+            default: return .file
+            }
         }
 
         func fillAttributes(
@@ -142,6 +155,24 @@
                 attributes.parentID = FSItem.Identifier(parentID)
             }
             attributes.type = itemType
+            if let time = posixAttrs["agentfs.posix.atime"].flatMap(ArchiveMetadata.decode) {
+                attributes.accessTime = time
+            }
+            if let time = posixAttrs["agentfs.posix.mtime"].flatMap(ArchiveMetadata.decode) {
+                attributes.modifyTime = time
+            }
+            if let time = posixAttrs["agentfs.posix.ctime"].flatMap(ArchiveMetadata.decode) {
+                attributes.changeTime = time
+            }
+            if let time = posixAttrs["agentfs.posix.btime"].flatMap(ArchiveMetadata.decode) {
+                attributes.birthTime = time
+            }
+            if let time = posixAttrs["agentfs.posix.backup"].flatMap(ArchiveMetadata.decode) {
+                attributes.backupTime = time
+            }
+            if let time = posixAttrs["agentfs.posix.added"].flatMap(ArchiveMetadata.decode) {
+                attributes.addedTime = time
+            }
             attributes.size = size
             attributes.allocSize = size
             attributes.linkCount = linkCount

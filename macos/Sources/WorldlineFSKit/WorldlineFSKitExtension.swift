@@ -30,6 +30,7 @@
     /// selected automatically. The mounted Finder drive uses the name
     /// returned by `WorldlineVolumeName`.
     final class WorldlineFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
+        private let resources = DispatchQueue(label: "org.agentfs.worldline.resources")
         private let resourceLock = NSLock()
         private var loadedResource: FSPathURLResource?
         private var loadInProgress = false
@@ -54,115 +55,121 @@
         }
 
         func probeResource(resource: FSResource, replyHandler reply: @escaping @Sendable (FSProbeResult?, (any Error)?) -> Void) {
-            guard let urlResource = resource as? FSPathURLResource else {
-                reply(nil, POSIXError(.EINVAL))
-                return
-            }
-            let options = MountOptions.parse([])
-            let name = WorldlineVolumeName.name(forWorldline: options.worldline)
-            // UNVERIFIED-SDK: FSContainerIdentifier construction follows
-            // FSEntityIdentifier's documented init(uuid:); confirm in
-            // the SDK's FSKit.swiftinterface on a Mac.
-            let containerID = FSContainerIdentifier(
-                uuid: Self.stableVolumeUUID(for: urlResource.url))
-            reply(FSProbeResult.usable(name: name, containerID: containerID), nil)
+            resources.async(execute: DispatchWorkItem { [self] in
+                guard let urlResource = resource as? FSPathURLResource else {
+                    reply(nil, POSIXError(.EINVAL))
+                    return
+                }
+                let options = MountOptions.parse([])
+                let name = WorldlineVolumeName.name(forWorldline: options.worldline)
+                // UNVERIFIED-SDK: FSContainerIdentifier construction follows
+                // FSEntityIdentifier's documented init(uuid:); confirm in
+                // the SDK's FSKit.swiftinterface on a Mac.
+                let containerID = FSContainerIdentifier(
+                    uuid: Self.stableVolumeUUID(for: urlResource.url))
+                reply(FSProbeResult.usable(name: name, containerID: containerID), nil)
+            })
         }
 
         func loadResource(resource: FSResource, options: FSTaskOptions, replyHandler reply: @escaping @Sendable (FSVolume?, (any Error)?) -> Void) {
-            guard let urlResource = resource as? FSPathURLResource else {
-                reply(nil, POSIXError(.EINVAL))
-                return
-            }
-            // Mirrors Apple's passthrough sample: start accessing before
-            // touching the path, stop on unload (listing fetched
-            // 2026-12-14 from "Building a passthrough file system").
-            guard urlResource.url.startAccessingSecurityScopedResource() else {
-                reply(nil, POSIXError(.EACCES))
-                return
-            }
-            resourceLock.lock()
-            if loadInProgress || loadedResource != nil {
+            resources.async(execute: DispatchWorkItem { [self] in
+                guard let urlResource = resource as? FSPathURLResource else {
+                    reply(nil, POSIXError(.EINVAL))
+                    return
+                }
+                // Mirrors Apple's passthrough sample: start accessing before
+                // touching the path, stop on unload (listing fetched
+                // 2026-12-14 from "Building a passthrough file system").
+                guard urlResource.url.startAccessingSecurityScopedResource() else {
+                    reply(nil, POSIXError(.EACCES))
+                    return
+                }
+                resourceLock.lock()
+                if loadInProgress || loadedResource != nil {
+                    resourceLock.unlock()
+                    urlResource.url.stopAccessingSecurityScopedResource()
+                    reply(nil, POSIXError(.EBUSY))
+                    return
+                }
+                loadInProgress = true
                 resourceLock.unlock()
-                urlResource.url.stopAccessingSecurityScopedResource()
-                reply(nil, POSIXError(.EBUSY))
-                return
-            }
-            loadInProgress = true
-            resourceLock.unlock()
-            let parsed = MountOptions.parse(options.taskOptions)
-            let inheritedBroker = urlResource.url
-                .deletingLastPathComponent()
-                .appendingPathComponent("engine.sock")
-                .path
-            let brokerSocket = parsed.brokerSocket
-                ?? (FileManager.default.fileExists(atPath: inheritedBroker) ? inheritedBroker : nil)
-            let backend: any WorldlineBackend
-            if let brokerSocket {
-                backend = BrokeredWorldlineBackend(socketPath: brokerSocket)
-            } else {
-                backend = ProcessWorldlineBackend(
-                    executablePath: parsed.afsPath,
-                    volumePath: urlResource.url.path
-                )
-            }
-            // Fail fast when the volume or worldline does not exist, so
-            // Finder never shows a drive that cannot be read.
-            do {
-                let names = try backend.worldlines()
-                guard names.contains(parsed.worldline) else {
+                let parsed = MountOptions.parse(options.taskOptions)
+                let inheritedBroker = urlResource.url
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("engine.sock")
+                    .path
+                let brokerSocket = parsed.brokerSocket
+                    ?? (FileManager.default.fileExists(atPath: inheritedBroker) ? inheritedBroker : nil)
+                let backend: any WorldlineBackend
+                if let brokerSocket {
+                    backend = BrokeredWorldlineBackend(socketPath: brokerSocket)
+                } else {
+                    backend = ProcessWorldlineBackend(
+                        executablePath: parsed.afsPath,
+                        volumePath: urlResource.url.path
+                    )
+                }
+                // Fail fast when the volume or worldline does not exist, so
+                // Finder never shows a drive that cannot be read.
+                do {
+                    let names = try backend.worldlines()
+                    guard names.contains(parsed.worldline) else {
+                        resourceLock.lock()
+                        loadInProgress = false
+                        resourceLock.unlock()
+                        urlResource.url.stopAccessingSecurityScopedResource()
+                        // Kernel-visible errors should be POSIX-domain; a
+                        // missing worldline is most honestly ENOENT.
+                        reply(nil, POSIXError(.ENOENT))
+                        return
+                    }
+                } catch {
                     resourceLock.lock()
                     loadInProgress = false
                     resourceLock.unlock()
                     urlResource.url.stopAccessingSecurityScopedResource()
-                    // Kernel-visible errors should be POSIX-domain; a
-                    // missing worldline is most honestly ENOENT.
-                    reply(nil, POSIXError(.ENOENT))
+                    reply(nil, posixLoadError(error))
                     return
                 }
-            } catch {
                 resourceLock.lock()
+                loadedResource = urlResource
                 loadInProgress = false
                 resourceLock.unlock()
-                urlResource.url.stopAccessingSecurityScopedResource()
-                reply(nil, posixLoadError(error))
-                return
-            }
-            resourceLock.lock()
-            loadedResource = urlResource
-            loadInProgress = false
-            resourceLock.unlock()
-            containerStatus = .ready
-            reply(
-                WorldlineVolume(
-                    worldline: parsed.worldline,
-                    backend: backend,
-                    volumeDirectory: urlResource.url.path,
-                    volumeUUID: Self.stableVolumeUUID(for: urlResource.url)
-                ), nil)
+                containerStatus = .ready
+                reply(
+                    WorldlineVolume(
+                        worldline: parsed.worldline,
+                        backend: backend,
+                        volumeDirectory: urlResource.url.path,
+                        volumeUUID: Self.stableVolumeUUID(for: urlResource.url)
+                    ), nil)
+            })
         }
 
         func unloadResource(resource: FSResource, options: FSTaskOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-            guard let urlResource = resource as? FSPathURLResource else {
-                reply(POSIXError(.EINVAL))
-                return
-            }
-            resourceLock.lock()
-            if loadInProgress {
+            resources.async(execute: DispatchWorkItem { [self] in
+                guard let urlResource = resource as? FSPathURLResource else {
+                    reply(POSIXError(.EINVAL))
+                    return
+                }
+                resourceLock.lock()
+                if loadInProgress {
+                    resourceLock.unlock()
+                    reply(POSIXError(.EBUSY))
+                    return
+                }
+                guard let loaded = loadedResource,
+                    Self.canonicalResourcePath(loaded.url) == Self.canonicalResourcePath(urlResource.url)
+                else {
+                    resourceLock.unlock()
+                    reply(POSIXError(.EINVAL))
+                    return
+                }
+                loadedResource = nil
                 resourceLock.unlock()
-                reply(POSIXError(.EBUSY))
-                return
-            }
-            guard let loaded = loadedResource,
-                Self.canonicalResourcePath(loaded.url) == Self.canonicalResourcePath(urlResource.url)
-            else {
-                resourceLock.unlock()
-                reply(POSIXError(.EINVAL))
-                return
-            }
-            loadedResource = nil
-            resourceLock.unlock()
-            loaded.url.stopAccessingSecurityScopedResource()
-            reply(nil)
+                loaded.url.stopAccessingSecurityScopedResource()
+                reply(nil)
+            })
         }
 
         /// Kernel-visible load failures should be errno-domain rather than
@@ -170,6 +177,8 @@
         private func posixLoadError(_ error: Error) -> Error {
             guard let backendError = error as? WorldlineBackendError else { return error }
             switch backendError {
+            case .alreadyExists:
+                return POSIXError(.EEXIST)
             case .worldlineNotFound, .fileNotFound:
                 return POSIXError(.ENOENT)
             case .invalidPath:
