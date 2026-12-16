@@ -23,7 +23,7 @@ pub use reader::VolumeReader;
 pub use types::{
     BackupReport, ChunkDesc, DagExecutionRecord, DiffEntry, DiffKind, DoctorReport, Durability,
     FileInfo, FileMeta, GcOptions, GcReport, ImmediateChild, MergePreference, MergeReport,
-    PromotionReport, Provenance, QueryFilter, QueryHit, RepairOptions, RepairReport,
+    PhysicalUsage, PromotionReport, Provenance, QueryFilter, QueryHit, RepairOptions, RepairReport,
     ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator, ReplicationFrame,
     ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
     WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,

@@ -183,6 +183,61 @@ pub struct VolumeStats {
     pub manifests: usize,
     pub last_tx: u64,
     pub next_object: u64,
+    /// On-disk accounting for volume-owned files (see `PhysicalUsage`).
+    pub physical: PhysicalUsage,
+    /// Session physical ceiling currently installed on this handle, if any.
+    /// Session-only: it is not persisted in the volume and a fresh open
+    /// starts with no ceiling.
+    pub physical_limit_bytes: Option<u64>,
+}
+
+/// Apparent on-disk bytes (file lengths, not allocated blocks) for the
+/// files a volume unambiguously owns under its root, by category.
+///
+/// `total_bytes` is the sum of the slab, journal-segment, journal-anchor,
+/// manifest, derived-index, and known root-metadata categories.
+/// `pending_wal_payload_bytes` overlaps `journal_bytes` (payloads ride
+/// inside journal frames until backfilled to slabs) and is deliberately
+/// excluded from `total_bytes` so nothing is double-counted. Files with
+/// no recognized volume-owned name are reported only as
+/// `unrecognized_entries` (a count, no bytes claimed): their ownership is
+/// ambiguous, as is everything outside the volume root — notably native
+/// build caches, whose root is caller-supplied host scratch space.
+/// Directory entries and filesystem block rounding are not counted.
+/// Symlink targets are never counted as volume bytes; hard links are
+/// conservative apparent-file entries and may count one inode once per
+/// link name.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct PhysicalUsage {
+    /// All `*.slab` files in `slabs/`, indexed or not.
+    pub slab_bytes: u64,
+    pub slab_files: usize,
+    /// Slab-file bytes whose slab id is in the chunk index.
+    pub indexed_slab_bytes: u64,
+    /// Slab-file bytes with no chunk-index entry (orphaned leftovers).
+    pub unindexed_slab_bytes: u64,
+    /// `.journal`/`.journal2` segment files in `journal/`.
+    pub journal_bytes: u64,
+    pub journal_files: usize,
+    /// `journal.anchor` (and its transient `.tmp`) in `journal/`.
+    pub journal_anchor_bytes: u64,
+    /// `*.manifest` checkpoint files (and transient `*.manifest.tmp`).
+    pub manifest_bytes: u64,
+    pub manifest_files: usize,
+    /// Derived trigram/compute index files in `indexes/`.
+    pub index_bytes: u64,
+    pub index_files: usize,
+    /// Known volume-owned root files (`VOLUME`, key material, locks,
+    /// prune watermark, replication prepare/ fence markers, ...).
+    pub metadata_bytes: u64,
+    pub metadata_files: usize,
+    /// In-memory journal-resident payload bytes. Already counted inside
+    /// `journal_bytes`; reported for visibility, excluded from the total.
+    pub pending_wal_payload_bytes: u64,
+    /// Entries under the root or its known subdirectories whose names are
+    /// not recognized volume-owned files. Counted, never byte-charged.
+    pub unrecognized_entries: usize,
+    pub total_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -333,6 +388,9 @@ pub const REPLICATION_FRAME_VERSION: u32 = 1;
 /// `commit` is called only after that local journal commit is durable. A
 /// commit error therefore denotes the classic remote-commit/local-crash
 /// ambiguity window and must be reconciled by recovery/fencing, never hidden.
+/// Implementations are invoked while the writer's mutation serialization is
+/// held, so they must not re-enter writer methods that acquire that same
+/// serialization (including `set_physical_limit`) on the calling thread.
 pub trait ReplicationCoordinator: Send + Sync {
     fn prepare(&self, frame: &ReplicationFrame) -> crate::Result<()>;
     fn commit(&self, tx: u64) -> crate::Result<()>;

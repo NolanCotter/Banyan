@@ -71,6 +71,64 @@ Existing over-limit data can be reduced. Slab preparation, history and
 compiler caches are not covered by logical limits. Use host quotas to bound
 physical disk consumption. Rate windows reset on daemon restart.
 
+Physical disk use is accounted separately, because `slabs/`, journal
+segments, manifests, derived indexes, and volume metadata files sit
+outside every branch's logical namespace. `Volume::physical_usage` (and
+the `physical` object in `afs stats` / daemon usage replies) reports
+apparent file-length bytes — not allocated blocks — for each category:
+slab files (split indexed vs. unindexed leftovers), journal segments,
+the journal anchor, checkpoint manifests, `indexes/`, and known
+root-owned metadata files, plus a total. Journal-resident WAL payload
+bytes are reported separately because they already sit inside the
+journal total. Entries with no recognized volume-owned name are counted
+as entries only, never charged bytes; native build caches are excluded
+entirely (their root is caller-supplied host scratch outside the volume,
+so the volume cannot claim them), as are directory entries and
+filesystem block rounding. Symlink targets are never counted as volume
+bytes; hard links to one inode are conservative apparent-file entries and
+can therefore be counted once per link name.
+
+A cooperating writer can also install a volume-wide physical ceiling
+with `Volume::set_physical_limit`. It is session-only (never persisted;
+a fresh open starts unlimited) and deliberately not per-branch: slabs
+are deduplicated and shared, so no truthful per-branch physical
+attribution exists. Installing or clearing it is serialized with
+in-flight commits on that handle. While installed, new slab appends
+(including replication chunk ingest), the journal append that publishes
+a local or replicated commit (charged its exact frame size, WAL payloads
+included), the durable replication prepare record, and creation of a
+manifest for a transaction that has none are refused with `ENOSPC`
+before publication when they would push the accounted total past the
+ceiling; a refused commit never changes the namespace. Pure-delete
+journal events stay exempt so an over-limit volume can still delete
+namespace entries; truncate/overwrite/attr/rename events are not exempt
+because their journal frames still grow the journal. WAL backfill, GC
+copy-forward, key rotation, derived-index saves, and open/recovery
+writes are exempt because they duplicate already-accounted bytes or
+must not be blocked from reclaiming/recovering. Most exempt paths
+transiently exceed the ceiling and the next gated write then refuses;
+derived indexes are different: they are bounded by their own caps but
+can persistently keep the total over the ceiling until `repair` or
+reclamation removes them. Slab bytes written for a refused streaming,
+batch, or replicated commit remain as counted unreferenced chunks.
+Reclamation is still explicit (`prune`, GC, repair): the ceiling
+refuses growth, it does not free space, and other processes or mounts
+outside the single-writer lock are bounded only by host quotas. Prune
+can itself stay blocked when the ceiling prevents creation of a
+checkpoint manifest it needs; clearing/raising the ceiling or reclaiming
+space is then the operator's recovery path.
+
+Enforcement is currently a library-API policy only: no shipped daemon,
+FUSE mount, or CLI command installs `set_physical_limit` automatically,
+so those entry points report `physical` accounting but remain unlimited
+unless the embedding application installs the ceiling. Generation-copy
+backup/replication writes destination files directly rather than through
+a limited destination `Volume` handle and is likewise outside this
+session policy. A usage scan can race an already authorized in-flight
+commit and observe its not-yet-journaled slab bytes; enforcement checks
+are serialized with writers on the same handle, but the scan is a scan
+of apparent files at an instant, not a host quota.
+
 Expiration stops new commits. Maintenance retires expired branches after
 unmount and invokes history-preserving slab collection. `forkweave destroy
 experiment --confirm` retires a branch manually. Retirement hides the

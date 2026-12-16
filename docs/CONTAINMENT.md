@@ -209,6 +209,36 @@ replace their `blocked` evidence records (see N3/N4/N7).
   see N3.
 
 
+### Physical accounting and ceiling
+
+- **G-PHYS-1 — Logical quotas never claim physical bytes; an installed
+  physical ceiling refuses covered growth before publication.**
+  `physical_usage` charges only unambiguous volume-owned files (slab
+  files on disk including unindexed leftovers, journal segments and
+  anchor, manifests, derived indexes, known root metadata);
+  unrecognized entries and everything outside the volume root (native
+  caches included) are not charged bytes. With a session ceiling
+  installed via `set_physical_limit`, slab appends (including
+  replication chunk ingest), local/replicated journal appends, durable
+  replication prepare records, and new checkpoint manifests refuse
+  with a typed `ENOSPC` error before the journal append/publication,
+  so a refused commit is never published. Slab bytes already written
+  for a refused commit remain counted unreferenced chunks, never
+  namespace-visible. Tests:
+  `physical_usage_accounts_volume_owned_disk_categories`,
+  `physical_usage_charges_unindexed_slabs_but_not_unknown_files`,
+  `physical_ceiling_refuses_growth_but_allows_pure_deletes`,
+  `physical_ceiling_gates_streaming_ingest`,
+  `physical_ceiling_gates_new_checkpoint_manifests`,
+  `physical_ceiling_gates_replication_chunk_ingest_and_publication`,
+  `physical_ceiling_gates_replication_prepare_record_and_journal_frame`,
+  `physical_ceiling_serializes_concurrent_writers`,
+  `physical_limit_installation_is_serialized_with_commits`,
+  `physical_accounting_tracks_wal_pending_and_backfill`,
+  `physical_limit_does_not_persist_across_reopen`,
+  `physical_ceiling_batch_refusal_writes_no_slab_bytes`, and
+  `physical_accounting_ignores_slab_symlinks_and_unknown_files`.
+
 ### Erasure spread/gather coordination
 
 Notation follows README's G1–G10. The containment core, restated with
@@ -470,6 +500,22 @@ by default and run explicitly per release.
   treated as quota-bound floors, and larger durable datasets plus
   crash/failure injection during load remain open. Ratified targets
   are not met targets; nothing here promises the envelope is achieved.
+- **N8 — The physical ceiling is a cooperating-writer session policy,
+  not a host quota.** It is not persisted, counts apparent file bytes
+  (not allocated blocks, directory entries, unrecognized files, or
+  native caches outside the volume root), and is currently library-API
+  enforcement only: shipped daemon/FUSE/CLI writers report physical
+  accounting but do not install a ceiling automatically. Generation-copy
+  backup/replication writes destination files directly and is likewise
+  outside the session policy. Exempt paths (pure deletes, WAL backfill,
+  GC copy-forward, key rotation, open/recovery writes) can transiently
+  exceed the ceiling; derived-index saves are cap-bounded but can keep
+  the total persistently over it until repair/reclamation. Only pure
+  deletes are shrink-exempt: truncate, overwrite, attribute, and rename
+  events still pay their journal-frame gate. The ceiling refuses growth
+  at allocation boundaries; it does not reclaim space or bound
+  processes that write the volume directory outside the writer lock.
+
 ## What "production-ready" still requires beyond this theorem
 
 Containment is necessary, not sufficient: hardware power-loss
