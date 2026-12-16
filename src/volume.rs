@@ -111,6 +111,117 @@ static READ_STORED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static READ_LOGICAL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READ_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READ_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_ENCODE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_SEND_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_RECV_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_WRITE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_PREPOP_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn thread_cpu_seconds() -> f64 {
+    // CLOCK_THREAD_CPUTIME_ID: exact per-thread cpu, correct for overlapped
+    // pipeline stages where process-wide clocks cannot attribute work.
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
+    }
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Zero-cost-when-off cpu capture: reads /proc only when the caller
+/// already decided timing is enabled. Returns 0.0 otherwise, which makes
+/// every derived delta print as zero instead of measuring anything.
+fn cpu_if(timing: bool) -> f64 {
+    if timing {
+        process_cpu_seconds()
+    } else {
+        0.0
+    }
+}
+
+fn process_cpu_seconds() -> f64 {
+    // utime + stime from /proc/self/stat (fields 14, 15) in clock ticks (100/s).
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after_paren = stat.rsplit(')').next().unwrap_or("");
+    let fields: Vec<&str> = after_paren.split_whitespace().collect();
+    let utime: u64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (utime + stime) as f64 / 100.0
+}
+
+/// Thread-local pool of large read scratch buffers. Chunk-sized
+/// allocations otherwise round-trip through the kernel (mmap, zeroing,
+/// faulting, munmap) on every single read; rayon workers and scoped
+/// pipeline threads both reuse their thread-local storage across tasks,
+/// so a per-thread pool recycles the same pages without any locking.
+mod bufpool {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const MAX_POOLED_PER_THREAD: usize = 8;
+    const MIN_POOL_CAPACITY: usize = 64 * 1024;
+
+    /// Take a zero-length buffer with at least `min_cap` capacity. The
+    /// contents of recycled capacity are uninitialized; callers must
+    /// overwrite every byte before reading it.
+    pub(crate) fn take(min_cap: usize) -> Vec<u8> {
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let mut best: Option<usize> = None;
+            for (index, candidate) in pool.iter().enumerate() {
+                if candidate.capacity() >= min_cap
+                    && best.is_none_or(|b| pool[b].capacity() > candidate.capacity())
+                {
+                    best = Some(index);
+                }
+            }
+            if let Some(index) = best {
+                pool.swap_remove(index)
+            } else {
+                // Zero-filled at birth (alloc_zeroed is free for fresh
+                // pages) so every byte of capacity stays initialized for
+                // the buffer's whole life; recycling can then re-extend
+                // the length without any uninitialized-read soundness
+                // question, whatever the caller's overwrite discipline.
+                let mut fresh = vec![0u8; min_cap];
+                fresh.clear();
+                fresh
+            }
+        })
+    }
+
+    pub(crate) fn put(mut buffer: Vec<u8>) {
+        if buffer.capacity() < MIN_POOL_CAPACITY {
+            return;
+        }
+        buffer.clear();
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_PER_THREAD {
+                pool.push(buffer);
+            }
+        });
+    }
+
+    /// Length-extend a pooled buffer for a full overwrite. Pooled buffers
+    /// are zero-initialized at allocation, so every byte of capacity is
+    /// initialized memory and re-extending the length is sound; callers
+    /// must still overwrite every byte before reading it (as
+    /// `read_exact_at` does) because the recycled contents are stale.
+    ///
+    /// # Safety
+    /// Callers must guarantee the overwrite-before-read contract for
+    /// contents correctness.
+    pub(crate) unsafe fn extend_len(buffer: &mut Vec<u8>, len: usize) {
+        debug_assert!(buffer.capacity() >= len);
+        unsafe { buffer.set_len(len) };
+    }
+}
 
 fn read_timing_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -318,6 +429,10 @@ pub(crate) type PendingMap = im::HashMap<Hash, PendingPayload>;
 /// Chunks are content-addressed and immutable, so entries never need
 /// invalidation; memory pressure is controlled by approximate LRU eviction.
 const VERIFIED_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// File buffers at or below this size are shared with the verified chunk
+/// cache instead of copied chunk-by-chunk. Bounds the worst-case pin a
+/// shared entry can cause to a small multiple of the cache budget.
+const SHARED_CACHE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 struct VerifiedChunk {
@@ -335,6 +450,17 @@ impl VerifiedChunk {
 struct VerifiedChunkEntry {
     chunk: VerifiedChunk,
     generation: u64,
+    // Share of `bytes` this entry currently carries. Entries that share one
+    // backing allocation (small files published wholesale) carry zero after
+    // the first; the carrier's share transfers to a survivor if it evicts
+    // first, so `bytes` always mirrors physical pinning exactly.
+    accounted: usize,
+}
+
+struct CacheBacking {
+    // Live cache entries sharing this allocation. Nonempty by construction:
+    // the backing row is removed when its last member evicts.
+    members: Vec<Hash>,
 }
 
 /// Small plaintext cache for immutable chunks. A chunk's BLAKE3 identity is
@@ -346,6 +472,10 @@ struct VerifiedChunkEntry {
 struct VerifiedChunkCache {
     entries: HashMap<Hash, VerifiedChunkEntry>,
     order: VecDeque<(Hash, u64)>,
+    // Keyed by the backing allocation's data pointer. An entry keeps its
+    // Arc alive, so a live backing row can never collide with a reused
+    // address; the row is dropped before the last Arc can be.
+    backings: HashMap<usize, CacheBacking>,
     bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -356,6 +486,7 @@ impl VerifiedChunkCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            backings: HashMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes,
@@ -382,20 +513,72 @@ impl VerifiedChunkCache {
         }
         self.clock = self.clock.wrapping_add(1);
         let generation = self.clock;
-        // Account the retained allocation, not just the served slice, so a
-        // slice into a large shared buffer cannot pin memory outside the
-        // bound. Callers that slice a whole-file buffer copy the chunk
-        // first (see append_missing), keeping physical == accounted.
-        self.bytes += bytes.len();
+        // Account physical pinning, not the served slice: the first entry
+        // published from a backing allocation carries the allocation's whole
+        // length, and later slices of the same allocation cost nothing extra
+        // because the pin already exists. The write path publishes every
+        // chunk of a small file together, so dense sharing accounts exactly
+        // once either way; the backing transfer in remove_entry keeps the
+        // accounting exact even when eviction sparsens the sharing set.
+        let key = Arc::as_ptr(&bytes) as usize;
+        let alloc_len = bytes.len();
+        let accounted = match self.backings.get_mut(&key) {
+            Some(backing) => {
+                backing.members.push(hash);
+                0
+            }
+            None => {
+                self.backings.insert(
+                    key,
+                    CacheBacking {
+                        members: vec![hash],
+                    },
+                );
+                alloc_len
+            }
+        };
+        self.bytes += accounted;
         self.entries.insert(
             hash,
             VerifiedChunkEntry {
                 chunk: VerifiedChunk { bytes, start, len },
                 generation,
+                accounted,
             },
         );
         self.order.push_back((hash, generation));
         self.evict_to_limit();
+    }
+
+    fn remove_entry(&mut self, hash: &Hash) {
+        let Some(entry) = self.entries.remove(hash) else {
+            return;
+        };
+        self.bytes -= entry.accounted;
+        let key = Arc::as_ptr(&entry.chunk.bytes) as usize;
+        let transfer = match self.backings.get_mut(&key) {
+            Some(backing) => {
+                backing.members.retain(|member| member != hash);
+                if backing.members.is_empty() {
+                    self.backings.remove(&key);
+                    None
+                } else if entry.accounted > 0 {
+                    Some((backing.members[0], entry.accounted))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // The entry carrying a shared allocation's accounting evicted while
+        // siblings survive: the pin outlives it, so the bytes move to the
+        // survivor rather than leaving the budget.
+        if let Some((survivor, accounted)) = transfer {
+            if let Some(entry) = self.entries.get_mut(&survivor) {
+                entry.accounted += accounted;
+                self.bytes += accounted;
+            }
+        }
     }
 
     fn evict_to_limit(&mut self) {
@@ -408,9 +591,7 @@ impl VerifiedChunkCache {
                 .get(&hash)
                 .is_some_and(|entry| entry.generation == generation)
             {
-                if let Some(entry) = self.entries.remove(&hash) {
-                    self.bytes -= entry.chunk.bytes.len();
-                }
+                self.remove_entry(&hash);
             }
         }
         self.compact_order_if_needed();
@@ -2916,6 +3097,8 @@ impl Volume {
         }
 
         let prepare_start = Instant::now();
+        let cpu_timing = crate::slab::encode_timing_enabled();
+        let cpu_t0 = cpu_if(cpu_timing);
         let mut seen_worldlines = BTreeSet::new();
         let mut prepared_batches = Vec::with_capacity(batches.len());
 
@@ -2962,6 +3145,7 @@ impl Volume {
             prepared_batches.push((worldline, prepared, normalized_deletes));
         }
         let prepare_elapsed = prepare_start.elapsed();
+        let prepare_cpu = cpu_if(cpu_timing);
 
         let _write_guard = self.mutation_guard()?;
         {
@@ -2980,6 +3164,7 @@ impl Volume {
         }
 
         let append_start = Instant::now();
+        let cpu_append0 = cpu_if(cpu_timing);
         let all_prepared: Vec<&crate::chunker::PreparedFile> = prepared_batches
             .iter()
             .flat_map(|(_, prepared, _)| prepared.iter())
@@ -3013,6 +3198,14 @@ impl Volume {
                 )
             })
             .collect::<Vec<_>>();
+        let cpu_append_end = cpu_if(cpu_timing);
+        if cpu_timing {
+            eprintln!(
+                "afs cpu detail: prepare={:.1}ms append={:.1}ms",
+                (prepare_cpu - cpu_t0) * 1000.0,
+                (cpu_append_end - cpu_append0) * 1000.0,
+            );
+        }
         let (tx, sync) =
             self.journal_commit_group(drafts, wal, options, prepare_elapsed, append_elapsed)?;
         // Durability rendezvous runs after the write lock is released so
@@ -6948,10 +7141,17 @@ impl Volume {
             // entry and check it before serving any range. Legacy v1
             // entries land here — this was previously the only read path
             // that never verified content at all.
-            let mut bytes = vec![0u8; chunk_ref.len as usize];
+            let mut bytes = bufpool::take(chunk_ref.len as usize);
+            // SAFETY: `read_exact_at` overwrites every byte before the
+            // buffer is read; on error it is recycled without being read.
+            unsafe { bufpool::extend_len(&mut bytes, chunk_ref.len as usize) };
             let io_start = timing.then(Instant::now);
-            read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+            let io_result = read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN);
             add_read_timing(&READ_IO_NANOS, io_start);
+            if let Err(error) = io_result {
+                bufpool::put(bytes);
+                return Err(error.into());
+            }
             let verify_start = timing.then(Instant::now);
             let verified = blake3::hash(&bytes).as_bytes() == &desc.hash;
             add_read_timing(&READ_VERIFY_NANOS, verify_start);
@@ -6972,10 +7172,17 @@ impl Volume {
         }
         // Tagged entries decode the whole chunk (at most one maximum-size
         // chunk) and slice out the requested logical range.
-        let mut stored = vec![0u8; chunk_ref.len as usize];
+        let mut stored = bufpool::take(chunk_ref.len as usize);
+        // SAFETY: `read_exact_at` overwrites every byte before the buffer
+        // is read; on error the buffer is recycled without being read.
+        unsafe { bufpool::extend_len(&mut stored, chunk_ref.len as usize) };
         let io_start = timing.then(Instant::now);
-        read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+        let io_result = read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN);
         add_read_timing(&READ_IO_NANOS, io_start);
+        if let Err(error) = io_result {
+            bufpool::put(stored);
+            return Err(error.into());
+        }
         let decode_start = timing.then(Instant::now);
         let decoded = decode_chunk_payload(
             &stored,
@@ -6984,6 +7191,7 @@ impl Volume {
             &self.enc_keys_snapshot(),
         );
         add_read_timing(&READ_DECODE_NANOS, decode_start);
+        bufpool::put(stored);
         let decoded = decoded?;
         if decoded.len() != desc.len as usize {
             return Err(Error::MissingChunk(format!(
@@ -7166,14 +7374,43 @@ impl Volume {
         // immediate read-after-write then avoids a redundant
         // decrypt/decompress/hash pass without weakening the whole-chunk
         // verification rule (the hash was computed from these exact bytes).
-        // The slice is copied so retained memory matches the cache's
-        // physical accounting instead of pinning the whole-file buffer.
-        {
+        // Chunks of small file buffers share the prepared Arc rather than
+        // copying slice-by-slice; larger files copy so a single cached slice
+        // cannot pin a big buffer outside the cache budget.
+        let append_cpu_scan_done = cpu_if(crate::slab::encode_timing_enabled());
+        let missing_bytes_for_route = missing
+            .iter()
+            .map(|(_, chunk)| chunk.len as u64)
+            .sum::<u64>();
+        // Large chunks cannot fit the WAL even before tagged-payload
+        // overhead. Pipeline their independent encryption with bounded slab
+        // groups so the cipher and positioned-write phases overlap; small
+        // chunks keep the WAL-inline fast path below.
+        let pipeline_slabs = missing_bytes_for_route >= 4 * 1024 * 1024
+            && missing
+                .iter()
+                .all(|(_, chunk)| chunk.len as usize > WAL_MAX_INLINE);
+        // In the pipelined path producers publish their own cache entries as
+        // they encode, so the copies overlap encryption instead of serializing
+        // ahead of it. The WAL-inline path keeps the upfront pass below.
+        if !pipeline_slabs {
+            let prepop_timing = crate::slab::encode_timing_enabled();
+            let prepop_cpu0 = prepop_timing.then(thread_cpu_seconds);
+            let prepop_start = prepop_timing.then(Instant::now);
             let mut cache = self
                 .verified_chunks
                 .lock()
                 .expect("verified chunk cache lock poisoned");
             for (file, chunk) in &missing {
+                if file.data.len() <= SHARED_CACHE_BUFFER_BYTES {
+                    cache.insert(
+                        chunk.hash,
+                        Arc::clone(&file.data),
+                        chunk.start,
+                        chunk.len as usize,
+                    );
+                    continue;
+                }
                 let chunk_bytes = chunk.bytes(file);
                 cache.insert(
                     chunk.hash,
@@ -7182,29 +7419,33 @@ impl Volume {
                     chunk_bytes.len(),
                 );
             }
+            drop(cache);
+            if let Some(start) = prepop_start {
+                PIPE_PREPOP_NANOS.fetch_add(
+                    start.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                eprintln!(
+                    "afs prepop detail: wall={:?} cpu={:.1}ms",
+                    start.elapsed(),
+                    (thread_cpu_seconds() - prepop_cpu0.unwrap_or(0.0)) * 1000.0,
+                );
+            }
         }
+        let append_cpu_prepop_done = cpu_if(crate::slab::encode_timing_enabled());
 
         let enc_key = self.primary_enc_key();
         let timing = crate::slab::encode_timing_enabled();
-        let missing_bytes = missing
-            .iter()
-            .map(|(_, chunk)| chunk.len as u64)
-            .sum::<u64>();
-        // Large chunks cannot fit the WAL even before tagged-payload
-        // overhead. Pipeline their independent encryption with bounded slab
-        // groups so the cipher and positioned-write phases overlap; small
-        // chunks keep the WAL-inline fast path below.
-        let pipeline_slabs = missing_bytes >= 4 * 1024 * 1024
-            && missing
-                .iter()
-                .all(|(_, chunk)| chunk.len as usize > WAL_MAX_INLINE);
         if pipeline_slabs {
             let pipeline_start = timing.then(Instant::now);
+            let pipeline_cpu0 = cpu_if(timing);
             self.append_missing_slabs_pipelined(&missing, enc_key.as_ref())?;
             if timing {
                 eprintln!(
-                    "afs append detail: missing={} pipelined_wall={:?}",
+                    "afs append detail: missing={} prepop_cpu={:.1}ms pipeline_cpu={:.1}ms pipeline_wall={:?}",
                     missing.len(),
+                    (append_cpu_prepop_done - append_cpu_scan_done) * 1000.0,
+                    (cpu_if(timing) - pipeline_cpu0) * 1000.0,
                     pipeline_start
                         .map(|start| start.elapsed())
                         .unwrap_or_default()
@@ -7363,18 +7604,82 @@ impl Volume {
                 let worker_sender = sender.clone();
                 scope.spawn(move || {
                     for (file, chunk) in worker {
-                        let _ = worker_sender.send(
-                            encode_chunk_payload(chunk.bytes(file), enc_key)
-                                .map(|payload| (chunk.hash, payload)),
-                        );
+                        let pipe_timing = crate::slab::encode_timing_enabled();
+                        let chunk_bytes = chunk.bytes(file);
+                        {
+                            // Publish verified plaintext for immediate
+                            // read-after-write inside the producing thread:
+                            // the work overlaps sibling encryptions instead of
+                            // serializing ahead of the pipeline. The hash was
+                            // computed from these exact bytes, so the cache's
+                            // whole-chunk verification rule is unchanged.
+                            // When the chunk spans the whole prepared file
+                            // buffer, share the existing Arc instead of
+                            // copying: physical and accounted memory stay
+                            // identical, so the cache bound is undistorted.
+                            let mut cache = self
+                                .verified_chunks
+                                .lock()
+                                .expect("verified chunk cache lock poisoned");
+                            if file.data.len() <= SHARED_CACHE_BUFFER_BYTES {
+                                // Small file buffers are shared with the
+                                // cache instead of copied: the pin is bounded
+                                // by the file size and every chunk of the
+                                // file would be inserted in the same batch
+                                // anyway, so copying slice-by-slice would
+                                // multiply allocation churn without buying
+                                // any memory back.
+                                cache.insert(
+                                    chunk.hash,
+                                    Arc::clone(&file.data),
+                                    chunk.start,
+                                    chunk.len as usize,
+                                );
+                            } else {
+                                let cached_len = chunk_bytes.len();
+                                cache.insert(
+                                    chunk.hash,
+                                    Arc::new(chunk_bytes.to_vec()),
+                                    0,
+                                    cached_len,
+                                );
+                            }
+                        }
+                        let encode_cpu0 = pipe_timing.then(thread_cpu_seconds);
+                        let encoded = encode_chunk_payload(chunk_bytes, enc_key)
+                            .map(|payload| (chunk.hash, payload));
+                        if let Some(cpu0) = encode_cpu0 {
+                            PIPE_ENCODE_NANOS.fetch_add(
+                                ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        let send_start = pipe_timing.then(Instant::now);
+                        let _ = worker_sender.send(encoded);
+                        if let Some(start) = send_start {
+                            PIPE_SEND_NANOS.fetch_add(
+                                start.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                     }
                 });
             }
             drop(sender);
 
+            let pipe_timing = crate::slab::encode_timing_enabled();
             let mut group: Vec<(Hash, Vec<u8>)> = Vec::new();
             let mut group_bytes = 0u64;
-            while let Ok(result) = receiver.recv() {
+            loop {
+                let recv_start = pipe_timing.then(Instant::now);
+                let received = receiver.recv();
+                if let Some(start) = recv_start {
+                    PIPE_RECV_NANOS.fetch_add(
+                        start.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                let Ok(result) = received else { break };
                 if pipeline_error.is_some() {
                     continue;
                 }
@@ -7421,6 +7726,30 @@ impl Volume {
 
         volume_fault("commit-slab-written");
 
+        if crate::slab::encode_timing_enabled() {
+            use std::sync::atomic::Ordering::Relaxed;
+            {
+                let snap = crate::slab::encode_timing_snapshot();
+                eprintln!(
+                    "afs encode breakdown: probe={:?} compress={:?} random={:?} crypt={:?} setup={:?} total={:?} calls={}",
+                    std::time::Duration::from_nanos(snap.0),
+                    std::time::Duration::from_nanos(snap.1),
+                    std::time::Duration::from_nanos(snap.2),
+                    std::time::Duration::from_nanos(snap.3),
+                    std::time::Duration::from_nanos(snap.4),
+                    std::time::Duration::from_nanos(snap.5),
+                    snap.6,
+                );
+            }
+            eprintln!(
+                "afs pipeline detail: encode={:?} send={:?} recvwait={:?} groupwrite={:?}",
+                std::time::Duration::from_nanos(PIPE_ENCODE_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_SEND_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_RECV_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_WRITE_NANOS.swap(0, Relaxed)),
+            );
+        }
+
         // Slab fdatasyncs are deferred to the sync-group round covering this
         // commit's journal event, exactly as in the non-pipelined path.
         self.mark_slabs_dirty(placements.iter().map(|(_, r)| r.slab_id));
@@ -7456,7 +7785,15 @@ impl Volume {
             }
             self.rotate_active_slab(active)?;
         }
+        let pipe_timing = crate::slab::encode_timing_enabled();
+        let write_cpu0 = pipe_timing.then(thread_cpu_seconds);
         self.append_chunk_group(active.id, group, active.len, false, placements)?;
+        if let Some(cpu0) = write_cpu0 {
+            PIPE_WRITE_NANOS.fetch_add(
+                ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         active.len += group_bytes;
         group.clear();
         Ok(())
@@ -7546,37 +7883,43 @@ impl Volume {
             // prefix ordering. This neutralization pass is what keeps stale
             // magics from becoming valid beside an out-of-order body write.
             let zero_write_start = timing.then(Instant::now);
-            let zero_results: Vec<std::io::Result<()>> = entries
-                .par_iter()
-                .enumerate()
-                .map(|(index, _)| file.write_all_at(&invalid_magic, offsets[index]))
-                .collect();
-            for result in zero_results {
-                result?;
+            // Serial on purpose: these are 4-byte positioned writes of
+            // about a microsecond each. Fanning them across the rayon pool
+            // costs more in task dispatch and wakeups than the writes
+            // themselves, and the ordering requirement is unchanged.
+            for offset in &offsets {
+                file.write_all_at(&invalid_magic, *offset)?;
             }
             let zero_write_elapsed = zero_write_start.map(|start| start.elapsed());
 
             let body_write_start = timing.then(Instant::now);
-            let mut body_pieces: Vec<&[u8]> = Vec::with_capacity(entries.len() * 3);
-            for (index, (_, payload)) in entries.iter().enumerate() {
-                body_pieces.push(&invalid_magic[..]);
-                body_pieces.push(&headers[index][4..]);
-                body_pieces.push(&payload[..]);
+            // Entry bodies are independent positioned writes; the crash
+            // ordering invariant is carried entirely by the magic protocol
+            // (neutralized above, republished only after every body write
+            // completes), so bodies may reach the kernel in any order.
+            // Writing them in parallel lets the kernel copy pages
+            // concurrently instead of serializing the whole group behind
+            // one vectored syscall on the receiving thread.
+            let body_results: Vec<std::io::Result<()>> = entries
+                .par_iter()
+                .enumerate()
+                .map(|(index, (_, payload))| {
+                    let pieces: [&[u8]; 3] =
+                        [&invalid_magic[..], &headers[index][4..], &payload[..]];
+                    append_vectored_at(&file, &pieces, offsets[index])
+                })
+                .collect();
+            for result in body_results {
+                result?;
             }
-            append_vectored_at(&file, &body_pieces, start_offset)?;
             let body_write_elapsed = body_write_start.map(|start| start.elapsed());
             let magic_write_start = timing.then(Instant::now);
             // Payloads and header tails reach the kernel before the entry
             // magic. A valid magic therefore means the whole entry body was
             // written; residue without it is ignored and truncated as a tail.
             volume_fault("commit-parallel-slab-body-written");
-            let magic_results: Vec<std::io::Result<()>> = entries
-                .par_iter()
-                .enumerate()
-                .map(|(index, _)| file.write_all_at(&headers[index][..4], offsets[index]))
-                .collect();
-            for result in magic_results {
-                result?;
+            for (index, offset) in offsets.iter().enumerate() {
+                file.write_all_at(&headers[index][..4], *offset)?;
             }
             if timing {
                 eprintln!(
@@ -9338,6 +9681,7 @@ mod tests {
             let mut cache = volume.verified_chunks.lock().expect("cache lock");
             cache.entries.clear();
             cache.order.clear();
+            cache.backings.clear();
             cache.bytes = 0;
         }
         let desc = ChunkDesc {
@@ -9369,6 +9713,37 @@ mod tests {
     }
 
     #[test]
+    fn verified_cache_backing_transfer_keeps_physical_accounting() {
+        // Slices of one shared allocation must cost the allocation once,
+        // never per-slice; eviction of the accounting carrier moves its
+        // share to a survivor so `bytes` mirrors the physical pin exactly.
+        let mut cache = VerifiedChunkCache::new(4096);
+        let backing = Arc::new(vec![7u8; 700]);
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let h3 = [3u8; 32];
+        cache.insert(h1, Arc::clone(&backing), 0, 100);
+        assert_eq!(cache.bytes, 700);
+        cache.insert(h2, Arc::clone(&backing), 100, 100);
+        cache.insert(h3, Arc::clone(&backing), 200, 100);
+        assert_eq!(cache.bytes, 700);
+        // The carrier (h1) leaves first: pin survives in h2/h3, so the
+        // accounted bytes must not move.
+        cache.remove_entry(&h1);
+        assert_eq!(cache.bytes, 700);
+        cache.remove_entry(&h2);
+        assert_eq!(cache.bytes, 700);
+        cache.remove_entry(&h3);
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.backings.is_empty());
+        // Unshared entries behave exactly as before: cost is their length.
+        cache.insert(h1, Arc::new(vec![3u8; 250]), 0, 250);
+        assert_eq!(cache.bytes, 250);
+        cache.remove_entry(&h1);
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
     fn repeated_full_reads_populate_verified_cache() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("volume");
@@ -9379,6 +9754,7 @@ mod tests {
             let mut cache = volume.verified_chunks.lock().expect("cache lock");
             cache.entries.clear();
             cache.order.clear();
+            cache.backings.clear();
             cache.bytes = 0;
         }
         let desc = ChunkDesc {

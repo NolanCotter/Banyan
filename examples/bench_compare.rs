@@ -1,9 +1,21 @@
 use agentfs::{Durability, Volume, WriteFile, WriteOptions};
+
 use rayon::prelude::*;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
+
+fn cpu_time_seconds() -> f64 {
+    // utime + stime from /proc/self/stat (fields 14,15), in clock ticks.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after_paren = stat.rsplit(')').next().unwrap_or("");
+    let fields: Vec<&str> = after_paren.split_whitespace().collect();
+    // fields[0] is state (field 3); utime is field 14 -> index 11, stime field 15 -> index 12
+    let utime: u64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (utime + stime) as f64 / 100.0
+}
 
 fn splitmix64(mut value: u64) -> u64 {
     value = value.wrapping_add(0x9e3779b97f4a7c15);
@@ -110,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .zip(data.iter().cloned())
             .map(|(path, bytes)| WriteFile::new(path, bytes))
             .collect();
+        let cpu0 = cpu_time_seconds();
         let start = Instant::now();
         volume.put_batch_with_options(
             "main",
@@ -119,7 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )?;
         let afs_write_seconds = start.elapsed().as_secs_f64();
+        let afs_write_cpu = cpu_time_seconds() - cpu0;
 
+        let cpu0 = cpu_time_seconds();
         let start = Instant::now();
         let reads: Vec<agentfs::Result<Vec<u8>>> = rel_paths
             .par_iter()
@@ -130,10 +145,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             read_bytes += result?.len();
         }
         let afs_read_seconds = start.elapsed().as_secs_f64();
+        let afs_read_cpu = cpu_time_seconds() - cpu0;
         assert_eq!(read_bytes, data.iter().map(Vec::len).sum::<usize>());
         drop(volume);
 
         let volume = Volume::open(&volume_root)?;
+        let cpu0 = cpu_time_seconds();
         let start = Instant::now();
         let reads: Vec<agentfs::Result<Vec<u8>>> = rel_paths
             .par_iter()
@@ -144,13 +161,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reopen_read_bytes += result?.len();
         }
         let afs_reopen_read_seconds = start.elapsed().as_secs_f64();
+        let afs_reopen_cpu = cpu_time_seconds() - cpu0;
         assert_eq!(reopen_read_bytes, data.iter().map(Vec::len).sum::<usize>());
         drop(volume);
 
+        let cpu_hs = cpu_time_seconds();
         let (host_serial_write, host_serial_read) =
             write_host_serial(&temp.path().join("host-serial"), &data)?;
+        let cpu_hs = cpu_time_seconds() - cpu_hs;
+        let cpu_hp = cpu_time_seconds();
         let (host_parallel_write, host_parallel_read) =
             write_host_parallel(&temp.path().join("host-parallel"), &data)?;
+        let cpu_hp = cpu_time_seconds() - cpu_hp;
 
         println!(
             "{}",
@@ -166,9 +188,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "host_parallel_write_seconds": host_parallel_write,
                 "host_parallel_read_seconds": host_parallel_read,
                 "afs_write_files_per_second": files as f64 / afs_write_seconds,
+                "afs_write_cpu_seconds": afs_write_cpu,
+                "afs_read_cpu_seconds": afs_read_cpu,
+                "afs_reopen_cpu_seconds": afs_reopen_cpu,
                 "afs_read_files_per_second": files as f64 / afs_read_seconds,
                 "afs_reopen_read_files_per_second": files as f64 / afs_reopen_read_seconds,
                 "host_serial_write_files_per_second": files as f64 / host_serial_write,
+                "host_serial_cpu_seconds": cpu_hs,
+                "host_parallel_cpu_seconds": cpu_hp,
                 "host_serial_read_files_per_second": files as f64 / host_serial_read,
                 "host_parallel_write_files_per_second": files as f64 / host_parallel_write,
                 "host_parallel_read_files_per_second": files as f64 / host_parallel_read,
