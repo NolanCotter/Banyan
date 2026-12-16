@@ -3487,17 +3487,15 @@ fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
     Ok(())
 }
 
-fn synchronous_control_path(
-    remote: &SshDestination,
-    config: SshRestoreConfig<'_>,
-) -> Result<PathBuf> {
+/// The validated per-user directory SSH multiplexing sockets live in.
+/// The directory name is predictable, so refuse a pre-planted symlink or
+/// foreign-owned directory instead of following it into socket creation.
+fn ssh_control_directory() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let uid = unsafe { libc::geteuid() };
     let directory = runtime.join(format!("agentfs-sync-{uid}"));
-    // The directory name is predictable, so refuse a pre-planted symlink or
-    // foreign-owned directory instead of following it into socket creation.
     match fs::create_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3517,6 +3515,14 @@ fn synchronous_control_path(
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(directory)
+}
+
+fn synchronous_control_path(
+    remote: &SshDestination,
+    config: SshRestoreConfig<'_>,
+) -> Result<PathBuf> {
+    let directory = ssh_control_directory()?;
     let key = format!(
         "{}:{}:{}:{:?}:{:?}:{}",
         remote.target,
@@ -3528,6 +3534,39 @@ fn synchronous_control_path(
     );
     let digest = blake3::hash(key.as_bytes()).to_hex();
     Ok(directory.join(format!("{}.sock", &digest.as_str()[..24])))
+}
+
+/// Multiplexing socket for erasure SSH sites, keyed on the connection
+/// parameters and this process. Erasure coordination costs several
+/// request-response round trips per site per phase, each a fresh TCP
+/// connect plus authentication when unmultiplexed — on a host where sshd
+/// session setup is slow that handshake, not the work, dominates every
+/// phase and can stretch renewal gaps past the lease TTL. The replication
+/// path already multiplexes for the same reason. `None` when the control
+/// directory cannot be validated — callers fall back to one connection
+/// per operation, which is slower but never less correct.
+fn erasure_control_path(
+    target: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+) -> Option<PathBuf> {
+    let directory = ssh_control_directory().ok()?;
+    let key = format!(
+        "erasure:{}:{:?}:{:?}:{}",
+        target,
+        port,
+        identity_file,
+        std::process::id()
+    );
+    let digest = blake3::hash(key.as_bytes()).to_hex();
+    let path = directory.join(format!("{}.sock", &digest.as_str()[..24]));
+    // Unix socket paths are length-capped (macOS sun_path is 104 bytes);
+    // a long TMPDIR fallback could exceed it and fail every operation.
+    // Stay unmuxed there instead of failing transports that would work.
+    if path.as_os_str().len() > 100 {
+        return None;
+    }
+    Some(path)
 }
 
 struct SshReplicationEndpoint {
@@ -7275,12 +7314,21 @@ impl ErasureSite {
                 ssh_port,
                 identity_file,
                 ..
-            } => Ok(ssh_command(
-                target,
-                *ssh_port,
-                identity_file.as_deref(),
-                script,
-            )),
+            } => match erasure_control_path(target, *ssh_port, identity_file.as_deref()) {
+                Some(control_path) => Ok(ssh_control_command(
+                    target,
+                    *ssh_port,
+                    identity_file.as_deref(),
+                    script,
+                    &control_path,
+                )),
+                None => Ok(ssh_command(
+                    target,
+                    *ssh_port,
+                    identity_file.as_deref(),
+                    script,
+                )),
+            },
         }
     }
 
