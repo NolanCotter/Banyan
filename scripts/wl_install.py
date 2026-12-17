@@ -29,7 +29,12 @@ def bundle(dest, binaries):
         source=binaries/name
         if not os.access(source,os.X_OK):
             raise RuntimeError(f"missing executable {source}")
-        shutil.copy2(source,dest/name)
+        # The engine shares its name with the Python CLI since the Banyan
+        # rename; a flat copy would let the CLI overwrite the engine (the
+        # pre-rename engine was `afs` and could not collide). Colliding
+        # engines land under a -engine suffix that binary() probes.
+        target = name+"-engine" if name in PRIMARY else name
+        shutil.copy2(source,dest/target)
     for name in (*PRIMARY,*(m+".py" for m in MODULES)):
         shutil.copy2(HERE/name,dest/name)
     for alias, command in zip(ALIASES, PRIMARY):
@@ -113,7 +118,19 @@ def main(argv):
         parser.add_argument("--prefix",type=Path,default=Path(os.environ.get("PREFIX",Path.home()/".local")))
     args=parser.parse_args(argv[1:])
     if op=="version":
-        engine=HERE/"banyan" if (HERE/"banyan").exists() else "banyan"
+        # wl_install always lives next to the Python CLI, never next to a
+        # bare engine, so HERE/"banyan" is never the engine: resolve the
+        # bundle's -engine sibling, then the repo's target/ profiles, then
+        # PATH (dev layouts with the raw engine on it).
+        engine = "banyan"
+        if (HERE/"banyan-engine").exists():
+            engine = HERE/"banyan-engine"
+        else:
+            for profile in ("release", "debug"):
+                candidate = HERE.parent/"target"/profile/"banyan"
+                if candidate.is_file():
+                    engine = candidate
+                    break
         print(program.capitalize()+" · "+subprocess.check_output([engine,"--version"],text=True).strip())
         return 0
     if op=="doctor":
