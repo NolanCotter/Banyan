@@ -57,7 +57,10 @@ fn copy_dir_recursive(source: &Path, destination: &Path) {
 
 #[test]
 fn immutable_v1_volume_fixture_remains_readable() {
-    const PAYLOAD: &[u8] = b"Banyan format v1 compatibility fixture.\n";
+    // Frozen compatibility fixtures predate the Banyan rename: their stored
+    // plaintext is historical and must not be regenerated, so the expected
+    // payload keeps the original AgentFS text.
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v1");
@@ -98,7 +101,10 @@ fn immutable_v1_volume_fixture_remains_readable() {
 
 #[test]
 fn immutable_v2_wal_fixture_remains_readable() {
-    const PAYLOAD: &[u8] = b"Banyan N8 WAL format v2 fixture.\n";
+    // Frozen compatibility fixtures predate the Banyan rename: their stored
+    // plaintext is historical and must not be regenerated, so the expected
+    // payload keeps the original AgentFS text.
+    const PAYLOAD: &[u8] = b"AgentFS N8 WAL format v2 fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v2-wal");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v2-wal");
@@ -8154,7 +8160,10 @@ fn wal_replays_across_reopen_and_old_binary_anchor_refuses() {
 /// and post-upgrade data read back after a reopen.
 #[test]
 fn wal_upgrades_pure_v1_volume_in_place() {
-    const PAYLOAD: &[u8] = b"Banyan format v1 compatibility fixture.\n";
+    // Frozen compatibility fixtures predate the Banyan rename: their stored
+    // plaintext is historical and must not be regenerated, so the expected
+    // payload keeps the original AgentFS text.
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("upgraded");
