@@ -108,6 +108,15 @@ struct WorldlineAppMain {
             // system `mount` tool, which routes the request to the
             // installed extension registered for the file-system type
             // (`mount -t <type>`, per Apple's FSKit documentation).
+            // mount(8) requires the mount point to already be a directory.
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: mountPoint, withIntermediateDirectories: true)
+            } catch {
+                FileHandle.standardError.write(Data(
+                    "cannot create mount point \(mountPoint): \(error)\n".utf8))
+                exit(1)
+            }
             var options = ["worldline=\(worldline)"]
             if let afsPath {
                 options.append("banyan=\(afsPath)")

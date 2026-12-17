@@ -30,5 +30,13 @@ case "${1:-all}" in
   core) core ;;
   fskit) fskit ;;
   app) app ;;
-  all) core; fskit; app ;;
+  all)
+    # Run every stage so all errors surface in one pass, but propagate
+    # failure: a passing later stage must not mask a failing earlier one.
+    status=0
+    core || status=1
+    fskit || status=1
+    app || status=1
+    exit $status
+    ;;
 esac
