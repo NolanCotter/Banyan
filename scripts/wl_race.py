@@ -953,6 +953,24 @@ def _stop_bridge(bridge, sock):
             pass
 
 
+def _await_group_empty(group, timeout=5):
+    """A SIGKILLed process releases its cwd and file handles during kernel
+    teardown, not when killpg returns. The agent's cwd is inside the branch
+    mount, so unmounting before the last group member is reaped loses to
+    EBUSY and leaks the mount. Zombies still count as existing, so this
+    also waits out init reaping orphaned members. Best-effort bounded: an
+    unkillable member (uninterruptible kernel sleep) must not hang the
+    coordinator, so expiry continues exactly as before."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def execute(spec, task, point, folder, label, timeout, isolation=None):
     isolation = isolation or {}
     policy = resolve_isolation(spec, isolation.get("config"),
@@ -1068,6 +1086,7 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
                             os.killpg(child.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+                        _await_group_empty(child.pid)
             finally:
                 os.close(death_w)
     finally:
