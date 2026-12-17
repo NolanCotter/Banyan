@@ -7620,8 +7620,12 @@ impl Volume {
         let mut pipeline_error: Option<Error> = None;
 
         std::thread::scope(|scope| {
+            let worker_cap = std::env::var("AGENTFS_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(6);
             let workers = rayon::current_num_threads()
-                .min(4)
+                .min(worker_cap)
                 .min(missing.len())
                 .max(1);
             let worker_len = missing.len().div_ceil(workers);
@@ -7697,6 +7701,83 @@ impl Volume {
             let pipe_timing = crate::slab::encode_timing_enabled();
             let mut group: Vec<(Hash, Vec<u8>)> = Vec::new();
             let mut group_bytes = 0u64;
+            // Groups write concurrently: placement (slab choice and offset
+            // allocation) is serialized here in the receiver, but the
+            // positioned writes of disjoint groups are independent, so the
+            // write itself is handed to a scoped worker. The crash-ordering
+            // invariant is internal to each group — its magics publish only
+            // after its own bodies complete — and groups never share a byte
+            // range, so overlapping them cannot interleave body and magic
+            // bytes within an entry. Inflight writes are bounded so payload
+            // memory stays within a few group sizes.
+            let inflight_writes = std::env::var("AGENTFS_INFLIGHT_WRITES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(3)
+                .max(1);
+            type WriteTask<'a> = std::thread::ScopedJoinHandle<'a, Result<Vec<(Hash, ChunkRef)>>>;
+            let mut write_tasks: Vec<WriteTask<'_>> = Vec::new();
+            // A macro rather than a closure: scoped-thread lifetimes are
+            // lexical, so the spawn must expand inline at the flush sites.
+            macro_rules! flush_group {
+                ($active:ident, $group:ident, $write_tasks:ident, $placements:ident, $pipeline_error:ident, $scope:ident) => {{
+                    if $group.is_empty() || $pipeline_error.is_some() {
+                        $group.clear();
+                    } else {
+                        let bytes = $group.iter().fold(0u64, |sum, (_, payload)| {
+                            sum + ENTRY_HEADER_LEN + payload.len() as u64
+                        });
+                        match self.place_slab_group(&mut $active, bytes) {
+                            Ok((slab_id, start_offset)) => {
+                                while $write_tasks.len() >= inflight_writes {
+                                    let oldest = $write_tasks.remove(0);
+                                    match oldest.join() {
+                                        Ok(Ok(mut task_placements)) => {
+                                            $placements.append(&mut task_placements)
+                                        }
+                                        Ok(Err(error)) => {
+                                            if $pipeline_error.is_none() {
+                                                $pipeline_error = Some(error);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            if $pipeline_error.is_none() {
+                                                $pipeline_error = Some(Error::InvalidInput(
+                                                    "slab writer task panicked".into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                let entries = std::mem::take(&mut $group);
+                                let pipe_timing = crate::slab::encode_timing_enabled();
+                                $write_tasks.push($scope.spawn(move || {
+                                    let write_cpu0 = pipe_timing.then(thread_cpu_seconds);
+                                    let mut task_placements = Vec::with_capacity(entries.len());
+                                    let result = self.append_chunk_group(
+                                        slab_id,
+                                        &entries,
+                                        start_offset,
+                                        false,
+                                        &mut task_placements,
+                                    );
+                                    if let Some(cpu0) = write_cpu0 {
+                                        PIPE_WRITE_NANOS.fetch_add(
+                                            ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                    result.map(|()| task_placements)
+                                }));
+                            }
+                            Err(error) => {
+                                $pipeline_error = Some(error);
+                                $group.clear();
+                            }
+                        }
+                    }
+                }};
+            }
             loop {
                 let recv_start = pipe_timing.then(Instant::now);
                 let received = receiver.recv();
@@ -7719,31 +7800,52 @@ impl Volume {
                 };
                 let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
                 if !group.is_empty() && group_bytes + entry_len > PIPELINE_GROUP_BYTES {
-                    if let Err(error) =
-                        self.append_ready_slab_group(&mut active, &mut group, &mut placements)
-                    {
-                        pipeline_error = Some(error);
-                        continue;
-                    }
+                    flush_group!(
+                        active,
+                        group,
+                        write_tasks,
+                        placements,
+                        pipeline_error,
+                        scope
+                    );
                     group_bytes = 0;
                 }
                 group.push((hash, payload));
                 group_bytes += entry_len;
                 if group_bytes >= PIPELINE_GROUP_BYTES {
-                    if let Err(error) =
-                        self.append_ready_slab_group(&mut active, &mut group, &mut placements)
-                    {
-                        pipeline_error = Some(error);
-                        continue;
-                    }
+                    flush_group!(
+                        active,
+                        group,
+                        write_tasks,
+                        placements,
+                        pipeline_error,
+                        scope
+                    );
                     group_bytes = 0;
                 }
             }
-            if pipeline_error.is_none() {
-                if let Err(error) =
-                    self.append_ready_slab_group(&mut active, &mut group, &mut placements)
-                {
-                    pipeline_error = Some(error);
+            flush_group!(
+                active,
+                group,
+                write_tasks,
+                placements,
+                pipeline_error,
+                scope
+            );
+            for task in write_tasks {
+                match task.join() {
+                    Ok(Ok(mut task_placements)) => placements.append(&mut task_placements),
+                    Ok(Err(error)) => {
+                        if pipeline_error.is_none() {
+                            pipeline_error = Some(error);
+                        }
+                    }
+                    Err(_) => {
+                        if pipeline_error.is_none() {
+                            pipeline_error =
+                                Some(Error::InvalidInput("slab writer task panicked".into()));
+                        }
+                    }
                 }
             }
         });
@@ -7790,18 +7892,13 @@ impl Volume {
         Ok(())
     }
 
-    fn append_ready_slab_group(
-        &self,
-        active: &mut ActiveSlab,
-        group: &mut Vec<(Hash, Vec<u8>)>,
-        placements: &mut Vec<(Hash, ChunkRef)>,
-    ) -> Result<()> {
-        if group.is_empty() {
-            return Ok(());
-        }
-        let group_bytes = group.iter().fold(0u64, |sum, (_, payload)| {
-            sum + ENTRY_HEADER_LEN + payload.len() as u64
-        });
+    /// Reserve slab space for a group serially (rotating the active slab
+    /// when it cannot fit) and return the target slab and start offset.
+    /// Splitting placement from writing lets the receiver hand the write
+    /// itself to a worker task: placements must be serialized against slab
+    /// rotation, but the positioned writes of disjoint groups are
+    /// independent and overlap.
+    fn place_slab_group(&self, active: &mut ActiveSlab, group_bytes: u64) -> Result<(u64, u64)> {
         while active.len + group_bytes > active.max_bytes {
             if active.len == SLAB_HEADER_LEN {
                 return Err(Error::CorruptSlab {
@@ -7812,18 +7909,9 @@ impl Volume {
             }
             self.rotate_active_slab(active)?;
         }
-        let pipe_timing = crate::slab::encode_timing_enabled();
-        let write_cpu0 = pipe_timing.then(thread_cpu_seconds);
-        self.append_chunk_group(active.id, group, active.len, false, placements)?;
-        if let Some(cpu0) = write_cpu0 {
-            PIPE_WRITE_NANOS.fetch_add(
-                ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        let placement = (active.id, active.len);
         active.len += group_bytes;
-        group.clear();
-        Ok(())
+        Ok(placement)
     }
 
     fn rotate_active_slab(&self, active: &mut ActiveSlab) -> Result<()> {
