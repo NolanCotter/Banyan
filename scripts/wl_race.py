@@ -26,25 +26,30 @@ SANDBOX = Path(__file__).with_name("wl_sandbox.py")
 # No template adds a permission-bypass flag (e.g. --yolo, --auto).
 PROVIDER_TEMPLATES = (
     dict(name="codex", argv=("exec", "--skip-git-repo-check"), env=("OPENAI_API_KEY",),
+         allowlist=("api.openai.com", "chatgpt.com", ".chatgpt.com"),
          config=(".codex",),
          note="Codex file auth/config under ~/.codex is invisible inside the race "
               "sandbox (fresh HOME); an exported OPENAI_API_KEY is the supported path."),
     dict(name="claude", argv=("-p",), input="stdin", env=("ANTHROPIC_API_KEY",),
+         allowlist=("api.anthropic.com",),
          config=(".claude",),
          note="Claude file credentials/config under ~/.claude are invisible inside "
               "the race sandbox (fresh HOME); an exported ANTHROPIC_API_KEY is the "
               "supported path."),
     dict(name="opencode", argv=("run",), env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+         allowlist=("api.openai.com", "api.anthropic.com"),
          config=(".config/opencode",),
          note="OpenCode provider/model config under ~/.config/opencode is invisible "
               "inside the race sandbox (fresh HOME); use a built-in model or a "
               "forwarded API-key env var."),
     dict(name="gemini", argv=("-p",), env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+         allowlist=("generativelanguage.googleapis.com",),
          config=(".gemini",),
          note="No approval-mode flag is added; a headless run may still stop for "
               "tool approval depending on version and settings."),
     dict(name="aider", argv=("--message",),
          env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"),
+         allowlist=("api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com"),
          config=(".aider.conf.yml",),
          note="The default model depends on a forwarded API-key env var; "
               "~/.aider.conf.yml is invisible inside the race sandbox (fresh HOME)."),
@@ -67,17 +72,225 @@ SANDBOX_READ_PREFIXES = tuple(Path(p) for p in
 # the probe runs before the provider starts, and if namespace creation or
 # loopback setup is unavailable the agent is refused rather than silently
 # run on the host network/IPC. There is no fallback path that drops to host.
-NETWORK_MODES = ("host", "off", "loopback")
+NETWORK_MODES = ("host", "off", "loopback", "proxy")
 IPC_MODES = ("host", "private")
 _ISOLATION_KEYS = ("network", "ipc")
 _PROVIDER_SPEC_KEYS = frozenset(
-    ("argv", "input", "env", "config", "note", *_ISOLATION_KEYS))
+    ("argv", "input", "env", "config", "note", "allowlist", *_ISOLATION_KEYS))
 _CLONE_NEWUSER = 0x10000000
 _CLONE_NEWIPC = 0x08000000
 _CLONE_NEWNET = 0x40000000
 _ISOLATION_HELPER = Path(__file__).resolve()
 _PROBE_CACHE = {}
 _PROBE_LOCK = threading.Lock()
+
+
+# --- Egress proxy core ------------------------------------------------------
+# network "proxy" mode: the agent runs in a fresh network namespace with only
+# loopback up, exactly like "loopback" mode. What it adds is a controlled way
+# out: a forwarder inside the namespace listens on 127.0.0.1 and speaks HTTP
+# CONNECT; each request is relayed over a filesystem unix socket (reachable
+# across network namespaces) to a bridge process running on the host network.
+# The bridge — never the forwarder — validates host and port against the
+# provider's allowlist, resolves DNS itself, dials, and then pipes bytes.
+# TLS passes end-to-end through the pipe; the proxy cannot read it.
+# After resolving, the bridge refuses private/loopback/link-local/reserved
+# addresses unless the matching allowlist entry is a literal IP, so a
+# hostname allowlist cannot be bent back onto the host's own network.
+
+_EGRESS_CONNECT_TIMEOUT = 15
+_EGRESS_MAX_HEADER = 8192
+
+
+def _pipe_bidirectional(left, right):
+    """Pump bytes both ways until both sides close; then close both."""
+    import selectors
+    sel = selectors.DefaultSelector()
+    streams = {left: right, right: left}
+    for stream in (left, right):
+        stream.setblocking(False)
+        sel.register(stream, selectors.EVENT_READ)
+    try:
+        while sel.get_map():
+            for key, _ in sel.select(timeout=30):
+                try:
+                    data = key.fileobj.recv(65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    data = b""
+                if not data:
+                    return
+                try:
+                    streams[key.fileobj].sendall(data)
+                except OSError:
+                    return
+    finally:
+        for stream in (left, right):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _egress_bridge_main(argv):
+    """Host-side bridge: `wl_race.py --egress-bridge <sock> <allowlist-json>`.
+
+    Serves one unix socket. Each connection starts with one ascii line
+    "CONNECT host:port\n"; the bridge answers "OK\n" or "DENIED\n" and,
+    on success, pipes the connection to the dialed host. Validation is the
+    whole point of the process, so a malformed or unlisted request never
+    reaches a socket."""
+    sock_path, allow_json = argv[0], argv[1]
+    parsed = parse_allowlist(json.loads(allow_json))
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    server.listen(16)
+    print("egress-bridge-ready", flush=True)
+
+    def handle(conn):
+        try:
+            conn.settimeout(_EGRESS_CONNECT_TIMEOUT)
+            header = b""
+            while b"\n" not in header and len(header) < _EGRESS_MAX_HEADER:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    conn.close()
+                    return
+                header += chunk
+            line, _, rest = header.partition(b"\n")
+            try:
+                verb, target, *_ = line.decode("ascii", "strict").strip().split()
+                host, port_text = target.rsplit(":", 1)
+                port = int(port_text)
+                if verb != "CONNECT" or not 1 <= port <= 65535:
+                    raise ValueError("bad request")
+            except (ValueError, UnicodeDecodeError):
+                conn.sendall(b"DENIED\n")
+                conn.close()
+                return
+            if not allowlist_permits(parsed, host, port):
+                conn.sendall(b"DENIED\n")
+                conn.close()
+                return
+            try:
+                infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except OSError:
+                conn.sendall(b"DENIED\n")
+                conn.close()
+                return
+            literal = any(p[0] == host and p[2] for p in parsed)
+            upstream = None
+            for family, stype, proto, _canon, address in infos:
+                if not literal and not _is_publicly_routable(address[0]):
+                    continue
+                try:
+                    candidate = socket.socket(family, stype, proto)
+                    candidate.settimeout(_EGRESS_CONNECT_TIMEOUT)
+                    candidate.connect(address)
+                    upstream = candidate
+                    break
+                except OSError:
+                    continue
+            if upstream is None:
+                conn.sendall(b"DENIED\n")
+                conn.close()
+                return
+            conn.sendall(b"OK\n")
+            if rest:
+                upstream.sendall(rest)
+            conn.settimeout(None)
+            upstream.settimeout(None)
+            _pipe_bidirectional(conn, upstream)
+        except OSError:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+def _egress_forward_main(argv):
+    """In-namespace forwarder: `wl_race.py --egress-forward <port> <sock>`.
+
+    Listens on the namespace loopback and speaks enough HTTP CONNECT for a
+    provider CLI's proxy env vars. Everything beyond the CONNECT line is
+    piped verbatim after the bridge confirms; validation lives exclusively
+    on the host side."""
+    port, sock_path = int(argv[0]), argv[1]
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen(16)
+
+    def handle(conn):
+        try:
+            conn.settimeout(_EGRESS_CONNECT_TIMEOUT)
+            header = b""
+            while b"\r\n\r\n" not in header and len(header) < _EGRESS_MAX_HEADER:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    conn.close()
+                    return
+                header += chunk
+            head, _, _tail = header.partition(b"\r\n\r\n")
+            first = head.split(b"\r\n", 1)[0]
+            try:
+                verb, target, *_ = first.decode("ascii", "strict").split()
+                host, port_text = target.rsplit(":", 1)
+                int(port_text)
+                if verb != "CONNECT":
+                    raise ValueError("CONNECT only")
+            except (ValueError, UnicodeDecodeError):
+                conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                conn.close()
+                return
+            try:
+                bridge = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                bridge.settimeout(_EGRESS_CONNECT_TIMEOUT)
+                bridge.connect(sock_path)
+                bridge.sendall(f"CONNECT {target}\n".encode("ascii"))
+                reply = b""
+                while b"\n" not in reply and len(reply) < 128:
+                    chunk = bridge.recv(128)
+                    if not chunk:
+                        raise OSError("bridge closed")
+                    reply += chunk
+                line, _, rest = reply.partition(b"\n")
+                if line.strip() != b"OK":
+                    conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                    conn.close()
+                    bridge.close()
+                    return
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                if rest:
+                    conn.sendall(rest)
+                if _tail:
+                    bridge.sendall(_tail)
+                conn.settimeout(None)
+                bridge.settimeout(None)
+                _pipe_bidirectional(conn, bridge)
+            except OSError:
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                conn.close()
+        except OSError:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    print("egress-forward-ready", flush=True)
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
 def _reject_isolation_key_lookalikes(mapping, layer):
@@ -245,8 +458,33 @@ def _isolation_child_main(argv):
         if argv[2] != "--" or not argv[3:]:
             raise ValueError("usage: --isolation-exec <network> <ipc> -- <command>")
         _enter_isolation_namespaces(network, ipc)
-        if network == "loopback":
+        if network in ("loopback", "proxy"):
             _loopback_up()
+        if network == "proxy":
+            port = os.environ.get("WORLDLINE_EGRESS_PORT")
+            sock = os.environ.get("WORLDLINE_EGRESS_SOCK")
+            if not port or not sock:
+                raise ValueError("proxy mode requires WORLDLINE_EGRESS_PORT/SOCK")
+            forwarder = subprocess.Popen(
+                [sys.executable, str(_ISOLATION_HELPER), "--egress-forward",
+                 port, sock],
+                env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5
+            ready = False
+            while time.monotonic() < deadline:
+                if forwarder.poll() is not None:
+                    break
+                try:
+                    probe = socket.create_connection(("127.0.0.1", int(port)), timeout=0.5)
+                    probe.close()
+                    ready = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            if not ready:
+                forwarder.kill()
+                raise RuntimeError("egress forwarder did not start in the namespace")
     except Exception as exc:
         print(f"banyan isolation: refusing to exec provider: {exc}",
               file=sys.stderr)
@@ -266,7 +504,7 @@ def _isolation_probe_main(argv):
         ipc = _check_isolation_value("ipc", argv[1])
         _enter_isolation_namespaces(network, ipc)
         loopback_connect = None
-        if network == "loopback":
+        if network in ("loopback", "proxy"):
             _loopback_up()
             loopback_connect = _loopback_connects()
     except Exception as exc:
@@ -310,7 +548,7 @@ def probe_isolation(network, ipc):
             detail = {"ok": False, "error": "probe stayed in the host network namespace"}
         elif ipc != "host" and detail.get("ipc") == os.readlink("/proc/self/ns/ipc"):
             detail = {"ok": False, "error": "probe stayed in the host IPC namespace"}
-        elif network == "loopback" and detail.get("loopback_connect") is not True:
+        elif network in ("loopback", "proxy") and detail.get("loopback_connect") is not True:
             detail = {"ok": False, "error": "loopback did not connect in the probe namespace"}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         detail = {"ok": False, "error": str(exc)}
@@ -401,6 +639,8 @@ def detect_provider(template, environ, search_path, user_home, prefixes):
             spec["input"] = "stdin"
         if env_present:
             spec["env"] = env_present
+        if template.get("allowlist"):
+            spec["allowlist"] = list(template["allowlist"])
     return dict(name=name, command=name, found=chosen is not None,
                 path=str(chosen[0]) if chosen else None,
                 resolved_path=str(chosen[1]) if chosen else None,
@@ -510,6 +750,74 @@ def setup_main(argv):
     return code
 
 
+def parse_allowlist(entries):
+    """Validate one provider egress allowlist.
+
+    Entries are hostnames or literal IPs, optionally with a :port suffix,
+    lowercased. A leading dot matches the host and its subdomains
+    (".anthropic.com" covers "api.anthropic.com" and "anthropic.com" is NOT
+    implied — write both if both are wanted). No other wildcards exist.
+    Returns a list of (host_pattern, port_or_none, is_literal_ip)."""
+    if not isinstance(entries, list) or not entries or \
+            not all(isinstance(e, str) for e in entries):
+        raise ValueError("allowlist must be a nonempty array of host entries")
+    import ipaddress
+    parsed = []
+    for entry in entries:
+        text = entry.strip().lower()
+        if not text or any(c in text for c in " \t/*@?"):
+            raise ValueError(f"malformed allowlist entry {entry!r}")
+        host, port = text, None
+        if text.count(":") == 1 and not text.startswith("."):
+            maybe_host, maybe_port = text.rsplit(":", 1)
+            if maybe_port.isdigit():
+                host, port = maybe_host, int(maybe_port)
+                if not 1 <= port <= 65535:
+                    raise ValueError(f"allowlist port out of range in {entry!r}")
+        suffix = host.startswith(".")
+        bare = host[1:] if suffix else host
+        literal = False
+        try:
+            ipaddress.ip_address(bare)
+            literal = True
+        except ValueError:
+            labels = bare.split(".")
+            if (not bare or len(bare) > 253 or any(
+                    not lab or len(lab) > 63
+                    or not lab.replace("-", "").isalnum()
+                    or lab != lab.strip("-") for lab in labels)
+                    or any(ord(c) > 127 for c in bare)):
+                raise ValueError(f"malformed allowlist host in {entry!r}")
+        parsed.append((host, port, literal))
+    return parsed
+
+
+def allowlist_permits(parsed, host, port):
+    """Host/port match against a parsed allowlist."""
+    host = host.rstrip(".").lower()
+    for pattern, allowed_port, _literal in parsed:
+        if allowed_port is not None and allowed_port != port:
+            continue
+        if allowed_port is None and port != 443:
+            continue  # bare host entries permit TLS only
+        if pattern.startswith("."):
+            if host == pattern[1:] or host.endswith(pattern):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
+def _is_publicly_routable(address):
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
 def provider(config, name):
     spec = config[name]
     if not isinstance(spec, dict):
@@ -527,6 +835,10 @@ def provider(config, name):
     for kind in _ISOLATION_KEYS:
         if kind in spec:
             _check_isolation_value(kind, spec[kind])
+    if "allowlist" in spec:
+        parse_allowlist(spec["allowlist"])
+    if spec.get("network") == "proxy" and "allowlist" not in spec:
+        raise ValueError('network "proxy" requires a nonempty "allowlist" in the same spec')
     return spec
 
 
@@ -560,6 +872,53 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
         payload = task.encode()
     elif task:
         argv.append(task)
+
+    # network "proxy": a bridge process on the host validates and dials,
+    # the in-namespace forwarder (started by the isolation helper) is the
+    # only way out. The port is fixed because the namespace is fresh and
+    # empty; agent and benchmark never share one namespace.
+    bridge = None
+    if policy["network"] == "proxy":
+        entries = spec.get("allowlist")
+        if not entries:
+            raise ValueError(
+                f'{label}: network "proxy" requires a nonempty "allowlist" '
+                "in the provider/benchmark spec")
+        parse_allowlist(entries)  # validated in provider(); recheck direct specs
+        port = "18080" if label == "agent" else "18081"
+        sock = scratch/"egress.sock"
+        bridge = subprocess.Popen(
+            [sys.executable, str(_ISOLATION_HELPER), "--egress-bridge",
+             str(sock), json.dumps(entries)],
+            env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # Fail closed: the agent must never start without a live bridge.
+        ready_line = b""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and b"\n" not in ready_line:
+            if bridge.poll() is not None:
+                break
+            try:
+                import selectors as _sel
+                with _sel.DefaultSelector() as picker:
+                    picker.register(bridge.stdout, _sel.EVENT_READ)
+                    if picker.select(0.2):
+                        ready_line += bridge.stdout.readline()
+            except OSError:
+                break
+        if ready_line.strip() != b"egress-bridge-ready":
+            bridge.kill()
+            raise RuntimeError(
+                f"{label}: egress bridge did not start; refusing to run the "
+                "agent without controlled egress")
+        env["WORLDLINE_EGRESS_PORT"] = port
+        env["WORLDLINE_EGRESS_SOCK"] = str(sock)
+        # Injected after the passthrough loop on purpose: in proxy mode the
+        # point is that this proxy is the only egress, so an inherited proxy
+        # variable must not win.
+        env["HTTP_PROXY"] = f"http://127.0.0.1:{port}"
+        env["HTTPS_PROXY"] = f"http://127.0.0.1:{port}"
+        env["NO_PROXY"] = "localhost,127.0.0.1"
     start = time.monotonic()
     # Deathwatch channel: the read end travels with the agent; the write
     # end is held exactly as long as this coordinator manages the agent.
@@ -594,6 +953,19 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
                         pass
         finally:
             os.close(death_w)
+            if bridge is not None:
+                try:
+                    bridge.terminate()
+                    bridge.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        bridge.kill()
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(scratch/"egress.sock")
+                except OSError:
+                    pass
     return {"exit":child.returncode, "seconds":round(time.monotonic()-start, 4),
             "isolation":{"network":policy["network"],
                          "network_source":policy["network_source"],
@@ -686,6 +1058,10 @@ def main(argv):
         return _isolation_child_main(argv[1:])
     if argv[:1] == ["--isolation-probe"]:
         return _isolation_probe_main(argv[1:])
+    if argv[:1] == ["--egress-bridge"]:
+        return _egress_bridge_main(argv[1:])
+    if argv[:1] == ["--egress-forward"]:
+        return _egress_forward_main(argv[1:])
     os.umask(0o077)
     op = argv[0]
     # `setup` is a reserved race word (like status/cancel/recover) and is

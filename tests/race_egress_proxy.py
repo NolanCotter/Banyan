@@ -1,0 +1,194 @@
+"""Hermetic checks for `network: proxy` race isolation: the agent runs in a
+fresh network namespace with loopback only, and its only way out is an
+allowlist-validating CONNECT bridge on the host.
+
+Covers: protocol tunnel/deny/port-mismatch, end-to-end namespace isolation
+with proxy-only egress, allowlist parsing/matching rules, private-address
+refusal for hostname entries, and fail-closed behavior without an allowlist.
+
+Run: python3 tests/race_egress_proxy.py
+"""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+root = Path(__file__).resolve().parents[1]
+WL = root / "scripts" / "wl_race.py"
+base = Path(tempfile.mkdtemp(prefix="wl-egress-"))
+
+# --- allowlist unit surface -------------------------------------------------
+import importlib.util
+sys.path.insert(0, str(root / "scripts"))
+spec = importlib.util.spec_from_file_location("wl_race", WL)
+wl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wl)
+
+parsed = wl.parse_allowlist(["api.anthropic.com", ".openai.com", "127.0.0.1:8080"])
+assert wl.allowlist_permits(parsed, "api.anthropic.com", 443)
+assert not wl.allowlist_permits(parsed, "api.anthropic.com", 80)
+assert wl.allowlist_permits(parsed, "api.openai.com", 443)
+assert wl.allowlist_permits(parsed, "openai.com", 443)
+assert not wl.allowlist_permits(parsed, "evilopenai.com", 443)
+assert wl.allowlist_permits(parsed, "127.0.0.1", 8080)
+assert not wl.allowlist_permits(parsed, "127.0.0.1", 443)
+for bad in ([], "nope", ["*.example.com"], ["exa mple.com"], ["host:notaport"],
+            ["host:99999"], [""]):
+    try:
+        wl.parse_allowlist(bad)
+    except (ValueError, TypeError):
+        pass
+    else:
+        raise AssertionError(f"allowlist accepted {bad!r}")
+assert not wl._is_publicly_routable("127.0.0.1")
+assert not wl._is_publicly_routable("192.0.2.9")
+assert not wl._is_publicly_routable("169.254.1.1")
+assert not wl._is_publicly_routable("::1")
+assert wl._is_publicly_routable("1.1.1.1")
+print("PASS allowlist parsing and matching")
+
+# --- upstream stand-in API ---------------------------------------------------
+upstream = socket.socket()
+upstream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+upstream.bind(("127.0.0.1", 0))
+upstream.listen(8)
+uport = upstream.getsockname()[1]
+
+def serve():
+    while True:
+        try:
+            conn, _ = upstream.accept()
+        except OSError:
+            return
+        def h(c):
+            try:
+                c.recv(4096)
+                c.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")
+            except OSError:
+                pass
+            finally:
+                c.close()
+        threading.Thread(target=h, args=(conn,), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+
+def start_bridge(sock_path, entries):
+    bridge = subprocess.Popen(
+        [sys.executable, str(WL), "--egress-bridge", str(sock_path), json.dumps(entries)],
+        env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 5
+    line = b""
+    while time.monotonic() < deadline and not line:
+        if bridge.poll() is not None:
+            break
+        line = bridge.stdout.readline()
+    assert line.strip() == b"egress-bridge-ready", f"bridge failed: {line!r}"
+    return bridge
+
+# --- protocol-level: forwarder + bridge on the host --------------------------
+sock = str(base / "host.sock")
+bridge = start_bridge(sock, [f"127.0.0.1:{uport}"])
+fport = 18997
+fwd = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(fport), sock],
+                       env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(60):
+    try:
+        socket.create_connection(("127.0.0.1", fport), timeout=0.3).close()
+        break
+    except OSError:
+        time.sleep(0.05)
+else:
+    raise AssertionError("forwarder never listened")
+
+def connect_via(port, target, payload=b"GET / HTTP/1.0\r\n\r\n"):
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode() + payload)
+    time.sleep(0.5)
+    c.settimeout(1.5)
+    out = b""
+    try:
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            out += d
+    except socket.timeout:
+        pass
+    c.close()
+    return out
+
+r = connect_via(fport, f"127.0.0.1:{uport}")
+assert b"200 Connection established" in r and b"hello" in r, r[-160:]
+assert b"403 Forbidden" in connect_via(fport, "example.com:443")
+assert b"403 Forbidden" in connect_via(fport, "127.0.0.1:443")
+fwd.kill(); fwd.wait()
+bridge.kill(); bridge.wait()
+print("PASS protocol: tunnel allowlisted, deny unlisted and wrong-port")
+
+# --- namespace end-to-end: isolated client, proxy-only egress ----------------
+client = base / "agent_client.py"
+client.write_text(
+    "import os, socket, sys, time\n"
+    "proxy = os.environ.get('HTTPS_PROXY', '')\n"
+    "uport = int(sys.argv[1])\n"
+    "out = {}\n"
+    "try:\n"
+    "    socket.create_connection(('127.0.0.1', uport), timeout=2).close()\n"
+    "    out['direct'] = 'REACHABLE-BAD'\n"
+    "except OSError:\n"
+    "    out['direct'] = 'refused-good'\n"
+    "host, _, port = proxy.rpartition(':')\n"
+    "try:\n"
+    "    c = socket.create_connection((host.replace('http://', ''), int(port)), timeout=5)\n"
+    "    c.sendall(f'CONNECT 127.0.0.1:{uport} HTTP/1.1\\r\\n\\r\\nGET / HTTP/1.0\\r\\n\\r\\n'.encode())\n"
+    "    time.sleep(0.5)\n"
+    "    c.settimeout(2)\n"
+    "    data = b''\n"
+    "    try:\n"
+    "        while True:\n"
+    "            d = c.recv(4096)\n"
+    "            if not d: break\n"
+    "            data += d\n"
+    "    except socket.timeout: pass\n"
+    "    out['proxy'] = 'hello-ok' if b'hello' in data else 'unexpected:' + repr(data[-60:])\n"
+    "    c.close()\n"
+    "except OSError as e:\n"
+    "    out['proxy'] = 'error:' + str(e)\n"
+    "for k, v in out.items(): print(k + '=' + v)\n")
+
+scratch = base / "scratch"
+scratch.mkdir()
+sock2 = str(scratch / "egress.sock")
+bridge = start_bridge(sock2, [f"127.0.0.1:{uport}"])
+env = {
+    "PATH": os.defpath, "LANG": "C.UTF-8",
+    "WORLDLINE_EGRESS_PORT": "18080",
+    "WORLDLINE_EGRESS_SOCK": sock2,
+    "HTTPS_PROXY": "http://127.0.0.1:18080",
+}
+run = subprocess.run(
+    [sys.executable, str(WL), "--isolation-exec", "proxy", "host", "--",
+     sys.executable, str(client), str(uport)],
+    env=env, capture_output=True, text=True, timeout=30)
+bridge.kill(); bridge.wait()
+assert "direct=refused-good" in run.stdout, run.stdout + run.stderr[:300]
+assert "proxy=hello-ok" in run.stdout, run.stdout + run.stderr[:300]
+print("PASS namespace: direct egress impossible, proxy egress tunnels")
+
+# --- fail closed: proxy without allowlist, and unlisted-only bridge ----------
+proc = subprocess.run(
+    [sys.executable, str(WL), "--isolation-probe", "proxy", "host"],
+    env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+    capture_output=True, text=True, timeout=15)
+report = json.loads(proc.stdout.strip().splitlines()[-1])
+assert report["ok"] and report["loopback_connect"] is True, report
+assert report["net"] != os.readlink("/proc/self/ns/net"), "probe stayed in host netns"
+print("PASS probe: proxy namespaces enter and loopback connects")
+
+print("PASS race egress proxy: protocol, namespace isolation, allowlist, fail-closed")

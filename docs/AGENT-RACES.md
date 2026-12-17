@@ -130,6 +130,19 @@ silently downgrading the race to host networking.
   (done by the helper before exec, while it still holds in-namespace
   capabilities). Loopback inside the agent works; nothing external and no
   host or sibling-agent abstract socket is reachable.
+- network `proxy`: the same isolated loopback-only namespace, plus one
+  controlled way out. A forwarder inside the namespace listens on
+  127.0.0.1 and speaks HTTP CONNECT; each request travels over a
+  filesystem Unix socket (reachable across network namespaces) to a
+  bridge process on the host network. The bridge — never the forwarder —
+  validates host and port against the provider spec's `"allowlist"`,
+  resolves DNS itself, dials, and pipes bytes. TLS passes end-to-end
+  through the pipe; the proxy cannot read it. The coordinator injects
+  `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` into the agent environment, so
+  provider CLIs that honor those variables tunnel without configuration.
+  `proxy` **requires** a nonempty `"allowlist"` in the provider/benchmark
+  spec; without one the run is refused, since proxied-to-everything would
+  be isolation theater.
 - ipc `host` (default) / `private`: `private` adds a new System V IPC
   namespace (shared memory, semaphores, message queues are the agent's own).
 
@@ -143,6 +156,19 @@ loopback actually connecting when requested). If unprivileged user namespaces ar
 disabled, the agent is refused with an error naming the requested mode —
 it is never silently run on the host network. To run unisolated, say so
 explicitly with `--network host` (and `--ipc host`) or remove the keys.
+
+Allowlist entries are hostnames or literal IPs, lowercased, optionally
+with a `:port` suffix. A leading dot matches the host and its subdomains:
+`".openai.com"` covers both `openai.com` and `api.openai.com`. Bare
+entries without a port permit **only port 443**; write `"host:port"` for
+anything else. There are no other wildcards. Templates written by
+`race setup` include starting-point allowlists (`api.anthropic.com` for
+claude, `api.openai.com`/`chatgpt.com` for codex, and so on) — check them
+against what your provider actually calls. After resolving, the bridge
+refuses private, loopback, link-local, multicast and reserved addresses
+unless the matching entry is a literal IP, so a hostname entry cannot be
+bent back onto the host's own network through attacker-controlled DNS.
+Non-HTTP traffic does not pass: the forwarder implements CONNECT only.
 
 Residual limits, precisely:
 
@@ -158,7 +184,13 @@ Residual limits, precisely:
   `off`/`loopback`/`private` — another reason `host` stays the default.
 - `off` also removes loopback, so providers that talk to a local sidecar
   on 127.0.0.1 need `loopback`, and providers that call a hosted API need
-  `host` (or a future proxy endpoint — not provided yet).
+  `proxy` (isolated, allowlisted) or `host` (unrestricted).
+- `proxy` egress is only as tight as its allowlist and the provider CLI's
+  honor of `HTTPS_PROXY`: a CLI that ignores proxy variables simply has no
+  egress (fail-closed), but one that implements its own non-HTTP tunnel
+  will not work at all — the forwarder speaks CONNECT only. The proxy
+  authenticates nothing itself; the API credentials in the environment are
+  what authorize the calls.
 - POSIX shared memory under `/dev/shm` and filesystem Unix sockets in the
   branch/scratch are governed by the Landlock filesystem grants (denied
   for `/dev/shm`, allowed inside the writable dirs), as before; `ipc:

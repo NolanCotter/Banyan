@@ -107,7 +107,8 @@ assert by_name(rep, "claude")["found"] and not by_name(rep, "claude")["sandbox_r
 config = json.loads(providers_file.read_text())
 assert config["default"] == "codex" and list(config["providers"]) == ["codex"]
 assert config["providers"]["codex"] == {
-    "argv": [str(python3), "exec", "--skip-git-repo-check"]}
+    "argv": [str(python3), "exec", "--skip-git-repo-check"],
+    "allowlist": ["api.openai.com", "chatgpt.com", ".chatgpt.com"]}
 assert config["benchmarks"] == {}
 assert stat.S_IMODE(providers_file.stat().st_mode) == 0o600
 assert not marker.exists()
@@ -162,7 +163,8 @@ assert code == 0 and rep["written"] == ["codex", "claude"] and rep["default"] ==
 assert by_name(rep, "codex")["template"]["env"] == ["OPENAI_API_KEY"]
 assert by_name(rep, "codex")["config_present"] == [".codex"]
 assert by_name(rep, "claude")["template"] == {
-    "argv": [str((fakebin2 / "claude").resolve()), "-p"], "input": "stdin"}
+    "argv": [str((fakebin2 / "claude").resolve()), "-p"], "input": "stdin",
+    "allowlist": ["api.anthropic.com"]}
 assert any("none of ANTHROPIC_API_KEY" in w for w in by_name(rep, "claude")["warnings"])
 assert "unit-secret-value" not in json.dumps(rep)
 assert "unit-secret-value" not in (state3 / "providers.json").read_text()
