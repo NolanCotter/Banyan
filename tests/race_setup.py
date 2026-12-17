@@ -44,7 +44,7 @@ def run(args, extra_env=None, home=None):
     env = {k: v for k, v in os.environ.items()
            if k not in SECRET_KEYS and k != "WORLDLINE_HOME"}
     env.update(BANYAN_HOME=str(home or state), HOME=str(user_home),
-               PATH=os.pathsep.join([str(fakebin), python3_dir]),
+               PATH=str(fakebin),
                WORLDLINE_PROVIDER_SCAN_DIRS="")
     env.update(extra_env or {})
     return subprocess.run([str(cli), "race", "setup", *args], cwd=work, env=env,
