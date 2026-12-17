@@ -125,7 +125,7 @@ fn fuse_unmount_pure(mountpoint: &CStr) {
 }
 
 fn detect_fusermount_bin() -> &'static str {
-    // Vendored patch (AgentFS): cache the probe so the `fusermount3 -h`
+    // Vendored patch (Banyan): cache the probe so the `fusermount3 -h`
     // exec+wait runs at most once per process instead of on every fallback
     // mount/unmount. Detection semantics are unchanged: the same candidates
     // are tried in the same order with the same `-h` spawn probe, and the

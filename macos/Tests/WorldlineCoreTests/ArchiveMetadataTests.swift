@@ -20,32 +20,32 @@ final class ArchiveMetadataTests: XCTestCase {
     }
 
     func testPersistentLookupAndDirectoryMetadata() throws {
-        guard let afs = ProcessInfo.processInfo.environment["WORLDLINE_TEST_AFS"] else {
+        guard let banyan = ProcessInfo.processInfo.environment["WORLDLINE_TEST_AFS"] else {
             throw XCTSkip("Set WORLDLINE_TEST_AFS to run engine integration")
         }
         let volume = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: volume) }
         let child = Process()
-        child.executableURL = URL(fileURLWithPath: afs)
+        child.executableURL = URL(fileURLWithPath: banyan)
         child.arguments = ["init", volume.path]
         try child.run()
         child.waitUntilExit()
         XCTAssertEqual(child.terminationStatus, 0)
-        let backend = ProcessWorldlineBackend(executablePath: afs, volumePath: volume.path)
+        let backend = ProcessWorldlineBackend(executablePath: banyan, volumePath: volume.path)
         try backend.put(worldline: "main", path: "dir/a", data: Data([7]))
         let id = try backend.stat(worldline: "main", path: "dir/a").objectID
         try backend.createDirectory(worldline: "main", path: "dir")
         let key = try XCTUnwrap(PosixXattr.storageKey(forName: "note"))
         try backend.setAttribute(worldline: "main", path: "dir", key: key, value: "ab")
-        try backend.setAttribute(worldline: "main", path: "dir", key: "agentfs.posix.mtime", value: "-0.250000000")
+        try backend.setAttribute(worldline: "main", path: "dir", key: "banyan.posix.mtime", value: "-0.250000000")
         try backend.hardLink(worldline: "main", source: "dir/a", target: "b")
         try backend.rename(worldline: "main", source: "dir/a", target: "dir/c")
-        let reopened = ProcessWorldlineBackend(executablePath: afs, volumePath: volume.path)
+        let reopened = ProcessWorldlineBackend(executablePath: banyan, volumePath: volume.path)
         XCTAssertEqual(try reopened.paths(worldline: "main", objectID: id), ["b", "dir/c"])
         let marker = try reopened.stat(worldline: "main", path: "dir")
         XCTAssertTrue(marker.isDirectoryMarker)
         XCTAssertEqual(marker.attrs[key], "ab")
-        XCTAssertEqual(marker.attrs["agentfs.posix.mtime"], "-0.250000000")
+        XCTAssertEqual(marker.attrs["banyan.posix.mtime"], "-0.250000000")
     }
 
     func testDocumentIdentity() {

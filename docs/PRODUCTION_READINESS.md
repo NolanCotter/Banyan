@@ -41,14 +41,14 @@ as they were committed. Every run ended with 10,000 files and 40,960,000 bytes
 verified, zero bad chunks, and a healthy `doctor` result. The reproducible
 harness is [examples/qualify_durable_load.rs](../examples/qualify_durable_load.rs);
 it refuses an existing volume path. Runs 1–3 used an out-of-tree copy against
-the same AgentFS source and runtime dependency versions; only build-only `cc`
+the same Banyan source and runtime dependency versions; only build-only `cc`
 and `find-msvc-tools` lock entries differed. Run 4 used the checked-in harness
 and the repository lockfile.
 
 Run it on a fresh path with:
 
 ```sh
-cargo run --release --example qualify_durable_load -- /tmp/agentfs-load --files 10000 --readers 4
+cargo run --release --example qualify_durable_load -- /tmp/banyan-load --files 10000 --readers 4
 ```
 
 | Run | Elapsed / durable writes | Write latency p50 / p95 / p99 / max | Concurrent-read latency p95 / p99 / max | Read samples |
@@ -67,12 +67,12 @@ The harness now supports duration-based soaks with per-window metrics
 (writes/s, write p99, RSS, slab bytes) and a threshold gate
 (`--seconds`, `--window`, `--min-writes-per-s`, `--max-write-p99-ms`,
 `--max-read-p99-ms`, `--max-rss-mib`, `--max-degradation`). A first 30-minute
-windowed run committed 38,102 files (`/tmp/afs-soak1.log`, host
+windowed run committed 38,102 files (`/tmp/banyan-soak1.log`, host
 `nolan@10.0.0.9`) while the test suite ran concurrently: throughput opened at
 34.9 writes/s and degraded to 14.7–23.4 writes/s (write p99 102→198 ms) as
 host load rose, with RSS growing linearly to 82 MiB and zero corruption
 (38,102/38,102 chunks verified, doctor healthy). A second 30-minute run under
-light background load (39,013 files, `/tmp/afs-soak2.log`) reproduced the same
+light background load (39,013 files, `/tmp/banyan-soak2.log`) reproduced the same
 degradation curve (38.5→16.6 writes/s, p99 99→203 ms), which ruled out suite
 contention and exposed a real defect: `apply_commit_parts` rescanned every
 file in the worldline on each commit to count object references for hard-link
@@ -81,10 +81,10 @@ profiling confirmed only the apply bucket grew (0.26→6.2 ms at ~4.3k files).
 The fix maintains a per-worldline `object_refs` index incrementally so commits
 that touch unshared objects skip the namespace scan entirely; a follow-on
 instrumented run shows apply flat at ~0.1–0.2 ms. Two post-fix soaks confirm
-it end-to-end: a contended 30-minute run (`/tmp/afs-soak3.log`, 41,880 files)
+it end-to-end: a contended 30-minute run (`/tmp/banyan-soak3.log`, 41,880 files)
 whose window curve oscillated with host load instead of declining (final
 window the fastest at 62.5 writes/s), and a light-load 30-minute run
-(`/tmp/afs-soak4.log`, 85,066 files — 2.2× the pre-fix work in the same
+(`/tmp/banyan-soak4.log`, 85,066 files — 2.2× the pre-fix work in the same
 interval) holding 42.9–51.5 writes/s across all windows with write p99 flat
 at ~96–106 ms, passing every stated threshold (≥25 writes/s, p99 ≤250 ms,
 read p99 ≤250 ms, RSS ≤512 MiB, degradation ≤1.5×). 85,066/85,066 chunks
@@ -135,14 +135,14 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
   SSH options preceding the destination. The focused remote alias and severed
   upload recovery tests pass with this correction.
 - The fixture-inclusive release gate passed on `nolan@10.0.0.9` at
-  `/tmp/agentfs-release-gate-v1-final-20261211`. Formatting, Clippy with
+  `/tmp/banyan-release-gate-v1-final-20261211`. Formatting, Clippy with
   `-D warnings`, focused backup-alias and provenance regressions, the full
   serialized test suites, release build, version output, and binary hash all
   passed. Results: library 29 passed; CLI 131 passed and 1 ignored; core 161
   passed and 1 ignored; FUSE 9 passed; doc tests 0. The long fault soak is
   intentionally ignored by default. The final-tree release binary and
   manifest are recorded under
-  `/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build
+  `/tmp/banyan-release-gate-v1-final-20261211/final-artifact/` on the build
   VM; the manifest contains the source-tree and binary SHA-256 values.
 - Added a 44-case crash/power-loss fault-injection matrix
   (`volume_crash_boundary_matrix` in `tests/core.rs`) that kills the writer
@@ -192,7 +192,7 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
   doctor checks clean.
 - Added `scripts/key_rollback_drill.sh`, a clean-environment (`env -i`)
   key-custody and rollback drill run against the current release binary and a
-  retained binary built from tag `agentfs-v0.1.138`. All 19 checks passed:
+  retained binary built from tag `banyan-v0.1.138`. All 19 checks passed:
   missing, corrupt, and permissive-mode `capability.key` fail closed;
   missing `--key-file`, wrong, and retired external keys are rejected by the
   `key.meta` binding; `rotate-key` and `migrate-key` preserve data in both
@@ -253,7 +253,7 @@ qualification on an uncapped host remains open (workload row below).
 | New-format evolution | The v1 contract and rollback procedure are declared in [FORMAT.md](FORMAT.md) and [OPERATIONS.md](OPERATIONS.md); a frozen v1 fixture regression is implemented. | For each future on-disk version, add an explicit versioned encoding, immutable fixture, migration/reader tests, and preserve v1 reading. | This is a future release obligation, not a current qualification blocker. |
 | Workload support envelope | Envelope *targets* are ratified/adopted (maintainer, 2026-12-14; table in [REFERENCE.md](../REFERENCE.md#verification)). Evidence remains capped-host measurements: relaxed 10k/100k-file samples and four 10k-file durable single-writer/four-reader runs recorded above, a 30-minute windowed soak that found and fixed a real commit-path O(files²) defect (`object_refs` index; apply now flat ~0.1 ms at ~4k files), and a mixed-workload pass (24k files: small-file, metadata-churn, four concurrent worldlines, near-capacity occupancy). Per the ratified decision, `.9` numbers are quota-bound floors, not envelope evidence. | Qualify against the ratified targets on an uncapped host; add crash/failure injection during load and larger durable datasets. | Maintainer targets now exist (adopted above); what is missing is measuring them on an uncapped host. Availability, RPO/RTO, trust model, and service shape still need maintainer targets. |
 | Real storage power-loss evidence | A 44-case matrix now injects process kills at every durable boundary and models power-cut aftermath (lost tails, tears, lost dentries/renames) on the selected VM's ext4; acknowledged-write durability, no uncommitted resurrection, idempotent replay, and loud out-of-model failure all verified. It still does not remove power from physical devices or validate controller flush behavior. A gated harness now exists (`scripts/qualification/powerloss_drill.py`: dm-flakey over a script-created loop file; hypervisor/smart-plug delegation; shared evidence schema) but no executed hardware run is recorded. | Execute controlled power-cut drills (dm-flakey in-guest, hypervisor cut, and/or smart-plug cut of a sacrificial device) on the supported storage stack and keep the evidence records showing recovery/restore outcomes. | Requires the selected hardware/filesystem configuration, root in-guest for dm-flakey, and a safe sacrificial test environment. |
-| Deployment artifact provenance | [v0.1.161](https://github.com/NolanCotter/agentfs/releases/tag/agentfs-v0.1.161) shipped through the signed GitHub release gate. The downloaded binary matched the signed manifest (SHA-256 `04c9a922d6f20718f8d3cce49071fa811cb5f8dc77866119a84206eacfb7bec3`). Both hosts passed write, read and health checks. A comparison harness now exists (`scripts/qualification/reproducible_build_compare.py`); no second clean rebuild has been compared yet. | Independent build reproducibility remains unproven. | Rebuild the tagged source with the recorded toolchain and build metadata in a clean environment, then record a `MATCH` from the comparison harness. Verify downloads with an independently trusted signer list. |
+| Deployment artifact provenance | [v0.1.161](https://github.com/NolanCotter/banyan/releases/tag/banyan-v0.1.161) shipped through the signed GitHub release gate. The downloaded binary matched the signed manifest (SHA-256 `04c9a922d6f20718f8d3cce49071fa811cb5f8dc77866119a84206eacfb7bec3`). Both hosts passed write, read and health checks. A comparison harness now exists (`scripts/qualification/reproducible_build_compare.py`); no second clean rebuild has been compared yet. | Independent build reproducibility remains unproven. | Rebuild the tagged source with the recorded toolchain and build metadata in a clean environment, then record a `MATCH` from the comparison harness. Verify downloads with an independently trusted signer list. |
 | Deployment-specific recovery proof | The synthetic backup/restore drill and a 19-check clean-environment key/rollback drill (both custody modes, missing/wrong/retired keys, full rollback sequence with a real v0.1.138 binary) pass, but no drill against an actual deployment backup, key store, or target storage is evidenced here. A spec-driven deployment restore runner (`scripts/qualification/restore_drill.py`) and plan-only promotion/scheduling workflow (`wl_backup.py promote-plan`/`timer-plan`, `scripts/qualification/BACKUP_WORKFLOW.md`) now exist; the former is stub-proven only, and promotion remains a manual operator decision (no automatic election). | Restore a representative real backup into an isolated environment on target storage and validate the consuming application; keep the evidence record (recovery point, RTO, checks). | Requires a representative deployment and approval to use its backup/key path. |
 | Replication network-fault matrix (tc/netem) | SSH-relay transport faults (delay/cut/blackhole) and loopback+cross-host sync-SSH drills are evidenced in [CONTAINMENT.md](CONTAINMENT.md) N3; kernel-level packet loss/reorder is not. A tc/netem matrix runner now exists (`scripts/qualification/replication_fault_matrix.py`) with graceful `blocked` evidence when unprivileged; no privileged run is recorded. | Execute the matrix (root, dedicated test interface/veth) around a real replication workload per case and keep the evidence record. | Requires a privileged test host/interface; never apply profiles to a production or default-route interface; the runner refuses default-route interfaces even with exact confirmation. |
 
@@ -264,7 +264,7 @@ top-level marker. The detailed current inventory is in [FORMAT.md](FORMAT.md):
 
 | Component | Current encoding evidence |
 | --- | --- |
-| Volume marker | Exact byte string `agentfs-volume-v1\n`. |
+| Volume marker | Exact byte string `banyan-volume-v1\n`. |
 | Slabs | `AFSLAB01`, slab version 1; entry versions 1 (legacy raw bytes) and 2 (tagged compressed/encrypted payload). |
 | Journal | Length/CRC-framed bincode `Event` values; variants and field order are tied to Rust/Serde declarations. |
 | Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent or stale-low anchors are adopted/healed on the next successful writable open); a newest surviving segment below the anchored id, or any gap in segment ids, is a loud `CorruptJournal` error. |

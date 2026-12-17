@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# sync_ssh_relay_e2e.sh AFS — transport-fault drill for `mount --sync-ssh`.
+# sync_ssh_relay_e2e.sh BANYAN — transport-fault drill for `mount --sync-ssh`.
 #
 # Real ssh connections are relayed through scripts/ssh_delay_relay.py via a
 # ProxyCommand that with_test_sshd.sh injects when
-# AGENTFS_TEST_SSH_PROXY_COMMAND is set. The relay's control file switches
+# BANYAN_TEST_SSH_PROXY_COMMAND is set. The relay's control file switches
 # the whole transport between clear / delay / blackhole / cut mid-run.
 # Proves, on the real ssh+ssh-relay path:
 #   * commits succeed and replicas converge under ~350ms transport latency;
@@ -16,13 +16,13 @@
 #   * unmount across a partition then remount catches replicas up.
 #
 # Run under the hermetic sshd harness (needs fusermount + sshd):
-#   scripts/with_test_sshd.sh scripts/sync_ssh_relay_e2e.sh /path/to/afs
+#   scripts/with_test_sshd.sh scripts/sync_ssh_relay_e2e.sh /path/to/banyan
 #
 # Loopback-only by design: transport faults are transport-level; per-member
 # loss is already covered by sync_ssh_e2e.sh's hidden-directory phases.
 set -euo pipefail
 
-AFS=${1:?usage: sync_ssh_relay_e2e.sh AFS}
+BANYAN=${1:?usage: sync_ssh_relay_e2e.sh BANYAN}
 command -v fusermount >/dev/null || { echo "fusermount required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +30,7 @@ RELAY="$HERE/ssh_delay_relay.py"
 [[ -f $RELAY ]] || { echo "missing relay: $RELAY" >&2; exit 2; }
 
 DEST="$(id -un)@localhost"
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-relay-e2e.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-relay-e2e.XXXXXX")
 mnt_pid=
 cleanup() {
   if [[ -n $mnt_pid ]]; then kill -9 "$mnt_pid" 2>/dev/null || true; fi
@@ -59,7 +59,7 @@ wait_unleased() { # <replica-dirs...>
   for _ in $(seq 1 90); do
     local busy=false v
     for v in "$@"; do
-      if "$AFS" inspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true'; then
+      if "$BANYAN" inspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true'; then
         busy=true; break
       fi
     done
@@ -68,8 +68,8 @@ wait_unleased() { # <replica-dirs...>
   done
   return 1
 }
-digest() { "$AFS" inspect "$1" | jget 'd["state_digest"]'; }
-last_tx() { "$AFS" inspect "$1" | jget 'd["last_tx"]'; }
+digest() { "$BANYAN" inspect "$1" | jget 'd["state_digest"]'; }
+last_tx() { "$BANYAN" inspect "$1" | jget 'd["last_tx"]'; }
 # wait_converged <timeout-s> <dirs...>: all digests equal to the first dir's.
 wait_converged() {
   local t=$1 want; shift
@@ -95,7 +95,7 @@ expect_eio() {
 # probe_recovery <file> <content> [tries]: after a partition the mount is
 # either still live (no renewal tick overlapped the outage — endpoints
 # reintegrate on the coordinator's ~10s loop) or permanently fenced (a
-# renewal missed quorum during the outage — by design, afs.rs commit()
+# renewal missed quorum during the outage — by design, banyan.rs commit()
 # and renew() fence). Both are correct; this returns which happened.
 #   0 = a write landed (mount recovered mid-session)
 #   1 = every write refused (mount fenced → recovery path is remount)
@@ -112,22 +112,22 @@ src="$work/src"; repA="$work/repA"; repB="$work/repB"; repC="$work/repC"
 replicas=("$repA" "$repB" "$repC")
 mkdir -p "$work/mnt" "$work/input"
 printf 'clear\n' >"$work/relay.ctl"
-export AGENTFS_TEST_SSH_PROXY_COMMAND="python3 $RELAY --ctl $work/relay.ctl --log $work/relay.log"
+export BANYAN_TEST_SSH_PROXY_COMMAND="python3 $RELAY --ctl $work/relay.ctl --log $work/relay.log"
 
 ssh_args=()
 for r in "${replicas[@]}"; do ssh_args+=(--sync-ssh "$DEST:$r"); done
 
 say "setup: volume + 3 seeded replicas, relay engaged (ctl=clear)"
-"$AFS" init "$src" >/dev/null
+"$BANYAN" init "$src" >/dev/null
 printf 'relay-fixture-1\n' >"$work/input/f1.txt"; head -c 65536 /dev/urandom >"$work/input/blob.bin"
-"$AFS" put "$src" /f1.txt --file "$work/input/f1.txt" >/dev/null
-"$AFS" put "$src" /blob.bin --file "$work/input/blob.bin" >/dev/null
+"$BANYAN" put "$src" /f1.txt --file "$work/input/f1.txt" >/dev/null
+"$BANYAN" put "$src" /blob.bin --file "$work/input/blob.bin" >/dev/null
 for r in "${replicas[@]}"; do cp -a "$src" "$r"; done
 
 # ---------- phase A: baseline mount through the relay ---------------------
 say "phase A: mount 3 replicas quorum-2 through relay (clear)"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-afs "$AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-banyan "$BANYAN" \
   >"$work/mountA.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountA.log" >&2; fail "baseline mount did not come up"; }
@@ -145,7 +145,7 @@ wait_converged 120 "$src" "${replicas[@]}" || fail "replicas did not converge af
 ok "commits succeeded under 350ms transport latency; replicas converged"
 
 # ---------- phase C: total transport cut ----------------------------------
-# Semantics under test (afs.rs): prepare below quorum refuses the write
+# Semantics under test (banyan.rs): prepare below quorum refuses the write
 # with no local commit and NO fence; commit below quorum or a renewal that
 # misses quorum fences the mount permanently. A cut therefore always fails
 # the in-flight write; whether the mount itself survives depends on whether
@@ -163,8 +163,8 @@ else
 fi
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 wait_unleased "${replicas[@]}" || fail "phase C replica lease never expired"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-afs "$AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-banyan "$BANYAN" \
   >"$work/mountC2.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountC2.log" >&2; fail "post-partition remount did not come up"; }
@@ -201,8 +201,8 @@ say "phase E: mount under cut must refuse (connected < quorum)"
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 wait_unleased "${replicas[@]}" || fail "replica lease never expired"
 ctl "cut"; sleep 1
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-afs "$AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-banyan "$BANYAN" \
   >"$work/mountE.log" 2>&1 &
 mnt_pid=$!
 sleep 15
@@ -218,8 +218,8 @@ ok "startup under total partition refused (quorum barrier held)"
 # ---------- phase F: remount after restore catches everyone up ------------
 say "phase F: restore + remount — replicas converge"
 ctl "clear"; sleep 1
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-afs "$AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum 2 --sync-remote-banyan "$BANYAN" \
   >"$work/mountF.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountF.log" >&2; fail "post-partition mount did not come up"; }

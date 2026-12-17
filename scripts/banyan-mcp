@@ -9,9 +9,9 @@ import subprocess
 import sys
 
 
-if os.environ.get("FORKWEAVE_HOME"):
-    os.environ["WORLDLINE_HOME"] = os.environ["FORKWEAVE_HOME"]
-SERVER = "worldline" if Path(sys.argv[0]).name == "worldline-mcp" else "forkweave"
+if os.environ.get("BANYAN_HOME"):
+    os.environ["WORLDLINE_HOME"] = os.environ["BANYAN_HOME"]
+SERVER = "worldline" if Path(sys.argv[0]).name == "worldline-mcp" else "banyan"
 CLI = Path(__file__).resolve().with_name(SERVER)
 TOOLS = {
     "fork": "Fork the configured base into a new isolated workspace.",

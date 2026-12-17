@@ -25,9 +25,9 @@ mismatch, `2` usage/refusal, `3` blocked (nothing executed).
 | Runner | Gap | Live gate |
 | --- | --- | --- |
 | `reproducible_build_compare.py compare/hash/--self-test` | independent release reproducibility | none (read-only) |
-| `powerloss_drill.py --mode process-kill/dm-flakey/hypervisor/smartplug` | controlled power-loss drills (N4) | `AGENTFS_POWERDRILL_OK=1` |
-| `restore_drill.py --spec SPEC.json` | deployment-specific restore drills | `AGENTFS_RESTORE_DRILL_OK=1` |
-| `replication_fault_matrix.py` | tc/netem replication fault matrix (N3) | `AGENTFS_NETEM_OK=1` |
+| `powerloss_drill.py --mode process-kill/dm-flakey/hypervisor/smartplug` | controlled power-loss drills (N4) | `BANYAN_POWERDRILL_OK=1` |
+| `restore_drill.py --spec SPEC.json` | deployment-specific restore drills | `BANYAN_RESTORE_DRILL_OK=1` |
+| `replication_fault_matrix.py` | tc/netem replication fault matrix (N3) | `BANYAN_NETEM_OK=1` |
 | `wl_backup.py promote-plan / timer-plan` (in `../wl_backup.py`) | backup promotion/fencing + scheduling workflow | plan-only; never promotes |
 
 Hermetic tests (no root, no devices, no network, no build):
@@ -37,13 +37,13 @@ Hermetic tests (no root, no devices, no network, no build):
 ## Reproducible-build comparison
 
 ```sh
-# Two clean builds of the same tag with identical AGENTFS_BUILD_ID /
-# AGENTFS_SOURCE_REV / AGENTFS_SOURCE_TREE_SHA256 inputs (build.rs
+# Two clean builds of the same tag with identical BANYAN_BUILD_ID /
+# BANYAN_SOURCE_REV / BANYAN_SOURCE_TREE_SHA256 inputs (build.rs
 # embeds all three), then:
 scripts/qualification/reproducible_build_compare.py compare \
-  --binary-a /path/to/A/afs --binary-b /path/to/B/afs \
-  --manifest-a /path/to/A/agentfs-build-manifest.json \
-  --manifest-b /path/to/B/agentfs-build-manifest.json \
+  --binary-a /path/to/A/banyan --binary-b /path/to/B/banyan \
+  --manifest-a /path/to/A/banyan-build-manifest.json \
+  --manifest-b /path/to/B/banyan-build-manifest.json \
   --evidence-out /path/to/repro-evidence.json
 ```
 
@@ -58,17 +58,17 @@ anything.
 ```sh
 # Dry-run (default): prerequisites + plan as evidence, nothing touched.
 scripts/qualification/powerloss_drill.py --mode dm-flakey \
-  --afs /path/to/afs --confirm-loop-file /tmp/agentfs-dmflakey-work/agentfs-dmflakey-backing.img
+  --banyan /path/to/banyan --confirm-loop-file /tmp/banyan-dmflakey-work/banyan-dmflakey-backing.img
 
 # Live dm-flakey (root; fresh loop file under /tmp or /mnt/sde only):
-AGENTFS_POWERDRILL_OK=1 scripts/qualification/powerloss_drill.py \
-  --mode dm-flakey --afs /path/to/afs \
-  --confirm-loop-file /tmp/agentfs-dmflakey-work/agentfs-dmflakey-backing.img \
+BANYAN_POWERDRILL_OK=1 scripts/qualification/powerloss_drill.py \
+  --mode dm-flakey --banyan /path/to/banyan \
+  --confirm-loop-file /tmp/banyan-dmflakey-work/banyan-dmflakey-backing.img \
   --i-know-this-writes --rounds 3 --evidence-out /path/to/evidence.json
 
 # Hypervisor hard cut: operator helper with on|off|state contract
 # (e.g. virsh destroy wrapper), guest is a sacrificial ssh DUT:
-AGENTFS_POWERDRILL_OK=1 scripts/qualification/powerloss_drill.py \
+BANYAN_POWERDRILL_OK=1 scripts/qualification/powerloss_drill.py \
   --mode hypervisor --dut user@guest --guest-ctl /path/to/vm-ctl \
   --i-know-this-writes --evidence-out /path/to/evidence.json
 ```
@@ -76,7 +76,7 @@ AGENTFS_POWERDRILL_OK=1 scripts/qualification/powerloss_drill.py \
 `smartplug` and `process-kill` modes delegate unchanged to
 `powercut_smartplug_drill.sh` / `powercut_drill.sh`. dm-flakey mode
 operates only on a loop file it creates itself in a fresh
-`agentfs-dmflakey-work` directory under `--work-root` (that absolute
+`banyan-dmflakey-work` directory under `--work-root` (that absolute
 backing-file path must be named back via `--confirm-loop-file`), and
 always tears down (umount/dm-remove/loop-detach) in a `finally` before
 removing only that script-created directory. A run passes only when writes
@@ -90,7 +90,7 @@ Copy `restore_drill_template.json`, fill in one deployment's real
 values (source backup or SSH replica, fresh destination, target
 storage label, key custody, expected fields, application checks),
 then dry-run first. Live mode restores to a staging sibling, verifies
-with `afs`, runs the app checks against staging, and publishes by
+with `banyan`, runs the app checks against staging, and publishes by
 rename only after everything passes; failures preserve staging.
 External key files are existence-checked only — never read, copied,
 or written into evidence.
@@ -100,10 +100,10 @@ or written into evidence.
 ```sh
 scripts/qualification/replication_fault_matrix.py --list-cases
 # Live: root, dedicated test veth/interface, workload runs once per case.
-AGENTFS_NETEM_OK=1 scripts/qualification/replication_fault_matrix.py \
-  --iface afs-q0 --confirm-iface afs-q0 --i-know-this-writes \
+BANYAN_NETEM_OK=1 scripts/qualification/replication_fault_matrix.py \
+  --iface banyan-q0 --confirm-iface banyan-q0 --i-know-this-writes \
   --evidence-out /path/to/evidence.json \
-  --cmd scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/afs
+  --cmd scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/banyan
 ```
 
 Cases: baseline, delay, delay+loss, loss, reorder, duplicate, rate,

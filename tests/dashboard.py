@@ -7,11 +7,11 @@ import tempfile
 import urllib.request
 import urllib.error
 
-cli = Path(__file__).resolve().parents[1]/"scripts/forkweave"
+cli = Path(__file__).resolve().parents[1]/"scripts/banyan"
 base = Path(tempfile.mkdtemp(prefix="wl-dash-"))
 home = base/"state"
 home.mkdir()
-env = dict(os.environ, FORKWEAVE_HOME=str(home), WORLDLINE_HOME=str(home))
+env = dict(os.environ, BANYAN_HOME=str(home), WORLDLINE_HOME=str(home))
 repo = base/"git"
 repo.mkdir()
 def git(*a):
@@ -33,7 +33,7 @@ assert rows[0]["status"]=="ready", rows
 with subprocess.Popen([cli,"dashboard"], stdout=subprocess.PIPE, text=True, env=env, cwd=repo) as proc:
     try:
         url, token = proc.stdout.readline().strip().split("#")
-        assert "Forkweave" in urllib.request.urlopen(url).read().decode()
+        assert "Banyan" in urllib.request.urlopen(url).read().decode()
         def request(path, auth=True, data=None):
             headers={"Origin":url.rstrip("/")}
             if auth:

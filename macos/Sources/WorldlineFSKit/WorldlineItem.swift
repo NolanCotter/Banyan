@@ -7,7 +7,7 @@
     ///
     /// `FSItem` is documented as a mostly-opaque snapshot carrier whose
     /// subclass defines the identity the volume implementation needs
-    /// (Apple, "FSItem", fetched 2026-12-14). AgentFS file identity is
+    /// (Apple, "FSItem", fetched 2026-12-14). Banyan file identity is
     /// its object ID, stable across renames; implicit directories get
     /// IDs derived from their path by the volume, while explicit
     /// directory-marker objects carry a real object ID.
@@ -31,7 +31,7 @@
         }
         let isDirectory: Bool
         let isSymbolicLink: Bool
-        /// AgentFS object ID for files and explicit directory markers;
+        /// Banyan object ID for files and explicit directory markers;
         /// a session-allocated synthetic ID for implicit directories.
         private(set) var objectID: UInt64
         /// Size/attrs/modification stamp captured by the latest `list`/`stat`
@@ -122,7 +122,7 @@
         }
 
         /// FSKit reserves object IDs 0/1/2 for invalid, parent-of-root,
-        /// and root-directory. AgentFS object IDs start at 1, so real
+        /// and root-directory. Banyan object IDs start at 1, so real
         /// objects are shifted above that reserved range; synthetic
         /// directory IDs already live in the high-bit namespace.
         var fskitObjectID: UInt64 {
@@ -132,7 +132,7 @@
         var itemType: FSItem.ItemType {
             if isSymbolicLink { return .symlink }
             if isDirectory { return .directory }
-            switch cachedAttrs?["agentfs.posix.type"] {
+            switch cachedAttrs?["banyan.posix.type"] {
             case "fifo": return .fifo
             case "socket": return .socket
             case "char": return .charDevice
@@ -155,22 +155,22 @@
                 attributes.parentID = FSItem.Identifier(rawValue: parentID)!
             }
             attributes.type = itemType
-            if let time = posixAttrs["agentfs.posix.atime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.atime"].flatMap(ArchiveMetadata.decode) {
                 attributes.accessTime = time
             }
-            if let time = posixAttrs["agentfs.posix.mtime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.mtime"].flatMap(ArchiveMetadata.decode) {
                 attributes.modifyTime = time
             }
-            if let time = posixAttrs["agentfs.posix.ctime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.ctime"].flatMap(ArchiveMetadata.decode) {
                 attributes.changeTime = time
             }
-            if let time = posixAttrs["agentfs.posix.btime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.btime"].flatMap(ArchiveMetadata.decode) {
                 attributes.birthTime = time
             }
-            if let time = posixAttrs["agentfs.posix.backup"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.backup"].flatMap(ArchiveMetadata.decode) {
                 attributes.backupTime = time
             }
-            if let time = posixAttrs["agentfs.posix.added"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs["banyan.posix.added"].flatMap(ArchiveMetadata.decode) {
                 attributes.addedTime = time
             }
             attributes.size = size

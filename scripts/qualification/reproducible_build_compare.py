@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two AgentFS release binaries for build reproducibility.
+"""Compare two Banyan release binaries for build reproducibility.
 
     reproducible_build_compare.py compare \
         [--binary-a PATH] [--binary-b PATH] \
@@ -22,9 +22,9 @@ same tagged source with the same recorded inputs. The procedure is:
 1. Build artifact A through the release gate on the reference host and
    keep its manifest (``scripts/release_gate.sh``).
 2. In a *clean* environment (fresh checkout of the tag, no inherited
-   ``AGENTFS_*`` except the ones the gate sets, same rustc/Forge and
+   ``BANYAN_*`` except the ones the gate sets, same rustc/Forge and
    lockfile), build artifact B with identical
-   ``AGENTFS_BUILD_ID``/``AGENTFS_SOURCE_REV``/``AGENTFS_SOURCE_TREE_SHA256``
+   ``BANYAN_BUILD_ID``/``BANYAN_SOURCE_REV``/``BANYAN_SOURCE_TREE_SHA256``
    inputs. Note ``build.rs`` embeds those three values, so a differing
    build id legitimately changes bytes; keep them identical for a
    reproducibility claim, and expect ``--remap-path-prefix``/trim-paths
@@ -250,9 +250,9 @@ def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         left, right, other = root / "a", root / "b", root / "c"
-        left.write_bytes(b"agentfs-fixture\x00identical\n")
+        left.write_bytes(b"banyan-fixture\x00identical\n")
         right.write_bytes(left.read_bytes())
-        other.write_bytes(b"agentfs-fixture\x00differs!!\n")
+        other.write_bytes(b"banyan-fixture\x00differs!!\n")
         record, code = compare(str(left), str(right))
         check("identical-match", code == EXIT_OK and record["result"] == "match")
         record, code = compare(str(left), str(other))
@@ -279,7 +279,7 @@ def self_test():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Compare two AgentFS binaries for reproducibility.")
+        description="Compare two Banyan binaries for reproducibility.")
     parser.add_argument("--self-test", action="store_true",
                         help="run hermetic self-tests and exit")
     sub = parser.add_subparsers(dest="op")

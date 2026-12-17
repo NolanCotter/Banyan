@@ -2,7 +2,7 @@
 """Hermetic tests for scripts/qualification/* and wl_backup plan modes.
 
 No root, devices, network, or Rust build required: privileged tools
-(tc, dmsetup, losetup, ...) are stubbed, the afs binary is a stub, and
+(tc, dmsetup, losetup, ...) are stubbed, the banyan binary is a stub, and
 live paths run against temporary directories with the explicit
 operator gates set only inside the test environment.
 
@@ -78,12 +78,12 @@ elif cmd == "inspect":
 elif cmd in ("doctor", "verify"):
     print("ok")
 else:
-    print(f"stub afs: unknown {cmd}", file=sys.stderr); raise SystemExit(2)
+    print(f"stub banyan: unknown {cmd}", file=sys.stderr); raise SystemExit(2)
 '''
 
 
 def make_stub_afs(directory):
-    stub = Path(directory) / "afs-stub"
+    stub = Path(directory) / "banyan-stub"
     stub.write_text("#!/usr/bin/env python3\n" + STUB_AFS)
     stub.chmod(0o755)
     return stub
@@ -173,7 +173,7 @@ def test_powerloss_pure_and_dm_stubbed():
     check("work-root-prod-refused", any("prod" in r for r in reasons))
     _, reasons = powerloss_drill.validate_work_root("relative/path")
     check("work-root-relative-refused", any("absolute" in r for r in reasons))
-    _, reasons = powerloss_drill.validate_work_root("/etc/agentfs")
+    _, reasons = powerloss_drill.validate_work_root("/etc/banyan")
     check("work-root-etc-refused", any("/tmp or /mnt/sde" in r for r in reasons))
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -188,7 +188,7 @@ def test_powerloss_pure_and_dm_stubbed():
         check("dm-preflight-mapper-busy-unmet",
               by_name["mapper-name-free"]["ok"] is False)
         check("dm-preflight-backing-name",
-              backing.name == "agentfs-dmflakey-backing.img")
+              backing.name == "banyan-dmflakey-backing.img")
 
         # Stubbed live sequencing: fake privileged tools on the run_cmd seam.
         calls = []
@@ -214,8 +214,8 @@ def test_powerloss_pure_and_dm_stubbed():
                 return real_run(argv, timeout=timeout)
             return 0, "", ""
 
-        work = Path(tmp) / "agentfs-dmflakey-work" / "agentfs-dmflakey-backing.img"
-        args = SimpleNamespace(afs=str(stub), rounds=2)
+        work = Path(tmp) / "banyan-dmflakey-work" / "banyan-dmflakey-backing.img"
+        args = SimpleNamespace(banyan=str(stub), rounds=2)
         original = powerloss_drill.run_cmd
         powerloss_drill.run_cmd = fake_run
         try:
@@ -254,7 +254,7 @@ def test_powerloss_pure_and_dm_stubbed():
                     return 1, "", "target is busy"
             return fake_run(argv, timeout=timeout, input_text=input_text)
 
-        work2 = Path(tmp) / "teardown-case" / "agentfs-dmflakey-work" / "agentfs-dmflakey-backing.img"
+        work2 = Path(tmp) / "teardown-case" / "banyan-dmflakey-work" / "banyan-dmflakey-backing.img"
         powerloss_drill.run_cmd = teardown_umount_fails
         try:
             teardown_details = powerloss_drill.run_dm_flakey_live(args, work2)
@@ -273,7 +273,7 @@ def test_powerloss_pure_and_dm_stubbed():
                 return 1, "", "synthetic mkfs failure"
             return fake_run(argv, timeout=timeout, input_text=input_text)
 
-        work3 = Path(tmp) / "mkfs-case" / "agentfs-dmflakey-work" / "agentfs-dmflakey-backing.img"
+        work3 = Path(tmp) / "mkfs-case" / "banyan-dmflakey-work" / "banyan-dmflakey-backing.img"
         powerloss_drill.run_cmd = mkfs_fails
         try:
             failure_details = powerloss_drill.run_dm_flakey_live(args, work3)
@@ -292,7 +292,7 @@ def test_powerloss_pure_and_dm_stubbed():
                 raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "synthetic")
             return fake_run(argv, timeout=timeout, input_text=input_text)
 
-        work4 = Path(tmp) / "unicode-case" / "agentfs-dmflakey-work" / "agentfs-dmflakey-backing.img"
+        work4 = Path(tmp) / "unicode-case" / "banyan-dmflakey-work" / "banyan-dmflakey-backing.img"
         powerloss_drill.run_cmd = unicode_fails
         try:
             unicode_details = powerloss_drill.run_dm_flakey_live(args, work4)
@@ -305,11 +305,11 @@ def test_powerloss_pure_and_dm_stubbed():
 
         # If the fresh work dir cannot even be created (for example a race
         # or pre-existing path), teardown must not delete that directory.
-        preexisting = Path(tmp) / "preexisting" / "agentfs-dmflakey-work"
+        preexisting = Path(tmp) / "preexisting" / "banyan-dmflakey-work"
         preexisting.mkdir(parents=True)
         sentinel = preexisting / "sentinel"
         sentinel.write_text("keep")
-        work5 = preexisting / "agentfs-dmflakey-backing.img"
+        work5 = preexisting / "banyan-dmflakey-backing.img"
         powerloss_drill.run_cmd = fake_run
         try:
             mkdir_details = powerloss_drill.run_dm_flakey_live(args, work5)
@@ -326,7 +326,7 @@ def test_powerloss_pure_and_dm_stubbed():
           "acked_before_round" in smartplug_text
           and "no newly acknowledged commit" in smartplug_text)
 
-    # Execute the embedded verifier heredoc against a stub afs: an empty
+    # Execute the embedded verifier heredoc against a stub banyan: an empty
     # ledger must be a verification failure even when doctor/verify pass.
     marker = "verify_script() {\n  cat <<'EOS'\n"
     start = smartplug_text.index(marker) + len(marker)
@@ -336,7 +336,7 @@ def test_powerloss_pure_and_dm_stubbed():
         verifier = smartplug_root / "smartplug-verify.sh"
         verifier.write_text(smartplug_text[start:end])
         verifier.chmod(0o755)
-        fakeafs = smartplug_root / "fake-afs"
+        fakeafs = smartplug_root / "fake-banyan"
         fakeafs.write_text(
             "#!/usr/bin/env bash\n"
             "case ${1:-} in doctor|verify) exit 0;; get) exit 1;; *) exit 1;; esac\n")
@@ -351,7 +351,7 @@ def test_powerloss_pure_and_dm_stubbed():
 
     code, record, _, _ = run_cli(
         [sys.executable, str(ROOT / "scripts/qualification/powerloss_drill.py"),
-         "--mode", "dm-flakey", "--afs", "/bin/true",
+         "--mode", "dm-flakey", "--banyan", "/bin/true",
          "--work-root", "/tmp"])
     check("powerloss-dry-run-exit0", code == 0)
     check("powerloss-dry-run-result", record["result"] == "dry-run")
@@ -370,7 +370,7 @@ def test_restore_drill():
         (backup / "fixture.txt").write_text("payload\n")
         dest = root / "restored"
         spec = {
-            "afs": str(stub),
+            "banyan": str(stub),
             "source_mode": "local",
             "backup_path": str(backup),
             "destination": str(dest),
@@ -396,7 +396,7 @@ def test_restore_drill():
         code, record, _, _ = run_cli(
             [sys.executable, script, "--spec", str(spec_path),
              "--i-know-this-writes", "--evidence-out", str(evidence)],
-            {"AGENTFS_RESTORE_DRILL_OK": "1"})
+            {"BANYAN_RESTORE_DRILL_OK": "1"})
         check("restore-live-pass", code == 0 and record["result"] == "pass",
               json.dumps(record["details"])[:400])
         check("restore-live-published",
@@ -408,7 +408,7 @@ def test_restore_drill():
         # Destination now exists -> live run must be blocked.
         code, record, _, _ = run_cli(
             [sys.executable, script, "--spec", str(spec_path),
-             "--i-know-this-writes"], {"AGENTFS_RESTORE_DRILL_OK": "1"})
+             "--i-know-this-writes"], {"BANYAN_RESTORE_DRILL_OK": "1"})
         check("restore-existing-dest-blocked",
               code == 3 and record["result"] == "blocked")
 
@@ -419,7 +419,7 @@ def test_restore_drill():
         spec2_path.write_text(json.dumps(spec2))
         code, record, _, _ = run_cli(
             [sys.executable, script, "--spec", str(spec2_path),
-             "--i-know-this-writes"], {"AGENTFS_RESTORE_DRILL_OK": "1"})
+             "--i-know-this-writes"], {"BANYAN_RESTORE_DRILL_OK": "1"})
         check("restore-mismatch-fails", code == 1 and record["result"] == "fail")
         check("restore-mismatch-no-publish", not bad_dest.exists())
         check("restore-mismatch-staging-kept",
@@ -478,7 +478,7 @@ def test_fault_matrix():
 
     script = str(ROOT / "scripts/qualification/replication_fault_matrix.py")
     code, record, _, _ = run_cli(
-        [sys.executable, script, "--iface", "afs-q0",
+        [sys.executable, script, "--iface", "banyan-q0",
          "--cmd", sys.executable, "-c", "pass"])
     check("netem-dry-run", code == 0 and record["result"] == "dry-run")
 
@@ -491,18 +491,18 @@ def test_fault_matrix():
         tc_stub.chmod(0o755)
         evidence = root / "evidence.json"
         code, record, _, err = run_cli(
-            [sys.executable, script, "--iface", "afs-q0",
-             "--confirm-iface", "afs-q0", "--cases", "baseline,blackhole",
+            [sys.executable, script, "--iface", "banyan-q0",
+             "--confirm-iface", "banyan-q0", "--cases", "baseline,blackhole",
              "--i-know-this-writes", "--assume-prereqs-met",
              "--evidence-out", str(evidence),
              "--cmd", sys.executable, "-c", "raise SystemExit(0)"],
-            {"AGENTFS_NETEM_OK": "1", "AFS_QUAL_TC": str(tc_stub),
+            {"BANYAN_NETEM_OK": "1", "AFS_QUAL_TC": str(tc_stub),
              "TC_LOG": str(tc_log)})
         check("netem-stubbed-live-pass",
               code == 0 and record["result"] == "pass", err[:400])
         log = tc_log.read_text()
-        check("netem-stubbed-apply-ran", "qdisc replace dev afs-q0" in log)
-        check("netem-stubbed-remove-ran", "qdisc del dev afs-q0" in log)
+        check("netem-stubbed-apply-ran", "qdisc replace dev banyan-q0" in log)
+        check("netem-stubbed-remove-ran", "qdisc del dev banyan-q0" in log)
         rows = {r["case"]: r["result"] for r in record["details"]["cases"]}
         check("netem-stubbed-rows", rows == {"baseline": "pass",
                                              "blackhole": "pass"})
@@ -516,7 +516,7 @@ def test_fault_matrix():
                 return 1, "", "cannot delete qdisc"
             return 0, "workload ok\n", ""
         fault_matrix.run_cmd = removal_fails
-        row = fault_matrix.run_case("tc", "afs-q0", "loss-20", ["workload"], 10)
+        row = fault_matrix.run_case("tc", "banyan-q0", "loss-20", ["workload"], 10)
         check("netem-removal-failure-fails-case",
               row["result"] == "fail" and row["remove_exit"] == 1)
 
@@ -529,7 +529,7 @@ def test_fault_matrix():
                 return 0, "qdisc netem 8001: root\n", ""
             return 0, "workload ok\n", ""
         fault_matrix.run_cmd = residual_netem
-        row = fault_matrix.run_case("tc", "afs-q0", "loss-20", ["workload"], 10)
+        row = fault_matrix.run_case("tc", "banyan-q0", "loss-20", ["workload"], 10)
         check("netem-residual-qdisc-fails-case",
               row["result"] == "fail" and row["remove_verify"] == "fail")
 
@@ -541,7 +541,7 @@ def test_fault_matrix():
                 delete_calls.append(argv)
             return 0, "workload ok\n", ""
         fault_matrix.run_cmd = apply_fails
-        row = fault_matrix.run_case("tc", "afs-q0", "loss-20", ["workload"], 10)
+        row = fault_matrix.run_case("tc", "banyan-q0", "loss-20", ["workload"], 10)
         check("netem-failed-apply-never-deletes",
               row["result"] == "fail" and delete_calls == [])
 
@@ -553,7 +553,7 @@ def test_fault_matrix():
                 return 0, "workload ok\n", ""
             return 0, "", ""
         fault_matrix.run_cmd = baseline_residual
-        row = fault_matrix.run_case("tc", "afs-q0", "baseline", ["workload"], 10)
+        row = fault_matrix.run_case("tc", "banyan-q0", "baseline", ["workload"], 10)
         check("netem-baseline-residual-qdisc-fails-case",
               row["result"] == "fail" and row.get("baseline_clean") is False)
     finally:
@@ -579,7 +579,7 @@ def test_wl_backup_plans():
               wl_backup.assess_promotion(locked, True, True)))
 
     service, timer = wl_backup.render_systemd_units(
-        "dev", {"remote": "user@h:/srv/r", "afs": "/bin/afs",
+        "dev", {"remote": "user@h:/srv/r", "banyan": "/bin/banyan",
                 "state_dir": "/tmp/state percent%", "retry_delay": 2.5,
                 "retry_max_delay": 20, "watch": 60,
                 "adopt_unidentified_replica": True}, "hourly")
@@ -591,12 +591,12 @@ def test_wl_backup_plans():
           and "--watch 0" in service
           and "--adopt-unidentified-replica" in service)
     check("timer-clears-fault-env",
-          "Environment=AGENTFS_VOLUME_FAULT=" in service
-          and "Environment=AGENTFS_ERASURE_FAULT=" in service
-          and "Environment=AGENTFS_ERASURE_SCAN_FAULT=" in service
-          and "Environment=AGENTFS_SSH_BINARY=ssh" in service)
+          "Environment=BANYAN_VOLUME_FAULT=" in service
+          and "Environment=BANYAN_ERASURE_FAULT=" in service
+          and "Environment=BANYAN_ERASURE_SCAN_FAULT=" in service
+          and "Environment=BANYAN_SSH_BINARY=ssh" in service)
     check("timer-timer-content", "OnCalendar=hourly" in timer
-          and "forkweave-backup-dev.service" in timer)
+          and "banyan-backup-dev.service" in timer)
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -605,9 +605,9 @@ def test_wl_backup_plans():
         volume.mkdir(parents=True)
         (volume / "VOLUME").write_text("stub")
         os.environ["WORLDLINE_HOME"] = str(home)
-        remote = "user@backup-host:/srv/agentfs/dev"
+        remote = "user@backup-host:/srv/banyan/dev"
         original = wl_backup.run_afs
-        wl_backup.run_afs = lambda afs, args, timeout=0, key_file=None: (
+        wl_backup.run_afs = lambda banyan, args, timeout=0, key_file=None: (
             0, dict(healthy), "")
         try:
             out = io.StringIO()
@@ -629,12 +629,12 @@ def test_wl_backup_plans():
                      "--output-dir", str(out_dir)])
             payload = json.loads(out.getvalue())
             check("timer-plan-cli", code == 0 and len(payload["written"]) == 2)
-            service_text = (out_dir / "forkweave-backup-dev.service").read_text()
+            service_text = (out_dir / "banyan-backup-dev.service").read_text()
             check("timer-plan-cli-pins-volume-state-and-config-isolation",
                   f"--volume {volume}" in service_text
                   and "--no-config" in service_text
                   and "--state-dir" in service_text
-                  and "Environment=AGENTFS_SYNC_FAULT=" in service_text)
+                  and "Environment=BANYAN_SYNC_FAULT=" in service_text)
             out = io.StringIO()
             with contextlib.redirect_stdout(out), \
                     contextlib.redirect_stderr(io.StringIO()):

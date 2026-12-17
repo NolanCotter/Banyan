@@ -13,36 +13,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "bincode",
- "blake3",
- "chacha20poly1305",
- "clap",
- "crc32fast",
- "diffy",
- "foreign-types",
- "fuser",
- "im",
- "io-uring",
- "libc",
- "lz4_flex",
- "memchr",
- "openssl",
- "openssl-sys",
- "rayon",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "wasmi",
-]
-
-[[package]]
 name = "anstream"
 version = "0.6.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -118,6 +88,36 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "banyan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "bincode",
+ "blake3",
+ "chacha20poly1305",
+ "clap",
+ "crc32fast",
+ "diffy",
+ "foreign-types",
+ "fuser",
+ "im",
+ "io-uring",
+ "libc",
+ "lz4_flex",
+ "memchr",
+ "openssl",
+ "openssl-sys",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "wasmi",
+]
 
 [[package]]
 name = "bincode"

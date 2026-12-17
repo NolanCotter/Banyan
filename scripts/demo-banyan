@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Run the actual CLI with a disposable HOME. Output pauses are for reading.
+set -euo pipefail
+umask 077
+export HOME
+HOME=$(mktemp -d)
+export BANYAN_HOME="$HOME/state"
+cd "$HOME"
+run() {
+    printf '\033[36m$ \033[0m%s\n' "$1"
+    shift
+    "$@"
+    sleep 1
+}
+cleanup() {
+    for name in trial dev; do
+        if mountpoint -q "Banyan/$name"; then banyan unmount "$name"; fi
+    done
+    if [[ -n ${owner:-} ]] && grep -Fxzq "$HOME/state/drives/dev" "/proc/$owner/cmdline"; then
+        kill -TERM "$owner"
+    fi
+}
+trap cleanup EXIT
+owner=$(banyan create dev 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["pid"])')
+banyan mount dev >/dev/null
+mountpoint -q Banyan/dev
+printf 'version = 1\n' > Banyan/dev/config
+banyan unmount dev >/dev/null
+clear
+run 'banyan fork dev trial' banyan fork dev trial
+run 'banyan mount dev' banyan mount dev
+run 'banyan mount trial' banyan mount trial
+mountpoint -q Banyan/dev && mountpoint -q Banyan/trial || exit 1
+run 'echo "version = 2" > Banyan/trial/config' sh -c 'echo "version = 2" > Banyan/trial/config'
+run 'cat Banyan/dev/config' cat Banyan/dev/config
+run 'cat Banyan/trial/config' cat Banyan/trial/config
+sleep 2
+clear
+run 'banyan unmount dev' banyan unmount dev
+run 'banyan unmount trial' banyan unmount trial
+run 'banyan diff trial' banyan diff trial
+sleep 2
+clear
+run 'banyan merge trial' banyan merge trial
+run 'banyan mount dev' banyan mount dev
+run 'cat Banyan/dev/config' cat Banyan/dev/config
+[[ $(cat Banyan/dev/config) == 'version = 2' ]]
+run 'banyan unmount dev' banyan unmount dev
+run 'banyan diff trial' banyan diff trial
+sleep 2
