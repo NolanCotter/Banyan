@@ -1161,6 +1161,15 @@ def start(directory, state, args):
     combos = set()
     for spec in probe_specs:
         policy = resolve_isolation(spec, config_isolation, cli_isolation)
+        if policy["network"] == "proxy" and not spec.get("allowlist"):
+            # The allowlist requirement is enforced in execute() against the
+            # RESOLVED policy -- proxy can arrive from the CLI or the
+            # top-level isolation block even when the spec itself is silent.
+            # Catching it here keeps a doomed run from creating its snapshot,
+            # branches, and run directories first.
+            raise ValueError(
+                'resolved network "proxy" requires a nonempty "allowlist" '
+                "in the provider/benchmark spec")
         if isolation_enforced(policy):
             combos.add((policy["network"], policy["ipc"]))
     for network, ipc in sorted(combos):
