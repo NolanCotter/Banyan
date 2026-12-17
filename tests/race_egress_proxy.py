@@ -76,6 +76,14 @@ def serve():
         threading.Thread(target=h, args=(conn,), daemon=True).start()
 threading.Thread(target=serve, daemon=True).start()
 
+def free_port():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
 def start_bridge(sock_path, entries):
     bridge = subprocess.Popen(
         [sys.executable, str(WL), "--egress-bridge", str(sock_path), json.dumps(entries)],
@@ -93,7 +101,7 @@ def start_bridge(sock_path, entries):
 # --- protocol-level: forwarder + bridge on the host --------------------------
 sock = str(base / "host.sock")
 bridge = start_bridge(sock, [f"127.0.0.1:{uport}"])
-fport = 18997
+fport = free_port()
 fwd = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(fport), sock],
                        env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -153,12 +161,13 @@ def slow_serve():
         threading.Thread(target=h, args=(conn,), daemon=True).start()
 threading.Thread(target=slow_serve, daemon=True).start()
 sock_hc = str(base / "hc.sock")
+free_port_hc = free_port()
 bridge_hc = start_bridge(sock_hc, [f"127.0.0.1:{sport}"])
-fwd_hc = subprocess.Popen([sys.executable, str(WL), "--egress-forward", "18996", sock_hc],
+fwd_hc = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(free_port_hc), sock_hc],
                           env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(0.4)
-hc = socket.create_connection(("127.0.0.1", 18996), timeout=5)
+hc = socket.create_connection(("127.0.0.1", free_port_hc), timeout=5)
 hc.sendall(f"CONNECT 127.0.0.1:{sport} HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n".encode())
 time.sleep(0.2)
 hc.shutdown(socket.SHUT_WR)
@@ -205,12 +214,13 @@ def bulk_serve():
         threading.Thread(target=h, args=(conn,), daemon=True).start()
 threading.Thread(target=bulk_serve, daemon=True).start()
 sock_bk = str(base / "bk.sock")
+free_port_bk = free_port()
 bridge_bk = start_bridge(sock_bk, [f"127.0.0.1:{bport}"])
-fwd_bk = subprocess.Popen([sys.executable, str(WL), "--egress-forward", "18995", sock_bk],
+fwd_bk = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(free_port_bk), sock_bk],
                           env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(0.4)
-bc = socket.create_connection(("127.0.0.1", 18995), timeout=5)
+bc = socket.create_connection(("127.0.0.1", free_port_bk), timeout=5)
 bc.sendall(f"CONNECT 127.0.0.1:{bport} HTTP/1.1\r\n\r\nGO\r\n".encode())
 bc.settimeout(30)
 received = b""
