@@ -302,7 +302,7 @@ impl<'v> ScopedVolume<'v> {
     }
 }
 
-const TOKEN_PREFIX: &str = "afs1";
+const TOKEN_PREFIX: &str = "banyan1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CapabilityTokenPayload {

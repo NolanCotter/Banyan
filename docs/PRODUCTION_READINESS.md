@@ -76,7 +76,7 @@ light background load (39,013 files, `/tmp/banyan-soak2.log`) reproduced the sam
 degradation curve (38.5→16.6 writes/s, p99 99→203 ms), which ruled out suite
 contention and exposed a real defect: `apply_commit_parts` rescanned every
 file in the worldline on each commit to count object references for hard-link
-propagation, an O(files) cost per commit (O(files²) cumulative). `AFS_TIMING`
+propagation, an O(files) cost per commit (O(files²) cumulative). `BANYAN_TIMING`
 profiling confirmed only the apply bucket grew (0.26→6.2 ms at ~4.3k files).
 The fix maintains a per-worldline `object_refs` index incrementally so commits
 that touch unshared objects skip the namespace scan entirely; a follow-on
@@ -176,7 +176,7 @@ first run (4,000 small files at 252 ops/s, 3,000 metadata-churn ops at
   FUSE 9).
 - Fixed a real commit-path defect the load qualification exposed: two
   identical-degradation soaks under different host load proved the slowdown
-  was not contention; `AFS_TIMING` profiling isolated it to
+  was not contention; `BANYAN_TIMING` profiling isolated it to
   `apply_commit_parts` rescanning all files per commit to count object
   references for hard-link propagation. A per-worldline `object_refs` index
   now decides sharing per upsert so ordinary commits skip the namespace scan.

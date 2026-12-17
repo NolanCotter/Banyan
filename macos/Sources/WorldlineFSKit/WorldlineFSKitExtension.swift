@@ -105,7 +105,7 @@
                     backend = BrokeredWorldlineBackend(socketPath: brokerSocket)
                 } else {
                     backend = ProcessWorldlineBackend(
-                        executablePath: parsed.afsPath,
+                        executablePath: parsed.banyanPath,
                         volumePath: urlResource.url.path
                     )
                 }
@@ -190,7 +190,7 @@
 
         struct MountOptions {
             var worldline = "main"
-            var afsPath = "/usr/local/bin/banyan"
+            var banyanPath = "/usr/local/bin/banyan"
             var brokerSocket: String?
 
             static func parse(_ taskOptions: [String]) -> MountOptions {
@@ -205,7 +205,7 @@
                         if word.hasPrefix("worldline=") {
                             parsed.worldline = String(word.dropFirst("worldline=".count))
                         } else if word.hasPrefix("banyan=") {
-                            parsed.afsPath = String(word.dropFirst("banyan=".count))
+                            parsed.banyanPath = String(word.dropFirst("banyan=".count))
                         } else if word.hasPrefix("broker=") {
                             parsed.brokerSocket = String(word.dropFirst("broker=".count))
                         }

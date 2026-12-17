@@ -76,7 +76,7 @@ the incident section of [OPERATIONS.md](OPERATIONS.md#incident-triage).
 
 Shared: `--remote`/`--to` `[user@]host:/absolute/path` (required unless
 supplied by config), `--config PATH`, `--banyan PATH` (default: sibling
-`banyan`, then `$WORLDLINE_AFS`, then `PATH`), `--volume PATH` (override the
+`banyan`, then `$WORLDLINE_BANYAN`, then `PATH`), `--volume PATH` (override the
 resolved `drives/<drive>/volume`), `--remote-banyan PATH` (engine default
 `$HOME/.local/bin/banyan`), `--key-file` / `--remote-key-file` (both or
 neither, exactly as the engine requires), `--ssh-port`, `--identity-file`,
@@ -95,7 +95,7 @@ path still does not exist).
 
 `--config PATH`, else `$WORLDLINE_BACKUP_CONFIG`, else
 `$BANYAN_HOME/backup-config.json` when present. JSON object; unknown
-keys are rejected. Keys mirror the flags (`remote` or `to`, `remote_afs`,
+keys are rejected. Keys mirror the flags (`remote` or `to`, `remote_banyan`,
 `key_file`, `remote_key_file`, `ssh_port`, `identity_file`,
 `keep_generations`, `retries`, `retry_delay`, `retry_max_delay`,
 `timeout`, `watch`, `require_quiesced`, `adopt_unidentified_replica`,
@@ -107,7 +107,7 @@ the render-time settings explicitly.
 ```json
 {
   "remote": "user@backup-host:/srv/banyan/dev",
-  "remote_afs": "$HOME/.local/bin/banyan",
+  "remote_banyan": "$HOME/.local/bin/banyan",
   "keep_generations": 7,
   "retries": 3,
   "retry_delay": 10,
@@ -117,7 +117,7 @@ the render-time settings explicitly.
 ```
 
 Environment: `BANYAN_HOME` (same meaning as the `banyan` CLI),
-`WORLDLINE_AFS`, `WORLDLINE_BACKUP_CONFIG`. The child `banyan` inherits the
+`WORLDLINE_BANYAN`, `WORLDLINE_BACKUP_CONFIG`. The child `banyan` inherits the
 caller's environment — service units must **not** export the test-only
 fault variables (`BANYAN_VOLUME_FAULT`, `BANYAN_ERASURE_FAULT`,
 `BANYAN_ERASURE_SCAN_FAULT`, `BANYAN_SYNC_FAULT`, `BANYAN_SSH_BINARY`)

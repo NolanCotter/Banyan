@@ -8,7 +8,7 @@ import Foundation
 /// `FileInfo` objects, `stat`/`stats` printing JSON, `worldlines --json`
 /// printing `[{worldline, stats}]`. Kept pure (no process spawning) so
 /// the contract is unit-testable without an `banyan` binary.
-public enum AfsCLICommand {
+public enum BanyanCLICommand {
     public static func list(volume: String, worldline: String, prefix: String) -> [String] {
         ["ls", volume, prefix, "--worldline", worldline, "--json"]
     }
@@ -95,7 +95,7 @@ public enum AfsCLICommand {
 /// `FileInfo` as emitted by `banyan ls --json` / `banyan stat`
 /// (`src/types.rs`). Only the fields the projection consumes are decoded;
 /// unknown fields are ignored by `Decodable`.
-public struct AfsFileInfoJSON: Decodable, Equatable, Sendable {
+public struct BanyanFileInfoJSON: Decodable, Equatable, Sendable {
     public var path: String
     public var object: UInt64
     public var size: UInt64
@@ -115,7 +115,7 @@ public struct AfsFileInfoJSON: Decodable, Equatable, Sendable {
 
 /// `VolumeStats` fields the capacity path consumes
 /// (`banyan stats`, `worldlines --json`).
-public struct AfsVolumeStatsJSON: Decodable, Equatable, Sendable {
+public struct BanyanVolumeStatsJSON: Decodable, Equatable, Sendable {
     public var filesInWorldline: UInt64
     public var logicalBytesInWorldline: UInt64
 
@@ -125,15 +125,15 @@ public struct AfsVolumeStatsJSON: Decodable, Equatable, Sendable {
     }
 }
 
-public struct AfsWorldlineListJSON: Decodable, Equatable, Sendable {
+public struct BanyanWorldlineListJSON: Decodable, Equatable, Sendable {
     public var worldline: String
-    public var stats: AfsVolumeStatsJSON
+    public var stats: BanyanVolumeStatsJSON
 }
 
-public enum AfsCLIResponse {
+public enum BanyanCLIResponse {
     public static func decodeList(_ data: Data) throws -> [WorldlineEntry] {
         do {
-            let infos = try JSONDecoder().decode([AfsFileInfoJSON].self, from: data)
+            let infos = try JSONDecoder().decode([BanyanFileInfoJSON].self, from: data)
             return infos.map {
                 WorldlineEntry(path: $0.path, objectID: $0.object, size: $0.size, modifiedTx: $0.modifiedTx, attrs: $0.attrs)
             }
@@ -144,7 +144,7 @@ public enum AfsCLIResponse {
 
     public static func decodeStat(_ data: Data) throws -> WorldlineAttributes {
         do {
-            let info = try JSONDecoder().decode(AfsFileInfoJSON.self, from: data)
+            let info = try JSONDecoder().decode(BanyanFileInfoJSON.self, from: data)
             return WorldlineAttributes(
                 path: info.path,
                 objectID: info.object,
@@ -158,9 +158,9 @@ public enum AfsCLIResponse {
         }
     }
 
-    public static func decodeStats(_ data: Data) throws -> AfsVolumeStatsJSON {
+    public static func decodeStats(_ data: Data) throws -> BanyanVolumeStatsJSON {
         do {
-            return try JSONDecoder().decode(AfsVolumeStatsJSON.self, from: data)
+            return try JSONDecoder().decode(BanyanVolumeStatsJSON.self, from: data)
         } catch {
             throw WorldlineBackendError.corruptResponse("stats: \(error)")
         }
@@ -168,7 +168,7 @@ public enum AfsCLIResponse {
 
     public static func decodeWorldlines(_ data: Data) throws -> [String] {
         do {
-            let list = try JSONDecoder().decode([AfsWorldlineListJSON].self, from: data)
+            let list = try JSONDecoder().decode([BanyanWorldlineListJSON].self, from: data)
             return list.map { $0.worldline }
         } catch {
             throw WorldlineBackendError.corruptResponse("worldlines: \(error)")
@@ -192,13 +192,13 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
     }
 
     public func list(worldline: String, prefix: String) throws -> [WorldlineEntry] {
-        let data = try run(AfsCLICommand.list(volume: volumePath, worldline: worldline, prefix: prefix))
-        return try AfsCLIResponse.decodeList(data)
+        let data = try run(BanyanCLICommand.list(volume: volumePath, worldline: worldline, prefix: prefix))
+        return try BanyanCLIResponse.decodeList(data)
     }
 
     public func stat(worldline: String, path: String) throws -> WorldlineAttributes {
-        let data = try run(AfsCLICommand.stat(volume: volumePath, path: path, worldline: worldline))
-        return try AfsCLIResponse.decodeStat(data)
+        let data = try run(BanyanCLICommand.stat(volume: volumePath, path: path, worldline: worldline))
+        return try BanyanCLIResponse.decodeStat(data)
     }
 
     public func read(worldline: String, path: String, offset: UInt64, length: Int) throws -> Data {
@@ -206,7 +206,7 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
         let size = try stat(worldline: worldline, path: path).size
         guard offset < size, length > 0 else { return Data() }
         let data = try run(
-            AfsCLICommand.readRange(
+            BanyanCLICommand.readRange(
                 volume: volumePath,
                 path: path,
                 offset: offset,
@@ -218,7 +218,7 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
 
     public func put(worldline: String, path: String, data: Data) throws {
         _ = try run(
-            AfsCLICommand.put(volume: volumePath, path: path, worldline: worldline),
+            BanyanCLICommand.put(volume: volumePath, path: path, worldline: worldline),
             stdin: data)
     }
 
@@ -230,51 +230,51 @@ public struct ProcessWorldlineBackend: WorldlineBackend {
     }
 
     public func truncate(worldline: String, path: String, size: UInt64) throws {
-        _ = try run(AfsCLICommand.truncate(volume: volumePath, path: path, size: size, worldline: worldline))
+        _ = try run(BanyanCLICommand.truncate(volume: volumePath, path: path, size: size, worldline: worldline))
     }
 
     public func delete(worldline: String, paths: [String]) throws {
         guard !paths.isEmpty else { return }
-        _ = try run(AfsCLICommand.remove(volume: volumePath, paths: paths, worldline: worldline))
+        _ = try run(BanyanCLICommand.remove(volume: volumePath, paths: paths, worldline: worldline))
     }
 
     public func createDirectory(worldline: String, path: String) throws {
-        _ = try run(AfsCLICommand.mkdir(volume: volumePath, path: path, worldline: worldline))
+        _ = try run(BanyanCLICommand.mkdir(volume: volumePath, path: path, worldline: worldline))
     }
 
     public func createSpecial(worldline: String, path: String, type: String, rdev: UInt32) throws {
-        _ = try run(AfsCLICommand.createSpecial(volume: volumePath, path: path, type: type, rdev: rdev, mode: 0o644, worldline: worldline))
+        _ = try run(BanyanCLICommand.createSpecial(volume: volumePath, path: path, type: type, rdev: rdev, mode: 0o644, worldline: worldline))
     }
 
     public func rename(worldline: String, source: String, target: String) throws {
-        _ = try run(AfsCLICommand.rename(volume: volumePath, source: source, target: target, worldline: worldline))
+        _ = try run(BanyanCLICommand.rename(volume: volumePath, source: source, target: target, worldline: worldline))
     }
 
     public func hardLink(worldline: String, source: String, target: String) throws {
-        _ = try run(AfsCLICommand.hardLink(volume: volumePath, source: source, target: target, worldline: worldline))
+        _ = try run(BanyanCLICommand.hardLink(volume: volumePath, source: source, target: target, worldline: worldline))
     }
 
     public func createSymbolicLink(worldline: String, path: String, target: String) throws {
-        _ = try run(AfsCLICommand.symlink(volume: volumePath, path: path, target: target, worldline: worldline))
+        _ = try run(BanyanCLICommand.symlink(volume: volumePath, path: path, target: target, worldline: worldline))
     }
 
     public func setAttribute(worldline: String, path: String, key: String, value: String) throws {
-        _ = try run(AfsCLICommand.tag(volume: volumePath, path: path, key: key, value: value, worldline: worldline))
+        _ = try run(BanyanCLICommand.tag(volume: volumePath, path: path, key: key, value: value, worldline: worldline))
     }
 
     public func removeAttribute(worldline: String, path: String, key: String) throws {
-        _ = try run(AfsCLICommand.untag(volume: volumePath, path: path, key: key, worldline: worldline))
+        _ = try run(BanyanCLICommand.untag(volume: volumePath, path: path, key: key, worldline: worldline))
     }
 
     public func logicalOccupancy(worldline: String) throws -> (bytes: UInt64, files: UInt64) {
-        let data = try run(AfsCLICommand.stats(volume: volumePath, worldline: worldline))
-        let stats = try AfsCLIResponse.decodeStats(data)
+        let data = try run(BanyanCLICommand.stats(volume: volumePath, worldline: worldline))
+        let stats = try BanyanCLIResponse.decodeStats(data)
         return (stats.logicalBytesInWorldline, stats.filesInWorldline)
     }
 
     public func worldlines() throws -> [String] {
-        let data = try run(AfsCLICommand.worldlines(volume: volumePath))
-        return try AfsCLIResponse.decodeWorldlines(data)
+        let data = try run(BanyanCLICommand.worldlines(volume: volumePath))
+        return try BanyanCLIResponse.decodeWorldlines(data)
     }
 
     func run(_ arguments: [String], stdin: Data? = nil) throws -> Data {

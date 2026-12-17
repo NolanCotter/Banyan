@@ -2,9 +2,9 @@
 # A private, sparse ext4 container for a Linux Banyan volume.
 set -euo pipefail
 umask 077
-banyan=${AFS_BIN:-banyan}
+banyan=${BANYAN_BIN:-banyan}
 if [[ $# -lt 3 ]]; then
-    echo "usage: banyan-drive create IMAGE SIZE | mount IMAGE DIRECTORY [WORLDLINE] | run IMAGE AFS_COMMAND [ARGS...] | dev IMAGE DIRECTORY WORLDLINE COMMAND [ARGS...]" >&2
+    echo "usage: banyan-drive create IMAGE SIZE | mount IMAGE DIRECTORY [WORLDLINE] | run IMAGE BANYAN_COMMAND [ARGS...] | dev IMAGE DIRECTORY WORLDLINE COMMAND [ARGS...]" >&2
     exit 2
 fi
 op=$1 image=$2

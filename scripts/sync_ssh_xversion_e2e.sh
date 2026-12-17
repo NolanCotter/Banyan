@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync_ssh_xversion_e2e.sh [AFS_OLD [AFS_NEW]] — mixed-version quorum drills.
+# sync_ssh_xversion_e2e.sh [BANYAN_OLD [BANYAN_NEW]] — mixed-version quorum drills.
 #
 # Proves (or documents as a known constraint) that replicas running
 # DIFFERENT banyan versions interoperate correctly on the real ssh path.
@@ -24,11 +24,11 @@
 #       ~/banyan-v0.1.146-bin ~/.local/bin/banyan
 set -uo pipefail
 
-AFS_OLD=${1:-$HOME/banyan-v0.1.146-bin}
-AFS_NEW=${2:-$HOME/.local/bin/banyan}
+BANYAN_OLD=${1:-$HOME/banyan-v0.1.146-bin}
+BANYAN_NEW=${2:-$HOME/.local/bin/banyan}
 command -v fusermount >/dev/null || { echo "fusermount required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
-[[ -x $AFS_OLD && -x $AFS_NEW ]] || { echo "need both binaries" >&2; exit 2; }
+[[ -x $BANYAN_OLD && -x $BANYAN_NEW ]] || { echo "need both binaries" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 RELAY="$HERE/ssh_delay_relay.py"
 [[ -f $RELAY ]] || { echo "missing relay: $RELAY" >&2; exit 2; }
@@ -55,9 +55,9 @@ wait_mounted() {
   for _ in $(seq 1 900); do mountpoint -q "$work/mnt" && return 0; sleep 0.1; done
   return 1
 }
-digest()  { "$AFS_NEW" inspect "$1" | jget 'd["state_digest"]'; }
-last_tx() { "$AFS_NEW" inspect "$1" | jget 'd["last_tx"]'; }
-prepared() { "$AFS_NEW" inspect "$1" | jget 'd.get("prepared_replication_tx")'; }
+digest()  { "$BANYAN_NEW" inspect "$1" | jget 'd["state_digest"]'; }
+last_tx() { "$BANYAN_NEW" inspect "$1" | jget 'd["last_tx"]'; }
+prepared() { "$BANYAN_NEW" inspect "$1" | jget 'd.get("prepared_replication_tx")'; }
 wait_converged() {
   local t=$1 want; shift
   for _ in $(seq 1 "$t"); do
@@ -74,7 +74,7 @@ wait_unleased() {
   for _ in $(seq 1 90); do
     local busy=false v
     for v in "$@"; do
-      "$AFS_NEW" inspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true' && { busy=true; break; }
+      "$BANYAN_NEW" inspect "$v" 2>/dev/null | grep -q '"replication_lease_active": true' && { busy=true; break; }
     done
     [[ $busy == false ]] && return 0
     sleep 1
@@ -112,9 +112,9 @@ cat >"$STUB999" <<EOF
 is_inspect=
 for arg in "\$@"; do [[ \$arg == inspect ]] && is_inspect=1; done
 if [[ -n \$is_inspect ]]; then
-  "$AFS_NEW" "\$@" | sed 's/"banyan_build": "[^"]*"/"banyan_build": "banyan-v9.9.9"/'
+  "$BANYAN_NEW" "\$@" | sed 's/"banyan_build": "[^"]*"/"banyan_build": "banyan-v9.9.9"/'
 else
-  exec "$AFS_NEW" "\$@"
+  exec "$BANYAN_NEW" "\$@"
 fi
 EOF
 chmod +x "$STUB999"
@@ -122,12 +122,12 @@ cat >"$DISPATCH" <<EOF
 #!/usr/bin/env bash
 for arg in "\$@"; do
   case "\$arg" in
-    *rep146*) exec "$AFS_OLD" "\$@" ;;
-    *rep148*) exec "$AFS_NEW" "\$@" ;;
-    *rep999*) [[ -f "$work/upg999" ]] && exec "$STUB999" "\$@" || exec "$AFS_NEW" "\$@" ;;
+    *rep146*) exec "$BANYAN_OLD" "\$@" ;;
+    *rep148*) exec "$BANYAN_NEW" "\$@" ;;
+    *rep999*) [[ -f "$work/upg999" ]] && exec "$STUB999" "\$@" || exec "$BANYAN_NEW" "\$@" ;;
   esac
 done
-exec "$AFS_NEW" "\$@"
+exec "$BANYAN_NEW" "\$@"
 EOF
 chmod +x "$DISPATCH"
 
@@ -136,16 +136,16 @@ mkdir -p "$work/mnt" "$work/input"
 printf 'xv\n' >"$work/input/f1.txt"
 ctlclear
 
-say "setup: source volume (v148 binary $("$AFS_NEW" --version | head -1))"
+say "setup: source volume (v148 binary $("$BANYAN_NEW" --version | head -1))"
 src="$work/src"
-"$AFS_NEW" init "$src" >/dev/null
-"$AFS_NEW" put "$src" /f1.txt --file "$work/input/f1.txt" >/dev/null
+"$BANYAN_NEW" init "$src" >/dev/null
+"$BANYAN_NEW" put "$src" /f1.txt --file "$work/input/f1.txt" >/dev/null
 
 # ---------- phase A: v146 member residue rejoins v148-primary quorum ------
 say "phase A: v148 primary + v146 member, residue on the v146 side"
 repA="$work/rep148a"; repB="$work/rep148b"; repC="$work/rep146c"
 for r in "$repA" "$repB" "$repC"; do cp -a "$src" "$r"; done
-"$AFS_NEW" mount "$src" "$work/mnt" \
+"$BANYAN_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
   --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountA.log" 2>&1 &
@@ -172,7 +172,7 @@ fusermount -u "$work/mnt"; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; 
 say "phase B: v146 primary + v148 member, residue on the v148 side"
 repA="$work/rep146d"; repB="$work/rep146e"; repC="$work/rep148f"
 for r in "$repA" "$repB" "$repC"; do rm -rf "$r"; cp -a "$src" "$r"; done
-"$AFS_OLD" mount "$src" "$work/mnt" \
+"$BANYAN_OLD" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
   --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountB.log" 2>&1 &
@@ -204,7 +204,7 @@ fusermount -u "$work/mnt"; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; 
 sleep 3
 # and the remount must refuse at startup (reachable-but-inreconcilable member
 # is fatal in quorum mode): the documented upgrade-order constraint.
-"$AFS_OLD" mount "$src" "$work/mnt" \
+"$BANYAN_OLD" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
   --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountB2.log" 2>&1 &
@@ -231,7 +231,7 @@ for mix in A B; do
   args=()
   for r in $grpL; do cp -a "$src" "$work/$r"; args+=(--sync-ssh "localhost:$work/$r"); done
   for r in $grpR; do cp -a "$src" "$work/$r"; args+=(--sync-ssh "nolan@127.0.0.1:$work/$r"); done
-  "$AFS_NEW" mount "$src" "$work/mnt" "${args[@]}" \
+  "$BANYAN_NEW" mount "$src" "$work/mnt" "${args[@]}" \
     --sync-ssh-quorum 3 --sync-remote-banyan "$DISPATCH" >"$work/mountC$mix.log" 2>&1 &
   mnt_pids+=($!)
   wait_mounted 120 || { cat "$work/mountC$mix.log" >&2; fail "phase C$mix mount did not come up"; }
@@ -258,7 +258,7 @@ for mix in A B; do
   ctl "clear" "$majctl"
   fusermount -u "$work/mnt" 2>/dev/null; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; done; mnt_pids=()
   sleep 3
-  "$AFS_NEW" mount "$src" "$work/mnt" "${args[@]}" \
+  "$BANYAN_NEW" mount "$src" "$work/mnt" "${args[@]}" \
     --sync-ssh-quorum 3 --sync-remote-banyan "$DISPATCH" >>"$work/mountC$mix.log" 2>&1 &
   mnt_pids+=($!)
   wait_mounted 120 || { cat "$work/mountC$mix.log" >&2; fail "C$mix remount after quorum loss did not come up"; }
@@ -276,7 +276,7 @@ say "phase E: newer-managed member refused fast (upgrade-order rule)"
 repE="$work/rep999e"; repA="$work/rep148m"; repB="$work/rep148n"
 for r in "$repE" "$repA" "$repB"; do rm -rf "$r"; cp -a "$src" "$r"; done
 touch "$work/upg999"
-"$AFS_NEW" mount "$src" "$work/mnt" \
+"$BANYAN_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repE" \
   --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountE1.log" 2>&1 &
@@ -294,7 +294,7 @@ kill -9 "$epid" 2>/dev/null; wait "$epid" 2>/dev/null || true
 wait_unleased "$repA" "$repB" "$repE" || fail "phase E replica lease never expired"
 # mid-mount: same member goes "newer" while carrying residue after a cut.
 rm -f "$work/upg999"
-"$AFS_NEW" mount "$src" "$work/mnt" \
+"$BANYAN_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repE" \
   --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountE2.log" 2>&1 &
@@ -336,24 +336,24 @@ volX="$work/volX"; volY="$work/volY"
 cp -a "$src" "$volX"; cp -a "$src" "$volY"
 DESTL="localhost"
 claim() { ssh "$DESTL" "'$1' replication-claim '$2'" 2>/dev/null; }
-o1=$(claim "$AFS_OLD" "$volX")
+o1=$(claim "$BANYAN_OLD" "$volX")
 [[ $o1 == *'"epoch"'* ]] || fail "phase D v146 claim failed: $o1"
-n1=$(claim "$AFS_NEW" "$volX")
+n1=$(claim "$BANYAN_NEW" "$volX")
 [[ $n1 == *'"epoch"'* ]] && fail "v148 claim succeeded while v146 lease held — fencing broken"
 ok "v148 claim refused while v146 lease held: $(echo "$n1" | head -c 100)"
 say "  waiting for v146 lease lapse..."
 sleep 66
-n2=$(claim "$AFS_NEW" "$volX")
+n2=$(claim "$BANYAN_NEW" "$volX")
 [[ $n2 == *'"epoch"'* ]] && ok "v148 claim succeeded after v146 lease lapsed: $n2" \
   || fail "v148 claim refused after v146 lease lapsed: $n2"
-n3=$(claim "$AFS_NEW" "$volY")
+n3=$(claim "$BANYAN_NEW" "$volY")
 [[ $n3 == *'"epoch"'* ]] || fail "phase D v148 claim failed: $n3"
-o2=$(claim "$AFS_OLD" "$volY")
+o2=$(claim "$BANYAN_OLD" "$volY")
 [[ $o2 == *'"epoch"'* ]] && fail "v146 claim succeeded while v148 lease held — fencing broken"
 ok "v146 claim refused while v148 lease held: $(echo "$o2" | head -c 100)"
 say "  waiting for v148 lease lapse..."
 sleep 66
-o3=$(claim "$AFS_OLD" "$volY")
+o3=$(claim "$BANYAN_OLD" "$volY")
 [[ $o3 == *'"epoch"'* ]] && ok "v146 claim succeeded after v148 lease lapsed: $o3" \
   || fail "v146 claim refused after v148 lease lapsed: $o3"
 
