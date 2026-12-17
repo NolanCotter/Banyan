@@ -26,8 +26,8 @@
 
     /// One projected worldline as an FSKit volume (a Finder drive).
     ///
-    /// Conforms to the required `FSVolume.Handler` operations plus
-    /// `FSVolume.ReadWriteHandler`. Signatures follow Apple's FSKit
+    /// Conforms to the required `FSVolume.Operations` operations plus
+    /// `FSVolume.ReadWriteOperations`. Signatures follow Apple's FSKit
     /// documentation (handler pages fetched 2026-12-14); see README.md
     /// for the per-symbol verification table. This file has NOT been
     /// type-checked against a macOS SDK: no macOS SDK was available to
@@ -44,7 +44,7 @@
     ///   snapshot's content-hash verifier is what FSKit hands back on the
     ///   next page, and mutations through this volume invalidate cached
     ///   snapshots instead of serving skewed indices.
-    final class WorldlineVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVolume.XattrHandler {
+    final class WorldlineVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
         let worldline: String
         let backend: any WorldlineBackend
         private let identityNamespace: UUID
@@ -93,7 +93,7 @@
         var maximumNameLength: Int { 255 }
         var restrictsOwnershipChanges: Bool { true }
         var truncatesLongNames: Bool { false }
-        var enableOpenUnlinkEmulation: Bool { true }
+        var enableOpenUnlinkEmulation = true
 
         // MARK: - Common operations
 
@@ -109,17 +109,13 @@
             })
         }
 
-        func activateVolume(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (FSActivateResult?, (any Error)?) -> Void) {
+        func activate(options: FSTaskOptions, replyHandler reply: @escaping (FSItem?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
-                if let result = FSActivateResult(rootItem: rootItem()) {
-                    reply(result, nil)
-                } else {
-                    reply(nil, POSIXError(.EIO))
-                }
+                reply(rootItem(), nil)
             })
         }
 
-        func deactivateVolume(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
+        func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping ((any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem {
                 // Correct no-op: by the time FSKit calls this it has already
                 // reclaimed every item and synced the volume (Apple,
@@ -230,60 +226,55 @@
 
         // MARK: - Item operations
 
-        func lookupItem(named name: FSFileName, in directory: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSLookupItemResult?, (any Error)?) -> Void) {
+        func lookupItem(named name: FSFileName, inDirectory directory: FSItem, replyHandler reply: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let dir = directory as? WorldlineItem, let childName = name.string, !childName.isEmpty
                 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(nil, nil, POSIXError(.EINVAL))
                     return
                 }
                 guard dir.isDirectory else {
-                    reply(nil, POSIXError(.ENOTDIR))
+                    reply(nil, nil, POSIXError(.ENOTDIR))
                     return
                 }
                 do {
                     let dirPath = try validatedBackingPath(for: dir)
                     guard let child = WorldlinePath.child(of: dirPath, name: childName) else {
-                        reply(nil, POSIXError(.EINVAL))
+                        reply(nil, nil, POSIXError(.EINVAL))
                         return
                     }
                     // `resolve` distinguishes backend failure (throws) from a
                     // proven miss (nil → ENOENT); see its documentation.
                     guard let item = try resolve(path: child) else {
-                        reply(nil, POSIXError(.ENOENT))
+                        reply(nil, nil, POSIXError(.ENOENT))
                         return
                     }
-                    let attributes = try attributes(for: item)
-                    if let result = FSLookupItemResult(foundItem: item, itemName: name, itemAttributes: attributes) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(item, name, nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(nil, nil, kernelError(error))
                 }
             })
         }
 
-        func createItem(named name: FSFileName, type: FSItem.ItemType, in directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, context: FSContext, replyHandler reply: @escaping @Sendable (FSCreateItemResult?, (any Error)?) -> Void) {
+        func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, replyHandler reply: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let dir = directory as? WorldlineItem, let childName = name.string
                 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(nil, nil, POSIXError(.EINVAL))
                     return
                 }
                 guard dir.isDirectory else {
-                    reply(nil, POSIXError(.ENOTDIR))
+                    reply(nil, nil, POSIXError(.ENOTDIR))
                     return
                 }
                 do {
                     let dirPath = try validatedBackingPath(for: dir)
                     guard let child = WorldlinePath.child(of: dirPath, name: childName) else {
-                        reply(nil, POSIXError(.EINVAL))
+                        reply(nil, nil, POSIXError(.EINVAL))
                         return
                     }
                     if let collision = try collisionError(for: child) {
-                        reply(nil, collision)
+                        reply(nil, nil, collision)
                         return
                     }
                     switch type {
@@ -301,13 +292,13 @@
                     case .directory:
                         try backend.createDirectory(worldline: worldline, path: child)
                     default:
-                        reply(nil, POSIXError(.ENOTSUP))
+                        reply(nil, nil, POSIXError(.ENOTSUP))
                         return
                     }
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
                     guard let resolved = try resolve(path: child) else {
-                        reply(nil, POSIXError(.EIO))
+                        reply(nil, nil, POSIXError(.EIO))
                         return
                     }
                     let consumed = try applyPosixAttributes(
@@ -317,66 +308,54 @@
                     )
                     newAttributes.consumedAttributes = newAttributes.consumedAttributes.union(consumed)
                     guard let current = try resolve(path: child) else {
-                        reply(nil, POSIXError(.EIO))
+                        reply(nil, nil, POSIXError(.EIO))
                         return
                     }
-                    let newItemAttributes = try freshAttributes(for: current)
-                    let directoryAttributes = try freshAttributes(for: dir)
-                    if let result = FSCreateItemResult(
-                        newItem: current,
-                        newItemName: name,
-                        newItemAttributes: newItemAttributes,
-                        directoryAttributes: directoryAttributes,
-                        freeSpace: nil
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(current, name, nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(nil, nil, kernelError(error))
                 }
             })
         }
 
-        func removeItem(_ item: FSItem, named name: FSFileName, from directory: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSRemoveItemResult?, (any Error)?) -> Void) {
+        func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem, replyHandler reply: @escaping ((any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let dir = directory as? WorldlineItem, let childName = name.string
                 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(POSIXError(.EINVAL))
                     return
                 }
                 guard dir.isDirectory else {
-                    reply(nil, POSIXError(.ENOTDIR))
+                    reply(POSIXError(.ENOTDIR))
                     return
                 }
                 do {
                     let dirPath = try validatedBackingPath(for: dir)
                     guard let child = WorldlinePath.child(of: dirPath, name: childName) else {
-                        reply(nil, POSIXError(.EINVAL))
+                        reply(POSIXError(.EINVAL))
                         return
                     }
                     guard let resolved = try resolve(path: child) else {
-                        reply(nil, POSIXError(.ENOENT))
+                        reply(POSIXError(.ENOENT))
                         return
                     }
                     if resolved.isDirectory {
                         let prefix = child + "/"
                         let entries = try backend.list(worldline: worldline, prefix: prefix)
                         if entries.contains(where: { $0.path.hasPrefix(prefix) }) {
-                            reply(nil, POSIXError(.ENOTEMPTY))
+                            reply(POSIXError(.ENOTEMPTY))
                             return
                         }
                     }
-                    // Capture the vnode attributes while the object still
-                    // exists; the remove result is a pre-delete snapshot.
-                    let itemAttributes = try freshAttributes(for: resolved)
+                    // Capture the link count while the object still exists;
+                    // it decides whether a surviving-link scan is needed.
+                    let preDeleteLinkCount = try linkCountValue(for: resolved)
                     // If the object has another hard link that this mount has
                     // not looked up yet, remember it before deleting this name.
                     // The scan happens pre-commit: a listing failure must not
                     // falsely report failure after the namespace mutation landed.
                     var survivingLink: WorldlineEntry?
-                    if !resolved.isDirectory, itemAttributes.linkCount > 1 {
+                    if !resolved.isDirectory, preDeleteLinkCount > 1 {
                         survivingLink = try backend.list(worldline: worldline, prefix: "").first {
                             !$0.isDirectoryMarker && !WorldlinePath.isInternal($0.path) &&
                                 $0.objectID == resolved.objectID && $0.path != child
@@ -396,23 +375,14 @@
                             cachedAttrs: survivingLink.attrs,
                             cachedModifiedTx: survivingLink.modifiedTx))
                     }
-                    let directoryAttributes = try freshAttributes(for: dir)
-                    if let result = FSRemoveItemResult(
-                        itemAttributes: itemAttributes,
-                        directoryAttributes: directoryAttributes,
-                        freeSpace: nil
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(kernelError(error))
                 }
             })
         }
 
-        func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName, to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?, context: FSContext, replyHandler reply: @escaping @Sendable (FSRenameItemResult?, (any Error)?) -> Void) {
+        func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName, to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?, replyHandler reply: @escaping (FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let sourceItem = item as? WorldlineItem,
                     let sourceDir = sourceDirectory as? WorldlineItem,
@@ -455,10 +425,6 @@
                     // transaction. After the rename, `destination` denotes the
                     // renamed object, so a late stat could falsely report the
                     // replacement's attributes as the overwritten object's.
-                    var overAttributes: FSItem.Attributes?
-                    if let overItem, let over = overItem as? WorldlineItem {
-                        overAttributes = try freshAttributes(for: over)
-                    }
                     // Namespace identity comes from the parent directory plus
                     // the source name, not from whatever hard-link path first
                     // interned the shared object. This matters when one inode
@@ -475,32 +441,14 @@
                             sourceItem.updatePath(destination)
                         }
                     }
-                    guard let renamed = try resolve(path: destination) else {
-                        reply(nil, POSIXError(.EIO))
-                        return
-                    }
-                    let renamedItemAttributes = try freshAttributes(for: renamed)
-                    let sourceDirectoryAttributes = try freshAttributes(for: sourceDir)
-                    let destinationDirectoryAttributes = try freshAttributes(for: destinationDir)
-                    if let result = FSRenameItemResult(
-                        newName: destinationName,
-                        renamedItemAttributes: renamedItemAttributes,
-                        sourceDirectoryAttributes: sourceDirectoryAttributes,
-                        destinationDirectoryAttributes: destinationDirectoryAttributes,
-                        overItemAttributes: overAttributes,
-                        freeSpace: nil
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(destinationName, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
             })
         }
 
-        func createLink(to item: FSItem, named name: FSFileName, in directory: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSCreateLinkResult?, (any Error)?) -> Void) {
+        func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem, replyHandler reply: @escaping (FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let source = item as? WorldlineItem,
                     let dir = directory as? WorldlineItem,
@@ -527,74 +475,47 @@
                     try backend.hardLink(worldline: worldline, source: sourcePath, target: target)
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
-                    guard let linked = try resolve(path: target) else {
-                        reply(nil, POSIXError(.EIO))
-                        return
-                    }
-                    let linkAttributes = try freshAttributes(for: linked)
-                    let directoryAttributes = try freshAttributes(for: dir)
-                    if let result = FSCreateLinkResult(
-                        linkName: name,
-                        linkAttributes: linkAttributes,
-                        directoryAttributes: directoryAttributes,
-                        freeSpace: nil
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(name, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
             })
         }
 
-        func createSymbolicLink(named name: FSFileName, in directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, linkContents: FSFileName, context: FSContext, replyHandler reply: @escaping @Sendable (FSCreateSymlinkResult?, (any Error)?) -> Void) {
+        func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, linkContents: FSFileName, replyHandler reply: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let dir = directory as? WorldlineItem,
                     let linkName = name.string,
                     let contents = linkContents.string
                 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(nil, nil, POSIXError(.EINVAL))
                     return
                 }
                 do {
                     let dirPath = try validatedBackingPath(for: dir)
                     guard let targetPath = WorldlinePath.child(of: dirPath, name: linkName) else {
-                        reply(nil, POSIXError(.EINVAL))
+                        reply(nil, nil, POSIXError(.EINVAL))
                         return
                     }
                     if let collision = try collisionError(for: targetPath) {
-                        reply(nil, collision)
+                        reply(nil, nil, collision)
                         return
                     }
                     try backend.createSymbolicLink(worldline: worldline, path: targetPath, target: contents)
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
                     guard let linked = try resolve(path: targetPath) else {
-                        reply(nil, POSIXError(.EIO))
+                        reply(nil, nil, POSIXError(.EIO))
                         return
                     }
-                    let newItemAttributes = try attributes(for: linked)
-                    let directoryAttributes = try attributes(for: dir)
-                    if let result = FSCreateSymlinkResult(
-                        newItem: linked,
-                        newItemName: name,
-                        newItemAttributes: newItemAttributes,
-                        directoryAttributes: directoryAttributes,
-                        freeSpace: nil
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(linked, name, nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(nil, nil, kernelError(error))
                 }
             })
         }
 
-        func readSymbolicLink(_ item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSReadSymlinkResult?, (any Error)?) -> Void) {
+        func readSymbolicLink(_ item: FSItem, replyHandler reply: @escaping (FSFileName?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem, item.isSymbolicLink else {
                     reply(nil, POSIXError(.EINVAL))
@@ -608,15 +529,7 @@
                         reply(nil, POSIXError(.EINVAL))
                         return
                     }
-                    let symlinkAttributes = try attributes(for: item)
-                    if let result = FSReadSymlinkResult(
-                        contents: FSFileName(string: contents),
-                        symlinkAttributes: symlinkAttributes
-                    ) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(FSFileName(string: contents), nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
@@ -625,7 +538,7 @@
 
         // MARK: - Attributes
 
-        func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSGetAttributesResult?, (any Error)?) -> Void) {
+        func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, replyHandler reply: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem else {
                     reply(nil, POSIXError(.EINVAL))
@@ -636,18 +549,14 @@
                     // call FSKit uses for "current" attributes. Backend failure
                     // surfaces as an error instead of fabricated size-0 attrs.
                     let attributes = try freshAttributes(for: item)
-                    if let result = FSGetAttributesResult(attributes: attributes) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(attributes, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
             })
         }
 
-        func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSSetAttributesResult?, (any Error)?) -> Void) {
+        func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, replyHandler reply: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem else {
                     reply(nil, POSIXError(.EINVAL))
@@ -667,11 +576,7 @@
                     let path = try validatedBackingPath(for: item)
                     let resolved = try resolve(path: path) ?? item
                     let attributes = try freshAttributes(for: resolved)
-                    if let result = FSSetAttributesResult(attributes: attributes, freeSpace: nil) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(attributes, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
@@ -778,9 +683,9 @@
 
         // MARK: - Extended attributes
 
-        var xattrOperationsInhibited: Bool { false }
+        var xattrOperationsInhibited = false
 
-        func getXattr(named name: FSFileName, of item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSGetXattrResult?, (any Error)?) -> Void) {
+        func getXattr(named name: FSFileName, of item: FSItem, replyHandler reply: @escaping (Data?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem,
                     let xattrName = name.string,
@@ -798,37 +703,28 @@
                     let attrs = try backend.stat(worldline: worldline, path: path)
                     if xattrName == ArchiveMetadata.documentName {
                         let id = ArchiveMetadata.documentID(volume: identityNamespace, worldline: worldline, object: attrs.objectID)
-                        guard let result = FSGetXattrResult(xattrValue: Data(id.utf8)) else { throw POSIXError(.EIO) }
-                        reply(result, nil)
+                        reply(Data(id.utf8), nil)
                         return
                     }
                     guard let encoded = attrs.attrs[storageKey], let value = PosixXattr.decode(encoded) else {
                         reply(nil, noAttributeError)
                         return
                     }
-                    if let result = FSGetXattrResult(xattrValue: value) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(value, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
             })
         }
 
-        func listXattrs(of item: FSItem, context: FSContext, replyHandler reply: @escaping @Sendable (FSListXattrsResult?, (any Error)?) -> Void) {
+        func listXattrs(of item: FSItem, replyHandler reply: @escaping ([FSFileName]?, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem else {
                     reply(nil, POSIXError(.EINVAL))
                     return
                 }
                 if item.usesSyntheticDirectoryID {
-                    if let result = FSListXattrsResult(xattrNames: []) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply([], nil)
                     return
                 }
                 do {
@@ -836,34 +732,30 @@
                     let attrs = try backend.stat(worldline: worldline, path: path)
                     let names = Set(attrs.attrs.keys.compactMap { PosixXattr.name(forStorageKey: $0) }).union([ArchiveMetadata.documentName]).sorted()
                         .map { FSFileName(string: $0) }
-                    if let result = FSListXattrsResult(xattrNames: names) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(names, nil)
                 } catch {
                     reply(nil, kernelError(error))
                 }
             })
         }
 
-        func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy, context: FSContext, replyHandler reply: @escaping @Sendable (FSSetXattrResult?, (any Error)?) -> Void) {
+        func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy, replyHandler reply: @escaping ((any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem,
                     let xattrName = name.string,
                     let storageKey = PosixXattr.storageKey(forName: xattrName)
                 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(POSIXError(.EINVAL))
                     return
                 }
                 guard xattrName != ArchiveMetadata.documentName else {
-                    reply(nil, POSIXError(.EPERM))
+                    reply(POSIXError(.EPERM))
                     return
                 }
                 do {
                     if item.usesSyntheticDirectoryID {
                         guard policy != .mustReplace, policy != .delete else {
-                            reply(nil, noAttributeError)
+                            reply(noAttributeError)
                             return
                         }
                         guard value != nil else { throw POSIXError(.EINVAL) }
@@ -873,23 +765,23 @@
                     let attrs = try backend.stat(worldline: worldline, path: path)
                     let exists = attrs.attrs[storageKey] != nil
                     if policy == .mustCreate && exists {
-                        reply(nil, POSIXError(.EEXIST))
+                        reply(POSIXError(.EEXIST))
                         return
                     }
                     if (policy == .mustReplace || policy == .delete) && !exists {
-                        reply(nil, noAttributeError)
+                        reply(noAttributeError)
                         return
                     }
                     if policy == .delete {
                         guard value == nil else {
-                            reply(nil, POSIXError(.EINVAL))
+                            reply(POSIXError(.EINVAL))
                             return
                         }
                         path = try validatedBackingPath(for: item)
                         try backend.removeAttribute(worldline: worldline, path: path, key: storageKey)
                     } else {
                         guard let value else {
-                            reply(nil, POSIXError(.EINVAL))
+                            reply(POSIXError(.EINVAL))
                             return
                         }
                         path = try validatedBackingPath(for: item)
@@ -902,27 +794,23 @@
                     }
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
-                    if let result = FSSetXattrResult(freeSpace: nil) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(kernelError(error))
                 }
             })
         }
 
         // MARK: - Directory enumeration
 
-        func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier, attributes: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker, context: FSContext, replyHandler reply: @escaping @Sendable (FSEnumerateDirectoryResult?, (any Error)?) -> Void) {
+        func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier, attributes: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker, replyHandler reply: @escaping (FSDirectoryVerifier, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let dir = directory as? WorldlineItem else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(verifier, POSIXError(.EINVAL))
                     return
                 }
                 guard dir.isDirectory else {
-                    reply(nil, POSIXError(.ENOTDIR))
+                    reply(verifier, POSIXError(.ENOTDIR))
                     return
                 }
                 // Apple's discussion: pack `.`/`..` exactly when no attributes
@@ -945,7 +833,7 @@
                         // longer resolves against the new snapshot.
                         let rebuilt = try makeSnapshot(for: dir, includeDotEntries: includeDotEntries)
                         if verifier != .initial, rebuilt.verifierValue != verifier.rawValue {
-                            reply(nil, invalidDirectoryCookieError)
+                            reply(verifier, invalidDirectoryCookieError)
                             return
                         }
                         snapshot = rebuilt
@@ -956,7 +844,7 @@
                         isInitial: cookie == .initial,
                         snapshotCount: snapshot.entries.count
                     ) else {
-                        reply(nil, invalidDirectoryCookieError)
+                        reply(verifier, invalidDirectoryCookieError)
                         return
                     }
                     let batchSize = 128
@@ -974,25 +862,20 @@
                         guard packer.packEntry(
                             name: FSFileName(string: entry.name),
                             itemType: entry.item.itemType,
-                            itemID: FSItem.Identifier(entry.item.fskitObjectID),
-                            nextCookie: FSDirectoryCookie(UInt64(index + 1)),
+                            itemID: FSItem.Identifier(rawValue: entry.item.fskitObjectID)!,
+                            nextCookie: FSDirectoryCookie(rawValue: UInt64(index + 1)),
                             attributes: entryAttributes
                         ) else { break }
                         packed += 1
                         index += 1
                     }
-                    // `verifier:` takes a UInt64 (Apple declaration), never the
-                    // FSDirectoryVerifier struct, and never the echoed input:
-                    // the snapshot's nonzero content-hash version goes back.
-                    if let result = FSEnumerateDirectoryResult(verifier: snapshot.verifierValue) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    // The snapshot's nonzero content-hash version goes back as
+                    // the verifier for the next page of this enumeration.
+                    reply(FSDirectoryVerifier(rawValue: snapshot.verifierValue), nil)
                 } catch {
                     // Backend failure surfaces as an error; it must never
                     // masquerade as a successfully empty directory.
-                    reply(nil, kernelError(error))
+                    reply(verifier, kernelError(error))
                 }
             })
         }
@@ -1157,18 +1040,18 @@
 
         // MARK: - Read/write
 
-        func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer, replyHandler reply: @escaping @Sendable (FSReadFileResult?, (any Error)?) -> Void) {
+        func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer, replyHandler reply: @escaping (Int, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem, offset >= 0, length >= 0 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(0, POSIXError(.EINVAL))
                     return
                 }
                 guard !item.isDirectory else {
-                    reply(nil, POSIXError(.EISDIR))
+                    reply(0, POSIXError(.EISDIR))
                     return
                 }
                 guard item.itemType == .file else {
-                    reply(nil, POSIXError(.ENXIO))
+                    reply(0, POSIXError(.ENXIO))
                     return
                 }
                 do {
@@ -1187,30 +1070,25 @@
                         }
                         readLength = count
                     }
-                    let itemAttributes = try attributes(for: item)
-                    if let result = FSReadFileResult(bytesRead: readLength, itemAttributes: itemAttributes) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(readLength, nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(0, kernelError(error))
                 }
             })
         }
 
-        func write(contents: Data, to item: FSItem, at offset: off_t, replyHandler reply: @escaping @Sendable (FSWriteFileResult?, (any Error)?) -> Void) {
+        func write(contents: Data, to item: FSItem, at offset: off_t, replyHandler reply: @escaping (Int, (any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem { [self] in
                 guard let item = item as? WorldlineItem, offset >= 0 else {
-                    reply(nil, POSIXError(.EINVAL))
+                    reply(0, POSIXError(.EINVAL))
                     return
                 }
                 guard !item.isDirectory else {
-                    reply(nil, POSIXError(.EISDIR))
+                    reply(0, POSIXError(.EISDIR))
                     return
                 }
                 guard item.itemType == .file else {
-                    reply(nil, POSIXError(.ENXIO))
+                    reply(0, POSIXError(.ENXIO))
                     return
                 }
                 do {
@@ -1219,15 +1097,9 @@
                                       offset: UInt64(offset), data: contents)
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
-                    let resolved = try resolve(path: path) ?? item
-                    let itemAttributes = try attributes(for: resolved)
-                    if let result = FSWriteFileResult(bytesWritten: contents.count, itemAttributes: itemAttributes, freeSpace: nil) {
-                        reply(result, nil)
-                    } else {
-                        reply(nil, POSIXError(.EIO))
-                    }
+                    reply(contents.count, nil)
                 } catch {
-                    reply(nil, kernelError(error))
+                    reply(0, kernelError(error))
                 }
             })
         }
