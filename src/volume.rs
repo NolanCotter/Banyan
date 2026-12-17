@@ -100,10 +100,187 @@ static JOURNAL_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static JOURNAL2_SYNC_FAULT_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static READ_RESOLVE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_IO_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_DECODE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_VERIFY_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_OUTPUT_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_STORED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_LOGICAL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_ENCODE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_SEND_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_RECV_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_WRITE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_PREPOP_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn thread_cpu_seconds() -> f64 {
+    // CLOCK_THREAD_CPUTIME_ID: exact per-thread cpu, correct for overlapped
+    // pipeline stages where process-wide clocks cannot attribute work.
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
+    }
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Zero-cost-when-off cpu capture: reads /proc only when the caller
+/// already decided timing is enabled. Returns 0.0 otherwise, which makes
+/// every derived delta print as zero instead of measuring anything.
+fn cpu_if(timing: bool) -> f64 {
+    if timing {
+        process_cpu_seconds()
+    } else {
+        0.0
+    }
+}
+
+fn process_cpu_seconds() -> f64 {
+    // utime + stime from /proc/self/stat (fields 14, 15) in clock ticks (100/s).
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after_paren = stat.rsplit(')').next().unwrap_or("");
+    let fields: Vec<&str> = after_paren.split_whitespace().collect();
+    let utime: u64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (utime + stime) as f64 / 100.0
+}
+
+/// Thread-local pool of large read scratch buffers. Chunk-sized
+/// allocations otherwise round-trip through the kernel (mmap, zeroing,
+/// faulting, munmap) on every single read; rayon workers and scoped
+/// pipeline threads both reuse their thread-local storage across tasks,
+/// so a per-thread pool recycles the same pages without any locking.
+mod bufpool {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const MAX_POOLED_PER_THREAD: usize = 8;
+    const MIN_POOL_CAPACITY: usize = 64 * 1024;
+
+    /// Take a zero-length buffer with at least `min_cap` capacity. The
+    /// contents of recycled capacity are uninitialized; callers must
+    /// overwrite every byte before reading it.
+    pub(crate) fn take(min_cap: usize) -> Vec<u8> {
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let mut best: Option<usize> = None;
+            for (index, candidate) in pool.iter().enumerate() {
+                if candidate.capacity() >= min_cap
+                    && best.is_none_or(|b| pool[b].capacity() > candidate.capacity())
+                {
+                    best = Some(index);
+                }
+            }
+            if let Some(index) = best {
+                pool.swap_remove(index)
+            } else {
+                // Zero-filled at birth (alloc_zeroed is free for fresh
+                // pages) so every byte of capacity stays initialized for
+                // the buffer's whole life; recycling can then re-extend
+                // the length without any uninitialized-read soundness
+                // question, whatever the caller's overwrite discipline.
+                let mut fresh = vec![0u8; min_cap];
+                fresh.clear();
+                fresh
+            }
+        })
+    }
+
+    pub(crate) fn put(mut buffer: Vec<u8>) {
+        if buffer.capacity() < MIN_POOL_CAPACITY {
+            return;
+        }
+        buffer.clear();
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_PER_THREAD {
+                pool.push(buffer);
+            }
+        });
+    }
+
+    /// Length-extend a pooled buffer for a full overwrite. Pooled buffers
+    /// are zero-initialized at allocation, so every byte of capacity is
+    /// initialized memory and re-extending the length is sound; callers
+    /// must still overwrite every byte before reading it (as
+    /// `read_exact_at` does) because the recycled contents are stale.
+    ///
+    /// # Safety
+    /// Callers must guarantee the overwrite-before-read contract for
+    /// contents correctness.
+    pub(crate) unsafe fn extend_len(buffer: &mut Vec<u8>, len: usize) {
+        debug_assert!(buffer.capacity() >= len);
+        unsafe { buffer.set_len(len) };
+    }
+}
+
+fn read_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BANYAN_TIMING").is_some())
+}
+
+fn add_read_timing(counter: &std::sync::atomic::AtomicU64, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        counter.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+fn add_read_count(counter: &std::sync::atomic::AtomicU64, count: usize) {
+    counter.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn read_timing_snapshot() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        READ_RESOLVE_NANOS.load(Relaxed),
+        READ_IO_NANOS.load(Relaxed),
+        READ_DECODE_NANOS.load(Relaxed),
+        READ_VERIFY_NANOS.load(Relaxed),
+        READ_OUTPUT_NANOS.load(Relaxed),
+        READ_CALLS.load(Relaxed),
+        READ_CHUNKS.load(Relaxed),
+        READ_STORED_BYTES.load(Relaxed),
+        READ_LOGICAL_BYTES.load(Relaxed),
+        READ_CACHE_HITS.load(Relaxed) | (READ_CACHE_MISSES.load(Relaxed) << 32),
+    )
+}
+
+fn print_read_timing() {
+    let (resolve, io, decode, verify, output, calls, chunks, stored, logical, cache) =
+        read_timing_snapshot();
+    eprintln!(
+        "banyan read detail: calls={} chunks={} stored_bytes={} logical_bytes={} cache_hits={} cache_misses={} resolve={:?} io={:?} decode={:?} verify={:?} output={:?}",
+        calls,
+        chunks,
+        stored,
+        logical,
+        cache & 0xffff_ffff,
+        cache >> 32,
+        std::time::Duration::from_nanos(resolve),
+        std::time::Duration::from_nanos(io),
+        std::time::Duration::from_nanos(decode),
+        std::time::Duration::from_nanos(verify),
+        std::time::Duration::from_nanos(output),
+    );
+}
+
 use crate::slab::{
-    append_vectored_at, create_slab, decode_chunk_payload, encode_chunk_payload,
-    encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path, slab_path, ChunkRef,
-    ENTRY_HEADER_LEN, ENTRY_VERSION, ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES, SLAB_HEADER_LEN,
+    append_vectored_at, create_slab, decode_chunk_payload, decode_chunk_payload_into,
+    encode_chunk_payload, encode_entry_header, read_exact_at, scan_slabs, slab_id_from_path,
+    slab_path, ChunkRef, ENTRY_HEADER_LEN, ENTRY_VERSION, ENTRY_VERSION_TAGGED, MAX_SLAB_BYTES,
+    SLAB_HEADER_LEN,
 };
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
@@ -251,11 +428,54 @@ pub(crate) type PendingMap = im::HashMap<Hash, PendingPayload>;
 /// Bound on plaintext retained for verified-read and read-after-write reuse.
 /// Chunks are content-addressed and immutable, so entries never need
 /// invalidation; memory pressure is controlled by approximate LRU eviction.
-const VERIFIED_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const VERIFIED_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// File buffers at or below this size are shared with the verified chunk
+/// cache instead of copied chunk-by-chunk. Bounds the worst-case pin a
+/// shared entry can cause to a small multiple of the cache budget.
+const SHARED_CACHE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+struct VerifiedChunk {
+    bytes: Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
+}
+
+impl VerifiedChunk {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[self.start..self.start + self.len]
+    }
+}
 
 struct VerifiedChunkEntry {
-    bytes: Arc<Vec<u8>>,
+    chunk: VerifiedChunk,
     generation: u64,
+    // Share of `bytes` this entry currently carries. Entries that share one
+    // backing allocation (small files published wholesale) carry zero after
+    // the first; the carrier's share transfers to a survivor if it evicts
+    // first, so `bytes` always mirrors physical pinning exactly.
+    accounted: usize,
+}
+
+struct CacheBacking {
+    // Live cache entries sharing this allocation. Nonempty by construction:
+    // the backing row is removed when its last member evicts.
+    members: Vec<Hash>,
+}
+
+/// Process-wide verified plaintext cache shared by every volume handle.
+/// See the `verified_chunks` field documentation for the security-lifetime
+/// rationale. The capacity is fixed at compile time rather than per volume
+/// because the cache now outlives any single handle.
+static GLOBAL_VERIFIED_CHUNKS: std::sync::OnceLock<Arc<Mutex<VerifiedChunkCache>>> =
+    std::sync::OnceLock::new();
+
+fn global_verified_chunks() -> Arc<Mutex<VerifiedChunkCache>> {
+    Arc::clone(GLOBAL_VERIFIED_CHUNKS.get_or_init(|| {
+        Arc::new(Mutex::new(VerifiedChunkCache::new(
+            VERIFIED_CHUNK_CACHE_BYTES,
+        )))
+    }))
 }
 
 /// Small plaintext cache for immutable chunks. A chunk's BLAKE3 identity is
@@ -267,6 +487,10 @@ struct VerifiedChunkEntry {
 struct VerifiedChunkCache {
     entries: HashMap<Hash, VerifiedChunkEntry>,
     order: VecDeque<(Hash, u64)>,
+    // Keyed by the backing allocation's data pointer. An entry keeps its
+    // Arc alive, so a live backing row can never collide with a reused
+    // address; the row is dropped before the last Arc can be.
+    backings: HashMap<usize, CacheBacking>,
     bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -277,33 +501,99 @@ impl VerifiedChunkCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            backings: HashMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes,
         }
     }
 
-    fn get(&mut self, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, hash: &Hash) -> Option<VerifiedChunk> {
         let entry = self.entries.get_mut(hash)?;
         self.clock = self.clock.wrapping_add(1);
         entry.generation = self.clock;
-        let bytes = entry.bytes.clone();
+        let chunk = entry.chunk.clone();
         self.order.push_back((*hash, self.clock));
         self.compact_order_if_needed();
-        Some(bytes)
+        Some(chunk)
     }
 
-    fn insert(&mut self, hash: Hash, bytes: Arc<Vec<u8>>) {
-        if bytes.len() > self.max_bytes || self.entries.contains_key(&hash) {
+    fn insert(&mut self, hash: Hash, bytes: Arc<Vec<u8>>, start: usize, len: usize) {
+        if len > self.max_bytes
+            || bytes.len() > self.max_bytes
+            || start.checked_add(len).is_none_or(|end| end > bytes.len())
+            || self.entries.contains_key(&hash)
+        {
             return;
         }
         self.clock = self.clock.wrapping_add(1);
         let generation = self.clock;
-        self.bytes += bytes.len();
-        self.entries
-            .insert(hash, VerifiedChunkEntry { bytes, generation });
+        // Account physical pinning, not the served slice: the first entry
+        // published from a backing allocation carries the allocation's whole
+        // length, and later slices of the same allocation cost nothing extra
+        // because the pin already exists. The write path publishes every
+        // chunk of a small file together, so dense sharing accounts exactly
+        // once either way; the backing transfer in remove_entry keeps the
+        // accounting exact even when eviction sparsens the sharing set.
+        let key = Arc::as_ptr(&bytes) as usize;
+        let alloc_len = bytes.len();
+        let accounted = match self.backings.get_mut(&key) {
+            Some(backing) => {
+                backing.members.push(hash);
+                0
+            }
+            None => {
+                self.backings.insert(
+                    key,
+                    CacheBacking {
+                        members: vec![hash],
+                    },
+                );
+                alloc_len
+            }
+        };
+        self.bytes += accounted;
+        self.entries.insert(
+            hash,
+            VerifiedChunkEntry {
+                chunk: VerifiedChunk { bytes, start, len },
+                generation,
+                accounted,
+            },
+        );
         self.order.push_back((hash, generation));
         self.evict_to_limit();
+    }
+
+    fn remove_entry(&mut self, hash: &Hash) {
+        let Some(entry) = self.entries.remove(hash) else {
+            return;
+        };
+        self.bytes -= entry.accounted;
+        let key = Arc::as_ptr(&entry.chunk.bytes) as usize;
+        let transfer = match self.backings.get_mut(&key) {
+            Some(backing) => {
+                backing.members.retain(|member| member != hash);
+                if backing.members.is_empty() {
+                    self.backings.remove(&key);
+                    None
+                } else if entry.accounted > 0 {
+                    Some((backing.members[0], entry.accounted))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // The entry carrying a shared allocation's accounting evicted while
+        // siblings survive: the pin outlives it, so the bytes move to the
+        // survivor rather than leaving the budget.
+        if let Some((survivor, accounted)) = transfer {
+            if let Some(entry) = self.entries.get_mut(&survivor) {
+                entry.accounted += accounted;
+                self.bytes += accounted;
+            }
+        }
     }
 
     fn evict_to_limit(&mut self) {
@@ -316,9 +606,7 @@ impl VerifiedChunkCache {
                 .get(&hash)
                 .is_some_and(|entry| entry.generation == generation)
             {
-                if let Some(entry) = self.entries.remove(&hash) {
-                    self.bytes -= entry.bytes.len();
-                }
+                self.remove_entry(&hash);
             }
         }
         self.compact_order_if_needed();
@@ -345,6 +633,136 @@ impl VerifiedChunkCache {
 enum ResolvedChunk {
     Slab(Arc<File>, ChunkRef),
     Pending(Arc<Vec<u8>>),
+    Cached(VerifiedChunk),
+}
+
+fn push_read_output(out: &mut Vec<u8>, bytes: &[u8], timing: bool) -> usize {
+    let output_start = timing.then(Instant::now);
+    out.extend_from_slice(bytes);
+    add_read_timing(&READ_OUTPUT_NANOS, output_start);
+    bytes.len()
+}
+
+const PARALLEL_BATCH_DECODE_CHUNKS: usize = 16;
+
+fn decode_stored_chunk_vec(
+    desc: &ChunkDesc,
+    chunk_ref: &ChunkRef,
+    stored: &[u8],
+    enc_keys: &[[u8; 32]],
+    timing: bool,
+) -> Result<Vec<u8>> {
+    let bytes = if chunk_ref.compressed {
+        let decode_start = timing.then(Instant::now);
+        let mut decoded = Vec::with_capacity(desc.len as usize);
+        let result = decode_chunk_payload_into(
+            stored,
+            chunk_ref.slab_id,
+            chunk_ref.offset,
+            enc_keys,
+            &mut decoded,
+        );
+        add_read_timing(&READ_DECODE_NANOS, decode_start);
+        result?;
+        if decoded.len() != desc.len as usize {
+            return Err(Error::MissingChunk(format!(
+                "{} (decoded length mismatch: decoded {}, metadata {})",
+                hex32(&desc.hash),
+                decoded.len(),
+                desc.len
+            )));
+        }
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(&decoded).as_bytes() == &desc.hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
+            });
+        }
+        decoded
+    } else {
+        if chunk_ref.len != desc.len {
+            return Err(Error::MissingChunk(format!(
+                "{} (length mismatch: index {}, metadata {})",
+                hex32(&desc.hash),
+                chunk_ref.len,
+                desc.len
+            )));
+        }
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(stored).as_bytes() == &desc.hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
+            });
+        }
+        stored.to_vec()
+    };
+    Ok(bytes)
+}
+
+fn push_stored_chunk_into(
+    out: &mut Vec<u8>,
+    desc: &ChunkDesc,
+    chunk_ref: &ChunkRef,
+    stored: &[u8],
+    enc_keys: &[[u8; 32]],
+    timing: bool,
+) -> Result<usize> {
+    let before = out.len();
+    if chunk_ref.compressed {
+        let decode_start = timing.then(Instant::now);
+        decode_chunk_payload_into(stored, chunk_ref.slab_id, chunk_ref.offset, enc_keys, out)?;
+        add_read_timing(&READ_DECODE_NANOS, decode_start);
+        let decoded_len = out.len() - before;
+        if decoded_len != desc.len as usize {
+            out.truncate(before);
+            return Err(Error::MissingChunk(format!(
+                "{} (decoded length mismatch: decoded {}, metadata {})",
+                hex32(&desc.hash),
+                decoded_len,
+                desc.len
+            )));
+        }
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(&out[before..]).as_bytes() == &desc.hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
+            out.truncate(before);
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
+            });
+        }
+    } else {
+        if chunk_ref.len != desc.len {
+            return Err(Error::MissingChunk(format!(
+                "{} (length mismatch: index {}, metadata {})",
+                hex32(&desc.hash),
+                chunk_ref.len,
+                desc.len
+            )));
+        }
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(stored).as_bytes() == &desc.hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
+            return Err(Error::CorruptSlab {
+                slab_id: chunk_ref.slab_id,
+                offset: chunk_ref.offset,
+                reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
+            });
+        }
+        push_read_output(out, stored, timing);
+    }
+    Ok(out.len() - before)
 }
 
 /// One consistent published view of the lock-guarded state, chunk index,
@@ -586,7 +1004,19 @@ pub struct Volume {
     /// Decoded, hash-verified chunks retained for repeated partial reads.
     /// This is a performance cache only: insertion happens only after the
     /// whole chunk has satisfied its content hash, and entries are immutable.
-    verified_chunks: Mutex<VerifiedChunkCache>,
+    ///
+    /// The cache is shared process-wide across every open and close of every
+    /// volume: content addressing makes entries immutable and valid forever,
+    /// so discarding verified plaintext at close only forced the next open to
+    /// re-read, re-decrypt and re-verify identical bytes. Persistence is a
+    /// confidentiality-lifetime trade, documented in docs/FORMAT.md: plaintext of
+    /// recently accessed chunks remains in process memory (bounded by
+    /// VERIFIED_CHUNK_CACHE_BYTES) after the volume handle is dropped. It
+    /// never extends beyond process exit, and it never reveals plaintext a
+    /// reader could not have decrypted anyway, because insertion requires
+    /// either successful AEAD authentication of the volume's own ciphertext
+    /// or a whole-chunk hash match.
+    verified_chunks: Arc<Mutex<VerifiedChunkCache>>,
     /// Highest `through_tx` of a durably synced Backfill marker this
     /// handle has observed. Journal2 segments at or below it are the
     /// only ones pruning may remove.
@@ -628,6 +1058,14 @@ pub struct Volume {
     /// by installing a fresh coordinator (operator revalidation/rejoin).
     replication_commit_poisoned: std::sync::atomic::AtomicBool,
     _process_lock: Option<File>,
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        if read_timing_enabled() {
+            print_read_timing();
+        }
+    }
 }
 
 /// Record every chunk of one file metadata as GC-live (hash -> logical len),
@@ -1487,7 +1925,7 @@ impl Volume {
             }),
             journal: Mutex::new(journal),
             pending_payloads: RwLock::new(pending),
-            verified_chunks: Mutex::new(VerifiedChunkCache::new(VERIFIED_CHUNK_CACHE_BYTES)),
+            verified_chunks: global_verified_chunks(),
             wal_backfill_frontier: std::sync::atomic::AtomicU64::new(wal_frontier_replayed),
             dirty_slabs: Mutex::new(BTreeSet::new()),
             sync_group: Mutex::new(SyncGroup::default()),
@@ -2780,6 +3218,8 @@ impl Volume {
         }
 
         let prepare_start = Instant::now();
+        let cpu_timing = crate::slab::encode_timing_enabled();
+        let cpu_t0 = cpu_if(cpu_timing);
         let mut seen_worldlines = BTreeSet::new();
         let mut prepared_batches = Vec::with_capacity(batches.len());
 
@@ -2826,6 +3266,7 @@ impl Volume {
             prepared_batches.push((worldline, prepared, normalized_deletes));
         }
         let prepare_elapsed = prepare_start.elapsed();
+        let prepare_cpu = cpu_if(cpu_timing);
 
         let _write_guard = self.mutation_guard()?;
         {
@@ -2865,6 +3306,7 @@ impl Volume {
         }
 
         let append_start = Instant::now();
+        let cpu_append0 = cpu_if(cpu_timing);
         let all_prepared: Vec<&crate::chunker::PreparedFile> = prepared_batches
             .iter()
             .flat_map(|(_, prepared, _)| prepared.iter())
@@ -2898,6 +3340,14 @@ impl Volume {
                 )
             })
             .collect::<Vec<_>>();
+        let cpu_append_end = cpu_if(cpu_timing);
+        if cpu_timing {
+            eprintln!(
+                "banyan cpu detail: prepare={:.1}ms append={:.1}ms",
+                (prepare_cpu - cpu_t0) * 1000.0,
+                (cpu_append_end - cpu_append0) * 1000.0,
+            );
+        }
         let (tx, sync) =
             self.journal_commit_group(drafts, wal, options, prepare_elapsed, append_elapsed)?;
         // Durability rendezvous runs after the write lock is released so
@@ -6701,45 +7151,78 @@ impl Volume {
     /// Read many chunks, using batched io_uring reads in 64 MiB waves when
     /// available and dissolving to per-chunk positioned reads otherwise.
     /// Returned buffers are logical (decoded) chunk bytes in input order.
+    #[cfg(test)]
     fn read_chunks_batched(&self, descs: &[ChunkDesc]) -> Result<Vec<Vec<u8>>> {
-        self.read_chunks_batched_with(descs, None)
+        let mut flat = Vec::with_capacity(descs.iter().map(|desc| desc.len as usize).sum());
+        self.read_chunks_batched_into(descs, None, &mut flat)?;
+        let mut offset = 0usize;
+        let mut parts = Vec::with_capacity(descs.len());
+        for desc in descs {
+            let len = desc.len as usize;
+            parts.push(flat[offset..offset + len].to_vec());
+            offset += len;
+        }
+        Ok(parts)
     }
 
-    fn read_chunks_batched_snap(
-        &self,
-        snap: &ReadSnapshot,
-        descs: &[ChunkDesc],
-    ) -> Result<Vec<Vec<u8>>> {
-        self.read_chunks_batched_with(descs, Some(snap))
-    }
-
-    fn read_chunks_batched_with(
+    fn read_chunks_batched_into(
         &self,
         descs: &[ChunkDesc],
         snap: Option<&ReadSnapshot>,
-    ) -> Result<Vec<Vec<u8>>> {
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let timing = read_timing_enabled();
         let enc_keys = self.enc_keys_snapshot();
+        let resolve_start = timing.then(Instant::now);
         let mut resolved: Vec<ResolvedChunk> = Vec::with_capacity(descs.len());
         for desc in descs {
+            if let Some(cached) = self.verified_chunk_cache_get(&desc.hash) {
+                resolved.push(ResolvedChunk::Cached(cached));
+                if timing {
+                    add_read_count(&READ_CACHE_HITS, 1);
+                }
+                continue;
+            }
+            if timing {
+                add_read_count(&READ_CACHE_MISSES, 1);
+            }
             resolved.push(match snap {
                 Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
                 None => self.resolve_chunk(&desc.hash)?,
             });
         }
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(descs.len());
+        add_read_timing(&READ_RESOLVE_NANOS, resolve_start);
         let mut start = 0usize;
         while start < descs.len() {
-            // Journal-resident payloads need no I/O: decode them through the
-            // portable path (in-memory, cheap) and keep output order.
-            if matches!(resolved[start], ResolvedChunk::Pending(_)) {
-                out.push(self.read_chunk_part_with(
-                    &descs[start],
-                    0,
-                    descs[start].len as u64,
-                    snap,
-                )?);
-                start += 1;
-                continue;
+            match &resolved[start] {
+                ResolvedChunk::Cached(cached) => {
+                    if cached.len != descs[start].len as usize {
+                        return Err(Error::MissingChunk(format!(
+                            "{} (cached decoded length mismatch: cached {}, metadata {})",
+                            hex32(&descs[start].hash),
+                            cached.len,
+                            descs[start].len
+                        )));
+                    }
+                    if timing {
+                        add_read_count(&READ_CHUNKS, 1);
+                        add_read_count(&READ_LOGICAL_BYTES, cached.len);
+                    }
+                    push_read_output(out, cached.as_slice(), timing);
+                    start += 1;
+                    continue;
+                }
+                ResolvedChunk::Pending(_) => {
+                    // Journal-resident payloads need no I/O: decode them
+                    // through the portable path (in-memory, cheap) and keep
+                    // output order.
+                    let bytes =
+                        self.read_chunk_part_with(&descs[start], 0, descs[start].len as u64, snap)?;
+                    push_read_output(out, &bytes, timing);
+                    start += 1;
+                    continue;
+                }
+                ResolvedChunk::Slab(_, _) => {}
             }
             // Maximal run of slab-resident chunks, batched in 64 MiB waves.
             let mut end = start;
@@ -6759,67 +7242,62 @@ impl Volume {
                         chunk_ref.offset + ENTRY_HEADER_LEN,
                         chunk_ref.len as usize,
                     ),
-                    ResolvedChunk::Pending(_) => unreachable!("run contains only slab chunks"),
+                    ResolvedChunk::Pending(_) | ResolvedChunk::Cached(_) => {
+                        unreachable!("run contains only slab chunks")
+                    }
                 })
                 .collect();
-            match crate::uring::read_batch(&requests)? {
+            let io_start = timing.then(Instant::now);
+            let batch = crate::uring::read_batch(&requests);
+            add_read_timing(&READ_IO_NANOS, io_start);
+            match batch? {
                 Some(buffers) => {
-                    for ((desc, chunk), stored) in descs[start..end]
-                        .iter()
-                        .zip(resolved[start..end].iter())
-                        .zip(buffers.iter())
-                    {
-                        let ResolvedChunk::Slab(_, chunk_ref) = chunk else {
-                            unreachable!("run contains only slab chunks");
-                        };
-                        let bytes = if chunk_ref.compressed {
-                            let decoded = decode_chunk_payload(
-                                stored,
-                                chunk_ref.slab_id,
-                                chunk_ref.offset,
-                                &enc_keys,
+                    if end - start >= PARALLEL_BATCH_DECODE_CHUNKS {
+                        let decoded: Vec<Result<(usize, Vec<u8>)>> = descs[start..end]
+                            .par_iter()
+                            .zip(resolved[start..end].par_iter())
+                            .zip(buffers.par_iter())
+                            .map(|((desc, chunk), stored)| {
+                                let ResolvedChunk::Slab(_, chunk_ref) = chunk else {
+                                    unreachable!("run contains only slab chunks");
+                                };
+                                decode_stored_chunk_vec(desc, chunk_ref, stored, &enc_keys, timing)
+                                    .map(|bytes| (chunk_ref.len as usize, bytes))
+                            })
+                            .collect();
+                        for (desc, result) in descs[start..end].iter().zip(decoded) {
+                            let (stored_len, bytes) = result?;
+                            push_read_output(out, &bytes, timing);
+                            if timing {
+                                add_read_count(&READ_CHUNKS, 1);
+                                add_read_count(&READ_STORED_BYTES, stored_len);
+                                add_read_count(&READ_LOGICAL_BYTES, bytes.len());
+                            }
+                            self.verified_chunk_cache_insert(desc.hash, Arc::new(bytes));
+                        }
+                    } else {
+                        for ((desc, chunk), stored) in descs[start..end]
+                            .iter()
+                            .zip(resolved[start..end].iter())
+                            .zip(buffers.iter())
+                        {
+                            let ResolvedChunk::Slab(_, chunk_ref) = chunk else {
+                                unreachable!("run contains only slab chunks");
+                            };
+                            let before = out.len();
+                            let logical_len = push_stored_chunk_into(
+                                out, desc, chunk_ref, stored, &enc_keys, timing,
                             )?;
-                            if decoded.len() != desc.len as usize {
-                                return Err(Error::MissingChunk(format!(
-                                    "{} (decoded length mismatch: decoded {}, metadata {})",
-                                    hex32(&desc.hash),
-                                    decoded.len(),
-                                    desc.len
-                                )));
+                            self.verified_chunk_cache_insert(
+                                desc.hash,
+                                Arc::new(out[before..].to_vec()),
+                            );
+                            if timing {
+                                add_read_count(&READ_CHUNKS, 1);
+                                add_read_count(&READ_STORED_BYTES, chunk_ref.len as usize);
+                                add_read_count(&READ_LOGICAL_BYTES, logical_len);
                             }
-                            if blake3::hash(&decoded).as_bytes() != &desc.hash {
-                                return Err(Error::CorruptSlab {
-                                    slab_id: chunk_ref.slab_id,
-                                    offset: chunk_ref.offset,
-                                    reason: format!(
-                                        "{} (chunk hash mismatch after decode)",
-                                        hex32(&desc.hash)
-                                    ),
-                                });
-                            }
-                            decoded
-                        } else {
-                            if chunk_ref.len != desc.len {
-                                return Err(Error::MissingChunk(format!(
-                                    "{} (length mismatch: index {}, metadata {})",
-                                    hex32(&desc.hash),
-                                    chunk_ref.len,
-                                    desc.len
-                                )));
-                            }
-                            // Same check the tagged branch makes: the batched
-                            // path serves read_file_meta, so an unverified v1
-                            // entry here reaches every ordinary get().
-                            if blake3::hash(stored).as_bytes() != &desc.hash {
-                                return Err(Error::CorruptSlab {
-                                    slab_id: chunk_ref.slab_id,
-                                    offset: chunk_ref.offset,
-                                    reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
-                                });
-                            }
-                            stored.clone()
-                        };
-                        out.push(bytes);
+                        }
                     }
                 }
                 // io_uring unavailable mid-read: finish everything remaining
@@ -6829,28 +7307,37 @@ impl Volume {
             start = end;
         }
         for desc in &descs[start..] {
-            out.push(self.read_chunk_part_with(desc, 0, desc.len as u64, snap)?);
+            let bytes = self.read_chunk_part_with(desc, 0, desc.len as u64, snap)?;
+            push_read_output(out, &bytes, timing);
         }
-        Ok(out)
+        Ok(())
     }
 
     fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
-        let parts = self.read_chunks_batched(&meta.chunks)?;
+        let timing = read_timing_enabled();
+        if timing {
+            add_read_count(&READ_CALLS, 1);
+        }
         let mut out = Vec::with_capacity(meta.size as usize);
-        for part in &parts {
-            out.extend_from_slice(part);
+        self.read_chunks_batched_into(&meta.chunks, None, &mut out)?;
+        if timing {
+            print_read_timing();
         }
         Ok(out)
     }
 
     fn read_file_meta_snap(&self, snap: &ReadSnapshot, meta: &FileMeta) -> Result<Vec<u8>> {
+        let timing = read_timing_enabled();
+        if timing {
+            add_read_count(&READ_CALLS, 1);
+        }
         if let [desc] = meta.chunks.as_slice() {
             return self.read_chunk_part_snap(snap, desc, 0, desc.len as u64);
         }
-        let parts = self.read_chunks_batched_snap(snap, &meta.chunks)?;
         let mut out = Vec::with_capacity(meta.size as usize);
-        for part in &parts {
-            out.extend_from_slice(part);
+        self.read_chunks_batched_into(&meta.chunks, Some(snap), &mut out)?;
+        if timing {
+            print_read_timing();
         }
         Ok(out)
     }
@@ -6860,6 +7347,7 @@ impl Volume {
     /// rotation needs this because historical/dead index entries do not have
     /// a current file metadata object from which to recover logical length.
     fn read_chunk_ref_bytes(&self, hash: &Hash, chunk_ref: &ChunkRef) -> Result<Vec<u8>> {
+        let timing = read_timing_enabled();
         let file = {
             let slabs = self.slabs.read().expect("slab lock poisoned");
             slabs
@@ -6868,23 +7356,37 @@ impl Volume {
                 .ok_or_else(|| Error::MissingChunk(hex32(hash)))?
         };
         let mut stored = vec![0u8; chunk_ref.len as usize];
+        let io_start = timing.then(Instant::now);
         read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+        add_read_timing(&READ_IO_NANOS, io_start);
         let bytes = if chunk_ref.compressed {
-            decode_chunk_payload(
+            let decode_start = timing.then(Instant::now);
+            let decoded = decode_chunk_payload(
                 &stored,
                 chunk_ref.slab_id,
                 chunk_ref.offset,
                 &self.enc_keys_snapshot(),
-            )?
+            );
+            add_read_timing(&READ_DECODE_NANOS, decode_start);
+            decoded?
         } else {
             stored
         };
-        if blake3::hash(&bytes).as_bytes() != hash {
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(&bytes).as_bytes() == hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
             return Err(Error::CorruptSlab {
                 slab_id: chunk_ref.slab_id,
                 offset: chunk_ref.offset,
                 reason: format!("{} (chunk hash mismatch after decode)", hex32(hash)),
             });
+        }
+        self.verified_chunk_cache_insert(*hash, Arc::new(bytes.clone()));
+        if timing {
+            add_read_count(&READ_CHUNKS, 1);
+            add_read_count(&READ_STORED_BYTES, chunk_ref.len as usize);
+            add_read_count(&READ_LOGICAL_BYTES, bytes.len());
         }
         Ok(bytes)
     }
@@ -6912,7 +7414,7 @@ impl Volume {
         self.read_chunk_part_with(desc, start, len, Some(snap))
     }
 
-    fn verified_chunk_cache_get(&self, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+    fn verified_chunk_cache_get(&self, hash: &Hash) -> Option<VerifiedChunk> {
         self.verified_chunks
             .lock()
             .expect("verified chunk cache lock poisoned")
@@ -6920,16 +7422,17 @@ impl Volume {
     }
 
     fn verified_chunk_cache_insert(&self, hash: Hash, bytes: Arc<Vec<u8>>) {
+        let len = bytes.len();
         self.verified_chunks
             .lock()
             .expect("verified chunk cache lock poisoned")
-            .insert(hash, bytes);
+            .insert(hash, bytes, 0, len);
     }
 
     /// Serve a range from plaintext that has already passed whole-chunk
-    /// verification. Full-chunk readers keep ownership of the freshly decoded
-    /// vector; partial readers publish one shared allocation so subsequent
-    /// ranges avoid the decode/verify path entirely.
+    /// verification. The shared allocation is published in the verified
+    /// cache for full and partial reads alike, so a repeated read (including
+    /// after reopen) avoids the decode/verify path entirely.
     fn serve_verified_chunk_part(
         &self,
         desc: &ChunkDesc,
@@ -6937,11 +7440,11 @@ impl Volume {
         len: u64,
         decoded: Vec<u8>,
     ) -> Vec<u8> {
-        if len == desc.len as u64 {
-            return decoded;
-        }
         let decoded = Arc::new(decoded);
         self.verified_chunk_cache_insert(desc.hash, decoded.clone());
+        if len == desc.len as u64 {
+            return (*decoded).clone();
+        }
         decoded[start as usize..(start + len) as usize].to_vec()
     }
 
@@ -6952,6 +7455,7 @@ impl Volume {
         len: u64,
         snap: Option<&ReadSnapshot>,
     ) -> Result<Vec<u8>> {
+        let timing = read_timing_enabled();
         if start + len > desc.len as u64 {
             return Err(Error::RangeOutOfBounds {
                 offset: start,
@@ -6960,27 +7464,42 @@ impl Volume {
             });
         }
         if let Some(cached) = self.verified_chunk_cache_get(&desc.hash) {
-            if cached.len() != desc.len as usize {
+            if cached.len != desc.len as usize {
                 return Err(Error::MissingChunk(format!(
                     "{} (cached decoded length mismatch: cached {}, metadata {})",
                     hex32(&desc.hash),
-                    cached.len(),
+                    cached.len,
                     desc.len
                 )));
             }
+            let cached = cached.as_slice();
+            if timing {
+                add_read_count(&READ_CHUNKS, 1);
+                add_read_count(&READ_LOGICAL_BYTES, len as usize);
+                add_read_count(&READ_CACHE_HITS, 1);
+            }
             return Ok(cached[start as usize..(start + len) as usize].to_vec());
         }
+        if timing {
+            add_read_count(&READ_CACHE_MISSES, 1);
+        }
+        let resolve_start = timing.then(Instant::now);
         let resolved = match snap {
             Some(snap) => Self::resolve_chunk_snap(snap, &desc.hash)?,
             None => self.resolve_chunk(&desc.hash)?,
         };
+        add_read_timing(&READ_RESOLVE_NANOS, resolve_start);
         let (file, chunk_ref) = match resolved {
             ResolvedChunk::Slab(file, chunk_ref) => (file, chunk_ref),
+            ResolvedChunk::Cached(_) => unreachable!("resolved chunks are never cached"),
             ResolvedChunk::Pending(bytes) => {
                 // Journal-resident payload: same tagged decode + whole-chunk
                 // verification as a slab entry, with no slab placement to
                 // name in an error.
-                let decoded = decode_chunk_payload(&bytes, 0, 0, &self.enc_keys_snapshot())?;
+                let decode_start = timing.then(Instant::now);
+                let decoded = decode_chunk_payload(&bytes, 0, 0, &self.enc_keys_snapshot());
+                add_read_timing(&READ_DECODE_NANOS, decode_start);
+                let decoded = decoded?;
                 if decoded.len() != desc.len as usize {
                     return Err(Error::MissingChunk(format!(
                         "{} (decoded length mismatch: decoded {}, metadata {})",
@@ -6989,13 +7508,21 @@ impl Volume {
                         desc.len
                     )));
                 }
-                if blake3::hash(&decoded).as_bytes() != &desc.hash {
+                let verify_start = timing.then(Instant::now);
+                let verified = blake3::hash(&decoded).as_bytes() == &desc.hash;
+                add_read_timing(&READ_VERIFY_NANOS, verify_start);
+                if !verified {
                     return Err(Error::CorruptJournal(format!(
                         "journal-resident chunk {} does not hash to its descriptor",
                         hex32(&desc.hash)
                     )));
                 }
-                return Ok(self.serve_verified_chunk_part(desc, start, len, decoded));
+                let out = self.serve_verified_chunk_part(desc, start, len, decoded);
+                if timing {
+                    add_read_count(&READ_CHUNKS, 1);
+                    add_read_count(&READ_LOGICAL_BYTES, out.len());
+                }
+                return Ok(out);
             }
         };
         if !chunk_ref.compressed {
@@ -7012,27 +7539,58 @@ impl Volume {
             // entry and check it before serving any range. Legacy v1
             // entries land here — this was previously the only read path
             // that never verified content at all.
-            let mut bytes = vec![0u8; chunk_ref.len as usize];
-            read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN)?;
-            if blake3::hash(&bytes).as_bytes() != &desc.hash {
+            let mut bytes = bufpool::take(chunk_ref.len as usize);
+            // SAFETY: `read_exact_at` overwrites every byte before the
+            // buffer is read; on error it is recycled without being read.
+            unsafe { bufpool::extend_len(&mut bytes, chunk_ref.len as usize) };
+            let io_start = timing.then(Instant::now);
+            let io_result = read_exact_at(&file, &mut bytes, chunk_ref.offset + ENTRY_HEADER_LEN);
+            add_read_timing(&READ_IO_NANOS, io_start);
+            if let Err(error) = io_result {
+                bufpool::put(bytes);
+                return Err(error.into());
+            }
+            let verify_start = timing.then(Instant::now);
+            let verified = blake3::hash(&bytes).as_bytes() == &desc.hash;
+            add_read_timing(&READ_VERIFY_NANOS, verify_start);
+            if !verified {
                 return Err(Error::CorruptSlab {
                     slab_id: chunk_ref.slab_id,
                     offset: chunk_ref.offset,
                     reason: format!("{} (chunk hash mismatch)", hex32(&desc.hash)),
                 });
             }
-            return Ok(self.serve_verified_chunk_part(desc, start, len, bytes));
+            let out = self.serve_verified_chunk_part(desc, start, len, bytes);
+            if timing {
+                add_read_count(&READ_CHUNKS, 1);
+                add_read_count(&READ_STORED_BYTES, chunk_ref.len as usize);
+                add_read_count(&READ_LOGICAL_BYTES, out.len());
+            }
+            return Ok(out);
         }
         // Tagged entries decode the whole chunk (at most one maximum-size
         // chunk) and slice out the requested logical range.
-        let mut stored = vec![0u8; chunk_ref.len as usize];
-        read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN)?;
+        let mut stored = bufpool::take(chunk_ref.len as usize);
+        // SAFETY: `read_exact_at` overwrites every byte before the buffer
+        // is read; on error the buffer is recycled without being read.
+        unsafe { bufpool::extend_len(&mut stored, chunk_ref.len as usize) };
+        let io_start = timing.then(Instant::now);
+        let io_result = read_exact_at(&file, &mut stored, chunk_ref.offset + ENTRY_HEADER_LEN);
+        add_read_timing(&READ_IO_NANOS, io_start);
+        if let Err(error) = io_result {
+            bufpool::put(stored);
+            return Err(error.into());
+        }
+        let decode_start = timing.then(Instant::now);
         let decoded = decode_chunk_payload(
             &stored,
             chunk_ref.slab_id,
             chunk_ref.offset,
             &self.enc_keys_snapshot(),
-        )?;
+        );
+        add_read_timing(&READ_DECODE_NANOS, decode_start);
+        bufpool::put(stored);
+        let decoded = decoded?;
         if decoded.len() != desc.len as usize {
             return Err(Error::MissingChunk(format!(
                 "{} (decoded length mismatch: decoded {}, metadata {})",
@@ -7043,14 +7601,23 @@ impl Volume {
         }
         // The whole chunk is decoded either way, so a partial read verifies
         // the decoded content against its declared hash before slicing.
-        if blake3::hash(&decoded).as_bytes() != &desc.hash {
+        let verify_start = timing.then(Instant::now);
+        let verified = blake3::hash(&decoded).as_bytes() == &desc.hash;
+        add_read_timing(&READ_VERIFY_NANOS, verify_start);
+        if !verified {
             return Err(Error::CorruptSlab {
                 slab_id: chunk_ref.slab_id,
                 offset: chunk_ref.offset,
                 reason: format!("{} (chunk hash mismatch after decode)", hex32(&desc.hash)),
             });
         }
-        Ok(self.serve_verified_chunk_part(desc, start, len, decoded))
+        let out = self.serve_verified_chunk_part(desc, start, len, decoded);
+        if timing {
+            add_read_count(&READ_CHUNKS, 1);
+            add_read_count(&READ_STORED_BYTES, chunk_ref.len as usize);
+            add_read_count(&READ_LOGICAL_BYTES, out.len());
+        }
+        Ok(out)
     }
 
     fn ingest_reader(
@@ -7211,23 +7778,89 @@ impl Volume {
             return Ok(wal);
         }
 
-        // A whole-file chunk has already been hashed from plaintext we still
-        // own. Publish that immutable plaintext in the bounded verified cache
-        // before encoding: immediate read-after-write then avoids a redundant
+        // New chunks have already been hashed from plaintext we still own.
+        // Publish each chunk in the verified cache before encoding:
+        // immediate read-after-write then avoids a redundant
         // decrypt/decompress/hash pass without weakening the whole-chunk
         // verification rule (the hash was computed from these exact bytes).
-        // Multi-chunk files are only slices of one larger allocation here, so
-        // they are left to the ordinary read path rather than copied.
-        {
+        // Chunks of small file buffers share the prepared Arc rather than
+        // copying slice-by-slice; larger files copy so a single cached slice
+        // cannot pin a big buffer outside the cache budget.
+        let append_cpu_scan_done = cpu_if(crate::slab::encode_timing_enabled());
+        let missing_bytes_for_route = missing
+            .iter()
+            .map(|(_, chunk)| chunk.len as u64)
+            .sum::<u64>();
+        // Large chunks cannot fit the WAL even before tagged-payload
+        // overhead. Pipeline their independent encryption with bounded slab
+        // groups so the cipher and positioned-write phases overlap; small
+        // chunks keep the WAL-inline fast path below.
+        let pipeline_slabs = missing_bytes_for_route >= 4 * 1024 * 1024
+            && missing
+                .iter()
+                .all(|(_, chunk)| chunk.len as usize > WAL_MAX_INLINE);
+        // In the pipelined path producers publish their own cache entries as
+        // they encode, so the copies overlap encryption instead of serializing
+        // ahead of it. The WAL-inline path keeps the upfront pass below.
+        if !pipeline_slabs {
+            let prepop_timing = crate::slab::encode_timing_enabled();
+            let prepop_cpu0 = prepop_timing.then(thread_cpu_seconds);
+            let prepop_start = prepop_timing.then(Instant::now);
             let mut cache = self
                 .verified_chunks
                 .lock()
                 .expect("verified chunk cache lock poisoned");
             for (file, chunk) in &missing {
-                if chunk.start == 0 && chunk.len as usize == file.data.len() {
-                    cache.insert(chunk.hash, file.data.clone());
+                if file.data.len() <= SHARED_CACHE_BUFFER_BYTES {
+                    cache.insert(
+                        chunk.hash,
+                        Arc::clone(&file.data),
+                        chunk.start,
+                        chunk.len as usize,
+                    );
+                    continue;
                 }
+                let chunk_bytes = chunk.bytes(file);
+                cache.insert(
+                    chunk.hash,
+                    Arc::new(chunk_bytes.to_vec()),
+                    0,
+                    chunk_bytes.len(),
+                );
             }
+            drop(cache);
+            if let Some(start) = prepop_start {
+                PIPE_PREPOP_NANOS.fetch_add(
+                    start.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                eprintln!(
+                    "banyan prepop detail: wall={:?} cpu={:.1}ms",
+                    start.elapsed(),
+                    (thread_cpu_seconds() - prepop_cpu0.unwrap_or(0.0)) * 1000.0,
+                );
+            }
+        }
+        let append_cpu_prepop_done = cpu_if(crate::slab::encode_timing_enabled());
+
+        let enc_key = self.primary_enc_key();
+        let timing = crate::slab::encode_timing_enabled();
+        if pipeline_slabs {
+            let pipeline_start = timing.then(Instant::now);
+            let pipeline_cpu0 = cpu_if(timing);
+            self.append_missing_slabs_pipelined(&missing, enc_key.as_ref())?;
+            if timing {
+                eprintln!(
+                    "banyan append detail: missing={} prepop_cpu={:.1}ms pipeline_cpu={:.1}ms pipeline_wall={:?}",
+                    missing.len(),
+                    (append_cpu_prepop_done - append_cpu_scan_done) * 1000.0,
+                    (cpu_if(timing) - pipeline_cpu0) * 1000.0,
+                    pipeline_start
+                        .map(|start| start.elapsed())
+                        .unwrap_or_default()
+                );
+            }
+            return Ok(wal);
         }
 
         // Encode tagged payloads once; routing below uses stored
@@ -7235,14 +7868,15 @@ impl Volume {
         // Compression and encryption are CPU-bound and independent per
         // content-addressed chunk. Keep the output order stable while fanning
         // the encoder out; journal byte layout does not depend on completion order.
-        let enc_key = self.primary_enc_key();
         let encode_before = crate::slab::encode_timing_snapshot();
+        let encode_wall_start = timing.then(Instant::now);
         let encoded: Vec<Result<Vec<u8>>> = missing
             .par_iter()
             .map(|(file, chunk)| encode_chunk_payload(chunk.bytes(file), enc_key.as_ref()))
             .collect();
         let encode_after = crate::slab::encode_timing_snapshot();
-        if crate::slab::encode_timing_enabled() {
+        if timing {
+            let encode_wall = encode_wall_start.map(|start| start.elapsed());
             let nanos = |after: u64, before: u64| {
                 std::time::Duration::from_nanos(after.saturating_sub(before))
             };
@@ -7255,6 +7889,11 @@ impl Volume {
                 nanos(encode_after.3, encode_before.3),
                 nanos(encode_after.4, encode_before.4),
                 nanos(encode_after.5, encode_before.5),
+            );
+            eprintln!(
+                "banyan append detail: missing={} encode_wall={:?}",
+                encode_after.6.saturating_sub(encode_before.6),
+                encode_wall.unwrap_or_default()
             );
         }
         let payloads: Vec<Vec<u8>> = encoded.into_iter().collect::<Result<Vec<_>>>()?;
@@ -7272,6 +7911,7 @@ impl Volume {
             }
         }
 
+        let slab_write_start = timing.then(Instant::now);
         if !slab_entries.is_empty() {
             // Physical-ceiling gate before any slab byte is written.
             // WAL-routed payloads are excluded here: they land in the
@@ -7343,7 +7983,330 @@ impl Volume {
                 index.insert(hash, chunk_ref);
             }
         }
+        if timing {
+            eprintln!(
+                "banyan append detail: slab_wall={:?}",
+                slab_write_start
+                    .map(|start| start.elapsed())
+                    .unwrap_or_default()
+            );
+        }
         Ok(wal)
+    }
+
+    /// Encode large slab-bound chunks on the Rayon pool while a bounded
+    /// channel feeds completed payloads into slab groups. Sending whichever
+    /// encode finishes first is safe: placements are content-addressed, and
+    /// every group independently preserves body-before-magic ordering. The
+    /// channel bounds in-memory ciphertext while allowing encryption and I/O
+    /// to overlap instead of serializing two full passes.
+    fn append_missing_slabs_pipelined(
+        &self,
+        missing: &[(&crate::chunker::PreparedFile, &PreparedChunk)],
+        enc_key: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        const PIPELINE_GROUP_BYTES: u64 = 16 * 1024 * 1024;
+        const PIPELINE_CHANNEL_ENTRIES: usize = 32;
+
+        let mut active = self.active_slab.lock().expect("slab lock poisoned");
+        let mut placements = Vec::with_capacity(missing.len());
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<Result<(Hash, Vec<u8>)>>(PIPELINE_CHANNEL_ENTRIES);
+        let mut pipeline_error: Option<Error> = None;
+
+        std::thread::scope(|scope| {
+            let worker_cap = std::env::var("BANYAN_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(6);
+            let workers = rayon::current_num_threads()
+                .min(worker_cap)
+                .min(missing.len())
+                .max(1);
+            let worker_len = missing.len().div_ceil(workers);
+            for worker_start in (0..missing.len()).step_by(worker_len) {
+                let worker_end = (worker_start + worker_len).min(missing.len());
+                let worker = &missing[worker_start..worker_end];
+                let worker_sender = sender.clone();
+                scope.spawn(move || {
+                    for (file, chunk) in worker {
+                        let pipe_timing = crate::slab::encode_timing_enabled();
+                        let chunk_bytes = chunk.bytes(file);
+                        {
+                            // Publish verified plaintext for immediate
+                            // read-after-write inside the producing thread:
+                            // the work overlaps sibling encryptions instead of
+                            // serializing ahead of the pipeline. The hash was
+                            // computed from these exact bytes, so the cache's
+                            // whole-chunk verification rule is unchanged.
+                            // When the chunk spans the whole prepared file
+                            // buffer, share the existing Arc instead of
+                            // copying: physical and accounted memory stay
+                            // identical, so the cache bound is undistorted.
+                            let mut cache = self
+                                .verified_chunks
+                                .lock()
+                                .expect("verified chunk cache lock poisoned");
+                            if file.data.len() <= SHARED_CACHE_BUFFER_BYTES {
+                                // Small file buffers are shared with the
+                                // cache instead of copied: the pin is bounded
+                                // by the file size and every chunk of the
+                                // file would be inserted in the same batch
+                                // anyway, so copying slice-by-slice would
+                                // multiply allocation churn without buying
+                                // any memory back.
+                                cache.insert(
+                                    chunk.hash,
+                                    Arc::clone(&file.data),
+                                    chunk.start,
+                                    chunk.len as usize,
+                                );
+                            } else {
+                                let cached_len = chunk_bytes.len();
+                                cache.insert(
+                                    chunk.hash,
+                                    Arc::new(chunk_bytes.to_vec()),
+                                    0,
+                                    cached_len,
+                                );
+                            }
+                        }
+                        let encode_cpu0 = pipe_timing.then(thread_cpu_seconds);
+                        let encoded = encode_chunk_payload(chunk_bytes, enc_key)
+                            .map(|payload| (chunk.hash, payload));
+                        if let Some(cpu0) = encode_cpu0 {
+                            PIPE_ENCODE_NANOS.fetch_add(
+                                ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        let send_start = pipe_timing.then(Instant::now);
+                        let _ = worker_sender.send(encoded);
+                        if let Some(start) = send_start {
+                            PIPE_SEND_NANOS.fetch_add(
+                                start.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
+                });
+            }
+            drop(sender);
+
+            let pipe_timing = crate::slab::encode_timing_enabled();
+            let mut group: Vec<(Hash, Vec<u8>)> = Vec::new();
+            let mut group_bytes = 0u64;
+            // Groups write concurrently: placement (slab choice and offset
+            // allocation) is serialized here in the receiver, but the
+            // positioned writes of disjoint groups are independent, so the
+            // write itself is handed to a scoped worker. The crash-ordering
+            // invariant is internal to each group — its magics publish only
+            // after its own bodies complete — and groups never share a byte
+            // range, so overlapping them cannot interleave body and magic
+            // bytes within an entry. Inflight writes are bounded so payload
+            // memory stays within a few group sizes.
+            let inflight_writes = std::env::var("BANYAN_INFLIGHT_WRITES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(3)
+                .max(1);
+            type WriteTask<'a> = std::thread::ScopedJoinHandle<'a, Result<Vec<(Hash, ChunkRef)>>>;
+            let mut write_tasks: Vec<WriteTask<'_>> = Vec::new();
+            // A macro rather than a closure: scoped-thread lifetimes are
+            // lexical, so the spawn must expand inline at the flush sites.
+            macro_rules! flush_group {
+                ($active:ident, $group:ident, $write_tasks:ident, $placements:ident, $pipeline_error:ident, $scope:ident) => {{
+                    if $group.is_empty() || $pipeline_error.is_some() {
+                        $group.clear();
+                    } else {
+                        let bytes = $group.iter().fold(0u64, |sum, (_, payload)| {
+                            sum + ENTRY_HEADER_LEN + payload.len() as u64
+                        });
+                        match self.place_slab_group(&mut $active, bytes) {
+                            Ok((slab_id, start_offset)) => {
+                                while $write_tasks.len() >= inflight_writes {
+                                    let oldest = $write_tasks.remove(0);
+                                    match oldest.join() {
+                                        Ok(Ok(mut task_placements)) => {
+                                            $placements.append(&mut task_placements)
+                                        }
+                                        Ok(Err(error)) => {
+                                            if $pipeline_error.is_none() {
+                                                $pipeline_error = Some(error);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            if $pipeline_error.is_none() {
+                                                $pipeline_error = Some(Error::InvalidInput(
+                                                    "slab writer task panicked".into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                let entries = std::mem::take(&mut $group);
+                                let pipe_timing = crate::slab::encode_timing_enabled();
+                                $write_tasks.push($scope.spawn(move || {
+                                    let write_cpu0 = pipe_timing.then(thread_cpu_seconds);
+                                    let mut task_placements = Vec::with_capacity(entries.len());
+                                    let result = self.append_chunk_group(
+                                        slab_id,
+                                        &entries,
+                                        start_offset,
+                                        false,
+                                        &mut task_placements,
+                                    );
+                                    if let Some(cpu0) = write_cpu0 {
+                                        PIPE_WRITE_NANOS.fetch_add(
+                                            ((thread_cpu_seconds() - cpu0) * 1e9) as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                    result.map(|()| task_placements)
+                                }));
+                            }
+                            Err(error) => {
+                                $pipeline_error = Some(error);
+                                $group.clear();
+                            }
+                        }
+                    }
+                }};
+            }
+            loop {
+                let recv_start = pipe_timing.then(Instant::now);
+                let received = receiver.recv();
+                if let Some(start) = recv_start {
+                    PIPE_RECV_NANOS.fetch_add(
+                        start.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                let Ok(result) = received else { break };
+                if pipeline_error.is_some() {
+                    continue;
+                }
+                let (hash, payload) = match result {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        pipeline_error = Some(error);
+                        continue;
+                    }
+                };
+                let entry_len = ENTRY_HEADER_LEN + payload.len() as u64;
+                if !group.is_empty() && group_bytes + entry_len > PIPELINE_GROUP_BYTES {
+                    flush_group!(
+                        active,
+                        group,
+                        write_tasks,
+                        placements,
+                        pipeline_error,
+                        scope
+                    );
+                    group_bytes = 0;
+                }
+                group.push((hash, payload));
+                group_bytes += entry_len;
+                if group_bytes >= PIPELINE_GROUP_BYTES {
+                    flush_group!(
+                        active,
+                        group,
+                        write_tasks,
+                        placements,
+                        pipeline_error,
+                        scope
+                    );
+                    group_bytes = 0;
+                }
+            }
+            flush_group!(
+                active,
+                group,
+                write_tasks,
+                placements,
+                pipeline_error,
+                scope
+            );
+            for task in write_tasks {
+                match task.join() {
+                    Ok(Ok(mut task_placements)) => placements.append(&mut task_placements),
+                    Ok(Err(error)) => {
+                        if pipeline_error.is_none() {
+                            pipeline_error = Some(error);
+                        }
+                    }
+                    Err(_) => {
+                        if pipeline_error.is_none() {
+                            pipeline_error =
+                                Some(Error::InvalidInput("slab writer task panicked".into()));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(error) = pipeline_error {
+            return Err(error);
+        }
+
+        volume_fault("commit-slab-written");
+
+        if crate::slab::encode_timing_enabled() {
+            use std::sync::atomic::Ordering::Relaxed;
+            {
+                let snap = crate::slab::encode_timing_snapshot();
+                eprintln!(
+                    "banyan encode breakdown: probe={:?} compress={:?} random={:?} crypt={:?} setup={:?} total={:?} calls={}",
+                    std::time::Duration::from_nanos(snap.0),
+                    std::time::Duration::from_nanos(snap.1),
+                    std::time::Duration::from_nanos(snap.2),
+                    std::time::Duration::from_nanos(snap.3),
+                    std::time::Duration::from_nanos(snap.4),
+                    std::time::Duration::from_nanos(snap.5),
+                    snap.6,
+                );
+            }
+            eprintln!(
+                "banyan pipeline detail: encode={:?} send={:?} recvwait={:?} groupwrite={:?}",
+                std::time::Duration::from_nanos(PIPE_ENCODE_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_SEND_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_RECV_NANOS.swap(0, Relaxed)),
+                std::time::Duration::from_nanos(PIPE_WRITE_NANOS.swap(0, Relaxed)),
+            );
+        }
+
+        // Slab fdatasyncs are deferred to the sync-group round covering this
+        // commit's journal event, exactly as in the non-pipelined path.
+        self.mark_slabs_dirty(placements.iter().map(|(_, r)| r.slab_id));
+
+        volume_fault("commit-slab-synced");
+
+        let mut index = self.chunks.write().expect("chunk lock poisoned");
+        for (hash, chunk_ref) in placements {
+            index.insert(hash, chunk_ref);
+        }
+        Ok(())
+    }
+
+    /// Reserve slab space for a group serially (rotating the active slab
+    /// when it cannot fit) and return the target slab and start offset.
+    /// Splitting placement from writing lets the receiver hand the write
+    /// itself to a worker task: placements must be serialized against slab
+    /// rotation, but the positioned writes of disjoint groups are
+    /// independent and overlap.
+    fn place_slab_group(&self, active: &mut ActiveSlab, group_bytes: u64) -> Result<(u64, u64)> {
+        while active.len + group_bytes > active.max_bytes {
+            if active.len == SLAB_HEADER_LEN {
+                return Err(Error::CorruptSlab {
+                    slab_id: active.id,
+                    offset: active.len,
+                    reason: "chunk entry exceeds maximum slab capacity".into(),
+                });
+            }
+            self.rotate_active_slab(active)?;
+        }
+        let placement = (active.id, active.len);
+        active.len += group_bytes;
+        Ok(placement)
     }
 
     fn rotate_active_slab(&self, active: &mut ActiveSlab) -> Result<()> {
@@ -7421,27 +8384,83 @@ impl Volume {
                 offsets.push(offset);
                 offset += ENTRY_HEADER_LEN + payload.len() as u64;
             }
+            // Reserve the group's blocks up front: parallel positioned
+            // writes into an extending ext4 region otherwise serialize on
+            // block allocation inside the kernel (measured 6-8x slower than
+            // writes to preallocated extents on the benchmark host).
+            // KEEP_SIZE leaves the logical file length untouched, so the
+            // length-based recovery scan is unaffected; unsupported
+            // filesystems simply skip the optimization.
+            {
+                use std::os::unix::io::AsRawFd;
+                const FALLOC_FL_KEEP_SIZE: libc::c_int = 1;
+                unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        FALLOC_FL_KEEP_SIZE,
+                        start_offset as libc::off_t,
+                        total_entry_bytes as libc::off_t,
+                    );
+                }
+            }
+            let timing = crate::slab::encode_timing_enabled();
             let invalid_magic = [0u8; 4];
-            let results: Vec<std::io::Result<()>> = entries
+            // Invalidate every target magic before any body bytes are
+            // submitted. The grouped write below is one contiguous vectored
+            // operation; unlike the per-entry submission it replaced, a
+            // partial kernel write is not required to preserve per-entry
+            // prefix ordering. This neutralization pass is what keeps stale
+            // magics from becoming valid beside an out-of-order body write.
+            let zero_write_start = timing.then(Instant::now);
+            // Serial on purpose: these are 4-byte positioned writes of
+            // about a microsecond each. Fanning them across the rayon pool
+            // costs more in task dispatch and wakeups than the writes
+            // themselves, and the ordering requirement is unchanged.
+            for offset in &offsets {
+                file.write_all_at(&invalid_magic, *offset)?;
+            }
+            let zero_write_elapsed = zero_write_start.map(|start| start.elapsed());
+
+            let body_write_start = timing.then(Instant::now);
+            // Entry bodies are independent positioned writes; the crash
+            // ordering invariant is carried entirely by the magic protocol
+            // (neutralized above, republished only after every body write
+            // completes), so bodies may reach the kernel in any order.
+            // Writing them in parallel lets the kernel copy pages
+            // concurrently instead of serializing the whole group behind
+            // one vectored syscall on the receiving thread.
+            let body_results: Vec<std::io::Result<()>> = entries
                 .par_iter()
                 .enumerate()
                 .map(|(index, (_, payload))| {
-                    append_vectored_at(
-                        &file,
-                        &[&invalid_magic[..], &headers[index][4..], &payload[..]],
-                        offsets[index],
-                    )
+                    let pieces: [&[u8]; 3] =
+                        [&invalid_magic[..], &headers[index][4..], &payload[..]];
+                    append_vectored_at(&file, &pieces, offsets[index])
                 })
                 .collect();
-            for result in results {
+            for result in body_results {
                 result?;
             }
+            let body_write_elapsed = body_write_start.map(|start| start.elapsed());
+            let magic_write_start = timing.then(Instant::now);
             // Payloads and header tails reach the kernel before the entry
             // magic. A valid magic therefore means the whole entry body was
             // written; residue without it is ignored and truncated as a tail.
             volume_fault("commit-parallel-slab-body-written");
-            for (index, _) in entries.iter().enumerate() {
-                file.write_all_at(&headers[index][..4], offsets[index])?;
+            for (index, offset) in offsets.iter().enumerate() {
+                file.write_all_at(&headers[index][..4], *offset)?;
+            }
+            if timing {
+                eprintln!(
+                    "banyan slab detail: entries={} bytes={} zero_wall={:?} body_wall={:?} magic_wall={:?}",
+                    entries.len(),
+                    total_entry_bytes,
+                    zero_write_elapsed.unwrap_or_default(),
+                    body_write_elapsed.unwrap_or_default(),
+                    magic_write_start
+                        .map(|start| start.elapsed())
+                        .unwrap_or_default()
+                );
             }
         } else {
             let mut pieces: Vec<&[u8]> = Vec::with_capacity(entries.len() * 2);
@@ -9488,6 +10507,7 @@ mod tests {
             let mut cache = volume.verified_chunks.lock().expect("cache lock");
             cache.entries.clear();
             cache.order.clear();
+            cache.backings.clear();
             cache.bytes = 0;
         }
         let desc = ChunkDesc {
@@ -9519,14 +10539,87 @@ mod tests {
     }
 
     #[test]
+    fn verified_cache_backing_transfer_keeps_physical_accounting() {
+        // Slices of one shared allocation must cost the allocation once,
+        // never per-slice; eviction of the accounting carrier moves its
+        // share to a survivor so `bytes` mirrors the physical pin exactly.
+        let mut cache = VerifiedChunkCache::new(4096);
+        let backing = Arc::new(vec![7u8; 700]);
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let h3 = [3u8; 32];
+        cache.insert(h1, Arc::clone(&backing), 0, 100);
+        assert_eq!(cache.bytes, 700);
+        cache.insert(h2, Arc::clone(&backing), 100, 100);
+        cache.insert(h3, Arc::clone(&backing), 200, 100);
+        assert_eq!(cache.bytes, 700);
+        // The carrier (h1) leaves first: pin survives in h2/h3, so the
+        // accounted bytes must not move.
+        cache.remove_entry(&h1);
+        assert_eq!(cache.bytes, 700);
+        cache.remove_entry(&h2);
+        assert_eq!(cache.bytes, 700);
+        cache.remove_entry(&h3);
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.backings.is_empty());
+        // Unshared entries behave exactly as before: cost is their length.
+        cache.insert(h1, Arc::new(vec![3u8; 250]), 0, 250);
+        assert_eq!(cache.bytes, 250);
+        cache.remove_entry(&h1);
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn repeated_full_reads_populate_verified_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        let data = incompressible_bytes(23, 4096);
+        volume.put("main", "full.bin", data.clone()).expect("write");
+        {
+            let mut cache = volume.verified_chunks.lock().expect("cache lock");
+            cache.entries.clear();
+            cache.order.clear();
+            cache.backings.clear();
+            cache.bytes = 0;
+        }
+        let desc = ChunkDesc {
+            hash: *blake3::hash(&data).as_bytes(),
+            len: data.len() as u32,
+        };
+        assert_eq!(
+            volume
+                .read_chunk_part(&desc, 0, desc.len as u64)
+                .expect("first full"),
+            data
+        );
+        assert_eq!(
+            volume
+                .verified_chunks
+                .lock()
+                .expect("cache lock")
+                .entries
+                .len(),
+            1,
+            "verified full read must populate the cache for repeats"
+        );
+        assert_eq!(
+            volume
+                .read_chunk_part(&desc, 0, desc.len as u64)
+                .expect("cached full"),
+            data
+        );
+    }
+
+    #[test]
     fn verified_chunk_cache_evicts_oldest_bytes() {
         let mut cache = VerifiedChunkCache::new(1024);
         let a = Arc::new(vec![1u8; 700]);
         let b = Arc::new(vec![2u8; 700]);
         let hash_a = [1u8; 32];
         let hash_b = [2u8; 32];
-        cache.insert(hash_a, a);
-        cache.insert(hash_b, b);
+        cache.insert(hash_a, a, 0, 700);
+        cache.insert(hash_b, b, 0, 700);
         assert!(cache.get(&hash_a).is_none());
         assert!(cache.get(&hash_b).is_some());
         assert!(cache.bytes <= 1024);
@@ -9536,7 +10629,7 @@ mod tests {
     fn verified_chunk_cache_pure_hits_do_not_grow_order_unbounded() {
         let mut cache = VerifiedChunkCache::new(4096);
         let hash = [7u8; 32];
-        cache.insert(hash, Arc::new(vec![3u8; 128]));
+        cache.insert(hash, Arc::new(vec![3u8; 128]), 0, 128);
         for _ in 0..2048 {
             assert!(cache.get(&hash).is_some());
         }
@@ -9759,16 +10852,36 @@ mod tests {
 
     #[test]
     fn parallel_slab_body_without_magic_recovers_as_tail() {
+        parallel_slab_body_without_magic_recovers_as_tail_case(
+            "volume::tests::parallel_slab_body_without_magic_recovers_as_tail",
+        );
+    }
+
+    #[test]
+    fn pipelined_slab_body_without_magic_recovers_as_tail() {
+        parallel_slab_body_without_magic_recovers_as_tail_case(
+            "volume::tests::pipelined_slab_body_without_magic_recovers_as_tail",
+        );
+    }
+
+    fn parallel_slab_body_without_magic_recovers_as_tail_case(test_name: &str) {
+        let pipelined = test_name.contains("pipelined");
+        let payload_len = if pipelined {
+            1024 * 1024
+        } else {
+            WAL_MAX_INLINE + 32 * 1024
+        };
+        let file_count = if pipelined { 5 } else { 8 };
         if std::env::var_os("BANYAN_PARALLEL_FAULT_CHILD").is_some() {
             let root = PathBuf::from(
                 std::env::var("BANYAN_PARALLEL_FAULT_ROOT").expect("parallel fault root"),
             );
             let volume = Volume::open(&root).expect("child open");
-            let writes: Vec<WriteFile> = (0..8)
+            let writes: Vec<WriteFile> = (0..file_count)
                 .map(|seed| {
                     WriteFile::new(
                         format!("parallel-{seed}.bin"),
-                        incompressible_bytes(seed, WAL_MAX_INLINE + 32 * 1024),
+                        incompressible_bytes(seed, payload_len),
                     )
                 })
                 .collect();
@@ -9794,11 +10907,7 @@ mod tests {
         }
 
         let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
-            .args([
-                "volume::tests::parallel_slab_body_without_magic_recovers_as_tail",
-                "--exact",
-                "--nocapture",
-            ])
+            .args([test_name, "--exact", "--nocapture"])
             .env("BANYAN_PARALLEL_FAULT_CHILD", "1")
             .env("BANYAN_PARALLEL_FAULT_ROOT", &root)
             .env("BANYAN_VOLUME_FAULT", "commit-parallel-slab-body-written")
@@ -9821,8 +10930,8 @@ mod tests {
         assert!(volume.get("main", "parallel-0.bin").is_err());
         assert_eq!(volume.verify().expect("verify").bad_chunks, 0);
 
-        let payloads: Vec<Vec<u8>> = (0..8)
-            .map(|seed| incompressible_bytes(seed, WAL_MAX_INLINE + 32 * 1024))
+        let payloads: Vec<Vec<u8>> = (0..file_count)
+            .map(|seed| incompressible_bytes(seed, payload_len))
             .collect();
         let writes: Vec<WriteFile> = payloads
             .iter()
