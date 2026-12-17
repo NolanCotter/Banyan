@@ -10238,7 +10238,10 @@ fn encrypted_chunks_present(
 }
 
 fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("banyan volume chunk encryption v1", capability_key)
+    // On-disk key-derivation domain: FROZEN. It predates the Banyan
+    // rename and must never follow the product name, or every existing
+    // encrypted volume (and the compatibility fixtures) becomes unreadable.
+    blake3::derive_key("agentfs volume chunk encryption v1", capability_key)
 }
 
 fn load_encryption_keys(root: &Path, strict_sidecars: bool) -> Result<Vec<[u8; 32]>> {
