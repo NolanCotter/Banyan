@@ -370,11 +370,9 @@ pub(crate) fn execute_wasm_transform(
                 .is_some_and(|context| context.tx.is_some())
         });
         if has_tx {
-            linker
-                .func_wrap("banyan", "tx", tx_host)
-                .map_err(|error| {
-                    Error::Compute(format!("cannot register host effects: {error}"))
-                })?;
+            linker.func_wrap("banyan", "tx", tx_host).map_err(|error| {
+                Error::Compute(format!("cannot register host effects: {error}"))
+            })?;
         }
     }
     let instance = linker

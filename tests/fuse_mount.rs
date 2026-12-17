@@ -917,8 +917,7 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
             .unwrap();
         // Pre-populate archival special files.
         let mut fifo = banyan::WriteFile::new("nodes/fifo", Vec::new());
-        fifo.attrs
-            .insert("banyan.posix.type".into(), "fifo".into());
+        fifo.attrs.insert("banyan.posix.type".into(), "fifo".into());
         fifo.attrs.insert("banyan.posix.mode".into(), "640".into());
         fifo.attrs
             .insert("banyan.posix.atime".into(), "10.000000001".into());
@@ -933,8 +932,7 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
             .insert("banyan.posix.type".into(), "socket".into());
         sock.attrs.insert("banyan.posix.mode".into(), "755".into());
         let mut blk = banyan::WriteFile::new("nodes/blk", Vec::new());
-        blk.attrs
-            .insert("banyan.posix.type".into(), "block".into());
+        blk.attrs.insert("banyan.posix.type".into(), "block".into());
         blk.attrs.insert("banyan.posix.rdev".into(), "259".into());
         blk.attrs.insert("banyan.posix.mode".into(), "660".into());
         let mut chr = banyan::WriteFile::new("nodes/chr", Vec::new());

@@ -1,6 +1,6 @@
 //! One owner-only socket per volume. The FUSE projections share one writer.
-use banyan::{AgentFuse, BranchLimits, MergePreference, Volume, WriteFile, WriteOptions};
 use anyhow::{bail, ensure, Context, Result};
+use banyan::{AgentFuse, BranchLimits, MergePreference, Volume, WriteFile, WriteOptions};
 use fuser::{BackgroundSession, MountOption};
 use serde::Deserialize;
 use serde_json::{json, Value};

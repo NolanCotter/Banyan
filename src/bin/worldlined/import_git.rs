@@ -11,8 +11,8 @@
 //! success is reported, so the caller can treat exit status + the JSON
 //! line as the publish gate for the drive.
 
-use banyan::{StreamingWrite, Volume, WriteFile, WriteOptions};
 use anyhow::{bail, ensure, Context, Result};
+use banyan::{StreamingWrite, Volume, WriteFile, WriteOptions};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

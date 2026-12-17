@@ -6672,12 +6672,7 @@ fn clone_file_content_shares_chunks_without_aliasing_future_writes() {
         .unwrap();
     let before = volume.stats("main").unwrap().unique_chunks;
     volume
-        .clone_file_content(
-            "main",
-            "source",
-            "copy",
-            banyan::Durability::DataAndJournal,
-        )
+        .clone_file_content("main", "source", "copy", banyan::Durability::DataAndJournal)
         .unwrap();
     assert_eq!(volume.stats("main").unwrap().unique_chunks, before);
     assert_eq!(
