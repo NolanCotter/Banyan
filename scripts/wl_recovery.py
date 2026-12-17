@@ -20,7 +20,7 @@ def identity(point):
         if decode(fields[4])!=str(point):
             continue
         kind,source,options=after.split()[:3]
-        if (kind not in ("fuse","fuse.agentfs") or source!="agentfs" or
+        if (kind not in ("fuse","fuse.banyan") or source!="banyan" or
                 f"user_id={os.getuid()}" not in options.split(",")):
             return None
         matches.append(dict(path=str(point),mount_id=fields[0],device=fields[2],

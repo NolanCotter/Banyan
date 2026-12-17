@@ -1,7 +1,7 @@
 # Backup scheduling, promotion, and fencing — operator workflow
 
 This complements [BACKUP.md](../../docs/BACKUP.md) (engine contract for
-`forkweave backup`) and the incident triage in
+`banyan backup`) and the incident triage in
 [OPERATIONS.md](../../docs/OPERATIONS.md). It covers the three
 operational decisions `wl_backup.py` deliberately does not automate:
 **when** backups run, **whether** a replica may be promoted, and
@@ -16,14 +16,14 @@ or foreground `--watch`). Schedule the cadence outside the process:
 
 ```sh
 # Render units (print-only; nothing is installed):
-forkweave backup timer-plan dev --remote user@backup-host:/srv/agentfs/dev \
+banyan backup timer-plan dev --remote user@backup-host:/srv/banyan/dev \
   --on-calendar hourly
 # Or write the files (refuses to overwrite existing files):
-forkweave backup timer-plan dev --remote user@backup-host:/srv/agentfs/dev \
+banyan backup timer-plan dev --remote user@backup-host:/srv/banyan/dev \
   --on-calendar '*-*-* 02:00:00' --output-dir ~/.config/systemd/user
 systemctl --user daemon-reload
-systemctl --user enable --now forkweave-backup-dev.timer
-systemctl --user list-timers forkweave-backup-dev.timer
+systemctl --user enable --now banyan-backup-dev.timer
+systemctl --user list-timers banyan-backup-dev.timer
 ```
 
 Guidance:
@@ -32,7 +32,7 @@ Guidance:
   process: one-shot rounds leave clean state (`state.json` per drive)
   and survive reboots without supervising a daemon.
 - Keep job state on the host that runs the timer; it is not replicated
-  (BACKUP.md "Limitations"). Alert on `forkweave backup status <drive>`
+  (BACKUP.md "Limitations"). Alert on `banyan backup status <drive>`
   exiting non-zero, not on exit 0 with growing `lag_transactions` —
   `status` exits 0 for a healthy-but-lagging replica; read the lag.
 - Rendered units pin the resolved backup settings into `ExecStart`
@@ -41,12 +41,12 @@ Guidance:
   the cadence). They invoke `run --no-config`, so later edits to the
   operator's config file cannot silently change a rendered unit; regenerate
   the unit after changing backup intent. They also clear the test-only
-  `AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
-  `AGENTFS_ERASURE_SCAN_FAULT`, and `AGENTFS_SYNC_FAULT`
-  variables and pin `AGENTFS_SSH_BINARY=ssh` so a user-manager environment
+  `BANYAN_VOLUME_FAULT`, `BANYAN_ERASURE_FAULT`,
+  `BANYAN_ERASURE_SCAN_FAULT`, and `BANYAN_SYNC_FAULT`
+  variables and pin `BANYAN_SSH_BINARY=ssh` so a user-manager environment
   cannot inject a test shim into scheduled backups.
 - For local (non-SSH) backups there is no scheduler in the engine:
-  drive `afs backup` from the same timer pattern, and verify with a
+  drive `banyan backup` from the same timer pattern, and verify with a
   restore drill (below) on the cadence your recovery objective needs.
 
 ## 2. Promotion checklist (async replica → primary)
@@ -56,10 +56,10 @@ never promotes, fences, or deletes anything:
 
 ```sh
 # Before the old primary is fenced, this lists the fence as a blocker:
-forkweave backup promote-plan dev --remote user@backup-host:/srv/agentfs/dev
+banyan backup promote-plan dev --remote user@backup-host:/srv/banyan/dev
 
 # After you have stopped/fenced the old primary's writers:
-forkweave backup promote-plan dev --remote user@backup-host:/srv/agentfs/dev \
+banyan backup promote-plan dev --remote user@backup-host:/srv/banyan/dev \
   --old-primary-fenced
 ```
 
@@ -76,7 +76,7 @@ known, and you asserted `--old-primary-fenced`. Then, in order:
    `lag_transactions` and the replica `last_tx`/`state_digest` from the
    plan output as the accepted data-loss bound in the incident record.
 3. **Restore to a fresh path** (never over the old primary):
-   `forkweave backup restore dev <fresh> --remote ...`, or
+   `banyan backup restore dev <fresh> --remote ...`, or
    `scripts/qualification/restore_drill.py` for a spec-driven drill
    with application checks before publication.
 4. **Verify, then check the application** against the restored copy.
@@ -104,5 +104,5 @@ domains, key-custody mode (never key material), `last_tx` /
 `doctor`/`verify` results, application-check results, and the
 `promote-plan` JSON. Feed these records to the readiness audit; a
 synthetic smoke (`backup_restore_smoke.sh`, marked
-`"evidence_class": "synthetic"` when `AGENTFS_SMOKE_EVIDENCE` is set)
+`"evidence_class": "synthetic"` when `BANYAN_SMOKE_EVIDENCE` is set)
 does not substitute for any of the above.

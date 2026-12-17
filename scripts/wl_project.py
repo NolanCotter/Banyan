@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import uuid
 
-CLI = Path(__file__).resolve().with_name("forkweave")
+CLI = Path(__file__).resolve().with_name("banyan")
 HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home()/".local/share/worldline")).resolve()
 
 
@@ -93,7 +93,7 @@ def project(path="."):
 def load(path="."):
     root, directory = project(path)
     if not (directory/"project.json").is_file():
-        raise RuntimeError("run forkweave init . in a clean Git repository first")
+        raise RuntimeError("run banyan init . in a clean Git repository first")
     state = json.loads((directory/"project.json").read_text())
     if state["root"] != str(root):
         raise RuntimeError("project identity mismatch")
@@ -150,7 +150,7 @@ def unpublish_drive(drive):
 def init(path):
     root, directory = project(path)
     if root == HOME or root in HOME.parents:
-        raise RuntimeError("place FORKWEAVE_HOME outside the project")
+        raise RuntimeError("place BANYAN_HOME outside the project")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(directory):
         config = directory/"project.json"

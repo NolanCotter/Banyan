@@ -11,14 +11,14 @@ import tempfile
 def exercise(root):
     path = root / "archive"
     path.write_bytes(b"original")
-    identity = os.getxattr(path, "org.agentfs.document-id")
+    identity = os.getxattr(path, "org.banyan.document-id")
     assert identity
     alias = root / "alias"
     os.link(path, alias)
-    assert os.getxattr(alias, "org.agentfs.document-id") == identity
+    assert os.getxattr(alias, "org.banyan.document-id") == identity
     alias.unlink()
     renamed = path.rename(root / "renamed")
-    assert os.getxattr(renamed, "org.agentfs.document-id") == identity
+    assert os.getxattr(renamed, "org.banyan.document-id") == identity
     times = (1_600_000_000_123_456_789, 1_700_000_000_987_654_321)
     os.utime(renamed, ns=times)
     info = renamed.stat()
@@ -33,7 +33,7 @@ def exercise(root):
         handle.seek(0)
         assert handle.read() == b"detached"
         assert renamed.read_bytes() == b"replacement"
-    assert os.getxattr(renamed, "org.agentfs.document-id") != identity
+    assert os.getxattr(renamed, "org.banyan.document-id") != identity
     pipe = root / "fifo"
     os.mkfifo(pipe)
     assert stat.S_ISFIFO(pipe.stat().st_mode)

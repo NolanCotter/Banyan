@@ -1015,7 +1015,7 @@ mod tests {
     fn compression_probe_keeps_compressible_data_compressed() {
         let mut data = Vec::new();
         while data.len() < 4096 {
-            data.extend_from_slice(b"agentfs repeated source text block\n");
+            data.extend_from_slice(b"banyan repeated source text block\n");
         }
         data.truncate(4096);
         let payload = encode_chunk_payload(&data, None).unwrap();

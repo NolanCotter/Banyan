@@ -1,4 +1,4 @@
-use agentfs::{Durability, Volume, WriteFile, WriteOptions};
+use banyan::{Durability, Volume, WriteFile, WriteOptions};
 use rayon::prelude::*;
 use std::fs;
 use std::io;
@@ -21,7 +21,7 @@ fn synthetic_file(seed: u64, size: usize) -> Vec<u8> {
         let len = chunk.len().min(8);
         chunk[..len].copy_from_slice(&bytes[..len]);
     }
-    let token = format!("agentfs-bench-token seed={seed:016x}\n");
+    let token = format!("banyan-bench-token seed={seed:016x}\n");
     let len = token.len().min(size);
     out[..len].copy_from_slice(&token.as_bytes()[..len]);
     out
@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|index| format!("bench/file-{index:08}.bin"))
             .collect();
 
-        let volume_root = temp.path().join("agentfs-volume");
+        let volume_root = temp.path().join("banyan-volume");
         let volume = Volume::create(&volume_root)?;
         let writes: Vec<WriteFile> = rel_paths
             .iter()
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let afs_write_seconds = start.elapsed().as_secs_f64();
 
         let start = Instant::now();
-        let reads: Vec<agentfs::Result<Vec<u8>>> = rel_paths
+        let reads: Vec<banyan::Result<Vec<u8>>> = rel_paths
             .par_iter()
             .map(|path| volume.get("main", path))
             .collect();
@@ -135,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let volume = Volume::open(&volume_root)?;
         let start = Instant::now();
-        let reads: Vec<agentfs::Result<Vec<u8>>> = rel_paths
+        let reads: Vec<banyan::Result<Vec<u8>>> = rel_paths
             .par_iter()
             .map(|path| volume.get("main", path))
             .collect();

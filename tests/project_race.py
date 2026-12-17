@@ -5,11 +5,11 @@ import os
 import subprocess
 import tempfile
 
-cli = Path(__file__).resolve().parents[1]/"scripts/forkweave"
+cli = Path(__file__).resolve().parents[1]/"scripts/banyan"
 base = Path(tempfile.mkdtemp(prefix="wl-race-"))
 home = base/"state"
 home.mkdir()
-os.environ["FORKWEAVE_HOME"]=str(home)
+os.environ["BANYAN_HOME"]=str(home)
 repo=base/"git"
 repo.mkdir()
 os.chdir(repo)

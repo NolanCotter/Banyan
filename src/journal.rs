@@ -490,7 +490,7 @@ impl JournalWriter {
         })();
         if timing {
             eprintln!(
-                "afs journal detail: payload_len={payload_len} headers={headers_elapsed:?} crc={crc_elapsed:?} write={:?}",
+                "banyan journal detail: payload_len={payload_len} headers={headers_elapsed:?} crc={crc_elapsed:?} write={:?}",
                 write_start.elapsed()
             );
         }

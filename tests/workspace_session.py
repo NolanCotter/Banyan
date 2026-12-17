@@ -6,10 +6,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-cli = Path(__file__).resolve().parents[1] / "scripts/forkweave"
+cli = Path(__file__).resolve().parents[1] / "scripts/banyan"
 with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
     root = Path(folder)
-    env = dict(os.environ, FORKWEAVE_HOME=str(root / "registry"))
+    env = dict(os.environ, BANYAN_HOME=str(root / "registry"))
 
     def fw(*args):
         return json.loads(subprocess.check_output([cli, *args], env=env))

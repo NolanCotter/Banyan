@@ -1,4 +1,4 @@
-use agentfs::{
+use banyan::{
     execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
     QueryFilter, ReplicationApplyReport, ReplicationCoordinator, ReplicationFrame, StreamingWrite,
     Volume, VolumeOpenOptions, WriteFile, WriteOptions,
@@ -17,15 +17,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(
-    name = "afs",
+    name = "banyan",
     version = concat!(
         env!("CARGO_PKG_VERSION"),
         " (build=",
-        env!("AGENTFS_BUILD_ID"),
+        env!("BANYAN_BUILD_ID"),
         "; source=",
-        env!("AGENTFS_SOURCE_REV"),
+        env!("BANYAN_SOURCE_REV"),
         "; tree=",
-        env!("AGENTFS_SOURCE_TREE_SHA256"),
+        env!("BANYAN_SOURCE_TREE_SHA256"),
         ")"
     ),
     about = "agent-native copy-on-write filesystem prototype"
@@ -89,8 +89,8 @@ enum Commands {
         /// Accept a different replica set than the one recorded on the replicas.
         #[arg(long)]
         adopt_sync_membership: bool,
-        /// Remote afs binary used by --sync-ssh.
-        #[arg(long, default_value = "afs")]
+        /// Remote banyan binary used by --sync-ssh.
+        #[arg(long, default_value = "banyan")]
         sync_remote_afs: String,
         /// Remote external key used by --sync-ssh.
         #[arg(long)]
@@ -426,8 +426,8 @@ enum Commands {
         volume: PathBuf,
         /// SSH destination in the form [user@]host:/absolute/replica/path.
         destination: String,
-        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
-        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/banyan")]
         remote_afs: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
@@ -460,8 +460,8 @@ enum Commands {
         source: String,
         /// Fresh local destination directory. It must not already exist.
         destination: PathBuf,
-        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
-        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/banyan")]
         remote_afs: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
@@ -485,8 +485,8 @@ enum Commands {
         /// [user@]host:/absolute/replica. Repeatable.
         #[arg(long)]
         replica: Vec<String>,
-        /// Path or command name for afs on the remote hosts. `$HOME/...` is expanded remotely.
-        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        /// Path or command name for banyan on the remote hosts. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/banyan")]
         remote_afs: String,
         /// External operator key path on the remote hosts. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
@@ -509,8 +509,8 @@ enum Commands {
         volume: PathBuf,
         /// SSH replica symlink in the form [user@]host:/absolute/replica/path.
         destination: String,
-        /// Path or command name for afs on the remote host. `$HOME/...` is expanded remotely.
-        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/banyan")]
         remote_afs: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
@@ -529,8 +529,8 @@ enum Commands {
         /// [user@]host:/absolute/replica. Repeatable.
         #[arg(long)]
         replica: Vec<String>,
-        /// Path or command name for afs on the remote hosts. `$HOME/...` is expanded remotely.
-        #[arg(long, default_value = "$HOME/.local/bin/afs")]
+        /// Path or command name for banyan on the remote hosts. `$HOME/...` is expanded remotely.
+        #[arg(long, default_value = "$HOME/.local/bin/banyan")]
         remote_afs: String,
         /// External operator key path on the remote hosts. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
@@ -789,7 +789,7 @@ fn main() -> Result<()> {
                 } else {
                     Volume::open_read_only_with_options(&volume, &options)?
                 };
-                agentfs::mount_readonly(std::sync::Arc::new(volume), worldline, &mountpoint)
+                banyan::mount_readonly(std::sync::Arc::new(volume), worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()))?;
             } else {
                 let volume = std::sync::Arc::new(Volume::open_with_options(&volume, &options)?);
@@ -809,7 +809,7 @@ fn main() -> Result<()> {
                         identity_file: sync_identity_file.as_deref(),
                         local_external_key: matches!(
                             options.key_source,
-                            agentfs::KeySource::External(_)
+                            banyan::KeySource::External(_)
                         ),
                     };
                     let unique: std::collections::BTreeSet<_> = sync_ssh.iter().collect();
@@ -986,7 +986,7 @@ fn main() -> Result<()> {
                     }
                     for warning in &degraded {
                         eprintln!(
-                            "agentfs: WARNING: synchronous replica unreachable at startup, degraded minority: {warning}"
+                            "banyan: WARNING: synchronous replica unreachable at startup, degraded minority: {warning}"
                         );
                     }
                     let coordinator = std::sync::Arc::new(SshReplicationCoordinator {
@@ -1017,7 +1017,7 @@ fn main() -> Result<()> {
                         }
                         if renewal_coordinator.renew().is_err() {
                             eprintln!(
-                                    "agentfs: synchronous replication lease renewal failed; further writes will be refused"
+                                    "banyan: synchronous replication lease renewal failed; further writes will be refused"
                                 );
                         }
                     }));
@@ -1037,7 +1037,7 @@ fn main() -> Result<()> {
                         identity_file: sync_identity_file.clone(),
                         local_external_key: matches!(
                             options.key_source,
-                            agentfs::KeySource::External(_)
+                            banyan::KeySource::External(_)
                         ),
                         membership: sync_ssh.clone(),
                         adopt_membership: adopt_sync_membership,
@@ -1052,7 +1052,7 @@ fn main() -> Result<()> {
                         );
                     }));
                 }
-                let mount_result = agentfs::mount_writable(volume, worldline, &mountpoint)
+                let mount_result = banyan::mount_writable(volume, worldline, &mountpoint)
                     .with_context(|| format!("mounting {}", mountpoint.display()));
                 if let Some((coordinator, shutdown)) = sync_shutdown {
                     // Clean shutdown only: stop renewing and release this
@@ -1305,7 +1305,7 @@ fn main() -> Result<()> {
                 .insert(POSIX_MODE_ATTR.to_string(), format!("{mode:o}"));
             write
                 .attrs
-                .insert("agentfs.posix.rdev".to_string(), rdev.to_string());
+                .insert("banyan.posix.rdev".to_string(), rdev.to_string());
             let tx = volume.create_entry(&worldline, write)?;
             println!("tx {tx}");
         }
@@ -1490,7 +1490,7 @@ fn main() -> Result<()> {
                     read_replication_membership(&path)?.as_ref(),
                 )
                 .into(),
-                agentfs_build: Some(env!("AGENTFS_BUILD_ID").to_owned()),
+                banyan_build: Some(env!("BANYAN_BUILD_ID").to_owned()),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1632,7 +1632,7 @@ fn main() -> Result<()> {
             reclaim_slabs,
         } => {
             let volume = open_volume(&volume, at, &options)?;
-            let report = volume.repair_derived_state(agentfs::RepairOptions { reclaim_slabs })?;
+            let report = volume.repair_derived_state(banyan::RepairOptions { reclaim_slabs })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Gc {
@@ -1644,7 +1644,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&volume.collect_garbage_with_options(
-                    agentfs::GcOptions {
+                    banyan::GcOptions {
                         force,
                         reclaim_history,
                         ..Default::default()
@@ -1659,7 +1659,7 @@ fn main() -> Result<()> {
         } => {
             if live {
                 if at.is_some() {
-                    return Err(agentfs::Error::InvalidInput(
+                    return Err(banyan::Error::InvalidInput(
                         "live backup does not accept --at (it snapshots the coordinated head)"
                             .into(),
                     )
@@ -1688,7 +1688,7 @@ fn main() -> Result<()> {
             watch,
         } => {
             if at.is_some() {
-                return Err(agentfs::Error::InvalidInput(
+                return Err(banyan::Error::InvalidInput(
                     "replicate does not accept --at (replicas track the source head)".into(),
                 )
                 .into());
@@ -1728,7 +1728,7 @@ fn main() -> Result<()> {
             watch,
         } => {
             if at.is_some() {
-                return Err(agentfs::Error::InvalidInput(
+                return Err(banyan::Error::InvalidInput(
                     "replicate-ssh does not accept --at (replicas track the source head)".into(),
                 )
                 .into());
@@ -1773,7 +1773,7 @@ fn main() -> Result<()> {
             identity_file,
         } => {
             if at.is_some() {
-                return Err(agentfs::Error::InvalidInput(
+                return Err(banyan::Error::InvalidInput(
                     "restore-ssh does not accept --at (restores track the published replica head)"
                         .into(),
                 )
@@ -1807,7 +1807,7 @@ fn main() -> Result<()> {
             adopt_membership,
         } => {
             if at.is_some() {
-                return Err(agentfs::Error::InvalidInput(
+                return Err(banyan::Error::InvalidInput(
                     "failover-ssh does not accept --at (it promotes the agreed replica head)"
                         .into(),
                 )
@@ -2034,7 +2034,7 @@ fn main() -> Result<()> {
                 // unbound source volume is expected to already use.
                 let volume = open_volume(&volume, at, &VolumeOpenOptions::default())?;
                 let Some(path) = key_file.as_ref() else {
-                    return Err(agentfs::Error::InvalidInput(
+                    return Err(banyan::Error::InvalidInput(
                         "migrate-key requires --key-file for the external destination".into(),
                     )
                     .into());
@@ -2116,17 +2116,17 @@ struct VolumeInspection {
     /// transition behind its effective (new) set.
     #[serde(default)]
     replication_membership_recorded: Option<serde_json::Value>,
-    /// afs build id of the binary that answered this inspection
-    /// (`agentfs-vX.Y.Z` on gated builds, `unreleased` in dev). Older
+    /// banyan build id of the binary that answered this inspection
+    /// (`banyan-vX.Y.Z` on gated builds, `unreleased` in dev). Older
     /// binaries do not emit it — `None` means "pre-negotiation peer".
     #[serde(default)]
-    agentfs_build: Option<String>,
+    banyan_build: Option<String>,
 }
 
 #[derive(Serialize)]
 struct DoctorCliReport {
     #[serde(flatten)]
-    inner: agentfs::DoctorReport,
+    inner: banyan::DoctorReport,
     /// Some(true) when a live writer holds the volume lock, Some(false)
     /// when the lock was free, None when it could not be probed.
     writer_locked: Option<bool>,
@@ -2733,7 +2733,7 @@ fn ssh_command_inner(
 /// Select the SSH client executable. This lets the integration harness inject
 /// an isolated loopback client when a hermetic runner replaces PATH.
 fn ssh_program() -> std::ffi::OsString {
-    std::env::var_os("AGENTFS_SSH_BINARY").unwrap_or_else(|| "ssh".into())
+    std::env::var_os("BANYAN_SSH_BINARY").unwrap_or_else(|| "ssh".into())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3531,7 +3531,7 @@ fn ssh_control_directory() -> Result<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let uid = unsafe { libc::geteuid() };
-    let directory = runtime.join(format!("agentfs-sync-{uid}"));
+    let directory = runtime.join(format!("banyan-sync-{uid}"));
     match fs::create_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -4056,8 +4056,8 @@ fn validate_sync_quorum(replicas: usize, quorum: Option<usize>) -> Result<usize>
 }
 
 impl SshReplicationCoordinator {
-    fn fenced_error() -> agentfs::Error {
-        agentfs::Error::InvalidInput(
+    fn fenced_error() -> banyan::Error {
+        banyan::Error::InvalidInput(
             "synchronous replication lease lost (another writer may hold the replica set); refusing further writes"
                 .into(),
         )
@@ -4201,7 +4201,7 @@ impl SshReplicationCoordinator {
 }
 
 impl ReplicationCoordinator for SshReplicationCoordinator {
-    fn prepare(&self, frame: &ReplicationFrame) -> agentfs::Result<()> {
+    fn prepare(&self, frame: &ReplicationFrame) -> banyan::Result<()> {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
@@ -4226,7 +4226,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
                     reply,
                 });
             }
-            return Err(agentfs::Error::InvalidInput(format!(
+            return Err(banyan::Error::InvalidInput(format!(
                 "SSH replication prepare failed ({prepared} of {} replicas prepared, quorum {}): {}",
                 self.slots
                     .lock()
@@ -4239,7 +4239,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         Ok(())
     }
 
-    fn commit(&self, tx: u64) -> agentfs::Result<()> {
+    fn commit(&self, tx: u64) -> banyan::Result<()> {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
@@ -4252,7 +4252,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
             // build on the diverged head only deepens a split this writer
             // can no longer reconcile.
             self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-            return Err(agentfs::Error::InvalidInput(format!(
+            return Err(banyan::Error::InvalidInput(format!(
                 "SSH replication commit failed ({committed} of {} replicas committed, quorum {}): {}",
                 self.slots
                     .lock()
@@ -4265,7 +4265,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
         Ok(())
     }
 
-    fn renew(&self) -> agentfs::Result<()> {
+    fn renew(&self) -> banyan::Result<()> {
         if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Self::fenced_error());
         }
@@ -4368,7 +4368,7 @@ fn attempt_replica_reintegration(
         return Err(error);
     }
     eprintln!(
-        "agentfs: synchronous replica {destination} reintegrated; catching up from journal frames"
+        "banyan: synchronous replica {destination} reintegrated; catching up from journal frames"
     );
     let result = stream_replica_catch_up(volume, &endpoint, destination, config, shutdown);
     if result.is_err() {
@@ -4416,7 +4416,7 @@ fn stream_replica_catch_up(
                 ));
             }
             eprintln!(
-                "agentfs: synchronous replica {destination} caught up at tx {head}; fully live"
+                "banyan: synchronous replica {destination} caught up at tx {head}; fully live"
             );
             return Ok(());
         }
@@ -4548,7 +4548,7 @@ fn reintegration_loop(
                 &shutdown,
             ) {
                 eprintln!(
-                    "agentfs: synchronous replica {destination} reintegration failed (retrying): {error:#}"
+                    "banyan: synchronous replica {destination} reintegration failed (retrying): {error:#}"
                 );
             }
         }
@@ -4679,7 +4679,7 @@ enum ReplicaStartup {
 }
 
 /// Lightweight transport probe for a synchronous replica: proves the ssh
-/// route works, the remote `afs` binary is executable, and the destination
+/// route works, the remote `banyan` binary is executable, and the destination
 /// is a real volume directory. Mount startup uses this to distinguish a
 /// transport-unreachable replica (degradable in quorum mode) from a
 /// reachable-but-inconsistent one (always fail-closed).
@@ -4689,11 +4689,11 @@ fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>)
     let q_path = shell_quote(&remote.path);
     let preflight = format!(
         "set -e; \
-         if ! {afs} --version >/dev/null 2>&1; then echo 'remote afs is not executable' >&2; exit 40; fi; \
+         if ! {banyan} --version >/dev/null 2>&1; then echo 'remote banyan is not executable' >&2; exit 40; fi; \
          if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
          if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
          test -f {path}/VOLUME",
-        afs = remote_afs_command,
+        banyan = remote_afs_command,
         path = q_path,
     );
     let mut ssh = ssh_command(
@@ -4757,13 +4757,13 @@ fn check_sync_replica_claim(
     Ok(())
 }
 
-/// Parse `(major, minor, patch)` out of an afs build id of the form
-/// `agentfs-vX.Y.Z` (anything before/after the `vX.Y.Z` core is ignored).
+/// Parse `(major, minor, patch)` out of an banyan build id of the form
+/// `banyan-vX.Y.Z` (anything before/after the `vX.Y.Z` core is ignored).
 /// Non-release ids ("unreleased", custom tags) return `None` — an
 /// incomparable build never constrains adoption, so dev workflows are
 /// not fenced by the upgrade-order check.
-fn parse_agentfs_build_version(build: &str) -> Option<(u64, u64, u64)> {
-    let start = build.find("agentfs-v")? + "agentfs-v".len();
+fn parse_banyan_build_version(build: &str) -> Option<(u64, u64, u64)> {
+    let start = build.find("banyan-v")? + "banyan-v".len();
     let mut nums = build[start..]
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty());
@@ -4777,20 +4777,20 @@ fn parse_agentfs_build_version(build: &str) -> Option<(u64, u64, u64)> {
     Some((component()?, component()?, component()?))
 }
 
-/// Upgrade-order rule, enforced: a member served by a strictly newer afs
+/// Upgrade-order rule, enforced: a member served by a strictly newer banyan
 /// build may carry protocol or reconcile semantics this binary cannot
 /// assume — adopting it under an older coordinator is exactly the
 /// inverted order the v0.1.146 lagging+residue drill documented. Refuse
 /// fast, naming both builds, the member's replication state, and the
 /// order that resolves it. Older, equal, or pre-negotiation peers
-/// (no `agentfs_build`) keep today's adoption behaviour — every
+/// (no `banyan_build`) keep today's adoption behaviour — every
 /// v0.1.148↔v0.1.146 pair already proven keeps working.
 fn refuse_newer_sync_peer(
     inspection: &VolumeInspection,
     member: &str,
     source_head_tx: Option<u64>,
 ) -> Result<()> {
-    refuse_newer_sync_peer_with_local(inspection, member, source_head_tx, env!("AGENTFS_BUILD_ID"))
+    refuse_newer_sync_peer_with_local(inspection, member, source_head_tx, env!("BANYAN_BUILD_ID"))
 }
 
 fn refuse_newer_sync_peer_with_local(
@@ -4799,12 +4799,12 @@ fn refuse_newer_sync_peer_with_local(
     source_head_tx: Option<u64>,
     local_build: &str,
 ) -> Result<()> {
-    let Some(peer_build) = inspection.agentfs_build.as_deref() else {
+    let Some(peer_build) = inspection.banyan_build.as_deref() else {
         return Ok(());
     };
     let (Some(peer), Some(local)) = (
-        parse_agentfs_build_version(peer_build),
-        parse_agentfs_build_version(local_build),
+        parse_banyan_build_version(peer_build),
+        parse_banyan_build_version(local_build),
     ) else {
         return Ok(());
     };
@@ -4813,7 +4813,7 @@ fn refuse_newer_sync_peer_with_local(
             .map(|tx| format!(" vs source head {tx}"))
             .unwrap_or_default();
         return Err(anyhow!(
-            "synchronous replica {member} is served by afs build {peer_build} (newer than local {local_build}); adopting a member managed by a newer build is refused — upgrade the local afs to at least {peer_build} first, or re-point the member at a <= local agent (member state: last_tx {} prepared {:?}{head})",
+            "synchronous replica {member} is served by banyan build {peer_build} (newer than local {local_build}); adopting a member managed by a newer build is refused — upgrade the local banyan to at least {peer_build} first, or re-point the member at a <= local agent (member state: last_tx {} prepared {:?}{head})",
             inspection.last_tx,
             inspection.prepared_replication_tx,
         ));
@@ -5094,7 +5094,7 @@ fn ssh_capability_probe_script(base: &str) -> String {
     let base = shell_quote(base);
     format!(
         "set -e; \
-         probe={base}/.agentfs-capability.$$; \
+         probe={base}/.banyan-capability.$$; \
          trap 'rm -f -- \"$probe\" \"$probe.copy\" \"$probe.moved\" \"$probe.link\" \"$probe.link2\" \"$probe.lock\"' EXIT; \
          printf probe > \"$probe\"; \
          cp --reflink=auto -p -- \"$probe\" \"$probe.copy\"; \
@@ -5431,7 +5431,7 @@ fn status_ssh_command(
         .canonicalize()
         .with_context(|| format!("canonicalizing {}", volume.display()))?;
     if !volume.join("VOLUME").is_file() {
-        return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
+        return Err(banyan::Error::NotVolume(volume.display().to_string()).into());
     }
     let source_identity = volume_identity_at(&volume)?;
     let source = Volume::open_read_only_with_options(&volume, options)?;
@@ -5440,18 +5440,18 @@ fn status_ssh_command(
     drop(source);
 
     let remote = parse_ssh_destination(destination)?;
-    let generation_base = format!("{}.agentfs-generations", remote.path);
+    let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
     let remote_afs_command = shell_quote_remote(remote_afs);
     let preflight = format!(
-        "if ! {afs} --version >/dev/null 2>&1; then \
-           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+        "if ! {banyan} --version >/dev/null 2>&1; then \
+           echo 'remote banyan is not executable or does not support --version' >&2; exit 40; \
          fi; \
          if [ ! -L {dest} ]; then \
            echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
          fi; \
          readlink -- {dest}",
-        afs = remote_afs_command,
+        banyan = remote_afs_command,
         dest = q_remote_path,
     );
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
@@ -5594,11 +5594,11 @@ fn observe_failover_replica(
     let q_path = shell_quote(&remote.path);
     let preflight = format!(
         "set -e; \
-         if ! {afs} --version >/dev/null 2>&1; then echo 'remote afs is not executable' >&2; exit 40; fi; \
+         if ! {banyan} --version >/dev/null 2>&1; then echo 'remote banyan is not executable' >&2; exit 40; fi; \
          if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
          if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
          test -f {path}/VOLUME",
-        afs = remote_afs_command,
+        banyan = remote_afs_command,
         path = q_path,
     );
     let mut ssh = ssh_command(
@@ -5694,7 +5694,7 @@ struct SyncReplicaStatus {
     ahead_transactions: Option<u64>,
     same_height_divergent: Option<bool>,
     verified_chunks: Option<usize>,
-    agentfs_build: Option<String>,
+    banyan_build: Option<String>,
     error: Option<String>,
 }
 
@@ -5771,7 +5771,7 @@ fn sync_replica_status(
                 inspection.last_tx == source_tx && inspection.state_digest != source_digest,
             ),
             verified_chunks: Some(health.verified_chunks),
-            agentfs_build: inspection.agentfs_build.clone(),
+            banyan_build: inspection.banyan_build.clone(),
             error: None,
         },
         Err(error) => SyncReplicaStatus {
@@ -5789,7 +5789,7 @@ fn sync_replica_status(
             ahead_transactions: None,
             same_height_divergent: None,
             verified_chunks: None,
-            agentfs_build: None,
+            banyan_build: None,
             error: Some(format!("{error:#}")),
         },
     }
@@ -6012,7 +6012,7 @@ fn failover_ssh_command(
     // holds; a failed write aborts the failover before promotion (the
     // epoch claims are safe-direction and a retry reclaims).
     {
-        let marker = volume.join(agentfs::REPLICATION_FENCED_FILE);
+        let marker = volume.join(banyan::REPLICATION_FENCED_FILE);
         let mut file = fs::File::create(&marker).with_context(|| {
             format!(
                 "writing failover fence marker {} (failover aborted before promotion; rerun to retry)",
@@ -6047,7 +6047,7 @@ fn failover_ssh_command(
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let staging = parent.join(format!(
-        ".{}.agentfs-failover-tmp-{}-{unique_suffix}",
+        ".{}.banyan-failover-tmp-{}-{unique_suffix}",
         leaf.to_string_lossy(),
         std::process::id()
     ));
@@ -6179,7 +6179,7 @@ fn restore_ssh_command(
         ));
     }
 
-    let generation_base = format!("{}.agentfs-generations", remote.path);
+    let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
     let remote_afs_command = shell_quote_remote(remote_afs);
     let preflight = format!(
@@ -6188,14 +6188,14 @@ fn restore_ssh_command(
              echo \"missing remote command: $cmd\" >&2; exit 40; \
            fi; \
          done; \
-         if ! {afs} --version >/dev/null 2>&1; then \
-           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+         if ! {banyan} --version >/dev/null 2>&1; then \
+           echo 'remote banyan is not executable or does not support --version' >&2; exit 40; \
          fi; \
          if [ ! -L {dest} ]; then \
            echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
          fi; \
          readlink -- {dest}",
-        afs = remote_afs_command,
+        banyan = remote_afs_command,
         dest = q_remote_path,
     );
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
@@ -6224,7 +6224,7 @@ fn restore_ssh_command(
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let staging = parent.join(format!(
-        ".{}.agentfs-restore-tmp-{}-{unique}",
+        ".{}.banyan-restore-tmp-{}-{unique}",
         leaf.to_string_lossy(),
         std::process::id()
     ));
@@ -6356,12 +6356,12 @@ fn replicate_ssh_command(
         .canonicalize()
         .with_context(|| format!("canonicalizing {}", volume.display()))?;
     if !volume.join("VOLUME").is_file() {
-        return Err(agentfs::Error::NotVolume(volume.display().to_string()).into());
+        return Err(banyan::Error::NotVolume(volume.display().to_string()).into());
     }
 
     let source_identity = volume_identity_at(&volume)?;
 
-    let generation_base = format!("{}.agentfs-generations", destination.path);
+    let generation_base = format!("{}.banyan-generations", destination.path);
     let q_destination = shell_quote(&destination.path);
     let q_generation_base = shell_quote(&generation_base);
     let remote_afs_command = shell_quote_remote(remote_afs);
@@ -6375,15 +6375,15 @@ fn replicate_ssh_command(
              echo \"missing remote command: $cmd\" >&2; exit 40; \
            fi; \
          done; \
-         if ! {afs} --version >/dev/null 2>&1; then \
-           echo 'remote afs is not executable or does not support --version' >&2; exit 40; \
+         if ! {banyan} --version >/dev/null 2>&1; then \
+           echo 'remote banyan is not executable or does not support --version' >&2; exit 40; \
          fi; \
          if [ -e {dest} ] && [ ! -L {dest} ]; then \
            echo 'destination exists and is not a managed symlink' >&2; exit 41; \
          fi; \
          if [ -L {dest} ]; then readlink -- {dest}; fi",
         dest = q_destination,
-        afs = remote_afs_command
+        banyan = remote_afs_command
     );
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &preflight);
     let output = run_output(&mut ssh, "remote destination preflight")?;
@@ -6441,7 +6441,7 @@ fn replicate_ssh_command(
         };
         match (source_identity.as_deref(), remote_matches_source) {
             (Some(source), Some(remote)) => {
-                let expected = format!("agentfs-volume-id-v1:{source}\n");
+                let expected = format!("banyan-volume-id-v1:{source}\n");
                 if remote != expected.as_bytes() {
                     return Err(anyhow!(
                         "remote replica lineage identity does not match the source volume (or is malformed)"
@@ -6450,7 +6450,7 @@ fn replicate_ssh_command(
             }
             (None, Some(_)) => {
                 return Err(anyhow!(
-                    "remote replica has a lineage identity but the source volume does not; run `afs adopt-volume-id` on the source after reconciling lineage"
+                    "remote replica has a lineage identity but the source volume does not; run `banyan adopt-volume-id` on the source after reconciling lineage"
                 ));
             }
             (Some(_), None) => {
@@ -6666,10 +6666,10 @@ fn replicate_ssh_command(
     // are fixed-width `<tx>-<sequence>` lowercase hex, so C-locale lexical
     // comparison is also quiesced-generation order. An older verified
     // generation can publish first, but never overwrite a newer one.
-    let temp_link = format!("{}.agentfs-link.{}", destination.path, std::process::id());
+    let temp_link = format!("{}.banyan-link.{}", destination.path, std::process::id());
     let publish_identity = source_identity
         .as_deref()
-        .map(|identity| format!("agentfs-volume-id-v1:{identity}"));
+        .map(|identity| format!("banyan-volume-id-v1:{identity}"));
     let publish = ssh_publish_script(
         &generation_base,
         &destination.path,
@@ -6720,7 +6720,7 @@ fn open_volume(
     path: &Path,
     at: Option<u64>,
     options: &VolumeOpenOptions,
-) -> agentfs::Result<Volume> {
+) -> banyan::Result<Volume> {
     if let Some(tx) = at {
         Volume::open_at_with_options(path, tx, options)
     } else {
@@ -6732,7 +6732,7 @@ fn open_read_volume(
     path: &Path,
     at: Option<u64>,
     options: &VolumeOpenOptions,
-) -> agentfs::Result<Volume> {
+) -> banyan::Result<Volume> {
     if let Some(tx) = at {
         Volume::open_at_with_options(path, tx, options)
     } else {
@@ -6929,7 +6929,7 @@ fn erasure_encode_file(
 ) -> Result<serde_json::Value> {
     let file = fs::File::open(input).with_context(|| format!("reading {}", input.display()))?;
     let bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
-    let coded = agentfs::erasure_encode(&bytes, data, parity)?;
+    let coded = banyan::erasure_encode(&bytes, data, parity)?;
     fs::create_dir_all(output)?;
     for (index, shard) in coded.shards.iter().enumerate() {
         write_file_atomically(&erasure_shard_path(output, index), shard)?;
@@ -7012,7 +7012,7 @@ fn erasure_decode_file(input: &Path, output: &Path) -> Result<serde_json::Value>
         };
         shards.push(shard);
     }
-    let bytes = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
+    let bytes = banyan::erasure_decode(&shards, manifest.data, manifest.original_len)?;
     let digest = blake3::hash(&bytes).to_hex().to_string();
     if digest != manifest.blake3 {
         return Err(anyhow!(
@@ -8163,17 +8163,17 @@ fn erasure_layout_total(manifest: &ErasureManifest) -> Option<usize> {
 /// Reject any site-relative path that could escape the tree: empty,
 /// absolute, containing `..`, backslashes, or control characters. Applied
 /// Env-gated crash fault injection for erasure transport testing: when
-/// `AGENTFS_ERASURE_FAULT` equals `point`, the process dies as if kill -9
+/// `BANYAN_ERASURE_FAULT` equals `point`, the process dies as if kill -9
 /// arrived at that exact moment, leaving whatever partial on-disk state a
 /// real crash would leave. Off by default and unreachable in normal
 /// operation — the variable must be set explicitly, and only tests set it.
 fn erasure_fault_armed(point: &str) -> bool {
-    std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(point)
+    std::env::var("BANYAN_ERASURE_FAULT").ok().as_deref() == Some(point)
 }
 
 fn erasure_fault(point: &str) {
     #[cfg(test)]
-    if std::env::var("AGENTFS_TEST_PAUSE").as_deref() == Ok(point) {
+    if std::env::var("BANYAN_TEST_PAUSE").as_deref() == Ok(point) {
         use std::io::{Read, Write};
         static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if PAUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -8189,10 +8189,10 @@ fn erasure_fault(point: &str) {
     }
     // `<point>-slow` pauses instead of dying: a deterministic in-flight
     // window so a concurrent gather can be observed mid-spread.
-    // `AGENTFS_ERASURE_FAULT_SLEEP_MS` overrides the pause for scenarios
+    // `BANYAN_ERASURE_FAULT_SLEEP_MS` overrides the pause for scenarios
     // (zombie-resume) that need the suspension to outlast a takeover.
-    if std::env::var("AGENTFS_ERASURE_FAULT").ok().as_deref() == Some(&format!("{point}-slow")) {
-        let ms = std::env::var("AGENTFS_ERASURE_FAULT_SLEEP_MS")
+    if std::env::var("BANYAN_ERASURE_FAULT").ok().as_deref() == Some(&format!("{point}-slow")) {
+        let ms = std::env::var("BANYAN_ERASURE_FAULT_SLEEP_MS")
             .ok()
             .and_then(|v| v.replace('_', "").parse::<u64>().ok())
             .unwrap_or(1_500);
@@ -8202,7 +8202,7 @@ fn erasure_fault(point: &str) {
 
 /// Scan-fault injection (env-gated, off by default): makes this
 /// process's site listings lie the way a broken or non-converged store
-/// could. `AGENTFS_ERASURE_SCAN_FAULT` syntax: `<mode>[@<site-substr>]`
+/// could. `BANYAN_ERASURE_SCAN_FAULT` syntax: `<mode>[@<site-substr>]`
 /// where mode is `hide:<substr>` (drop names containing it),
 /// `hide-ge:<epoch>` (drop coordination/manifest names at epochs >= it),
 /// or `hide-ge-after:<calls>:<epoch>` (same, starting after N list
@@ -8211,7 +8211,7 @@ fn erasure_fault(point: &str) {
 /// substring, so evidence can be visible on a strict subset of sites.
 fn erasure_scan_fault_filter(site_describe: &str, names: Vec<String>) -> Vec<String> {
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Ok(raw) = std::env::var("AGENTFS_ERASURE_SCAN_FAULT") else {
+    let Ok(raw) = std::env::var("BANYAN_ERASURE_SCAN_FAULT") else {
         return names;
     };
     if raw.is_empty() {
@@ -8533,7 +8533,7 @@ fn list_site_manifests(site: &ErasureSite) -> Result<SiteManifestScan> {
             }
             Err(_) => {
                 eprintln!(
-                    "agentfs: WARNING: unparseable manifest object manifest/{name} on {}; treating as unverifiable evidence",
+                    "banyan: WARNING: unparseable manifest object manifest/{name} on {}; treating as unverifiable evidence",
                     site.describe()
                 );
                 unreadable.push(name.clone());
@@ -8643,7 +8643,7 @@ fn erasure_writer_id() -> String {
         std::thread::current().id()
     );
     let digest = blake3::hash(seed.as_bytes()).to_hex().to_string();
-    format!("afs-{}-{}", std::process::id(), &digest[..8])
+    format!("banyan-{}-{}", std::process::id(), &digest[..8])
 }
 
 fn erasure_lease_rel(writer: &str) -> String {
@@ -8765,13 +8765,13 @@ fn erasure_now_unix_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     // Fault-injection hook (env-gated, off by default):
-    // `AGENTFS_ERASURE_CLOCK_RATE=num/den` makes this process's clock
+    // `BANYAN_ERASURE_CLOCK_RATE=num/den` makes this process's clock
     // advance at a rational rate relative to real time — the rate-skew
     // half of the ratchet bound (a peer too slow to ratchet inside its
     // freeze window looks dead; too fast is just eager). The simulated
     // clock starts at real time when the process starts and drifts from
     // there.
-    let now = match std::env::var("AGENTFS_ERASURE_CLOCK_RATE")
+    let now = match std::env::var("BANYAN_ERASURE_CLOCK_RATE")
         .ok()
         .and_then(|raw| {
             raw.split_once('/').and_then(|(num, den)| {
@@ -8784,20 +8784,20 @@ fn erasure_now_unix_ms() -> u64 {
         Some((num, den)) => {
             let epoch = *EPOCH.get_or_init(|| now);
             let drift = now.saturating_sub(epoch).saturating_mul(num) / den;
-            // `AGENTFS_ERASURE_CLOCK_REVERSE=1` runs the rate backwards:
+            // `BANYAN_ERASURE_CLOCK_REVERSE=1` runs the rate backwards:
             // a clock that loses time across a lease renewal — its
             // deadlines regress, so the ratchet evidence it leaves is
             // neither live-looking nor provably frozen.
-            if std::env::var("AGENTFS_ERASURE_CLOCK_REVERSE")
+            if std::env::var("BANYAN_ERASURE_CLOCK_REVERSE")
                 .ok()
                 .as_deref()
                 == Some("1")
             {
                 epoch.saturating_sub(drift)
-            // `AGENTFS_ERASURE_CLOCK_OSCILLATE_MS=P` alternates the
+            // `BANYAN_ERASURE_CLOCK_OSCILLATE_MS=P` alternates the
             // drift's sign every P real milliseconds — repeated
             // forward/backward steps across every wait and renewal.
-            } else if let Some(period) = std::env::var("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS")
+            } else if let Some(period) = std::env::var("BANYAN_ERASURE_CLOCK_OSCILLATE_MS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|p| *p > 0)
@@ -8813,9 +8813,9 @@ fn erasure_now_unix_ms() -> u64 {
         }
         None => now,
     };
-    // Second fault hook: `AGENTFS_ERASURE_CLOCK_SKEW_MS` applies a fixed
+    // Second fault hook: `BANYAN_ERASURE_CLOCK_SKEW_MS` applies a fixed
     // offset on top of the (possibly rate-shifted) clock.
-    match std::env::var("AGENTFS_ERASURE_CLOCK_SKEW_MS")
+    match std::env::var("BANYAN_ERASURE_CLOCK_SKEW_MS")
         .ok()
         .and_then(|raw| raw.parse::<i64>().ok())
     {
@@ -8830,17 +8830,17 @@ fn erasure_now_unix_ms() -> u64 {
 /// tell "the scan sees what I wrote" from "the scan is replaying an
 /// older view that happens to reuse the name".
 /// Env-gated fault hooks modelling a site that survives power loss with
-/// a torn object or a lost rename: `AGENTFS_ERASURE_TEAR=<substr>[@site]`
+/// a torn object or a lost rename: `BANYAN_ERASURE_TEAR=<substr>[@site]`
 /// truncates each matching committed object to half its length, and
-/// `AGENTFS_ERASURE_LOST=<substr>[@site]` removes it outright. Applied
+/// `BANYAN_ERASURE_LOST=<substr>[@site]` removes it outright. Applied
 /// after the write completes, so the object exists exactly as a
 /// power-cut store could return it: name present, contents partial or
 /// the directory entry gone. Local sites only — a remote host runs the
 /// same atomic-write discipline, so the protocol response is identical.
 fn erasure_powercut_hook(site: &str, relative: &str, path: &std::path::Path) {
     for (env, tear) in [
-        ("AGENTFS_ERASURE_TEAR", true),
-        ("AGENTFS_ERASURE_LOST", false),
+        ("BANYAN_ERASURE_TEAR", true),
+        ("BANYAN_ERASURE_LOST", false),
     ] {
         let Ok(spec) = std::env::var(env) else {
             continue;
@@ -10188,7 +10188,7 @@ fn erasure_arbitrate(
 /// Whether a recomputed encode still matches the digests a planned
 /// manifest declares (same shard count, every shard hashing to its
 /// planned digest).
-fn erasure_coded_matches_plan(coded: &agentfs::ErasureCoded, digests: &[String]) -> bool {
+fn erasure_coded_matches_plan(coded: &banyan::ErasureCoded, digests: &[String]) -> bool {
     coded.shards.len() == digests.len()
         && coded
             .shards
@@ -10344,7 +10344,7 @@ fn erasure_spread_inner(
         let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         let file_bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
         bytes += file_bytes.len() as u64;
-        let coded = agentfs::erasure_encode(&file_bytes, data, parity)?;
+        let coded = banyan::erasure_encode(&file_bytes, data, parity)?;
         let manifest = ErasureManifest {
             version: 1,
             data,
@@ -10540,7 +10540,7 @@ fn erasure_spread_inner(
         let (_, path) = &files[file_index];
         let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         let file_bytes = read_bounded(file, MAX_ERASURE_INPUT_BYTES)?;
-        let coded = agentfs::erasure_encode(&file_bytes, data, parity)?;
+        let coded = banyan::erasure_encode(&file_bytes, data, parity)?;
         // The encode is recomputed from a fresh read; if the input
         // changed since preflight, the recomputed shards no longer match
         // the planned manifest's digests. Refuse before any shard lands
@@ -10680,7 +10680,7 @@ fn gather_manifest_names(sites: &[Option<(usize, ErasureSite)>]) -> Result<Gathe
             }
             Err(error) => {
                 eprintln!(
-                    "agentfs: WARNING: erasure site {} (shard index {index}) unreachable, treated as lost: {error:#}",
+                    "banyan: WARNING: erasure site {} (shard index {index}) unreachable, treated as lost: {error:#}",
                     site.describe()
                 );
                 unreachable.push(site.describe());
@@ -10949,7 +10949,7 @@ fn erasure_prune_publishable(
     if shards.iter().filter(|shard| shard.is_some()).count() < manifest.data {
         return None;
     }
-    match agentfs::erasure_decode(&shards, manifest.data, manifest.original_len) {
+    match banyan::erasure_decode(&shards, manifest.data, manifest.original_len) {
         Ok(bytes) if blake3::hash(&bytes).to_hex().to_string() == manifest.blake3 => {
             Some(accepted_names)
         }
@@ -11636,7 +11636,7 @@ fn erasure_gather_sites(
             // generation merely by out-epoching it.
             let Some(total) = erasure_layout_total(manifest) else {
                 eprintln!(
-                    "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) declares impossible shard counts data={} parity={}; ignoring it",
+                    "banyan: WARNING: manifest for {relative} at epoch {} (writer {:?}) declares impossible shard counts data={} parity={}; ignoring it",
                     locations[index].0, manifest.writer, manifest.data, manifest.parity
                 );
                 continue;
@@ -11661,7 +11661,7 @@ fn erasure_gather_sites(
                 // displaced. Refuse the file until the sites return or
                 // an operator prunes the residue.
                 eprintln!(
-                    "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) is visible on {replication} of the reachable sites with data={} but the strongest replicated claim requires {}, and {unreachable_count} site(s) are unreachable — cannot prove this generation never committed; refusing to fall through to an older one",
+                    "banyan: WARNING: manifest for {relative} at epoch {} (writer {:?}) is visible on {replication} of the reachable sites with data={} but the strongest replicated claim requires {}, and {unreachable_count} site(s) are unreachable — cannot prove this generation never committed; refusing to fall through to an older one",
                     locations[index].0, manifest.writer, manifest.data, required
                 );
                 files_incomplete += 1;
@@ -11669,13 +11669,13 @@ fn erasure_gather_sites(
                 continue 'file;
             }
             eprintln!(
-                "agentfs: WARNING: manifest for {relative} at epoch {} (writer {:?}) claims quorum on {replication} site(s) with data={} but the strongest replicated claim requires {}; ignoring it",
+                "banyan: WARNING: manifest for {relative} at epoch {} (writer {:?}) claims quorum on {replication} site(s) with data={} but the strongest replicated claim requires {}; ignoring it",
                 locations[index].0, manifest.writer, manifest.data, required
             );
         }
         let Some((winner_epoch, manifest, total)) = winner else {
             eprintln!(
-                "agentfs: WARNING: {relative} has no manifest content committed on enough sites (in-flight or orphaned spread); skipping"
+                "banyan: WARNING: {relative} has no manifest content committed on enough sites (in-flight or orphaned spread); skipping"
             );
             files_incomplete += 1;
             files_blocked.push(relative.clone());
@@ -11691,7 +11691,7 @@ fn erasure_gather_sites(
         if let Some(index) = hidden {
             let (epoch, writer, _, entry) = &locations[*index];
             eprintln!(
-                "agentfs: WARNING: manifest object {} for {relative} at epoch {epoch} (writer {writer:?}) is listed but unreadable and orders above the readable winner — cannot arbitrate the generation; skipping",
+                "banyan: WARNING: manifest object {} for {relative} at epoch {epoch} (writer {writer:?}) is listed but unreadable and orders above the readable winner — cannot arbitrate the generation; skipping",
                 entry.name
             );
             files_incomplete += 1;
@@ -11706,7 +11706,7 @@ fn erasure_gather_sites(
             if let Some(shadow) = shadow {
                 if erasure_manifest_key(shadow) != winner_key {
                     eprintln!(
-                        "agentfs: WARNING: divergent manifest for {relative} at epoch {epoch} shadowed by epoch {winner_epoch} (writer {:?}); ignoring it",
+                        "banyan: WARNING: divergent manifest for {relative} at epoch {epoch} shadowed by epoch {winner_epoch} (writer {:?}); ignoring it",
                         shadow.writer
                     );
                 }
@@ -11716,7 +11716,7 @@ fn erasure_gather_sites(
             // A per-file refusal, not a gather abort: one unreadable or
             // forged winner must not zero output for every other file.
             eprintln!(
-                "agentfs: WARNING: unsupported erasure manifest version {} for {relative}; skipping",
+                "banyan: WARNING: unsupported erasure manifest version {} for {relative}; skipping",
                 manifest.version
             );
             files_incomplete += 1;
@@ -11730,7 +11730,7 @@ fn erasure_gather_sites(
         let required = manifest.data.max(floor);
         if winner_sites < required {
             eprintln!(
-                "agentfs: WARNING: {relative} manifest committed on only {winner_sites} of {required} required sites (in-flight or orphaned spread); skipping",
+                "banyan: WARNING: {relative} manifest committed on only {winner_sites} of {required} required sites (in-flight or orphaned spread); skipping",
             );
             files_incomplete += 1;
             files_blocked.push(relative.clone());
@@ -11772,7 +11772,7 @@ fn erasure_gather_sites(
                 match site.object_size(&shard_rel) {
                     Ok(Some(size)) if size != manifest.shard_len as u64 => {
                         eprintln!(
-                            "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                            "banyan: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
                             site.describe()
                         );
                         continue;
@@ -11790,7 +11790,7 @@ fn erasure_gather_sites(
                                     != manifest.shard_digests[index]);
                         if corrupt {
                             eprintln!(
-                                "agentfs: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
+                                "banyan: WARNING: corrupt shard {index} for {relative} on site {}; treating as lost",
                                 site.describe()
                             );
                         } else {
@@ -11800,7 +11800,7 @@ fn erasure_gather_sites(
                     Ok(None) => {}
                     Err(error) => {
                         eprintln!(
-                            "agentfs: WARNING: shard {index} for {relative} unreadable on site {}; treating as lost: {error:#}",
+                            "banyan: WARNING: shard {index} for {relative} unreadable on site {}; treating as lost: {error:#}",
                             site.describe()
                         );
                     }
@@ -11813,14 +11813,14 @@ fn erasure_gather_sites(
         let available = shards.iter().filter(|shard| shard.is_some()).count();
         if available < manifest.data {
             eprintln!(
-                "agentfs: WARNING: cannot reconstruct {relative}: only {available} of {} required shards survive; skipping",
+                "banyan: WARNING: cannot reconstruct {relative}: only {available} of {} required shards survive; skipping",
                 manifest.data
             );
             files_incomplete += 1;
             files_blocked.push(relative.clone());
             continue;
         }
-        let reconstructed = agentfs::erasure_decode(&shards, manifest.data, manifest.original_len)?;
+        let reconstructed = banyan::erasure_decode(&shards, manifest.data, manifest.original_len)?;
         let digest = blake3::hash(&reconstructed).to_hex().to_string();
         if digest != manifest.blake3 {
             // A quorum-winning manifest that fails verification is
@@ -11828,7 +11828,7 @@ fn erasure_gather_sites(
             // other file still publish — one poisoned rel must not
             // zero the whole gather.
             eprintln!(
-                "agentfs: WARNING: reconstructed {relative} BLAKE3 {digest} does not match manifest {} — refusing to publish",
+                "banyan: WARNING: reconstructed {relative} BLAKE3 {digest} does not match manifest {} — refusing to publish",
                 manifest.blake3
             );
             files_incomplete += 1;
@@ -11962,9 +11962,9 @@ fn parse_tag(tag: Option<String>) -> Result<(Option<String>, Option<String>)> {
 }
 
 /// POSIX projection attribute names, mirroring `fuse.rs`: a symlink object
-/// stores its target as content with `agentfs.posix.type=symlink`.
-const POSIX_TYPE_ATTR: &str = "agentfs.posix.type";
-const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
+/// stores its target as content with `banyan.posix.type=symlink`.
+const POSIX_TYPE_ATTR: &str = "banyan.posix.type";
+const POSIX_MODE_ATTR: &str = "banyan.posix.mode";
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 fn collect_host_files(
@@ -12080,7 +12080,7 @@ fn import_command(
                 .strip_prefix(source)
                 .with_context(|| format!("stripping {}", source.display()))?;
             let relative = relative.to_string_lossy().replace('\\', "/");
-            let mut write = agentfs::WriteFile::new(
+            let mut write = banyan::WriteFile::new(
                 join_virtual(prefix, &relative),
                 target.as_os_str().as_encoded_bytes().to_vec(),
             );
@@ -12253,7 +12253,7 @@ fn bench_command(
     let ingest_seconds = ingest_start.elapsed().as_secs_f64();
 
     let read_start = Instant::now();
-    let read_results: Vec<agentfs::Result<Vec<u8>>> = (0..files)
+    let read_results: Vec<banyan::Result<Vec<u8>>> = (0..files)
         .into_par_iter()
         .map(|index| volume.get("main", &format!("{prefix}/file-{index:08}.bin")))
         .collect();
@@ -12272,7 +12272,7 @@ fn bench_command(
     let hits = volume.query(
         "main",
         QueryFilter {
-            contains: Some(b"agentfs-bench-token".to_vec()),
+            contains: Some(b"banyan-bench-token".to_vec()),
             path_contains: Some(prefix.clone()),
             ..QueryFilter::default()
         },
@@ -12317,7 +12317,7 @@ fn synthetic_file(seed: u64, size: usize) -> Vec<u8> {
         let len = chunk.len().min(8);
         chunk[..len].copy_from_slice(&bytes[..len]);
     }
-    let token = format!("agentfs-bench-token seed={seed:016x}\n");
+    let token = format!("banyan-bench-token seed={seed:016x}\n");
     let len = token.len().min(size);
     out[..len].copy_from_slice(&token.as_bytes()[..len]);
     out
@@ -12407,7 +12407,7 @@ mod tests {
         claim_replication_epoch, claim_replication_epoch_with_joint, generation_link,
         managed_generation_leaf, membership_claim_decision, newest_appendable_replication_files,
         newest_hex_managed_file, now_unix_ms, open_read_volume, open_reconciled_sync_replica,
-        open_volume, parse_agentfs_build_version, parse_pruned_generation_output,
+        open_volume, parse_banyan_build_version, parse_pruned_generation_output,
         parse_remote_doctor_verification, parse_ssh_destination, parse_volume_inspection,
         read_bounded, read_replication_epoch, read_replication_lease, read_replication_membership,
         refuse_newer_sync_peer_with_local, release_replication_lease, remote_doctor_identity,
@@ -12421,7 +12421,7 @@ mod tests {
         SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
     use super::{export_command, write_options, write_output, write_stream_output, VolumeAccess};
-    use agentfs::{Volume, VolumeOpenOptions};
+    use banyan::{Volume, VolumeOpenOptions};
     use clap::{CommandFactory as _, Parser as _};
 
     #[test]
@@ -12497,7 +12497,7 @@ mod tests {
             .put("main", "prefix.txt", b"beta_tokenized tail".to_vec())
             .expect("write near-miss");
 
-        let query = |id: &str, depends_on: Vec<String>| agentfs::DagOp::Query {
+        let query = |id: &str, depends_on: Vec<String>| banyan::DagOp::Query {
             id: id.into(),
             worldline: None,
             path_contains: None,
@@ -12508,7 +12508,7 @@ mod tests {
             limit: None,
             depends_on,
         };
-        let detail = |report: &agentfs::DagReport, id: &str| {
+        let detail = |report: &banyan::DagReport, id: &str| {
             report
                 .operations
                 .iter()
@@ -12519,7 +12519,7 @@ mod tests {
         };
 
         // Committed content only.
-        let report = agentfs::execute_dag(
+        let report = banyan::execute_dag(
             &volume,
             &[query("q_committed", vec![])],
             write_options(false),
@@ -12529,7 +12529,7 @@ mod tests {
 
         // Overlay-staged content is searched through the same matcher.
         let ops = vec![
-            agentfs::DagOp::Write {
+            banyan::DagOp::Write {
                 id: "stage".into(),
                 path: "staged.txt".into(),
                 worldline: None,
@@ -12542,7 +12542,7 @@ mod tests {
             },
             query("q_with_staged", vec!["stage".into()]),
         ];
-        let report = agentfs::execute_dag(&volume, &ops, write_options(false)).expect("dag run");
+        let report = banyan::execute_dag(&volume, &ops, write_options(false)).expect("dag run");
         assert_eq!(detail(&report, "q_with_staged"), "2 hits");
     }
 
@@ -12550,9 +12550,9 @@ mod tests {
     fn version_reports_build_and_source_provenance() {
         let version = Cli::command().get_version().unwrap().to_string();
         assert!(version.starts_with(env!("CARGO_PKG_VERSION")));
-        assert!(version.contains(&format!("build={}", env!("AGENTFS_BUILD_ID"))));
-        assert!(version.contains(&format!("source={}", env!("AGENTFS_SOURCE_REV"))));
-        assert!(version.contains(&format!("tree={}", env!("AGENTFS_SOURCE_TREE_SHA256"))));
+        assert!(version.contains(&format!("build={}", env!("BANYAN_BUILD_ID"))));
+        assert!(version.contains(&format!("source={}", env!("BANYAN_SOURCE_REV"))));
+        assert!(version.contains(&format!("tree={}", env!("BANYAN_SOURCE_TREE_SHA256"))));
     }
 
     #[test]
@@ -12742,7 +12742,7 @@ mod tests {
         // because spread is write-once per lineage: an ordinary second
         // spread over a sealed generation refuses Divergent.
         let content = b"generation-two".repeat(100);
-        let coded = agentfs::erasure_encode(&content, 3, 2).unwrap();
+        let coded = banyan::erasure_encode(&content, 3, 2).unwrap();
         let digests: Vec<String> = coded
             .shards
             .iter()
@@ -13544,7 +13544,7 @@ mod tests {
     #[test]
     fn status_sync_ssh_cli_parses() {
         let parsed = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "status-sync-ssh",
             "/volume",
             "--replica",
@@ -13566,7 +13566,7 @@ mod tests {
     #[test]
     fn failover_ssh_cli_parses() {
         let parsed = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "failover-ssh",
             "/volume",
             "/new-primary",
@@ -13608,7 +13608,7 @@ mod tests {
     #[test]
     fn mount_sync_quorum_flag_parses() {
         let parsed = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "mount",
             "/volume",
             "/mnt",
@@ -13653,7 +13653,7 @@ mod tests {
                     control_path: std::path::PathBuf::from("/tmp/unused"),
                     target: "unused".to_string(),
                     path: "/tmp/unused".to_string(),
-                    remote_afs: "afs".to_string(),
+                    remote_afs: "banyan".to_string(),
                     remote_key_file: None,
                     ssh_port: None,
                     identity_file: None,
@@ -13709,14 +13709,14 @@ mod tests {
     /// resync. Reproduced over loopback ssh with a real staged prepare.
     #[test]
     fn sync_replica_lagging_with_stale_prepare_reconciles() {
-        let Some(ssh_port) = std::env::var("AGENTFS_TEST_SSH_PORT")
+        let Some(ssh_port) = std::env::var("BANYAN_TEST_SSH_PORT")
             .ok()
             .and_then(|port| port.parse::<u16>().ok())
         else {
-            eprintln!("skipping: AGENTFS_TEST_SSH_PORT is not set");
+            eprintln!("skipping: BANYAN_TEST_SSH_PORT is not set");
             return;
         };
-        let identity = std::env::var("AGENTFS_TEST_SSH_KEY").ok();
+        let identity = std::env::var("BANYAN_TEST_SSH_KEY").ok();
         let probe_ok = std::process::Command::new("ssh")
             .args([
                 "-o",
@@ -13781,19 +13781,19 @@ mod tests {
         }
 
         let destination = format!("localhost:{}", replica_root.display());
-        // The remote afs must be an absolute path: the hermetic sshd's
+        // The remote banyan must be an absolute path: the hermetic sshd's
         // PATH does not contain the build tree. Anchor on the test binary
-        // and take the first ancestor directory holding a real `afs`
+        // and take the first ancestor directory holding a real `banyan`
         // (works under both cargo's deps/ and forge's build/ layouts).
         let remote_afs = std::env::current_exe()
             .ok()
             .and_then(|exe| {
                 exe.ancestors()
-                    .map(|dir| dir.join("afs"))
+                    .map(|dir| dir.join("banyan"))
                     .find(|candidate| candidate.is_file())
                     .map(|candidate| candidate.display().to_string())
             })
-            .unwrap_or_else(|| "afs".to_string());
+            .unwrap_or_else(|| "banyan".to_string());
         let config = SshRestoreConfig {
             remote_afs: &remote_afs,
             remote_key_file: None,
@@ -13840,14 +13840,14 @@ mod tests {
         let runtime = temp.path().join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
         let uid = unsafe { libc::geteuid() };
-        let directory = runtime.join(format!("agentfs-sync-{uid}"));
+        let directory = runtime.join(format!("banyan-sync-{uid}"));
         std::os::unix::fs::symlink(temp.path(), &directory).unwrap();
         let previous = std::env::var_os("XDG_RUNTIME_DIR");
         std::env::set_var("XDG_RUNTIME_DIR", &runtime);
 
         let remote = parse_ssh_destination("nolan@example:/srv/replica").unwrap();
         let config = SshRestoreConfig {
-            remote_afs: "afs",
+            remote_afs: "banyan",
             remote_key_file: None,
             ssh_port: None,
             identity_file: None,
@@ -13999,7 +13999,7 @@ mod tests {
     #[test]
     fn membership_protocol_requires_adoption_for_retention_flag() {
         let args = [
-            "afs",
+            "banyan",
             "replication-claim",
             "/volume",
             "--retain-old-membership",
@@ -14141,7 +14141,7 @@ mod tests {
 
     #[test]
     fn erasure_coded_matches_plan_detects_input_mutation() {
-        let coded = agentfs::erasure_encode(b"containment plan check", 2, 1).unwrap();
+        let coded = banyan::erasure_encode(b"containment plan check", 2, 1).unwrap();
         let digests: Vec<String> = coded
             .shards
             .iter()
@@ -14293,16 +14293,16 @@ mod tests {
     #[test]
     fn remote_home_path_expands_only_home_prefix() {
         assert_eq!(
-            shell_quote_remote("$HOME/.local/bin/afs"),
-            "\"$HOME\"/'.local/bin/afs'"
+            shell_quote_remote("$HOME/.local/bin/banyan"),
+            "\"$HOME\"/'.local/bin/banyan'"
         );
-        assert_eq!(shell_quote_remote("afs"), "'afs'");
+        assert_eq!(shell_quote_remote("banyan"), "'banyan'");
     }
 
     #[test]
     fn replicate_ssh_keep_generations_flag_is_optional() {
         let without_retention =
-            Cli::try_parse_from(["afs", "replicate-ssh", "/volume", "host:/srv/replica"]).unwrap();
+            Cli::try_parse_from(["banyan", "replicate-ssh", "/volume", "host:/srv/replica"]).unwrap();
         let Commands::ReplicateSsh {
             keep_generations,
             watch,
@@ -14315,7 +14315,7 @@ mod tests {
         assert_eq!(watch, 0);
 
         let with_retention = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "replicate-ssh",
             "/volume",
             "host:/srv/replica",
@@ -14341,7 +14341,7 @@ mod tests {
     #[test]
     fn restore_ssh_cli_parses_remote_options() {
         let parsed = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "--key-file",
             "/operator/key",
             "restore-ssh",
@@ -14382,7 +14382,7 @@ mod tests {
 
     #[test]
     fn inspect_cli_parses_volume() {
-        let parsed = Cli::try_parse_from(["afs", "inspect", "/volume"]).unwrap();
+        let parsed = Cli::try_parse_from(["banyan", "inspect", "/volume"]).unwrap();
         let Commands::Inspect { volume } = parsed.command else {
             panic!("parsed wrong subcommand");
         };
@@ -14392,7 +14392,7 @@ mod tests {
     #[test]
     fn status_ssh_cli_parses_remote_options() {
         let parsed = Cli::try_parse_from([
-            "afs",
+            "banyan",
             "status-ssh",
             "/volume",
             "host:/srv/replica",
@@ -14432,21 +14432,21 @@ mod tests {
 
     #[test]
     fn generation_link_accepts_only_fixed_width_tx_sequence_children() {
-        let base = "/srv/replica.agentfs-generations";
+        let base = "/srv/replica.banyan-generations";
         assert_eq!(
             generation_link(
                 base,
-                "/srv/replica.agentfs-generations/000000000000002a-0000000000000007"
+                "/srv/replica.banyan-generations/000000000000002a-0000000000000007"
             ),
             Some(42)
         );
         for link in [
-            "/srv/replica.agentfs-generations/000000000000002a",
-            "/srv/replica.agentfs-generations/000000000000002a-0000000000000007/extra",
-            "/srv/replica.agentfs-generations/../000000000000002a-0000000000000007",
+            "/srv/replica.banyan-generations/000000000000002a",
+            "/srv/replica.banyan-generations/000000000000002a-0000000000000007/extra",
+            "/srv/replica.banyan-generations/../000000000000002a-0000000000000007",
             "/elsewhere/000000000000002a-0000000000000007",
-            "/srv/replica.agentfs-generations/000000000000002A-0000000000000007",
-            "/srv/replica.agentfs-generations/000000000000002a-000000000000000G",
+            "/srv/replica.banyan-generations/000000000000002A-0000000000000007",
+            "/srv/replica.banyan-generations/000000000000002a-000000000000000G",
         ] {
             assert_eq!(generation_link(base, link), None, "accepted {link}");
         }
@@ -14496,59 +14496,59 @@ mod tests {
     #[test]
     fn volume_inspection_ignores_unknown_fields_and_defaults_build() {
         // Backward compatibility both ways: an older binary's output
-        // (no agentfs_build) parses to None, and output carrying the new
+        // (no banyan_build) parses to None, and output carrying the new
         // field (or any other unknown field) still parses on an older
         // parser — serde ignores unknown keys by default.
-        let newer = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false,"agentfs_build":"agentfs-v9.9.9","some_future_field":42}"#;
+        let newer = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false,"banyan_build":"banyan-v9.9.9","some_future_field":42}"#;
         let parsed = parse_volume_inspection(newer, "/replica").unwrap();
-        assert_eq!(parsed.agentfs_build.as_deref(), Some("agentfs-v9.9.9"));
+        assert_eq!(parsed.banyan_build.as_deref(), Some("banyan-v9.9.9"));
         let older = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false}"#;
         assert_eq!(
             parse_volume_inspection(older, "/replica")
                 .unwrap()
-                .agentfs_build,
+                .banyan_build,
             None
         );
     }
 
     #[test]
-    fn agentfs_build_version_parses_release_ids_only() {
+    fn banyan_build_version_parses_release_ids_only() {
         assert_eq!(
-            parse_agentfs_build_version("agentfs-v0.1.149"),
+            parse_banyan_build_version("banyan-v0.1.149"),
             Some((0, 1, 149))
         );
         assert_eq!(
-            parse_agentfs_build_version("agentfs-v0.1.148"),
+            parse_banyan_build_version("banyan-v0.1.148"),
             Some((0, 1, 148))
         );
         assert_eq!(
-            parse_agentfs_build_version("agentfs-v9.9.9"),
+            parse_banyan_build_version("banyan-v9.9.9"),
             Some((9, 9, 9))
         );
         assert_eq!(
-            parse_agentfs_build_version("agentfs-v1.2.3-rc4"),
+            parse_banyan_build_version("banyan-v1.2.3-rc4"),
             Some((1, 2, 3))
         );
         // Overflow saturates to newer instead of failing open: a peer id
         // too large for u64 must still refuse under an older local build.
         assert_eq!(
-            parse_agentfs_build_version("agentfs-v0.1.99999999999999999999"),
+            parse_banyan_build_version("banyan-v0.1.99999999999999999999"),
             Some((0, 1, u64::MAX))
         );
         assert!(
-            parse_agentfs_build_version("agentfs-v0.1.99999999999999999999")
-                > parse_agentfs_build_version("agentfs-v0.1.150")
+            parse_banyan_build_version("banyan-v0.1.99999999999999999999")
+                > parse_banyan_build_version("banyan-v0.1.150")
         );
-        assert_eq!(parse_agentfs_build_version("unreleased"), None);
-        assert_eq!(parse_agentfs_build_version("main-deadbeef"), None);
-        assert_eq!(parse_agentfs_build_version(""), None);
+        assert_eq!(parse_banyan_build_version("unreleased"), None);
+        assert_eq!(parse_banyan_build_version("main-deadbeef"), None);
+        assert_eq!(parse_banyan_build_version(""), None);
         assert!(
-            parse_agentfs_build_version("agentfs-v0.1.149")
-                > parse_agentfs_build_version("agentfs-v0.1.148")
+            parse_banyan_build_version("banyan-v0.1.149")
+                > parse_banyan_build_version("banyan-v0.1.148")
         );
     }
 
-    fn matrix_inspection(agentfs_build: Option<&str>, prepared: Option<u64>) -> VolumeInspection {
+    fn matrix_inspection(banyan_build: Option<&str>, prepared: Option<u64>) -> VolumeInspection {
         VolumeInspection {
             last_tx: 17,
             state_digest: "0".repeat(64),
@@ -14562,19 +14562,19 @@ mod tests {
             replication_lease_active: None,
             replication_membership: Vec::new(),
             replication_membership_recorded: None,
-            agentfs_build: agentfs_build.map(str::to_owned),
+            banyan_build: banyan_build.map(str::to_owned),
         }
     }
 
     #[test]
     fn newer_peer_refusal_covers_the_version_state_matrix() {
-        let local = "agentfs-v0.1.149";
+        let local = "banyan-v0.1.149";
         // Newer peer + lagging+residue (the v0.1.146 Phase-B shape):
         // refused fast, naming both builds, member state, head, and the
         // upgrade order that resolves it.
         for prepared in [None, Some(18)] {
             let err = refuse_newer_sync_peer_with_local(
-                &matrix_inspection(Some("agentfs-v0.1.150"), prepared),
+                &matrix_inspection(Some("banyan-v0.1.150"), prepared),
                 "/repX",
                 Some(29),
                 local,
@@ -14582,9 +14582,9 @@ mod tests {
             .expect_err("newer peer must refuse");
             let msg = format!("{err:#}");
             for needle in [
-                "agentfs-v0.1.150",
-                "newer than local agentfs-v0.1.149",
-                "upgrade the local afs",
+                "banyan-v0.1.150",
+                "newer than local banyan-v0.1.149",
+                "upgrade the local banyan",
                 "last_tx 17",
                 "source head 29",
             ] {
@@ -14595,8 +14595,8 @@ mod tests {
         // Same member states on an older or equal peer: adoptable — every
         // v0.1.148↔v0.1.146 pair already proven keeps working.
         for peer in [
-            Some("agentfs-v0.1.146"),
-            Some("agentfs-v0.1.149"),
+            Some("banyan-v0.1.146"),
+            Some("banyan-v0.1.149"),
             None,
             Some("unreleased"),
         ] {
@@ -14612,7 +14612,7 @@ mod tests {
         }
         // A non-release LOCAL build ("unreleased" dev binary) never
         // fences: it is incomparable, so all peers stay adoptable.
-        for peer in [Some("agentfs-v9.9.9"), Some("agentfs-v0.1.150")] {
+        for peer in [Some("banyan-v9.9.9"), Some("banyan-v0.1.150")] {
             refuse_newer_sync_peer_with_local(
                 &matrix_inspection(peer, Some(18)),
                 "/repX",
@@ -14622,7 +14622,7 @@ mod tests {
             .unwrap();
         }
         // Newer-major/minor versions refuse too (not only patch).
-        for peer in ["agentfs-v0.2.0", "agentfs-v1.0.0"] {
+        for peer in ["banyan-v0.2.0", "banyan-v1.0.0"] {
             assert!(
                 refuse_newer_sync_peer_with_local(
                     &matrix_inspection(Some(peer), None),
@@ -14840,7 +14840,7 @@ mod tests {
             "publication/sequence tests require Linux flock/readlink/mv/ln/sync tools"
         );
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         let script = ssh_allocate_sequence_script(&base.to_string_lossy());
         let first = run_shell_script(&script);
@@ -14881,7 +14881,7 @@ mod tests {
 
     #[test]
     fn retention_script_requires_valid_managed_generation_and_positive_keep() {
-        let base = "/srv/replica.agentfs-generations";
+        let base = "/srv/replica.banyan-generations";
         let destination = "/srv/replica";
         let leaf = retention_leaf(42, 7);
         let generation = format!("{base}/{leaf}");
@@ -14939,7 +14939,7 @@ mod tests {
             "retention tests require Linux flock/readlink/mv/ln/sync/cp/rm tools"
         );
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica generations.agentfs-generations");
+        let base = temp.path().join("replica generations.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("replicate.seq"), b"4\n").unwrap();
         let leaves: Vec<String> = [(1, 1), (1, 2), (2, 1), (3, 1)]
@@ -14993,7 +14993,7 @@ mod tests {
             "retention tests require Linux flock/readlink/mv/ln/sync/cp/rm tools"
         );
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         let leaves: Vec<String> = [(1, 1), (1, 2), (2, 1)]
             .into_iter()
@@ -15044,7 +15044,7 @@ mod tests {
             "0000000000000001-000000000000000Z",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let base = temp.path().join("replica.agentfs-generations");
+            let base = temp.path().join("replica.banyan-generations");
             std::fs::create_dir_all(&base).unwrap();
             let old = retention_leaf(1, 1);
             let protected = retention_leaf(2, 1);
@@ -15068,7 +15068,7 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         let linked_leaf = retention_leaf(1, 1);
         let protected = retention_leaf(2, 1);
@@ -15098,7 +15098,7 @@ mod tests {
         assert!(base.join(&protected).is_dir());
 
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         let regular_file_leaf = retention_leaf(1, 1);
         let protected = retention_leaf(2, 1);
@@ -15123,7 +15123,7 @@ mod tests {
         assert!(base.join(&protected).is_dir());
 
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         std::fs::create_dir_all(&base).unwrap();
         let old = retention_leaf(1, 1);
         let protected = retention_leaf(2, 1);
@@ -15148,8 +15148,8 @@ mod tests {
         assert!(base.join(&protected).is_dir());
 
         let temp = tempfile::tempdir().unwrap();
-        let real_base = temp.path().join("real.agentfs-generations");
-        let linked_base = temp.path().join("linked.agentfs-generations");
+        let real_base = temp.path().join("real.banyan-generations");
+        let linked_base = temp.path().join("linked.banyan-generations");
         std::fs::create_dir_all(&real_base).unwrap();
         let protected = retention_leaf(2, 1);
         create_retention_generation(&real_base, &protected);
@@ -15177,7 +15177,7 @@ mod tests {
             "publication/sequence tests require Linux flock/readlink/mv/ln/sync tools"
         );
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("replica.agentfs-generations");
+        let base = temp.path().join("replica.banyan-generations");
         let destination = temp.path().join("replica");
         let gen1 = base.join("0000000000000001-0000000000000001");
         let gen2 = base.join("0000000000000001-0000000000000002");
@@ -15190,7 +15190,7 @@ mod tests {
         let gen1 = gen1.to_string_lossy().into_owned();
         let gen2 = gen2.to_string_lossy().into_owned();
         let gen3 = gen3.to_string_lossy().into_owned();
-        let temp_link = format!("{destination}.agentfs-link.test");
+        let temp_link = format!("{destination}.banyan-link.test");
 
         let missing_generation = format!("{base}/0000000000000009-0000000000000001");
         let missing = run_shell_script(&ssh_publish_script(
@@ -15318,7 +15318,7 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        let base_path = temp.path().join("replica.agentfs-generations");
+        let base_path = temp.path().join("replica.banyan-generations");
         let gen1_path = base_path.join("0000000000000001-0000000000000001");
         let gen2_path = base_path.join("0000000000000001-0000000000000002");
         std::fs::create_dir_all(&gen1_path).unwrap();
@@ -15328,9 +15328,9 @@ mod tests {
         let destination = destination_path.to_string_lossy().into_owned();
         let gen1 = gen1_path.to_string_lossy().into_owned();
         let gen2 = gen2_path.to_string_lossy().into_owned();
-        let temp_link = format!("{destination}.agentfs-link.test");
+        let temp_link = format!("{destination}.banyan-link.test");
         let identity =
-            "agentfs-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            "banyan-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         assert!(run_shell_script(&ssh_publish_script(
             &base,
@@ -15390,7 +15390,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&matching.stderr)
         );
-        std::fs::write(gen2_path.join("volume.id"), "agentfs-volume-id-v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n").unwrap();
+        std::fs::write(gen2_path.join("volume.id"), "banyan-volume-id-v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n").unwrap();
         let mismatch = run_shell_script(&ssh_publish_script(
             &base,
             &destination,
@@ -15551,7 +15551,7 @@ mod tests {
             );
         }
     }
-    // ---- crash-consistency fault injection (AGENTFS_ERASURE_FAULT) ----
+    // ---- crash-consistency fault injection (BANYAN_ERASURE_FAULT) ----
     //
     // Every fault point dies as kill -9 would, mid-operation, leaving the
     // exact on-disk state a crash leaves. The recursive-child harness
@@ -15688,15 +15688,15 @@ mod tests {
                 "--include-ignored".to_string(),
                 "--nocapture".to_string(),
             ])
-            .env("AGENTFS_FAULT_CHILD", "1")
-            .env("AGENTFS_FAULT_ROOT", root)
-            .env("AGENTFS_CHILD_WRITER", "w-unset")
-            .env("AGENTFS_CHILD_INPUT", "a")
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", root)
+            .env("BANYAN_CHILD_WRITER", "w-unset")
+            .env("BANYAN_CHILD_INPUT", "a")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         for (key, value) in envs {
             command.env(key, value);
-            if *key == "AGENTFS_TEST_PAUSE" {
+            if *key == "BANYAN_TEST_PAUSE" {
                 command.stdin(std::process::Stdio::piped());
             }
         }
@@ -15739,15 +15739,15 @@ mod tests {
     }
 
     /// Child arm for the racing-claim tests: spread the input named by
-    /// AGENTFS_CHILD_INPUT ("a" = the shared fixture, "b" = the divergent
-    /// `other/` tree the parent wrote) as AGENTFS_CHILD_WRITER, exit 0 on
+    /// BANYAN_CHILD_INPUT ("a" = the shared fixture, "b" = the divergent
+    /// `other/` tree the parent wrote) as BANYAN_CHILD_WRITER, exit 0 on
     /// success or 2 with the typed error on stderr.
     fn erasure_coord_child(mixed: bool) -> ! {
-        let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
-        if std::env::var("AGENTFS_CHILD_MODE").ok().as_deref() == Some("prune") {
+        let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
+        if std::env::var("BANYAN_CHILD_MODE").ok().as_deref() == Some("prune") {
             // Prune-child arm: run `erasure_prune_sites --apply` so a
             // `prune-mid` fault can kill it inside the deletion loop.
-            let freeze_ms: u64 = std::env::var("AGENTFS_CHILD_TTL_MS")
+            let freeze_ms: u64 = std::env::var("BANYAN_CHILD_TTL_MS")
                 .ok()
                 .and_then(|v| v.replace('_', "").parse().ok())
                 .unwrap_or(2_000);
@@ -15760,8 +15760,8 @@ mod tests {
                 }
             }
         }
-        let writer = std::env::var("AGENTFS_CHILD_WRITER").unwrap();
-        let input = match std::env::var("AGENTFS_CHILD_INPUT").unwrap().as_str() {
+        let writer = std::env::var("BANYAN_CHILD_WRITER").unwrap();
+        let input = match std::env::var("BANYAN_CHILD_INPUT").unwrap().as_str() {
             "b" => root.join("other"),
             "c" => root.join("third"),
             _ => erasure_fault_fixture(&root),
@@ -15772,17 +15772,17 @@ mod tests {
             erasure_fault_local_sites(&root)
         };
         let mut opts = erasure_coord_opts(&writer);
-        if let Ok(ttl) = std::env::var("AGENTFS_CHILD_TTL_MS") {
+        if let Ok(ttl) = std::env::var("BANYAN_CHILD_TTL_MS") {
             opts.lease_ttl_ms = ttl.replace('_', "").parse().unwrap();
         }
-        if let Ok(wait) = std::env::var("AGENTFS_CHILD_WAIT_MS") {
+        if let Ok(wait) = std::env::var("BANYAN_CHILD_WAIT_MS") {
             opts.lease_wait_ms = wait.replace('_', "").parse().unwrap();
         }
-        let data: usize = std::env::var("AGENTFS_CHILD_DATA")
+        let data: usize = std::env::var("BANYAN_CHILD_DATA")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
-        let parity: usize = std::env::var("AGENTFS_CHILD_PARITY")
+        let parity: usize = std::env::var("BANYAN_CHILD_PARITY")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
@@ -15836,9 +15836,9 @@ mod tests {
                 "--include-ignored".to_string(),
                 "--nocapture".to_string(),
             ])
-            .env("AGENTFS_FAULT_CHILD", "1")
-            .env("AGENTFS_FAULT_ROOT", root)
-            .env("AGENTFS_ERASURE_FAULT", fault)
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", root)
+            .env("BANYAN_ERASURE_FAULT", fault)
             .output()
             .unwrap();
         eprintln!(
@@ -15868,7 +15868,7 @@ mod tests {
     }
 
     fn erasure_fault_spread_child(remote: bool) -> ! {
-        let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+        let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
         let input = erasure_fault_fixture(&root);
         let (sites, opts) = if remote {
             // A remote spread's per-site round trips dwarf the short
@@ -15932,7 +15932,7 @@ mod tests {
 
     #[test]
     fn erasure_fault_upload_mid_resume_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -15987,7 +15987,7 @@ mod tests {
 
     #[test]
     fn erasure_fault_post_rename_resume_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16019,7 +16019,7 @@ mod tests {
 
     #[test]
     fn erasure_fault_post_manifest_missing_site_index() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16060,8 +16060,8 @@ mod tests {
 
     #[test]
     fn erasure_fault_gather_pre_publish_no_partial_output() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
-            let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
             let output = root.join("out");
             let _ = super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &output);
             std::process::exit(42);
@@ -16101,7 +16101,7 @@ mod tests {
 
     #[test]
     fn erasure_fault_severed_ssh_upload_resume_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(true);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16230,7 +16230,7 @@ mod tests {
         // Craft the v1 site layout directly: shard-NNN.bin names and a
         // manifest without shard_digests.
         let payload = b"version-one-manifest".repeat(500);
-        let coded = agentfs::erasure_encode(&payload, 3, 2).unwrap();
+        let coded = banyan::erasure_encode(&payload, 3, 2).unwrap();
         let manifest = serde_json::json!({
             "version": 1,
             "data": 3,
@@ -16266,7 +16266,7 @@ mod tests {
     #[test]
     #[ignore = "long-running fault soak"]
     fn erasure_fault_soak() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let faults = [
@@ -16399,10 +16399,10 @@ mod tests {
 
     #[test]
     fn erasure_gather_during_live_spread_sees_committed_snapshot() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             // `-slow` pauses rather than kills: the child finishes its
             // spread and exits 0.
-            let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
             let input = erasure_fault_fixture(&root);
             let sites = erasure_fault_local_sites(&root);
             let _ =
@@ -16421,9 +16421,9 @@ mod tests {
                 "--include-ignored",
                 "--nocapture",
             ])
-            .env("AGENTFS_FAULT_CHILD", "1")
-            .env("AGENTFS_FAULT_ROOT", temp.path())
-            .env("AGENTFS_ERASURE_FAULT", "post-manifest-slow")
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", temp.path())
+            .env("BANYAN_ERASURE_FAULT", "post-manifest-slow")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -16713,7 +16713,7 @@ mod tests {
 
     #[test]
     fn erasure_blind_divergent_race_one_winner() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16731,17 +16731,17 @@ mod tests {
             "erasure_blind_divergent_race_one_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let b = erasure_spawn_child(
             "erasure_blind_divergent_race_one_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
         let a = erasure_wait_bounded(a, std::time::Duration::from_secs(300));
@@ -16794,7 +16794,7 @@ mod tests {
 
     #[test]
     fn erasure_blind_same_content_race_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16805,17 +16805,17 @@ mod tests {
             "erasure_blind_same_content_race_converges",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let b = erasure_spawn_child(
             "erasure_blind_same_content_race_converges",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
         let a = erasure_wait_bounded(a, std::time::Duration::from_secs(300));
@@ -16848,7 +16848,7 @@ mod tests {
 
     #[test]
     fn erasure_blind_divergent_race_mixed_sites_one_winner() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(true);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -16865,17 +16865,17 @@ mod tests {
             "erasure_blind_divergent_race_mixed_sites_one_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let b = erasure_spawn_child(
             "erasure_blind_divergent_race_mixed_sites_one_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
         let a = erasure_wait_bounded(a, std::time::Duration::from_secs(1800));
@@ -16934,7 +16934,7 @@ mod tests {
 
     #[test]
     fn erasure_fault_confirm_pre_takeover_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17255,7 +17255,7 @@ mod tests {
     /// passes — the exact tail window — is caught by the deciding pass.
     #[test]
     fn erasure_confirm_gap_manifest_caught() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17264,9 +17264,9 @@ mod tests {
             "erasure_confirm_gap_manifest_caught",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
             ],
         );
         let manifest_dir = temp.path().join("s0/manifest");
@@ -17305,7 +17305,7 @@ mod tests {
     /// same claim window: exactly one Ok, two typed refusals.
     #[test]
     fn erasure_three_writer_race_one_winner() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17327,25 +17327,25 @@ mod tests {
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let b = erasure_spawn_child(
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_ERASURE_FAULT", "claim-floor-blind"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_ERASURE_FAULT", "claim-floor-blind"),
             ],
         );
         let c = erasure_spawn_child(
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-gamma"),
-                ("AGENTFS_CHILD_INPUT", "c"),
+                ("BANYAN_CHILD_WRITER", "w-gamma"),
+                ("BANYAN_CHILD_INPUT", "c"),
             ],
         );
         let outcomes = [
@@ -17397,7 +17397,7 @@ mod tests {
     /// prove inert — never Ok on a shadowed generation.
     #[test]
     fn erasure_zombie_suspend_points_refused() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         for point in ["pre-intent-slow", "intent-settle-slow", "confirm-mid-slow"] {
@@ -17407,10 +17407,10 @@ mod tests {
                 "erasure_zombie_suspend_points_refused",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-zed"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_ERASURE_FAULT", point),
-                    ("AGENTFS_CHILD_TTL_MS", "500"),
+                    ("BANYAN_CHILD_WRITER", "w-zed"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_ERASURE_FAULT", point),
+                    ("BANYAN_CHILD_TTL_MS", "500"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -17442,7 +17442,7 @@ mod tests {
     /// converge; stranded intents never block past expiry.
     #[test]
     fn erasure_fault_intent_phase_takeovers() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         for fault in [
@@ -17467,7 +17467,7 @@ mod tests {
     /// never a partial file.
     #[test]
     fn erasure_gather_during_confirm_sees_committed() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17476,9 +17476,9 @@ mod tests {
             "erasure_gather_during_confirm_sees_committed",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
             ],
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -17527,7 +17527,7 @@ mod tests {
 
     #[test]
     fn erasure_partial_claim_withdrawal() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         for fault in ["lease-write-error", "holder-create-error"] {
@@ -17536,9 +17536,9 @@ mod tests {
                 "erasure_partial_claim_withdrawal",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-partial"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_ERASURE_FAULT", fault),
+                    ("BANYAN_CHILD_WRITER", "w-partial"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_ERASURE_FAULT", fault),
                 ],
             )
             .wait_with_output()
@@ -17560,7 +17560,7 @@ mod tests {
     /// be lying.
     #[test]
     fn erasure_visibility_hidden_own_evidence_refused() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         for mode in ["hide:w-xray", "hide:w-xray@s3,s4"] {
@@ -17570,10 +17570,10 @@ mod tests {
                 "erasure_visibility_hidden_own_evidence_refused",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-xray"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_WAIT_MS", "4_000"),
-                    ("AGENTFS_ERASURE_SCAN_FAULT", mode),
+                    ("BANYAN_CHILD_WRITER", "w-xray"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_WAIT_MS", "4_000"),
+                    ("BANYAN_ERASURE_SCAN_FAULT", mode),
                 ],
             );
             let output = child.wait_with_output().unwrap();
@@ -17600,7 +17600,7 @@ mod tests {
     /// nothing a replaying-snapshot site reports can be trusted.
     #[test]
     fn erasure_visibility_regressing_scan_refused() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17614,11 +17614,11 @@ mod tests {
             "erasure_visibility_regressing_scan_refused",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-reg"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "8_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-ge-after:12:4"),
+                ("BANYAN_CHILD_WRITER", "w-reg"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "8_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide-ge-after:12:4"),
             ],
         );
         let output = child.wait_with_output().unwrap();
@@ -17753,7 +17753,7 @@ mod tests {
     /// two successes.
     #[test]
     fn erasure_skewed_peer_behind_blocks_or_converges() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17768,10 +17768,10 @@ mod tests {
             "erasure_skewed_peer_behind_blocks_or_converges",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-lag"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-45000"),
+                ("BANYAN_CHILD_WRITER", "w-lag"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "-45000"),
             ],
         );
         // Let the skewed writer establish its claim before the honest
@@ -17781,9 +17781,9 @@ mod tests {
             "erasure_skewed_peer_behind_blocks_or_converges",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-honest"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-honest"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
             ],
         );
         let out_a = skewed.wait_with_output().unwrap();
@@ -17810,7 +17810,7 @@ mod tests {
     /// (typed refusal), never two divergent successes.
     #[test]
     fn erasure_clock_rate_boundary_keeps_single_winner() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         for rate in ["1/2", "4/1", "1/4"] {
@@ -17823,11 +17823,11 @@ mod tests {
                 "erasure_clock_rate_boundary_keeps_single_winner",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-shifted"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                    ("AGENTFS_ERASURE_CLOCK_RATE", rate),
+                    ("BANYAN_CHILD_WRITER", "w-shifted"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "30_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                    ("BANYAN_ERASURE_CLOCK_RATE", rate),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(1_500));
@@ -17835,9 +17835,9 @@ mod tests {
                 "erasure_clock_rate_boundary_keeps_single_winner",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-honest"),
-                    ("AGENTFS_CHILD_INPUT", "b"),
-                    ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                    ("BANYAN_CHILD_WRITER", "w-honest"),
+                    ("BANYAN_CHILD_INPUT", "b"),
+                    ("BANYAN_CHILD_TTL_MS", "30_000"),
                 ],
             );
             // Under full-suite load the honest writer's ratchet-proof
@@ -17882,7 +17882,7 @@ mod tests {
     /// the loser, and deterministic convergence.
     #[test]
     fn erasure_mid_phase_hiding_keeps_single_winner() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -17894,9 +17894,9 @@ mod tests {
             "erasure_mid_phase_hiding_keeps_single_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-victim"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-victim"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(1_500));
@@ -17904,13 +17904,13 @@ mod tests {
             "erasure_mid_phase_hiding_keeps_single_winner",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-sneak"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-sneak"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
                 // Hide lease-holder evidence on every site starting after
                 // 20 list calls: contact first, lies later.
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:20:lease-holder"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide-after:20:lease-holder"),
             ],
         );
         let out_victim = erasure_wait_bounded(victim, std::time::Duration::from_secs(180));
@@ -18045,7 +18045,7 @@ mod tests {
     /// never a silent merge. Also covers hiding that starts mid-phase.
     #[test]
     fn erasure_containment_battery_commit_paths() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -18063,8 +18063,8 @@ mod tests {
             "erasure_containment_battery_commit_paths",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let out_alpha = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -18081,9 +18081,9 @@ mod tests {
             "erasure_containment_battery_commit_paths",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
             ],
         );
         let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
@@ -18158,8 +18158,8 @@ mod tests {
             "erasure_containment_battery_commit_paths",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let out_alpha2 = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
@@ -18168,9 +18168,9 @@ mod tests {
             "erasure_containment_battery_commit_paths",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-after:3:w-alpha"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide-after:3:w-alpha"),
             ],
         );
         let out_beta2 = erasure_wait_bounded(beta2, std::time::Duration::from_secs(240));
@@ -18198,7 +18198,7 @@ mod tests {
     /// winner), repair by re-spread, and mutual first-contact hiding.
     #[test]
     fn erasure_containment_battery_recovery_paths() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
 
@@ -18218,11 +18218,11 @@ mod tests {
             "erasure_containment_battery_recovery_paths",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-zombie"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_TEST_PAUSE", "confirm-mid"),
+                ("BANYAN_CHILD_WRITER", "w-zombie"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_TEST_PAUSE", "confirm-mid"),
             ],
         );
         await_phase(&mut zombie, "confirm-mid");
@@ -18230,12 +18230,12 @@ mod tests {
             "erasure_containment_battery_recovery_paths",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "c"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "c"),
                 // This is the takeover writer; give its full spread enough
                 // time after the zombie's intentionally short lease expires.
-                ("AGENTFS_CHILD_TTL_MS", "20_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_CHILD_TTL_MS", "20_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
             ],
         );
         let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
@@ -18286,8 +18286,8 @@ mod tests {
             "erasure_containment_battery_recovery_paths",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
             ],
         );
         let output = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
@@ -18303,12 +18303,12 @@ mod tests {
             "erasure_containment_battery_recovery_paths",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_fault_exit(beta2, 240, "post-manifest");
@@ -18387,22 +18387,22 @@ mod tests {
             "erasure_containment_battery_recovery_paths",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-beta"),
             ],
         );
         let beta3 = erasure_spawn_child(
             "erasure_containment_battery_recovery_paths",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
             ],
         );
         let out_alpha3 = erasure_wait_bounded(alpha3, std::time::Duration::from_secs(240));
@@ -18471,10 +18471,10 @@ mod tests {
     /// containment operations (double gather, prune, divergent
     /// takeover) under a deterministic seed — writer-blind hiding,
     /// holder lies, clock rate, TTLs and kill points all vary per seed.
-    /// `AGENTFS_FUZZ_SEEDS` scales it into a heavy soak.
+    /// `BANYAN_FUZZ_SEEDS` scales it into a heavy soak.
     #[test]
     fn erasure_containment_seeded_fuzz() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         fn next(state: &mut u64) -> u64 {
@@ -18483,11 +18483,11 @@ mod tests {
             *state ^= *state << 17;
             *state
         }
-        let seeds: u64 = std::env::var("AGENTFS_FUZZ_SEEDS")
+        let seeds: u64 = std::env::var("BANYAN_FUZZ_SEEDS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
-        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+        let seed_start: u64 = std::env::var("BANYAN_FUZZ_SEED_START")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1);
@@ -18499,7 +18499,7 @@ mod tests {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(7) | 1;
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().to_path_buf();
-            if std::env::var("AGENTFS_FUZZ_KEEP").is_ok() {
+            if std::env::var("BANYAN_FUZZ_KEEP").is_ok() {
                 // Debug aid: leak the tempdir so a failing seed's site
                 // state can be inspected afterwards.
                 eprintln!("containment fuzz seed {seed}: keeping {}", root.display());
@@ -18649,31 +18649,31 @@ mod tests {
             );
 
             let mut envs_a = vec![
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", ttl),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", rate_a),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", ttl),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", rate_a),
             ];
             if small_quorum {
-                envs_a.push(("AGENTFS_CHILD_DATA", "2"));
-                envs_a.push(("AGENTFS_CHILD_PARITY", "1"));
+                envs_a.push(("BANYAN_CHILD_DATA", "2"));
+                envs_a.push(("BANYAN_CHILD_PARITY", "1"));
             }
             if let Some(fault) = &scan_a {
-                envs_a.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
+                envs_a.push(("BANYAN_ERASURE_SCAN_FAULT", fault));
             }
             if let Some(fault) = &kill_a {
-                envs_a.push(("AGENTFS_ERASURE_FAULT", fault));
+                envs_a.push(("BANYAN_ERASURE_FAULT", fault));
             }
             if let Some(spec) = &tear_a {
-                envs_a.push(("AGENTFS_ERASURE_TEAR", spec));
+                envs_a.push(("BANYAN_ERASURE_TEAR", spec));
             }
             if let Some(spec) = &lost_a {
-                envs_a.push(("AGENTFS_ERASURE_LOST", spec));
+                envs_a.push(("BANYAN_ERASURE_LOST", spec));
             }
             match step_a.as_deref() {
-                Some("reverse") => envs_a.push(("AGENTFS_ERASURE_CLOCK_REVERSE", "1")),
-                Some("oscillate") => envs_a.push(("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "300")),
+                Some("reverse") => envs_a.push(("BANYAN_ERASURE_CLOCK_REVERSE", "1")),
+                Some("oscillate") => envs_a.push(("BANYAN_ERASURE_CLOCK_OSCILLATE_MS", "300")),
                 _ => {}
             }
             let alpha = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_a);
@@ -18681,31 +18681,31 @@ mod tests {
                 200 + next(&mut state) % 800,
             ));
             let mut envs_b = vec![
-                ("AGENTFS_CHILD_WRITER", writer_b),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", ttl),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", rate_b),
+                ("BANYAN_CHILD_WRITER", writer_b),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", ttl),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", rate_b),
             ];
             if small_quorum {
-                envs_b.push(("AGENTFS_CHILD_DATA", "2"));
-                envs_b.push(("AGENTFS_CHILD_PARITY", "1"));
+                envs_b.push(("BANYAN_CHILD_DATA", "2"));
+                envs_b.push(("BANYAN_CHILD_PARITY", "1"));
             }
             if let Some(fault) = &scan_b {
-                envs_b.push(("AGENTFS_ERASURE_SCAN_FAULT", fault));
+                envs_b.push(("BANYAN_ERASURE_SCAN_FAULT", fault));
             }
             if let Some(fault) = &kill_b {
-                envs_b.push(("AGENTFS_ERASURE_FAULT", fault));
+                envs_b.push(("BANYAN_ERASURE_FAULT", fault));
             }
             if let Some(spec) = &tear_b {
-                envs_b.push(("AGENTFS_ERASURE_TEAR", spec));
+                envs_b.push(("BANYAN_ERASURE_TEAR", spec));
             }
             if let Some(spec) = &lost_b {
-                envs_b.push(("AGENTFS_ERASURE_LOST", spec));
+                envs_b.push(("BANYAN_ERASURE_LOST", spec));
             }
             match step_b.as_deref() {
-                Some("reverse") => envs_b.push(("AGENTFS_ERASURE_CLOCK_REVERSE", "1")),
-                Some("oscillate") => envs_b.push(("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "300")),
+                Some("reverse") => envs_b.push(("BANYAN_ERASURE_CLOCK_REVERSE", "1")),
+                Some("oscillate") => envs_b.push(("BANYAN_ERASURE_CLOCK_OSCILLATE_MS", "300")),
                 _ => {}
             }
             let beta = erasure_spawn_child("erasure_containment_seeded_fuzz", &root, &envs_b);
@@ -18717,11 +18717,11 @@ mod tests {
                     "erasure_containment_seeded_fuzz",
                     &root,
                     &[
-                        ("AGENTFS_CHILD_WRITER", "w-gamma"),
-                        ("AGENTFS_CHILD_INPUT", "c"),
-                        ("AGENTFS_CHILD_TTL_MS", ttl),
-                        ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                        ("AGENTFS_ERASURE_CLOCK_RATE", rate_c),
+                        ("BANYAN_CHILD_WRITER", "w-gamma"),
+                        ("BANYAN_CHILD_INPUT", "c"),
+                        ("BANYAN_CHILD_TTL_MS", ttl),
+                        ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                        ("BANYAN_ERASURE_CLOCK_RATE", rate_c),
                     ],
                 )
             });
@@ -18934,10 +18934,10 @@ mod tests {
     /// mid-phase visibility hiding, lease TTL and writer start delay vary
     /// with a deterministic xorshift seed, so every failure reproduces from
     /// its printed seed. The default run is light; set
-    /// `AGENTFS_FUZZ_SEEDS` for a heavy soak.
+    /// `BANYAN_FUZZ_SEEDS` for a heavy soak.
     #[test]
     fn erasure_seeded_interleaving_fuzz() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         fn next(state: &mut u64) -> u64 {
@@ -18946,11 +18946,11 @@ mod tests {
             *state ^= *state << 17;
             *state
         }
-        let seeds: u64 = std::env::var("AGENTFS_FUZZ_SEEDS")
+        let seeds: u64 = std::env::var("BANYAN_FUZZ_SEEDS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
-        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+        let seed_start: u64 = std::env::var("BANYAN_FUZZ_SEED_START")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1);
@@ -18976,22 +18976,22 @@ mod tests {
                 "erasure_seeded_interleaving_fuzz",
                 temp.path(),
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-first"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", ttl),
-                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                    ("BANYAN_CHILD_WRITER", "w-first"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", ttl),
+                    ("BANYAN_CHILD_WAIT_MS", "10_000"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             let mut second_envs = vec![
-                ("AGENTFS_CHILD_WRITER", "w-second"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", ttl),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", rate),
+                ("BANYAN_CHILD_WRITER", "w-second"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", ttl),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", rate),
             ];
             if let Some(hide) = &hide {
-                second_envs.push(("AGENTFS_ERASURE_SCAN_FAULT", hide));
+                second_envs.push(("BANYAN_ERASURE_SCAN_FAULT", hide));
             }
             let second = erasure_spawn_child(
                 "erasure_seeded_interleaving_fuzz",
@@ -19039,7 +19039,7 @@ mod tests {
     /// typed refusals — or no committed generation at all.
     #[test]
     fn erasure_multi_fault_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -19052,11 +19052,11 @@ mod tests {
             "erasure_multi_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_TEAR", "manifest@s,lease-w@s"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_TEAR", "manifest@s,lease-w@s"),
             ],
         );
         let out = erasure_wait_bounded(child, std::time::Duration::from_secs(240));
@@ -19091,13 +19091,13 @@ mod tests {
             "erasure_multi_fault_battery",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "20_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "4_000"),
-                ("AGENTFS_ERASURE_LOST", "a.txt.e@s"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "20_000"),
+                ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "4_000"),
+                ("BANYAN_ERASURE_LOST", "a.txt.e@s"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(800));
@@ -19105,10 +19105,10 @@ mod tests {
             "erasure_multi_fault_battery",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -19151,10 +19151,10 @@ mod tests {
             "erasure_multi_fault_battery",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         assert!(
@@ -19166,12 +19166,12 @@ mod tests {
             "erasure_multi_fault_battery",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha@s3"),
-                ("AGENTFS_ERASURE_TEAR", "data@s4"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha@s3"),
+                ("BANYAN_ERASURE_TEAR", "data@s4"),
             ],
         );
         let out_b = erasure_wait_bounded(beta, std::time::Duration::from_secs(240));
@@ -19205,10 +19205,10 @@ mod tests {
             "erasure_multi_fault_battery",
             &root4,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         assert!(
@@ -19220,12 +19220,12 @@ mod tests {
             "erasure_multi_fault_battery",
             &root4,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-pre"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_ERASURE_FAULT", "confirm-pre"),
             ],
         );
         assert_eq!(
@@ -19262,9 +19262,9 @@ mod tests {
             "erasure_multi_fault_battery",
             &root4,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_500"),
-                ("AGENTFS_ERASURE_FAULT", "prune-mid"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_500"),
+                ("BANYAN_ERASURE_FAULT", "prune-mid"),
             ],
         );
         assert_eq!(
@@ -19296,12 +19296,12 @@ mod tests {
             "erasure_multi_fault_battery",
             &root5,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "6_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "6_000"),
             ],
         );
         assert!(erasure_wait_epoch_manifests(
@@ -19355,7 +19355,7 @@ mod tests {
     /// <=1 Ok, losers typed, deterministic single-input gather.
     #[test]
     fn erasure_triple_fault_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -19389,14 +19389,14 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "4_000"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s"),
-                ("AGENTFS_ERASURE_LOST", "a.txt.e@s"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "4_000"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s"),
+                ("BANYAN_ERASURE_LOST", "a.txt.e@s"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(800));
@@ -19404,10 +19404,10 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -19456,11 +19456,11 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_TEST_PAUSE", "confirm-mid"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_TEST_PAUSE", "confirm-mid"),
             ],
         );
         await_phase(&mut alpha, "confirm-mid");
@@ -19474,12 +19474,12 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-pre"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_ERASURE_FAULT", "confirm-pre"),
             ],
         );
         assert_fault_exit(beta, 240, "confirm-pre");
@@ -19504,9 +19504,9 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_500"),
-                ("AGENTFS_ERASURE_FAULT", "prune-mid"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_500"),
+                ("BANYAN_ERASURE_FAULT", "prune-mid"),
             ],
         );
         // Repair races the zombie's resume window: same input as the
@@ -19604,24 +19604,24 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s3,lease-w@s4"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta@s2"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "4/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s3,lease-w@s4"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-beta@s2"),
             ],
         );
         let beta = erasure_spawn_child(
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         // Alpha's backwards clock makes its own wait bound unreachable:
@@ -19672,11 +19672,11 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_eq!(
@@ -19706,11 +19706,11 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "4_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "20_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "8/1"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "4_000"),
+                ("BANYAN_CHILD_WAIT_MS", "20_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "8/1"),
             ],
         );
         let out_s = erasure_wait_bounded(skewed, std::time::Duration::from_secs(240));
@@ -19742,11 +19742,11 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-beta"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -19754,11 +19754,11 @@ mod tests {
             "erasure_triple_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s"),
             ],
         );
         let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -19793,7 +19793,7 @@ mod tests {
     /// the harness timed it out fails the assert.
     #[test]
     fn erasure_step_clock_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -19825,23 +19825,23 @@ mod tests {
             "erasure_step_clock_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "15_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "15_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(800));
         let (out, elapsed) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "1/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "1/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
             ],
             &root,
             120,
@@ -19870,12 +19870,12 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         let (out, elapsed) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "4/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
             ],
             &root,
             120,
@@ -19917,12 +19917,12 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         let (out, elapsed) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
-                ("AGENTFS_ERASURE_CLOCK_OSCILLATE_MS", "500"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "2/1"),
+                ("BANYAN_ERASURE_CLOCK_OSCILLATE_MS", "500"),
             ],
             &root,
             120,
@@ -19957,11 +19957,11 @@ mod tests {
             "erasure_step_clock_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_eq!(
@@ -19976,10 +19976,10 @@ mod tests {
             "erasure_step_clock_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_500"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_500"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "4/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
             ],
         );
         let out = erasure_wait_bounded(prune, std::time::Duration::from_secs(120));
@@ -20017,11 +20017,11 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         let (out, elapsed) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-7_200_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "-7_200_000"),
             ],
             &root,
             120,
@@ -20056,14 +20056,14 @@ mod tests {
         let sites = erasure_fault_local_sites(&root);
         let (out_a, elapsed_a) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s3,lease-w@s4"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta@s2"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "4/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s3,lease-w@s4"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-beta@s2"),
             ],
             &root,
             120,
@@ -20074,10 +20074,10 @@ mod tests {
         );
         let (out_b, _) = spawn_wait(
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
             &root,
             240,
@@ -20114,7 +20114,7 @@ mod tests {
     /// zombie resume simultaneously.
     #[test]
     fn erasure_quad_fault_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -20137,14 +20137,14 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s3"),
-                ("AGENTFS_ERASURE_LOST", "manifest@s4"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "2/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s3"),
+                ("BANYAN_ERASURE_LOST", "manifest@s4"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -20152,10 +20152,10 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "other"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "other"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
             ],
         );
         let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(240));
@@ -20203,11 +20203,11 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_fault_exit(killed, 120, "post-manifest");
@@ -20218,12 +20218,12 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_500"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "4/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
-                ("AGENTFS_ERASURE_FAULT", "prune-mid"),
-                ("AGENTFS_CHILD_KILLPOINT", "1"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_500"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "4/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_ERASURE_FAULT", "prune-mid"),
+                ("BANYAN_CHILD_KILLPOINT", "1"),
             ],
         );
         let out_p = erasure_wait_bounded(prune, std::time::Duration::from_secs(120));
@@ -20252,10 +20252,10 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -20275,8 +20275,8 @@ mod tests {
             "erasure_quad_fault_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_500"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_500"),
             ],
         );
         let out_p2 = erasure_wait_bounded(prune2, std::time::Duration::from_secs(120));
@@ -20302,7 +20302,7 @@ mod tests {
     /// Peers must refuse bounded-typed, never hang, never double-win.
     #[test]
     fn erasure_forward_step_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -20324,13 +20324,13 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "60_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "20_000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "7_200_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "60_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "20_000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "7_200_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(800));
@@ -20339,10 +20339,10 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
             ],
         );
         let out_b = erasure_wait_bounded(contender, std::time::Duration::from_secs(120));
@@ -20374,12 +20374,12 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "intent-settle-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "8_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -20388,11 +20388,11 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
             ],
         );
         let out_s = erasure_wait_bounded(stepped, std::time::Duration::from_secs(180));
@@ -20432,12 +20432,12 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "86_400_000"),
             ],
         );
         assert_eq!(
@@ -20452,10 +20452,10 @@ mod tests {
             "erasure_forward_step_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         erasure_divergent_input(&root, "other");
@@ -20489,7 +20489,7 @@ mod tests {
     /// typed losers, deterministic gather.
     #[test]
     fn erasure_three_writer_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -20504,11 +20504,11 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-beta"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-beta"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -20516,11 +20516,11 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s2,lease-w@s3"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s2,lease-w@s3"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -20528,11 +20528,11 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-gamma"),
-                ("AGENTFS_CHILD_INPUT", "c"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "1/4"),
+                ("BANYAN_CHILD_WRITER", "w-gamma"),
+                ("BANYAN_CHILD_INPUT", "c"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "1/4"),
             ],
         );
         let out_a = erasure_wait_bounded(a, std::time::Duration::from_secs(240));
@@ -20605,10 +20605,10 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -20616,10 +20616,10 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -20627,12 +20627,12 @@ mod tests {
             "erasure_three_writer_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-gamma"),
-                ("AGENTFS_CHILD_INPUT", "c"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_CHILD_WRITER", "w-gamma"),
+                ("BANYAN_CHILD_INPUT", "c"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "2/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
             ],
         );
         erasure_divergent_input(&root, "third");
@@ -20662,7 +20662,7 @@ mod tests {
     /// coordination round trips cost real network time.
     #[test]
     fn erasure_mixed_step_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(true);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -20680,11 +20680,11 @@ mod tests {
             "erasure_mixed_step_battery",
             root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "60_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_TEST_PAUSE", "intent-settle"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "60_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_TEST_PAUSE", "intent-settle"),
             ],
         );
         await_phase(&mut holder, "intent-settle");
@@ -20693,12 +20693,12 @@ mod tests {
             "erasure_mixed_step_battery",
             root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", "2/1"),
-                ("AGENTFS_ERASURE_CLOCK_REVERSE", "1"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", "2/1"),
+                ("BANYAN_ERASURE_CLOCK_REVERSE", "1"),
             ],
         );
         let out_s = erasure_wait_bounded(stepped, std::time::Duration::from_secs(300));
@@ -20766,7 +20766,7 @@ mod tests {
     /// merge, never a torn file reported as good.
     #[test]
     fn erasure_concurrent_reader_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -20805,12 +20805,12 @@ mod tests {
                 "erasure_concurrent_reader_battery",
                 &root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "60_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                    ("AGENTFS_ERASURE_FAULT", point),
-                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "6_000"),
+                    ("BANYAN_CHILD_WRITER", "w-alpha"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "60_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                    ("BANYAN_ERASURE_FAULT", point),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "6_000"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(2_500));
@@ -20834,12 +20834,12 @@ mod tests {
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "60_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "60_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "8_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -20847,12 +20847,12 @@ mod tests {
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "60_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
-                ("AGENTFS_ERASURE_FAULT", "pre-commit-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "6_000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "60_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_ERASURE_FAULT", "pre-commit-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "6_000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(2_000));
@@ -20883,11 +20883,11 @@ mod tests {
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_eq!(
@@ -20923,11 +20923,11 @@ mod tests {
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_eq!(
@@ -20941,16 +20941,16 @@ mod tests {
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_200"),
             ],
         );
         let p2 = erasure_spawn_child(
             "erasure_concurrent_reader_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_MODE", "prune"),
-                ("AGENTFS_CHILD_TTL_MS", "1_800"),
+                ("BANYAN_CHILD_MODE", "prune"),
+                ("BANYAN_CHILD_TTL_MS", "1_800"),
             ],
         );
         for (name, p) in [("p1", p1), ("p2", p2)] {
@@ -20972,7 +20972,7 @@ mod tests {
     /// dirs = unreachable transport).
     #[test]
     fn erasure_quorum_boundary_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -21094,8 +21094,8 @@ mod tests {
             "erasure_quorum_boundary_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_TEST_PAUSE", "pre-commit"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_TEST_PAUSE", "pre-commit"),
             ],
         );
         await_phase(&mut spread, "pre-commit");
@@ -21214,7 +21214,7 @@ mod tests {
     /// honestly describe.
     #[test]
     fn erasure_forge_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -21708,7 +21708,7 @@ mod tests {
         // instead of `shard-000-<declared[0] tag>`. Gather accepts
         // them by bytes; the manifest's declared names cover nothing.
         let payload = b"forged-but-publishable".to_vec();
-        let coded = agentfs::erasure_encode(&payload, 3, 2).unwrap();
+        let coded = banyan::erasure_encode(&payload, 3, 2).unwrap();
         let digests: Vec<String> = coded
             .shards
             .iter()
@@ -21762,9 +21762,9 @@ mod tests {
     /// stale sub-floor residue never blocks the lifecycle.
     #[test]
     fn erasure_multigen_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
-            if std::env::var("AGENTFS_CHILD_MODE").ok().as_deref() == Some("prune") {
-                let root = std::path::PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").unwrap());
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            if std::env::var("BANYAN_CHILD_MODE").ok().as_deref() == Some("prune") {
+                let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
                 let sites = erasure_fault_local_sites(&root);
                 match super::erasure_prune_sites(&sites, true, 1_500) {
                     Ok(_) => std::process::exit(0),
@@ -21962,8 +21962,8 @@ mod tests {
                 "erasure_multigen_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_MODE", "prune"),
-                    ("AGENTFS_ERASURE_FAULT", "prune-mid-slow"),
+                    ("BANYAN_CHILD_MODE", "prune"),
+                    ("BANYAN_ERASURE_FAULT", "prune-mid-slow"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -22074,7 +22074,7 @@ mod tests {
     /// — and a prune replayed over restored residue is idempotent.
     #[test]
     fn erasure_rollback_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let snapshot_dir = erasure_test_snapshot_dir;
@@ -22144,9 +22144,9 @@ mod tests {
                 "erasure_rollback_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-next"),
-                    ("AGENTFS_CHILD_INPUT", "b"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_CHILD_WRITER", "w-next"),
+                    ("BANYAN_CHILD_INPUT", "b"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
                 ],
             );
             // Wait for the child's c.txt manifest on s0, then rewind s0
@@ -22301,7 +22301,7 @@ mod tests {
     /// survivors still serve every committed file.
     #[test]
     fn erasure_replay_quorum_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let manifest_epochs = |site_dir: &std::path::Path, relative: &str| -> Vec<u64> {
@@ -22488,8 +22488,8 @@ mod tests {
     /// and renewals slowed inside the ttl/3 gap still converge.
     #[test]
     fn erasure_lease_pressure_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
-            if std::env::var("AGENTFS_CHILD_WRITER").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            if std::env::var("BANYAN_CHILD_WRITER").is_ok() {
                 erasure_coord_child(false);
             }
             erasure_fault_spread_child(false);
@@ -22512,10 +22512,10 @@ mod tests {
                 "erasure_lease_pressure_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "2_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
                 ],
             );
             // Across the flight: the lease deadline must ratchet —
@@ -22580,11 +22580,11 @@ mod tests {
                 "erasure_lease_pressure_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "400"),
-                    ("AGENTFS_CHILD_WAIT_MS", "20_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "400"),
+                    ("BANYAN_CHILD_WAIT_MS", "20_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
                 ],
             );
             let started = std::time::Instant::now();
@@ -22616,10 +22616,10 @@ mod tests {
                 "erasure_lease_pressure_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "2_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -22674,10 +22674,10 @@ mod tests {
                 "erasure_lease_pressure_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "2_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -22715,11 +22715,11 @@ mod tests {
                 "erasure_lease_pressure_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                    ("AGENTFS_ERASURE_FAULT", "lease-renewal-slow"),
-                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "300"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "2_000"),
+                    ("BANYAN_ERASURE_FAULT", "lease-renewal-slow"),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "300"),
                 ],
             );
             let status = child.wait_with_output().unwrap();
@@ -22740,7 +22740,7 @@ mod tests {
     /// lawful over genuine residue.
     #[test]
     fn erasure_prune_race_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
 
@@ -22757,11 +22757,11 @@ mod tests {
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "20_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
-                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "1_500"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "20_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "1_500"),
                 ],
             );
             let mut lease_visible = false;
@@ -22777,8 +22777,8 @@ mod tests {
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_MODE", "prune"),
-                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                    ("BANYAN_CHILD_MODE", "prune"),
+                    ("BANYAN_CHILD_TTL_MS", "1_200"),
                 ],
             );
             let prune_out = erasure_wait_bounded(prune, std::time::Duration::from_secs(60));
@@ -22834,15 +22834,15 @@ mod tests {
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-dead"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_WRITER", "w-dead"),
+                    ("BANYAN_CHILD_INPUT", "a"),
                     // 10s like every other live-until-killed writer here:
                     // a 1s TTL lapses at a renewal check before the child
                     // ever reaches pre-intent under gate load (observed:
                     // exit 2 "lease at epoch 2 lapsed before renewal"
                     // instead of the 137 kill — remote gate v156 flake).
-                    ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                    ("AGENTFS_ERASURE_FAULT", "pre-intent"),
+                    ("BANYAN_CHILD_TTL_MS", "10_000"),
+                    ("BANYAN_ERASURE_FAULT", "pre-intent"),
                 ],
             );
             let dead_out = erasure_wait_bounded(dead, std::time::Duration::from_secs(60));
@@ -22880,19 +22880,19 @@ mod tests {
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-live"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "20_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest-slow"),
-                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "800"),
+                    ("BANYAN_CHILD_WRITER", "w-live"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "20_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest-slow"),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "800"),
                 ],
             );
             let prune = erasure_spawn_child(
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_MODE", "prune"),
-                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
+                    ("BANYAN_CHILD_MODE", "prune"),
+                    ("BANYAN_CHILD_TTL_MS", "1_200"),
                 ],
             );
             let prune_out = erasure_wait_bounded(prune, std::time::Duration::from_secs(90));
@@ -22957,10 +22957,10 @@ mod tests {
                 "erasure_prune_race_battery",
                 root,
                 &[
-                    ("AGENTFS_CHILD_MODE", "prune"),
-                    ("AGENTFS_CHILD_TTL_MS", "1_200"),
-                    ("AGENTFS_ERASURE_FAULT", "prune-mid-slow"),
-                    ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "2_500"),
+                    ("BANYAN_CHILD_MODE", "prune"),
+                    ("BANYAN_CHILD_TTL_MS", "1_200"),
+                    ("BANYAN_ERASURE_FAULT", "prune-mid-slow"),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "2_500"),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -23004,7 +23004,7 @@ mod tests {
     /// fix: rotated commits must not orphan sealed shards.
     #[test]
     fn erasure_site_rotation_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let site_set = |root: &std::path::Path, indices: &[usize]| -> Vec<super::ErasureSite> {
@@ -23275,7 +23275,7 @@ mod tests {
     //  crash the reader with impossible arithmetic.
     #[test]
     fn erasure_forged_metadata_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let site_set = |root: &std::path::Path, indices: &[usize]| -> Vec<super::ErasureSite> {
@@ -23762,8 +23762,8 @@ mod tests {
     /// are unavailable.
     #[test]
     fn erasure_dedup_bind_mount_alias_counts_one_site() {
-        if std::env::var("AGENTFS_BINDMOUNT_CHILD").is_ok() {
-            let root = std::path::PathBuf::from(std::env::var("AGENTFS_BINDMOUNT_ROOT").unwrap());
+        if std::env::var("BANYAN_BINDMOUNT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_BINDMOUNT_ROOT").unwrap());
             let status = std::process::Command::new("mount")
                 .args([
                     "--bind",
@@ -23807,8 +23807,8 @@ mod tests {
                 "--exact",
                 "--nocapture",
             ])
-            .env("AGENTFS_BINDMOUNT_CHILD", "1")
-            .env("AGENTFS_BINDMOUNT_ROOT", root)
+            .env("BANYAN_BINDMOUNT_CHILD", "1")
+            .env("BANYAN_BINDMOUNT_ROOT", root)
             .status()
             .unwrap();
         assert!(status.success(), "bind-mount dedup child failed: {status}");
@@ -23852,7 +23852,7 @@ mod tests {
                 output.status.success(),
                 "remote setup command failed: {args:?}; ssh: {:?}, test port: {:?}, status: {}; stderr: {}",
                 super::ssh_program(),
-                std::env::var_os("AGENTFS_TEST_SSH_PORT"),
+                std::env::var_os("BANYAN_TEST_SSH_PORT"),
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -24028,7 +24028,7 @@ mod tests {
     /// churn: the quorum floor, bounded `data + parity` totals, and
     /// bounded coordination-object reads must hold no matter when the
     /// forged objects land relative to site-set rotations, re-spreads,
-    /// gathers, and prunes. `AGENTFS_FUZZ_SEEDS` scales it into a soak;
+    /// gathers, and prunes. `BANYAN_FUZZ_SEEDS` scales it into a soak;
     /// every seed asserts invariants (never just absence of crashes):
     /// a sub-quorum forged winner never displaces a committed
     /// generation, prune never deletes real objects over forged
@@ -24039,7 +24039,7 @@ mod tests {
     /// removing the forged objects must restore the sealed bytes.
     #[test]
     fn erasure_forged_metadata_seeded_fuzz() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         fn next(state: &mut u64) -> u64 {
@@ -24048,11 +24048,11 @@ mod tests {
             *state ^= *state << 17;
             *state
         }
-        let seeds: u64 = std::env::var("AGENTFS_FUZZ_SEEDS")
+        let seeds: u64 = std::env::var("BANYAN_FUZZ_SEEDS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
-        let seed_start: u64 = std::env::var("AGENTFS_FUZZ_SEED_START")
+        let seed_start: u64 = std::env::var("BANYAN_FUZZ_SEED_START")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1);
@@ -24211,7 +24211,7 @@ mod tests {
                             _ => 3,
                         };
                         let parity = (next(&mut state) % 3) as usize;
-                        let coded = agentfs::erasure_encode(&payload, data, parity).unwrap();
+                        let coded = banyan::erasure_encode(&payload, data, parity).unwrap();
                         let digests: Vec<String> = coded
                             .shards
                             .iter()
@@ -24410,7 +24410,7 @@ mod tests {
                     // fails the final verification; documents the
                     // candidate-2 contract with exact behaviour.
                     4 => {
-                        let coded = agentfs::erasure_encode(&payload, 3, 0).unwrap();
+                        let coded = banyan::erasure_encode(&payload, 3, 0).unwrap();
                         let digests: Vec<String> = coded
                             .shards
                             .iter()
@@ -24553,7 +24553,7 @@ mod tests {
                                     };
                                     let parity = (next(&mut state) % 3) as usize;
                                     let coded =
-                                        agentfs::erasure_encode(&slice_payload, data, parity)
+                                        banyan::erasure_encode(&slice_payload, data, parity)
                                             .unwrap();
                                     let digests: Vec<String> = coded
                                         .shards
@@ -24611,7 +24611,7 @@ mod tests {
                                     // real shards, wrong file BLAKE3.
                                     let slice_payload = payload_of(&mut state);
                                     let coded =
-                                        agentfs::erasure_encode(&slice_payload, 3, 0).unwrap();
+                                        banyan::erasure_encode(&slice_payload, 3, 0).unwrap();
                                     let digests: Vec<String> = coded
                                         .shards
                                         .iter()
@@ -24732,7 +24732,7 @@ mod tests {
                         };
                         let parity = (next(&mut state) % 3) as usize;
                         let total = data + parity;
-                        let coded = agentfs::erasure_encode(&payload, data, parity).unwrap();
+                        let coded = banyan::erasure_encode(&payload, data, parity).unwrap();
                         let coded_digests: Vec<String> = coded
                             .shards
                             .iter()
@@ -25757,7 +25757,7 @@ mod tests {
     /// manifest quorum below `data`.
     #[test]
     fn erasure_prune_rotated_adoption_keeps_serving_manifests() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -25796,7 +25796,7 @@ mod tests {
     /// termination never does.
     #[test]
     fn erasure_clock_slow_bound_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -25821,11 +25821,11 @@ mod tests {
                 "erasure_clock_slow_bound_battery",
                 &root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-slow"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "4_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                    ("AGENTFS_ERASURE_CLOCK_RATE", rate_slow),
+                    ("BANYAN_CHILD_WRITER", "w-slow"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "4_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                    ("BANYAN_ERASURE_CLOCK_RATE", rate_slow),
                 ],
             );
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -25833,11 +25833,11 @@ mod tests {
                 "erasure_clock_slow_bound_battery",
                 &root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-fast"),
-                    ("AGENTFS_CHILD_INPUT", "b"),
-                    ("AGENTFS_CHILD_TTL_MS", "4_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                    ("AGENTFS_ERASURE_CLOCK_RATE", rate_fast),
+                    ("BANYAN_CHILD_WRITER", "w-fast"),
+                    ("BANYAN_CHILD_INPUT", "b"),
+                    ("BANYAN_CHILD_TTL_MS", "4_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                    ("BANYAN_ERASURE_CLOCK_RATE", rate_fast),
                 ],
             );
             let out_slow = erasure_wait_bounded(slow, std::time::Duration::from_secs(240));
@@ -25871,7 +25871,7 @@ mod tests {
     /// every loser refused typed, gather deterministic.
     #[test]
     fn erasure_clock_skew_extreme_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -25895,14 +25895,14 @@ mod tests {
             let other = erasure_divergent_input(&root, "other");
             erasure_seed_expired_lease(&root, &erasure_fault_local_sites(&root), 4);
             let mut envs_a = vec![
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "4_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_CLOCK_RATE", rate_a),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "4_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_CLOCK_RATE", rate_a),
             ];
             if reverse_a {
-                envs_a.push(("AGENTFS_ERASURE_CLOCK_REVERSE", "1"));
+                envs_a.push(("BANYAN_ERASURE_CLOCK_REVERSE", "1"));
             }
             let alpha = erasure_spawn_child("erasure_clock_skew_extreme_battery", &root, &envs_a);
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -25910,11 +25910,11 @@ mod tests {
                 "erasure_clock_skew_extreme_battery",
                 &root,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-beta"),
-                    ("AGENTFS_CHILD_INPUT", "b"),
-                    ("AGENTFS_CHILD_TTL_MS", "4_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                    ("AGENTFS_ERASURE_CLOCK_RATE", rate_b),
+                    ("BANYAN_CHILD_WRITER", "w-beta"),
+                    ("BANYAN_CHILD_INPUT", "b"),
+                    ("BANYAN_CHILD_TTL_MS", "4_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                    ("BANYAN_ERASURE_CLOCK_RATE", rate_b),
                 ],
             );
             let out_a = erasure_wait_bounded(alpha, std::time::Duration::from_secs(240));
@@ -25981,7 +25981,7 @@ mod tests {
     /// is refused; a legitimate restart converges.
     #[test]
     fn erasure_writer_incarnation_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
 
@@ -25997,16 +25997,16 @@ mod tests {
             "erasure_writer_incarnation_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
                 // The 12s confirm-mid stall must not outlast the lease:
                 // correct fencing forfeits a writer whose deadline passes
                 // between renewals, so a live-collision scenario needs
                 // TTL comfortably above the stall.
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "12_000"),
             ],
         );
         assert!(erasure_wait_epoch_manifests(
@@ -26018,10 +26018,10 @@ mod tests {
             "erasure_writer_incarnation_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "5_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "5_000"),
             ],
         );
         let out_beta = erasure_wait_bounded(beta, std::time::Duration::from_secs(120));
@@ -26057,12 +26057,12 @@ mod tests {
             "erasure_writer_incarnation_battery",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "12_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "12_000"),
             ],
         );
         assert!(erasure_wait_epoch_manifests(
@@ -26074,10 +26074,10 @@ mod tests {
             "erasure_writer_incarnation_battery",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "60_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "60_000"),
             ],
         );
         let out_alpha2 = erasure_wait_bounded(alpha2, std::time::Duration::from_secs(240));
@@ -26121,11 +26121,11 @@ mod tests {
             "erasure_writer_incarnation_battery",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_FAULT", "post-manifest"),
             ],
         );
         assert_eq!(
@@ -26158,7 +26158,7 @@ mod tests {
     /// unverifiable state.
     #[test]
     fn erasure_powercut_recovery_battery() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -26171,11 +26171,11 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_TEAR", "data@s4"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_TEAR", "data@s4"),
             ],
         );
         let out = erasure_wait_bounded(torn_shard, std::time::Duration::from_secs(240));
@@ -26201,11 +26201,11 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root2,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_TEAR", "manifest@s3"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_TEAR", "manifest@s3"),
             ],
         );
         let out = erasure_wait_bounded(torn_manifest, std::time::Duration::from_secs(240));
@@ -26230,11 +26230,11 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root3,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_LOST", "a.txt.e@s"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_LOST", "a.txt.e@s"),
             ],
         );
         let out = erasure_wait_bounded(lost_manifest, std::time::Duration::from_secs(240));
@@ -26279,11 +26279,11 @@ mod tests {
                 "erasure_powercut_recovery_battery",
                 &root4,
                 &[
-                    ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                    ("AGENTFS_CHILD_INPUT", "a"),
-                    ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                    ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                    ("AGENTFS_ERASURE_FAULT", "post-manifest"),
+                    ("BANYAN_CHILD_WRITER", "w-alpha"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    ("BANYAN_CHILD_TTL_MS", "2_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                    ("BANYAN_ERASURE_FAULT", "post-manifest"),
                 ],
             );
             assert_eq!(
@@ -26354,11 +26354,11 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root5,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "10_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "10_000"),
-                ("AGENTFS_ERASURE_TEAR", "lease-w@s"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "10_000"),
+                ("BANYAN_CHILD_WAIT_MS", "10_000"),
+                ("BANYAN_ERASURE_TEAR", "lease-w@s"),
             ],
         );
         let out = erasure_wait_bounded(torn_lease, std::time::Duration::from_secs(240));
@@ -26396,10 +26396,10 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root6,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
             ],
         );
         assert!(
@@ -26411,12 +26411,12 @@ mod tests {
             "erasure_powercut_recovery_battery",
             &root6,
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_CHILD_WAIT_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide:w-alpha"),
-                ("AGENTFS_ERASURE_TEAR", "manifest@s4"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_CHILD_WAIT_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide:w-alpha"),
+                ("BANYAN_ERASURE_TEAR", "manifest@s4"),
             ],
         );
         let out_beta6 = erasure_wait_bounded(beta6, std::time::Duration::from_secs(240));
@@ -26487,7 +26487,7 @@ mod tests {
     /// generation.
     #[test]
     fn erasure_skewed_zombie_resume_after_takeover() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -26502,12 +26502,12 @@ mod tests {
             "erasure_skewed_zombie_resume_after_takeover",
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-zombie"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "2_000"),
-                ("AGENTFS_ERASURE_FAULT", "confirm-mid-slow"),
-                ("AGENTFS_ERASURE_FAULT_SLEEP_MS", "8000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-5000"),
+                ("BANYAN_CHILD_WRITER", "w-zombie"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "2_000"),
+                ("BANYAN_ERASURE_FAULT", "confirm-mid-slow"),
+                ("BANYAN_ERASURE_FAULT_SLEEP_MS", "8000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "-5000"),
             ],
         );
         std::thread::sleep(std::time::Duration::from_millis(4_000));
@@ -26541,7 +26541,7 @@ mod tests {
     /// gather is byte-identical to the single winner's input.
     #[test]
     fn erasure_three_writer_skew_and_hiding() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_coord_child(false);
         }
         let temp = tempfile::tempdir().unwrap();
@@ -26563,29 +26563,29 @@ mod tests {
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-alpha"),
-                ("AGENTFS_CHILD_INPUT", "a"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_CHILD_WRITER", "w-alpha"),
+                ("BANYAN_CHILD_INPUT", "a"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
             ],
         );
         let b = erasure_spawn_child(
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-beta"),
-                ("AGENTFS_CHILD_INPUT", "b"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_ERASURE_CLOCK_SKEW_MS", "-45000"),
+                ("BANYAN_CHILD_WRITER", "w-beta"),
+                ("BANYAN_CHILD_INPUT", "b"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_ERASURE_CLOCK_SKEW_MS", "-45000"),
             ],
         );
         let c = erasure_spawn_child(
             name,
             temp.path(),
             &[
-                ("AGENTFS_CHILD_WRITER", "w-gamma"),
-                ("AGENTFS_CHILD_INPUT", "c"),
-                ("AGENTFS_CHILD_TTL_MS", "30_000"),
-                ("AGENTFS_ERASURE_SCAN_FAULT", "hide-ge-after:20:3@/s4"),
+                ("BANYAN_CHILD_WRITER", "w-gamma"),
+                ("BANYAN_CHILD_INPUT", "c"),
+                ("BANYAN_CHILD_TTL_MS", "30_000"),
+                ("BANYAN_ERASURE_SCAN_FAULT", "hide-ge-after:20:3@/s4"),
             ],
         );
         let outcomes = [
@@ -26926,7 +26926,7 @@ mod tests {
 
     #[test]
     fn erasure_lease_takeover_after_holder_crash() {
-        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
             erasure_fault_spread_child(false);
         }
         let temp = tempfile::tempdir().unwrap();

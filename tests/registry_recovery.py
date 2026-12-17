@@ -16,8 +16,8 @@ refs.mkdir()
 drive = base / "drives/dev"
 drive.mkdir(parents=True)
 volume = drive / "volume"
-subprocess.run(["afs", "init", volume], check=True)
-subprocess.run(["afs", "fork", volume, "main", "@saved"], check=True)
+subprocess.run(["banyan", "init", volume], check=True)
+subprocess.run(["banyan", "fork", volume, "main", "@saved"], check=True)
 
 
 def recover(label, reject=False):

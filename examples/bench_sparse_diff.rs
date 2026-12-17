@@ -1,4 +1,4 @@
-use agentfs::{Volume, WriteFile};
+use banyan::{Volume, WriteFile};
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {

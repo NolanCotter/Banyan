@@ -1,4 +1,4 @@
-# Vendored fuser 0.15.1 — AgentFS patch notes
+# Vendored fuser 0.15.1 — Banyan patch notes
 
 Source: crates.io `fuser` 0.15.1 (exact upstream release, version pin in the
 root `Cargo.toml` is unchanged: `fuser = "=0.15.1"`, `default-features =

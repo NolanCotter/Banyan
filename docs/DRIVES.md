@@ -13,10 +13,10 @@ incremental builds. Start with a fresh compiler target directory.
 export PATH="$PWD/target/release:$PWD/scripts:$PATH"
 work=$(mktemp -d)
 mkdir "$work/tree"
-afs init "$work/data"
-afs import "$work/data" /path/to/clean/source
-afs fork "$work/data" main trial
-afs mount "$work/data" "$work/tree" --worldline trial
+banyan init "$work/data"
+banyan import "$work/data" /path/to/clean/source
+banyan fork "$work/data" main trial
+banyan mount "$work/data" "$work/tree" --worldline trial
 ```
 
 Import only a clean source directory without secrets or build artifacts.
@@ -36,21 +36,21 @@ Requires Bash, util-linux, e2fsprogs, fuse2fs, fusermount3, and access to
 sparse files. Use disposable or backed-up data only.
 
 ```sh
-afs-drive create "$work/project.img" 10G
-afs-drive run "$work/project.img" import /path/to/clean/source
-afs-drive run "$work/project.img" fork main trial
-afs-drive dev "$work/project.img" "$work/tree" trial bash
+banyan-drive create "$work/project.img" 10G
+banyan-drive run "$work/project.img" import /path/to/clean/source
+banyan-drive run "$work/project.img" fork main trial
+banyan-drive dev "$work/project.img" "$work/tree" trial bash
 # Inside the shell: forge build, edit, forge test, then exit.
-afs-drive run "$work/project.img" diff main trial
-afs-drive run "$work/project.img" doctor
+banyan-drive run "$work/project.img" diff main trial
+banyan-drive run "$work/project.img" doctor
 ```
 
 `dev` keeps the mount alive for one command or shell and provides a fresh
 native `CARGO_TARGET_DIR`. The cache is retained at the reported path.
 Close background jobs before exiting. For editor access without a shell,
-use `afs-drive mount IMAGE DIRECTORY trial` and unmount as above.
-`AFS_BIN` selects an explicit binary. `afs-drive run` accepts a subset of
-volume-first CLI commands, e.g. `afs-drive run IMAGE merge trial main`.
+use `banyan-drive mount IMAGE DIRECTORY trial` and unmount as above.
+`AFS_BIN` selects an explicit binary. `banyan-drive run` accepts a subset of
+volume-first CLI commands, e.g. `banyan-drive run IMAGE merge trial main`.
 
 The sparse ext4 container limits all branches together, including journal,
 history and metadata. `10G` means 10 GiB of logical capacity, not reserved
@@ -62,7 +62,7 @@ both mountpoints before reuse. Keep an independent backup.
 ## macOS client (untested)
 
 Run the writable mount on Linux. With macFUSE and SSHFS installed on the
-Mac, `scripts/afs-mac buildhost /absolute/linux/mount "$HOME/Workspace"`
+Mac, `scripts/banyan-mac buildhost /absolute/linux/mount "$HOME/Workspace"`
 projects that existing mount into an empty local directory. Use a configured
 SSH host and a dedicated path without spaces. Run builds on Linux, not over
 SSHFS. Eject the Mac projection with `umount "$HOME/Workspace"` **before**
@@ -72,8 +72,8 @@ requires the Linux mount to stay up. No native Windows driver is included.
 ## Reproducing the build test
 
 ```sh
-python3 scripts/bench_build.py target/release/afs
-python3 scripts/bench_build.py /path/to/turso/agentfs --turso
+python3 scripts/bench_build.py target/release/banyan
+python3 scripts/bench_build.py /path/to/turso/banyan --turso
 ```
 
 This generates 100 Rust modules and a binary, disables the Forge shared
@@ -94,7 +94,7 @@ Median seconds, three runs, 100 modules, no Forge shared store:
 | Mounted source, native target | 0.649 | 0.583 | 0.262 |
 | Mounted source and target | 3.857 | 3.846 | 0.794 |
 
-A separate comparison ran Turso AgentFS v0.6.4 then this checkout, three
+A separate comparison ran Turso Banyan v0.6.4 then this checkout, three
 times. Median edit times (native target / mounted target): Turso 1.190 /
 2.404 seconds, this checkout 0.998 / 3.665 seconds. Native control edits
 ranged from 0.494 to 4.098 seconds. Turso reported directory cleanup
@@ -113,4 +113,4 @@ about 1.2x of native. The host shared two cores with an unrelated VM, so
 treat ±5% as noise.
 
 See also [branch comparison timings](SPARSE-DIFF.md) and the
-[portable agent instructions](../skills/agentfs/SKILL.md).
+[portable agent instructions](../skills/banyan/SKILL.md).

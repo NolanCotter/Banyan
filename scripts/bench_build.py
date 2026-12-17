@@ -1,4 +1,4 @@
-"""Run a dependency-free Rust build on native, AgentFS and split storage."""
+"""Run a dependency-free Rust build on native, Banyan and split storage."""
 import os
 import shutil
 import subprocess
@@ -39,14 +39,14 @@ def run(root, cache, *, prepared=False):
 if __name__ == "__main__":
     base = Path(tempfile.mkdtemp())
     print(base, flush=True)
-    afs = Path(sys.argv[1]).resolve()
+    banyan = Path(sys.argv[1]).resolve()
     mount = base / "mount"
     mount.mkdir()
     turso = sys.argv[2:] == ["--turso"]
     volume = "bench" if turso else base / "vol"
-    subprocess.run([afs, "init", volume], cwd=base, check=True)
+    subprocess.run([banyan, "init", volume], cwd=base, check=True)
     flags = ["--foreground"] if turso else []
-    proc = subprocess.Popen([afs, "mount", *flags, volume, mount], cwd=base)
+    proc = subprocess.Popen([banyan, "mount", *flags, volume, mount], cwd=base)
     try:
         for _ in range(200):
             if mount.is_mount():

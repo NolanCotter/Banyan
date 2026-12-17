@@ -8,10 +8,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-cli = Path(__file__).resolve().parents[1] / "scripts/forkweave"
+cli = Path(__file__).resolve().parents[1] / "scripts/banyan"
 with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
     root = Path(folder)
-    env = dict(os.environ, FORKWEAVE_HOME=str(root / "state"))
+    env = dict(os.environ, BANYAN_HOME=str(root / "state"))
     point = root / "mount"
 
     def fw(*args, check=True):

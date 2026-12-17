@@ -2,7 +2,7 @@
 
 ## Goal and current status
 
-Goal: qualify AgentFS for production use. **Not achieved.** The v1
+Goal: qualify Banyan for production use. **Not achieved.** The v1
 backward-readability + restore-only-rollback policy is **adopted**
 (maintainer-ratified, decision brief §1 option (a)) and its machinery is
 implemented and tested: frozen v1 fixture in the core suite; rollback =
@@ -21,7 +21,7 @@ physical durability qualification remain open.
   backup/restore drill.
 - Fixed backup path-overlap checks to resolve symlink aliases and added a
   focused regression test.
-- Added build ID, source revision, and source-tree hash to `afs --version`;
+- Added build ID, source revision, and source-tree hash to `banyan --version`;
   added a machine-readable release manifest, serialized the test harness, and
   isolated loopback SSH with a test-only ephemeral server in the release gate.
 - Added the persistent-format inventory and v1 compatibility contract in
@@ -31,7 +31,7 @@ physical durability qualification remain open.
   parse SSH options before the destination.
 - Built a 44-case crash/power-loss fault-injection matrix
   (`volume_crash_boundary_matrix` in `tests/core.rs`). Env-gated hooks
-  (`AGENTFS_VOLUME_FAULT`/`_N`) kill the writer process at ~24 durable
+  (`BANYAN_VOLUME_FAULT`/`_N`) kill the writer process at ~24 durable
   boundaries covering the shared commit path (slab write/tear, slab sync,
   journal frame write/tear/sync), journal rotation pre/post directory sync,
   checkpoint manifests (tmp/sync/rename/dentry loss), encryption-key stage and
@@ -58,13 +58,13 @@ physical durability qualification remain open.
   confirmation.
 - Added OpenSSH detached-signature release machinery:
   `scripts/sign_release.sh` signs the gate manifest (`ssh-keygen -Y`,
-  `agentfs-release` namespace), `scripts/verify_release.sh` checks the
+  `banyan-release` namespace), `scripts/verify_release.sh` checks the
   signature via allowed_signers plus the binary hash, and
   `scripts/signing_smoke.sh` proves tamper detection (5/5: manifest edit,
   wrong identity, untrusted key, and binary mismatch all rejected). The gate
-  runs sign/verify when `AGENTFS_RELEASE_KEY`,
-  `AGENTFS_RELEASE_ALLOWED_SIGNERS`, and `AGENTFS_RELEASE_IDENTITY` are set.
-  [v0.1.161](https://github.com/NolanCotter/agentfs/releases/tag/agentfs-v0.1.161)
+  runs sign/verify when `BANYAN_RELEASE_KEY`,
+  `BANYAN_RELEASE_ALLOWED_SIGNERS`, and `BANYAN_RELEASE_IDENTITY` are set.
+  [v0.1.161](https://github.com/NolanCotter/banyan/releases/tag/banyan-v0.1.161)
   shipped with a signed manifest. The downloaded binary matched the manifest
   and both installations passed a write, read and health check. Keep an
   independently trusted copy of the signer list for verification.
@@ -74,14 +74,14 @@ physical durability qualification remain open.
   `capability.key`, missing `--key-file`, wrong and retired external keys;
   `rotate-key`/`migrate-key` data preservation in both custody modes; and the
   OPERATIONS.md rollback sequence end-to-end with a binary built from tag
-  `agentfs-v0.1.138`.
+  `banyan-v0.1.138`.
 
 ## Latest verification evidence
 
 The key/rollback drill passed 19/19 checks on `nolan@10.0.0.9` against the
-current release binary and a binary built from tag `agentfs-v0.1.138`
-(`git archive df01be4 agentfs` → `forge build --release --bin afs`,
-`/tmp/afs-{old,new}-build.log`). Notably: the v0.1.138 binary still opens and
+current release binary and a binary built from tag `banyan-v0.1.138`
+(`git archive df01be4 banyan` → `forge build --release --bin banyan`,
+`/tmp/banyan-{old,new}-build.log`). Notably: the v0.1.138 binary still opens and
 reads a volume modified by the current binary — `journal.anchor` is invisible
 to v1 readers — although only the forward direction is promised. The
 restored pre-upgrade backup opens under the old binary with payload equality
@@ -115,7 +115,7 @@ apply flat at ~0.1–0.2 ms, and all hard-link/exchange/merge/fork/attr
 tests pass unchanged. Two post-fix 30-minute soaks verify it end-to-end on
 `nolan@10.0.0.9`: a contended run (41,880 files, load-oscillating windows,
 final window fastest at 62.5 writes/s) and a light-load threshold PASS
-(`/tmp/afs-soak4.log`: 85,066 files at 47.3 writes/s — 2.2× the pre-fix work
+(`/tmp/banyan-soak4.log`: 85,066 files at 47.3 writes/s — 2.2× the pre-fix work
 in the same interval — windows flat at 42.9–51.5 writes/s, write p99 flat at
 ~96–106 ms, read p99 2.0 ms, RSS 162 MiB; all stated thresholds passed with
 85,066/85,066 chunks verified and doctor healthy). The full remote suite on
@@ -130,16 +130,16 @@ first run: 4,000 small files at 252 ops/s, 3,000 metadata-churn operations
 plus 800 occupancy-churn cycles — verify clean, doctor healthy.
 
 A complete fixture-inclusive release gate passed on `nolan@10.0.0.9` at
-`/tmp/agentfs-release-gate-v1-final-20261211`. It passed formatting, Clippy
+`/tmp/banyan-release-gate-v1-final-20261211`. It passed formatting, Clippy
 with `-D warnings`, the focused regressions, full serial suites, and optimized
 release build. Results: library 29 passed; CLI 131 passed/1 ignored; core 161
 passed/1 ignored; FUSE 9 passed; doc tests 0. The ignored fault soak remains
 separate. The final-tree artifact and provenance manifest are recorded under
-`/tmp/agentfs-release-gate-v1-final-20261211/final-artifact/` on the build VM;
+`/tmp/banyan-release-gate-v1-final-20261211/final-artifact/` on the build VM;
 the manifest contains the exact tree and binary hashes.
 
 An independent fresh-eyes review of the v0.1.139 diff found and this
-release (`agentfs-v0.1.140`) fixes: (1) a silent-rewind hole — losing the
+release (`banyan-v0.1.140`) fixes: (1) a silent-rewind hole — losing the
 second-newest journal segment while the newest is the empty
 post-checkpoint segment passed the one-sided anchor check and replay
 rewound head past acknowledged writes; segment-id contiguity is now
@@ -159,7 +159,7 @@ unset them in service environments. Local gate: fmt/clippy clean, 332
 tests passed (lib 30, CLI 131/1 ignored, core 162/1 ignored, FUSE 9),
 both soaks green.
 
-The containment leg (`agentfs-v0.1.141`, theorem in
+The containment leg (`banyan-v0.1.141`, theorem in
 [CONTAINMENT.md](CONTAINMENT.md)) closes the guarantee gaps found by
 three fresh recon passes (erasure coordination, replication
 takeover/zombie paths, guarantee-to-test inventory):

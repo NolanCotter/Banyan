@@ -1,5 +1,5 @@
 //! One owner-only socket per volume. The FUSE projections share one writer.
-use agentfs::{AgentFuse, BranchLimits, MergePreference, Volume, WriteFile, WriteOptions};
+use banyan::{AgentFuse, BranchLimits, MergePreference, Volume, WriteFile, WriteOptions};
 use anyhow::{bail, ensure, Context, Result};
 use fuser::{BackgroundSession, MountOption};
 use serde::Deserialize;
@@ -22,8 +22,8 @@ mod import_git;
 /// cap while still amortizing socket round trips for Finder-sized I/O.
 const BROKER_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const BROKER_MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024;
-const POSIX_TYPE_ATTR: &str = "agentfs.posix.type";
-const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
+const POSIX_TYPE_ATTR: &str = "banyan.posix.type";
+const POSIX_MODE_ATTR: &str = "banyan.posix.mode";
 const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
 
 fn hex_encode(data: &[u8]) -> String {
@@ -479,7 +479,7 @@ impl Engine {
                 write.attrs.insert(POSIX_MODE_ATTR.into(), "644".into());
                 write
                     .attrs
-                    .insert("agentfs.posix.rdev".into(), rdev.to_string());
+                    .insert("banyan.posix.rdev".into(), rdev.to_string());
                 Ok(json!({"tx":v.create_entry(&branch, write)?}))
             }
             Request::Rename {
@@ -591,7 +591,7 @@ impl Engine {
                     &path,
                     &[
                         MountOption::DefaultPermissions,
-                        MountOption::FSName("agentfs".into()),
+                        MountOption::FSName("banyan".into()),
                         // AutoUnmount implicitly requests allow_other in
                         // fuser. Keep projections private on stock Linux.
                     ],
@@ -891,7 +891,7 @@ mod tests {
             .handle(Request::SetAttr {
                 branch: "main".into(),
                 path: "dir/file".into(),
-                key: "agentfs.xattr.user.note".into(),
+                key: "banyan.xattr.user.note".into(),
                 value: hex_encode(&[0, 175, 255]),
             })
             .unwrap();
@@ -918,7 +918,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            stat["attrs"]["agentfs.xattr.user.note"].as_str().unwrap(),
+            stat["attrs"]["banyan.xattr.user.note"].as_str().unwrap(),
             "00afff"
         );
         let fifo = engine
@@ -927,16 +927,16 @@ mod tests {
                 path: "dev/fifo0".into(),
             })
             .unwrap();
-        assert_eq!(fifo["attrs"]["agentfs.posix.type"].as_str(), Some("fifo"));
-        assert_eq!(fifo["attrs"]["agentfs.posix.rdev"].as_str(), Some("0"));
+        assert_eq!(fifo["attrs"]["banyan.posix.type"].as_str(), Some("fifo"));
+        assert_eq!(fifo["attrs"]["banyan.posix.rdev"].as_str(), Some("0"));
         let block = engine
             .handle(Request::Stat {
                 branch: "main".into(),
                 path: "dev/sda".into(),
             })
             .unwrap();
-        assert_eq!(block["attrs"]["agentfs.posix.type"].as_str(), Some("block"));
-        assert_eq!(block["attrs"]["agentfs.posix.rdev"].as_str(), Some("259"));
+        assert_eq!(block["attrs"]["banyan.posix.type"].as_str(), Some("block"));
+        assert_eq!(block["attrs"]["banyan.posix.rdev"].as_str(), Some("259"));
         let read = engine
             .handle(Request::Read {
                 branch: "main".into(),
@@ -989,7 +989,7 @@ mod tests {
             .handle(Request::RemoveAttr {
                 branch: "main".into(),
                 path: "renamed/file".into(),
-                key: "agentfs.xattr.user.note".into(),
+                key: "banyan.xattr.user.note".into(),
             })
             .unwrap();
         engine
