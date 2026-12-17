@@ -166,6 +166,27 @@ try:
                           capture_output=True, text=True)
     assert proc.returncode != 0, "proxy without allowlist raced"
     print("PASS fail-closed: proxy without allowlist refuses to race")
+
+    # CLI-layer proxy: the spec is network-silent, so only the RESOLVED
+    # policy is proxy. This must refuse before any scaffolding -- before
+    # the snapshot, branches, and run directories exist -- because the
+    # execute()-time rejection would otherwise strand them.
+    silent = {"default": "x", "providers": {"x": {"argv": ["/bin/true"]}},
+              "benchmarks": {}}
+    (home/"providers.json").write_text(json.dumps(silent))
+    before = set(wl("status", state["drive"])["branches"])
+    before_runs = set(home.rglob("runs/*/agent-*"))
+    proc = subprocess.run([cli, "race", "should refuse early", "--agents", "1",
+                           "--timeout", "30", "--network", "proxy"],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0, "CLI-level proxy without allowlist raced"
+    assert 'requires a nonempty "allowlist"' in proc.stderr + proc.stdout, \
+        proc.stderr[-200:]
+    assert set(wl("status", state["drive"])["branches"]) == before, \
+        "refused race leaked branches"
+    leaked = set(home.rglob("runs/*/agent-*")) - before_runs
+    assert not leaked, f"refused race leaked run directories: {leaked}"
+    print("PASS fail-fast: CLI-layer proxy without allowlist refuses before scaffolding")
 finally:
     try:
         wl("stop", state["drive"])
