@@ -27,8 +27,10 @@ state = base / "state"
 user_home = base / "user-home"
 fakebin = base / "bin"
 work = base / "work"
-for folder in (state, user_home, fakebin, work):
+pyshim = base / "pyshim"
+for folder in (state, user_home, fakebin, work, pyshim):
     folder.mkdir(parents=True)
+(pyshim / "python3").symlink_to(python3)
 marker = base / "executed"
 SECRET_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 
@@ -44,7 +46,7 @@ def run(args, extra_env=None, home=None):
     env = {k: v for k, v in os.environ.items()
            if k not in SECRET_KEYS and k != "WORLDLINE_HOME"}
     env.update(BANYAN_HOME=str(home or state), HOME=str(user_home),
-               PATH=str(fakebin),
+               PATH=os.pathsep.join([str(fakebin), str(pyshim)]),
                WORLDLINE_PROVIDER_SCAN_DIRS="")
     env.update(extra_env or {})
     return subprocess.run([str(cli), "race", "setup", *args], cwd=work, env=env,
