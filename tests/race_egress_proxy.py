@@ -84,6 +84,17 @@ def free_port():
     return port
 
 
+def wait_listen(port, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise AssertionError(f"nothing listening on 127.0.0.1:{port}")
+
+
 def start_bridge(sock_path, entries):
     bridge = subprocess.Popen(
         [sys.executable, str(WL), "--egress-bridge", str(sock_path), json.dumps(entries)],
@@ -105,14 +116,7 @@ fport = free_port()
 fwd = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(fport), sock],
                        env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(60):
-    try:
-        socket.create_connection(("127.0.0.1", fport), timeout=0.3).close()
-        break
-    except OSError:
-        time.sleep(0.05)
-else:
-    raise AssertionError("forwarder never listened")
+wait_listen(fport)
 
 def connect_via(port, target, payload=b"GET / HTTP/1.0\r\n\r\n"):
     c = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -166,7 +170,7 @@ bridge_hc = start_bridge(sock_hc, [f"127.0.0.1:{sport}"])
 fwd_hc = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(free_port_hc), sock_hc],
                           env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.4)
+wait_listen(free_port_hc)
 hc = socket.create_connection(("127.0.0.1", free_port_hc), timeout=5)
 hc.sendall(f"CONNECT 127.0.0.1:{sport} HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n".encode())
 time.sleep(0.2)
@@ -219,7 +223,7 @@ bridge_bk = start_bridge(sock_bk, [f"127.0.0.1:{bport}"])
 fwd_bk = subprocess.Popen([sys.executable, str(WL), "--egress-forward", str(free_port_bk), sock_bk],
                           env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.4)
+wait_listen(free_port_bk)
 bc = socket.create_connection(("127.0.0.1", free_port_bk), timeout=5)
 bc.sendall(f"CONNECT 127.0.0.1:{bport} HTTP/1.1\r\n\r\nGO\r\n".encode())
 bc.settimeout(30)
