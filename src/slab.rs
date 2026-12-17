@@ -582,7 +582,7 @@ pub(crate) static ENCODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 pub(crate) fn encode_timing_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("AFS_TIMING").is_some())
+    *ENABLED.get_or_init(|| std::env::var_os("BANYAN_TIMING").is_some())
 }
 
 pub(crate) fn encode_timing_snapshot() -> (u64, u64, u64, u64, u64, u64, u64) {

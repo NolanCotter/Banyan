@@ -261,7 +261,7 @@ final class PosixDirectoryMarkerTests: XCTestCase {
          {"path":"notes/readme.txt","object":10,"size":5,"chunk_count":1,
           "attrs":{},"provenance":[],"created_tx":1,"modified_tx":2}]
         """
-        let entries = try AfsCLIResponse.decodeList(Data(json.utf8))
+        let entries = try BanyanCLIResponse.decodeList(Data(json.utf8))
         XCTAssertEqual(entries.count, 2)
         XCTAssertEqual(entries.first { $0.path == "notes" }?.isDirectoryMarker, true)
         XCTAssertEqual(entries.first { $0.path == "notes/readme.txt" }?.isDirectoryMarker, false)
@@ -299,49 +299,49 @@ final class PosixXattrTests: XCTestCase {
     }
 }
 
-final class AfsCLICommandTests: XCTestCase {
+final class BanyanCLICommandTests: XCTestCase {
     func testArgvShapes() {
         XCTAssertEqual(
-            AfsCLICommand.list(volume: "/v", worldline: "exp", prefix: "notes"),
+            BanyanCLICommand.list(volume: "/v", worldline: "exp", prefix: "notes"),
             ["ls", "/v", "notes", "--worldline", "exp", "--json"])
         XCTAssertEqual(
-            AfsCLICommand.stat(volume: "/v", path: "a.txt", worldline: "main"),
+            BanyanCLICommand.stat(volume: "/v", path: "a.txt", worldline: "main"),
             ["stat", "/v", "a.txt", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.put(volume: "/v", path: "a.txt", worldline: "main"),
+            BanyanCLICommand.put(volume: "/v", path: "a.txt", worldline: "main"),
             ["put", "/v", "a.txt", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.remove(volume: "/v", paths: ["a", "b"], worldline: "main"),
+            BanyanCLICommand.remove(volume: "/v", paths: ["a", "b"], worldline: "main"),
             ["rm", "/v", "a", "b", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.mkdir(volume: "/v", path: "dir", worldline: "main"),
+            BanyanCLICommand.mkdir(volume: "/v", path: "dir", worldline: "main"),
             ["mkdir", "/v", "dir", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.rename(volume: "/v", source: "a", target: "b", worldline: "main"),
+            BanyanCLICommand.rename(volume: "/v", source: "a", target: "b", worldline: "main"),
             ["rename", "/v", "a", "b", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.hardLink(volume: "/v", source: "a", target: "b", worldline: "main"),
+            BanyanCLICommand.hardLink(volume: "/v", source: "a", target: "b", worldline: "main"),
             ["hard-link", "/v", "a", "b", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.symlink(volume: "/v", path: "l", target: "a", worldline: "main"),
+            BanyanCLICommand.symlink(volume: "/v", path: "l", target: "a", worldline: "main"),
             ["symlink", "/v", "l", "a", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.tag(volume: "/v", path: "a", key: "k", value: "ff", worldline: "main"),
+            BanyanCLICommand.tag(volume: "/v", path: "a", key: "k", value: "ff", worldline: "main"),
             ["tag", "/v", "a", "k", "ff", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.untag(volume: "/v", path: "a", key: "k", worldline: "main"),
+            BanyanCLICommand.untag(volume: "/v", path: "a", key: "k", worldline: "main"),
             ["untag", "/v", "a", "k", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.truncate(volume: "/v", path: "a", size: 9, worldline: "main"),
+            BanyanCLICommand.truncate(volume: "/v", path: "a", size: 9, worldline: "main"),
             ["truncate", "/v", "a", "9", "--worldline", "main"])
         XCTAssertEqual(
-            AfsCLICommand.readRange(volume: "/v", path: "a", offset: 5, length: 7, worldline: "m"),
+            BanyanCLICommand.readRange(volume: "/v", path: "a", offset: 5, length: 7, worldline: "m"),
             ["read-range", "/v", "a", "--offset", "5", "--len", "7", "--worldline", "m"])
         XCTAssertEqual(
-            AfsCLICommand.stats(volume: "/v", worldline: "m"),
+            BanyanCLICommand.stats(volume: "/v", worldline: "m"),
             ["stats", "/v", "--worldline", "m"])
         XCTAssertEqual(
-            AfsCLICommand.worldlines(volume: "/v"), ["worldlines", "/v", "--json"])
+            BanyanCLICommand.worldlines(volume: "/v"), ["worldlines", "/v", "--json"])
     }
 
     func testDecodeListMatchesFileInfoJSON() throws {
@@ -350,7 +350,7 @@ final class AfsCLICommandTests: XCTestCase {
         [{"path":"notes/a.txt","object":7,"size":42,"chunk_count":1,
           "attrs":{},"provenance":[],"created_tx":1,"modified_tx":3}]
         """
-        let entries = try AfsCLIResponse.decodeList(Data(json.utf8))
+        let entries = try BanyanCLIResponse.decodeList(Data(json.utf8))
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries[0].path, "notes/a.txt")
         XCTAssertEqual(entries[0].objectID, 7)
@@ -359,18 +359,18 @@ final class AfsCLICommandTests: XCTestCase {
     }
 
     func testDecodeStatsAndWorldlines() throws {
-        let stats = try AfsCLIResponse.decodeStats(
+        let stats = try BanyanCLIResponse.decodeStats(
             Data(#"{"files_in_worldline":9,"logical_bytes_in_worldline":123}"#.utf8))
         XCTAssertEqual(stats.filesInWorldline, 9)
         XCTAssertEqual(stats.logicalBytesInWorldline, 123)
 
-        let names = try AfsCLIResponse.decodeWorldlines(
+        let names = try BanyanCLIResponse.decodeWorldlines(
             Data(#"[{"worldline":"main","stats":{"files_in_worldline":1,"logical_bytes_in_worldline":2}}]"#.utf8))
         XCTAssertEqual(names, ["main"])
     }
 
     func testDecodeRejectsGarbage() {
-        XCTAssertThrowsError(try AfsCLIResponse.decodeList(Data("nope".utf8))) { error in
+        XCTAssertThrowsError(try BanyanCLIResponse.decodeList(Data("nope".utf8))) { error in
             guard case .corruptResponse(_)? = error as? WorldlineBackendError else {
                 return XCTFail("expected corruptResponse, got \(error)")
             }

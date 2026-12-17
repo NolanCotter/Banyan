@@ -91,7 +91,7 @@ enum Commands {
         adopt_sync_membership: bool,
         /// Remote banyan binary used by --sync-ssh.
         #[arg(long, default_value = "banyan")]
-        sync_remote_afs: String,
+        sync_remote_banyan: String,
         /// Remote external key used by --sync-ssh.
         #[arg(long)]
         sync_remote_key_file: Option<String>,
@@ -428,7 +428,7 @@ enum Commands {
         destination: String,
         /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
         #[arg(long, default_value = "$HOME/.local/bin/banyan")]
-        remote_afs: String,
+        remote_banyan: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
         #[arg(long)]
@@ -462,7 +462,7 @@ enum Commands {
         destination: PathBuf,
         /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
         #[arg(long, default_value = "$HOME/.local/bin/banyan")]
-        remote_afs: String,
+        remote_banyan: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
         #[arg(long)]
@@ -487,7 +487,7 @@ enum Commands {
         replica: Vec<String>,
         /// Path or command name for banyan on the remote hosts. `$HOME/...` is expanded remotely.
         #[arg(long, default_value = "$HOME/.local/bin/banyan")]
-        remote_afs: String,
+        remote_banyan: String,
         /// External operator key path on the remote hosts. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
         #[arg(long)]
@@ -511,7 +511,7 @@ enum Commands {
         destination: String,
         /// Path or command name for banyan on the remote host. `$HOME/...` is expanded remotely.
         #[arg(long, default_value = "$HOME/.local/bin/banyan")]
-        remote_afs: String,
+        remote_banyan: String,
         /// External operator key path on the remote host. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
         #[arg(long)]
@@ -531,7 +531,7 @@ enum Commands {
         replica: Vec<String>,
         /// Path or command name for banyan on the remote hosts. `$HOME/...` is expanded remotely.
         #[arg(long, default_value = "$HOME/.local/bin/banyan")]
-        remote_afs: String,
+        remote_banyan: String,
         /// External operator key path on the remote hosts. Required whenever
         /// --key-file is used locally; `$HOME/...` is expanded remotely.
         #[arg(long)]
@@ -775,7 +775,7 @@ fn main() -> Result<()> {
             sync_ssh,
             sync_ssh_quorum,
             adopt_sync_membership,
-            sync_remote_afs,
+            sync_remote_banyan,
             sync_remote_key_file,
             sync_ssh_port,
             sync_identity_file,
@@ -803,7 +803,7 @@ fn main() -> Result<()> {
                 let mut reintegration_handle: Option<std::thread::JoinHandle<()>> = None;
                 if !sync_ssh.is_empty() {
                     let sync_config = SshRestoreConfig {
-                        remote_afs: &sync_remote_afs,
+                        remote_banyan: &sync_remote_banyan,
                         remote_key_file: sync_remote_key_file.as_deref(),
                         ssh_port: sync_ssh_port,
                         identity_file: sync_identity_file.as_deref(),
@@ -1031,7 +1031,7 @@ fn main() -> Result<()> {
                     let reintegration_shutdown = shutdown.clone();
                     let reintegration_destinations = sync_ssh.clone();
                     let reintegration_config = SyncReintegrationConfig {
-                        remote_afs: sync_remote_afs.clone(),
+                        remote_banyan: sync_remote_banyan.clone(),
                         remote_key_file: sync_remote_key_file.clone(),
                         ssh_port: sync_ssh_port,
                         identity_file: sync_identity_file.clone(),
@@ -1719,7 +1719,7 @@ fn main() -> Result<()> {
         Commands::ReplicateSsh {
             volume,
             destination,
-            remote_afs,
+            remote_banyan,
             remote_key_file,
             ssh_port,
             identity_file,
@@ -1738,7 +1738,7 @@ fn main() -> Result<()> {
                     &volume,
                     &destination,
                     SshReplicationConfig {
-                        remote_afs: &remote_afs,
+                        remote_banyan: &remote_banyan,
                         remote_key_file: remote_key_file.as_deref(),
                         ssh_port,
                         identity_file: identity_file.as_deref(),
@@ -1767,7 +1767,7 @@ fn main() -> Result<()> {
         Commands::RestoreSsh {
             source,
             destination,
-            remote_afs,
+            remote_banyan,
             remote_key_file,
             ssh_port,
             identity_file,
@@ -1785,7 +1785,7 @@ fn main() -> Result<()> {
                     &source,
                     &destination,
                     SshRestoreConfig {
-                        remote_afs: &remote_afs,
+                        remote_banyan: &remote_banyan,
                         remote_key_file: remote_key_file.as_deref(),
                         ssh_port,
                         identity_file: identity_file.as_deref(),
@@ -1799,7 +1799,7 @@ fn main() -> Result<()> {
             volume,
             target,
             replica,
-            remote_afs,
+            remote_banyan,
             remote_key_file,
             ssh_port,
             identity_file,
@@ -1820,7 +1820,7 @@ fn main() -> Result<()> {
                     &replica,
                     &target,
                     SshRestoreConfig {
-                        remote_afs: &remote_afs,
+                        remote_banyan: &remote_banyan,
                         remote_key_file: remote_key_file.as_deref(),
                         ssh_port,
                         identity_file: identity_file.as_deref(),
@@ -1835,7 +1835,7 @@ fn main() -> Result<()> {
         Commands::StatusSsh {
             volume,
             destination,
-            remote_afs,
+            remote_banyan,
             remote_key_file,
             ssh_port,
             identity_file,
@@ -1849,7 +1849,7 @@ fn main() -> Result<()> {
                 &volume,
                 &destination,
                 SshRestoreConfig {
-                    remote_afs: &remote_afs,
+                    remote_banyan: &remote_banyan,
                     remote_key_file: remote_key_file.as_deref(),
                     ssh_port,
                     identity_file: identity_file.as_deref(),
@@ -1874,7 +1874,7 @@ fn main() -> Result<()> {
         Commands::StatusSyncSsh {
             volume,
             replica,
-            remote_afs,
+            remote_banyan,
             remote_key_file,
             ssh_port,
             identity_file,
@@ -1888,7 +1888,7 @@ fn main() -> Result<()> {
                 &volume,
                 &replica,
                 SshRestoreConfig {
-                    remote_afs: &remote_afs,
+                    remote_banyan: &remote_banyan,
                     remote_key_file: remote_key_file.as_deref(),
                     ssh_port,
                     identity_file: identity_file.as_deref(),
@@ -2193,7 +2193,7 @@ struct SshDestination {
 
 #[derive(Clone, Copy)]
 struct SshReplicationConfig<'a> {
-    remote_afs: &'a str,
+    remote_banyan: &'a str,
     remote_key_file: Option<&'a str>,
     ssh_port: Option<u16>,
     identity_file: Option<&'a Path>,
@@ -2220,7 +2220,7 @@ struct SshReplicationReport {
 
 #[derive(Clone, Copy)]
 struct SshRestoreConfig<'a> {
-    remote_afs: &'a str,
+    remote_banyan: &'a str,
     remote_key_file: Option<&'a str>,
     ssh_port: Option<u16>,
     identity_file: Option<&'a Path>,
@@ -3563,7 +3563,7 @@ fn synchronous_control_path(
         "{}:{}:{}:{:?}:{:?}:{}",
         remote.target,
         remote.path,
-        config.remote_afs,
+        config.remote_banyan,
         config.remote_key_file,
         config.ssh_port,
         std::process::id()
@@ -3613,7 +3613,7 @@ struct SshReplicationEndpoint {
     control_path: PathBuf,
     target: String,
     path: String,
-    remote_afs: String,
+    remote_banyan: String,
     remote_key_file: Option<String>,
     ssh_port: Option<u16>,
     identity_file: Option<PathBuf>,
@@ -3656,7 +3656,7 @@ impl SshReplicationEndpoint {
             control_path,
             target: remote.target,
             path: remote.path,
-            remote_afs: config.remote_afs.to_string(),
+            remote_banyan: config.remote_banyan.to_string(),
             remote_key_file: config.remote_key_file.map(str::to_string),
             ssh_port: config.ssh_port,
             identity_file: config.identity_file.map(Path::to_path_buf),
@@ -3698,7 +3698,7 @@ impl SshReplicationEndpoint {
     }
 
     fn endpoint(&self, verb: &str) -> String {
-        let mut command = shell_quote_remote(&self.remote_afs);
+        let mut command = shell_quote_remote(&self.remote_banyan);
         if let Some(key) = &self.remote_key_file {
             command.push_str(" --key-file ");
             command.push_str(&shell_quote_remote(key));
@@ -4294,7 +4294,7 @@ impl ReplicationCoordinator for SshReplicationCoordinator {
 /// the way startup did without borrowing the CLI arguments.
 #[derive(Clone)]
 struct SyncReintegrationConfig {
-    remote_afs: String,
+    remote_banyan: String,
     remote_key_file: Option<String>,
     ssh_port: Option<u16>,
     identity_file: Option<PathBuf>,
@@ -4306,7 +4306,7 @@ struct SyncReintegrationConfig {
 impl SyncReintegrationConfig {
     fn ssh_config(&self) -> SshRestoreConfig<'_> {
         SshRestoreConfig {
-            remote_afs: &self.remote_afs,
+            remote_banyan: &self.remote_banyan,
             remote_key_file: self.remote_key_file.as_deref(),
             ssh_port: self.ssh_port,
             identity_file: self.identity_file.as_deref(),
@@ -4391,7 +4391,7 @@ fn stream_replica_catch_up(
 ) -> Result<()> {
     let ssh_config = config.ssh_config();
     let remote = parse_ssh_destination(destination)?;
-    let remote_afs_command = shell_quote_remote(ssh_config.remote_afs);
+    let remote_banyan_command = shell_quote_remote(ssh_config.remote_banyan);
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("mount is shutting down"));
@@ -4403,7 +4403,7 @@ fn stream_replica_catch_up(
             &remote.target,
             ssh_config.ssh_port,
             ssh_config.identity_file,
-            &remote_afs_command,
+            &remote_banyan_command,
             ssh_config.remote_key_file,
             &remote.path,
         )?;
@@ -4685,7 +4685,7 @@ enum ReplicaStartup {
 /// reachable-but-inconsistent one (always fail-closed).
 fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>) -> Result<()> {
     let remote = parse_ssh_destination(destination)?;
-    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let remote_banyan_command = shell_quote_remote(config.remote_banyan);
     let q_path = shell_quote(&remote.path);
     let preflight = format!(
         "set -e; \
@@ -4693,7 +4693,7 @@ fn probe_sync_replica_transport(destination: &str, config: SshRestoreConfig<'_>)
          if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
          if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
          test -f {path}/VOLUME",
-        banyan = remote_afs_command,
+        banyan = remote_banyan_command,
         path = q_path,
     );
     let mut ssh = ssh_command(
@@ -4721,12 +4721,12 @@ fn check_sync_replica_claim(
     adopt_membership: bool,
 ) -> Result<()> {
     let remote = parse_ssh_destination(destination)?;
-    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let remote_banyan_command = shell_quote_remote(config.remote_banyan);
     let inspection = remote_volume_inspection(
         &remote.target,
         config.ssh_port,
         config.identity_file,
-        &remote_afs_command,
+        &remote_banyan_command,
         config.remote_key_file,
         &remote.path,
     )?;
@@ -4838,10 +4838,10 @@ fn validate_direct_sync_replica(
     }
     probe_sync_replica_transport(destination, config)?;
     let remote = parse_ssh_destination(destination)?;
-    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let remote_banyan_command = shell_quote_remote(config.remote_banyan);
     let q_path = shell_quote(&remote.path);
 
-    let mut doctor = remote_afs_command.clone();
+    let mut doctor = remote_banyan_command.clone();
     if let Some(key) = config.remote_key_file {
         doctor.push_str(" --key-file ");
         doctor.push_str(&shell_quote_remote(key));
@@ -4867,7 +4867,7 @@ fn validate_direct_sync_replica(
         &remote.target,
         config.ssh_port,
         config.identity_file,
-        &remote_afs_command,
+        &remote_banyan_command,
         config.remote_key_file,
         &remote.path,
     )?;
@@ -4957,11 +4957,11 @@ fn remote_volume_inspection(
     target: &str,
     ssh_port: Option<u16>,
     identity_file: Option<&Path>,
-    remote_afs_command: &str,
+    remote_banyan_command: &str,
     remote_key_file: Option<&str>,
     volume: &str,
 ) -> Result<VolumeInspection> {
-    let mut inspect = remote_afs_command.to_string();
+    let mut inspect = remote_banyan_command.to_string();
     if let Some(path) = remote_key_file {
         inspect.push_str(" --key-file ");
         inspect.push_str(&shell_quote_remote(path));
@@ -5416,7 +5416,7 @@ fn status_ssh_command(
     options: &VolumeOpenOptions,
 ) -> Result<SshStatusReport> {
     let SshRestoreConfig {
-        remote_afs,
+        remote_banyan,
         remote_key_file,
         ssh_port,
         identity_file,
@@ -5442,7 +5442,7 @@ fn status_ssh_command(
     let remote = parse_ssh_destination(destination)?;
     let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
-    let remote_afs_command = shell_quote_remote(remote_afs);
+    let remote_banyan_command = shell_quote_remote(remote_banyan);
     let preflight = format!(
         "if ! {banyan} --version >/dev/null 2>&1; then \
            echo 'remote banyan is not executable or does not support --version' >&2; exit 40; \
@@ -5451,7 +5451,7 @@ fn status_ssh_command(
            echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
          fi; \
          readlink -- {dest}",
-        banyan = remote_afs_command,
+        banyan = remote_banyan_command,
         dest = q_remote_path,
     );
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
@@ -5463,7 +5463,7 @@ fn status_ssh_command(
         ));
     }
 
-    let mut doctor = remote_afs_command.clone();
+    let mut doctor = remote_banyan_command.clone();
     if let Some(path) = remote_key_file {
         doctor.push_str(" --key-file ");
         doctor.push_str(&shell_quote_remote(path));
@@ -5478,7 +5478,7 @@ fn status_ssh_command(
         &remote.target,
         ssh_port,
         identity_file,
-        &remote_afs_command,
+        &remote_banyan_command,
         remote_key_file,
         &generation,
     )?;
@@ -5590,7 +5590,7 @@ fn observe_failover_replica(
     expected_identity: Option<&str>,
 ) -> Result<FailoverObservation> {
     let remote = parse_ssh_destination(destination)?;
-    let remote_afs_command = shell_quote_remote(config.remote_afs);
+    let remote_banyan_command = shell_quote_remote(config.remote_banyan);
     let q_path = shell_quote(&remote.path);
     let preflight = format!(
         "set -e; \
@@ -5598,7 +5598,7 @@ fn observe_failover_replica(
          if [ -L {path} ]; then echo 'synchronous replica destination must not be a symlink' >&2; exit 41; fi; \
          if [ ! -d {path} ]; then echo 'synchronous replica destination is not a volume directory' >&2; exit 41; fi; \
          test -f {path}/VOLUME",
-        banyan = remote_afs_command,
+        banyan = remote_banyan_command,
         path = q_path,
     );
     let mut ssh = ssh_command(
@@ -5609,7 +5609,7 @@ fn observe_failover_replica(
     );
     run_output(&mut ssh, "failover replica preflight")?;
 
-    let mut doctor = remote_afs_command.clone();
+    let mut doctor = remote_banyan_command.clone();
     if let Some(key) = config.remote_key_file {
         doctor.push_str(" --key-file ");
         doctor.push_str(&shell_quote_remote(key));
@@ -5629,7 +5629,7 @@ fn observe_failover_replica(
         &remote.target,
         config.ssh_port,
         config.identity_file,
-        &remote_afs_command,
+        &remote_banyan_command,
         config.remote_key_file,
         &remote.path,
     )?;
@@ -5718,8 +5718,8 @@ fn sync_replica_status(
 ) -> SyncReplicaStatus {
     let observed = (|| -> Result<(VolumeInspection, RemoteDoctorVerification)> {
         let remote = parse_ssh_destination(destination)?;
-        let remote_afs_command = shell_quote_remote(config.remote_afs);
-        let mut doctor = remote_afs_command.clone();
+        let remote_banyan_command = shell_quote_remote(config.remote_banyan);
+        let mut doctor = remote_banyan_command.clone();
         if let Some(key) = config.remote_key_file {
             doctor.push_str(" --key-file ");
             doctor.push_str(&shell_quote_remote(key));
@@ -5739,7 +5739,7 @@ fn sync_replica_status(
             &remote.target,
             config.ssh_port,
             config.identity_file,
-            &remote_afs_command,
+            &remote_banyan_command,
             config.remote_key_file,
             &remote.path,
         )?;
@@ -6141,7 +6141,7 @@ fn restore_ssh_command(
     options: &VolumeOpenOptions,
 ) -> Result<SshRestoreReport> {
     let SshRestoreConfig {
-        remote_afs,
+        remote_banyan,
         remote_key_file,
         ssh_port,
         identity_file,
@@ -6181,7 +6181,7 @@ fn restore_ssh_command(
 
     let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
-    let remote_afs_command = shell_quote_remote(remote_afs);
+    let remote_banyan_command = shell_quote_remote(remote_banyan);
     let preflight = format!(
         "for cmd in rsync readlink; do \
            if ! command -v \"$cmd\" >/dev/null 2>&1; then \
@@ -6195,7 +6195,7 @@ fn restore_ssh_command(
            echo 'remote replica destination is not a managed symlink' >&2; exit 41; \
          fi; \
          readlink -- {dest}",
-        banyan = remote_afs_command,
+        banyan = remote_banyan_command,
         dest = q_remote_path,
     );
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
@@ -6207,7 +6207,7 @@ fn restore_ssh_command(
         ));
     }
 
-    let mut doctor = remote_afs_command.clone();
+    let mut doctor = remote_banyan_command.clone();
     if let Some(path) = remote_key_file {
         doctor.push_str(" --key-file ");
         doctor.push_str(&shell_quote_remote(path));
@@ -6335,7 +6335,7 @@ fn replicate_ssh_command(
     options: &VolumeOpenOptions,
 ) -> Result<SshReplicationReport> {
     let SshReplicationConfig {
-        remote_afs,
+        remote_banyan,
         remote_key_file,
         ssh_port,
         identity_file,
@@ -6364,7 +6364,7 @@ fn replicate_ssh_command(
     let generation_base = format!("{}.banyan-generations", destination.path);
     let q_destination = shell_quote(&destination.path);
     let q_generation_base = shell_quote(&generation_base);
-    let remote_afs_command = shell_quote_remote(remote_afs);
+    let remote_banyan_command = shell_quote_remote(remote_banyan);
 
     // Remote preflight happens before quiescing the source. The generation
     // sequence is allocated only after the source snapshot is stable, so its
@@ -6383,7 +6383,7 @@ fn replicate_ssh_command(
          fi; \
          if [ -L {dest} ]; then readlink -- {dest}; fi",
         dest = q_destination,
-        banyan = remote_afs_command
+        banyan = remote_banyan_command
     );
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &preflight);
     let output = run_output(&mut ssh, "remote destination preflight")?;
@@ -6404,7 +6404,7 @@ fn replicate_ssh_command(
             &destination.target,
             ssh_port,
             identity_file,
-            &remote_afs_command,
+            &remote_banyan_command,
             remote_key_file,
             current_generation,
         )?;
@@ -6494,7 +6494,7 @@ fn replicate_ssh_command(
         drop(unlocked_source);
         if current_matches_unlocked_head {
             let verification_start = Instant::now();
-            let mut doctor = remote_afs_command.clone();
+            let mut doctor = remote_banyan_command.clone();
             if let Some(path) = remote_key_file {
                 doctor.push_str(" --key-file ");
                 doctor.push_str(&shell_quote_remote(path));
@@ -6638,7 +6638,7 @@ fn replicate_ssh_command(
     run_output(&mut ssh, "remote generation durability sync")?;
 
     let verification_start = Instant::now();
-    let mut doctor = remote_afs_command.clone();
+    let mut doctor = remote_banyan_command.clone();
     if let Some(path) = remote_key_file {
         doctor.push_str(" --key-file ");
         doctor.push_str(&shell_quote_remote(path));
@@ -13653,7 +13653,7 @@ mod tests {
                     control_path: std::path::PathBuf::from("/tmp/unused"),
                     target: "unused".to_string(),
                     path: "/tmp/unused".to_string(),
-                    remote_afs: "banyan".to_string(),
+                    remote_banyan: "banyan".to_string(),
                     remote_key_file: None,
                     ssh_port: None,
                     identity_file: None,
@@ -13785,7 +13785,7 @@ mod tests {
         // PATH does not contain the build tree. Anchor on the test binary
         // and take the first ancestor directory holding a real `banyan`
         // (works under both cargo's deps/ and forge's build/ layouts).
-        let remote_afs = std::env::current_exe()
+        let remote_banyan = std::env::current_exe()
             .ok()
             .and_then(|exe| {
                 exe.ancestors()
@@ -13795,7 +13795,7 @@ mod tests {
             })
             .unwrap_or_else(|| "banyan".to_string());
         let config = SshRestoreConfig {
-            remote_afs: &remote_afs,
+            remote_banyan: &remote_banyan,
             remote_key_file: None,
             ssh_port: Some(ssh_port),
             identity_file: identity.as_deref().map(std::path::Path::new),
@@ -13811,7 +13811,7 @@ mod tests {
             "localhost",
             Some(ssh_port),
             identity.as_deref().map(std::path::Path::new),
-            &shell_quote_remote(&remote_afs),
+            &shell_quote_remote(&remote_banyan),
             None,
             &replica_root.display().to_string(),
         )
@@ -13847,7 +13847,7 @@ mod tests {
 
         let remote = parse_ssh_destination("user@example:/srv/replica").unwrap();
         let config = SshRestoreConfig {
-            remote_afs: "banyan",
+            remote_banyan: "banyan",
             remote_key_file: None,
             ssh_port: None,
             identity_file: None,

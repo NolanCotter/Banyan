@@ -29,7 +29,7 @@ import time
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 CONFIG_KEYS = {
-    "banyan", "remote", "remote_afs", "key_file", "remote_key_file", "ssh_port",
+    "banyan", "remote", "remote_banyan", "key_file", "remote_key_file", "ssh_port",
     "identity_file", "keep_generations", "retries", "retry_delay",
     "retry_max_delay", "timeout", "watch", "require_quiesced",
     "adopt_unidentified_replica", "state_dir",
@@ -51,10 +51,10 @@ def home():
     return Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline")).resolve()
 
 
-def afs_binary(explicit=None):
+def banyan_binary(explicit=None):
     if explicit:
         return explicit
-    env = os.environ.get("WORLDLINE_AFS")
+    env = os.environ.get("WORLDLINE_BANYAN")
     if env:
         return env
     sibling = Path(__file__).resolve().with_name("banyan")
@@ -149,7 +149,7 @@ def pid_alive(pid):
     return b"wl_backup" in cmdline or b"_worker" in cmdline
 
 
-def run_afs(banyan, args, timeout=0, key_file=None):
+def run_banyan(banyan, args, timeout=0, key_file=None):
     """Run one read-only engine command; return (exit_code, report, stderr)."""
     argv = [banyan]
     if key_file:
@@ -183,7 +183,7 @@ def run_afs(banyan, args, timeout=0, key_file=None):
 def inspect_volume(banyan, volume, key_file=None):
     """Best-effort read-only inspect; None when the engine cannot report."""
     try:
-        code, report, _ = run_afs(banyan, ["inspect", str(volume)], key_file=key_file)
+        code, report, _ = run_banyan(banyan, ["inspect", str(volume)], key_file=key_file)
     except BackupError:
         return None
     return report if code == 0 and isinstance(report, dict) else None
@@ -191,8 +191,8 @@ def inspect_volume(banyan, volume, key_file=None):
 
 def ssh_args(settings):
     args = []
-    if settings.get("remote_afs"):
-        args += ["--remote-banyan", settings["remote_afs"]]
+    if settings.get("remote_banyan"):
+        args += ["--remote-banyan", settings["remote_banyan"]]
     if settings.get("remote_key_file"):
         args += ["--remote-key-file", settings["remote_key_file"]]
     if settings.get("ssh_port"):
@@ -278,7 +278,7 @@ def load_config(explicit):
 def merge_settings(config, args):
     settings = dict(DEFAULTS)
     settings.update({k: v for k, v in config.items() if v is not None})
-    for key in ("remote", "remote_afs", "key_file", "remote_key_file",
+    for key in ("remote", "remote_banyan", "key_file", "remote_key_file",
                 "ssh_port", "identity_file", "keep_generations", "state_dir",
                 "banyan"):
         value = getattr(args, key, None)
@@ -294,7 +294,7 @@ def merge_settings(config, args):
         settings["require_quiesced"] = True
     if getattr(args, "adopt_unidentified_replica", False):
         settings["adopt_unidentified_replica"] = True
-    settings["banyan"] = afs_binary(settings.get("banyan"))
+    settings["banyan"] = banyan_binary(settings.get("banyan"))
     return settings
 
 
@@ -328,7 +328,7 @@ def replicate_once(settings, volume):
         args += ["--keep-generations", str(settings["keep_generations"])]
     if settings.get("adopt_unidentified_replica"):
         args.append("--adopt-unidentified-replica")
-    code, report, stderr = run_afs(settings["banyan"], args,
+    code, report, stderr = run_banyan(settings["banyan"], args,
                                    timeout=settings.get("timeout", 0),
                                    key_file=settings.get("key_file"))
     if code != 0:
@@ -512,7 +512,7 @@ def do_status(args):
         result["healthy"] = local.get("status") == "succeeded"
         print(json.dumps(result, indent=2))
         return 0 if result["healthy"] else 1
-    code, report, stderr = run_afs(
+    code, report, stderr = run_banyan(
         settings["banyan"],
         ["status-ssh", str(volume), settings["remote"]] + ssh_args(settings),
         timeout=settings.get("timeout", 0), key_file=settings.get("key_file"))
@@ -567,7 +567,7 @@ def do_restore(args):
                 f"restore destination appeared before attempt {attempt}: {fresh}; "
                 "inspect it before retrying (nothing was overwritten)")
         try:
-            code, report, stderr = run_afs(
+            code, report, stderr = run_banyan(
                 settings["banyan"],
                 ["restore-ssh", settings["remote"], str(fresh)] + ssh_args(settings),
                 timeout=settings.get("timeout", 0),
@@ -608,7 +608,7 @@ def finish_restore(settings, drive, volume, fresh, report):
     ok = True
     for name in ("doctor", "verify"):
         try:
-            code, _, stderr = run_afs(banyan, [name, str(fresh)], key_file=key)
+            code, _, stderr = run_banyan(banyan, [name, str(fresh)], key_file=key)
             checks[name] = code == 0
             if code != 0:
                 ok = False
@@ -724,7 +724,7 @@ def do_promote_plan(args):
     volume = resolve_volume(drive, getattr(args, "volume", None))
     settings["volume"] = str(volume)
     validate_settings(settings)
-    code, report, stderr = run_afs(
+    code, report, stderr = run_banyan(
         settings["banyan"],
         ["status-ssh", str(volume), settings["remote"]] + ssh_args(settings),
         timeout=settings.get("timeout", 0), key_file=settings.get("key_file"))
@@ -786,8 +786,8 @@ def render_systemd_units(drive, settings, on_calendar):
         argv += ["--banyan", str(settings["banyan"])]
     if settings.get("volume"):
         argv += ["--volume", str(settings["volume"])]
-    if settings.get("remote_afs"):
-        argv += ["--remote-banyan", str(settings["remote_afs"])]
+    if settings.get("remote_banyan"):
+        argv += ["--remote-banyan", str(settings["remote_banyan"])]
     if settings.get("key_file"):
         argv += ["--key-file", str(settings["key_file"])]
     if settings.get("remote_key_file"):
@@ -896,7 +896,7 @@ def add_common(parser):
     parser.add_argument("--remote", "--to", dest="remote",
                         help="[user@]host:/absolute/replica/path")
     parser.add_argument("--config", help="JSON backup config file")
-    parser.add_argument("--banyan", help="local banyan binary (default: sibling, $BANYAN_AFS, PATH)")
+    parser.add_argument("--banyan", help="local banyan binary (default: sibling, $BANYAN_BANYAN, PATH)")
     parser.add_argument("--volume", help="volume path override (default: drives/<drive>/volume)")
     parser.add_argument("--remote-banyan", help="banyan path/command on the remote host")
     parser.add_argument("--key-file", help="local external volume key file")

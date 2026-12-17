@@ -61,11 +61,11 @@ exercise() {
   fi
   printf '%s backup/restore: PASS\n' "$mode"
   if [[ -n ${BANYAN_SMOKE_EVIDENCE:-} ]]; then
-    MODE="$mode" AFS_BIN="$BANYAN" python3 - "$BANYAN_SMOKE_EVIDENCE" <<'PY'
+    MODE="$mode" BANYAN_BIN="$BANYAN" python3 - "$BANYAN_SMOKE_EVIDENCE" <<'PY'
 import hashlib, json, os, sys
 from datetime import datetime, timezone
 from pathlib import Path
-binary = Path(os.environ["AFS_BIN"])
+binary = Path(os.environ["BANYAN_BIN"])
 record = {
     "schema_version": 1,
     "kind": "backup-restore-smoke",
@@ -75,7 +75,7 @@ record = {
     "evidence_class": "synthetic",
     "note": "synthetic fixture only; not deployment restore evidence",
     "recorded_at": datetime.now(timezone.utc).isoformat(),
-    "afs_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    "banyan_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
 }
 target = Path(sys.argv[1])
 target.parent.mkdir(parents=True, exist_ok=True)

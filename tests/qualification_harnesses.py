@@ -52,7 +52,7 @@ def run_cli(argv, env_extra=None):
     return proc.returncode, record, proc.stdout, proc.stderr
 
 
-STUB_AFS = r'''
+STUB_BANYAN = r'''
 import json, sys
 from pathlib import Path
 argv = sys.argv[1:]
@@ -82,9 +82,9 @@ else:
 '''
 
 
-def make_stub_afs(directory):
+def make_stub_banyan(directory):
     stub = Path(directory) / "banyan-stub"
-    stub.write_text("#!/usr/bin/env python3\n" + STUB_AFS)
+    stub.write_text("#!/usr/bin/env python3\n" + STUB_BANYAN)
     stub.chmod(0o755)
     return stub
 
@@ -177,7 +177,7 @@ def test_powerloss_pure_and_dm_stubbed():
     check("work-root-etc-refused", any("/tmp or /mnt/sde" in r for r in reasons))
 
     with tempfile.TemporaryDirectory() as tmp:
-        stub = make_stub_afs(tmp)
+        stub = make_stub_banyan(tmp)
         items, backing = powerloss_drill.dm_preflight(
             str(stub), tmp, str(Path(tmp) / "wrong.img"),
             mapper_exists=lambda name: True,
@@ -336,14 +336,14 @@ def test_powerloss_pure_and_dm_stubbed():
         verifier = smartplug_root / "smartplug-verify.sh"
         verifier.write_text(smartplug_text[start:end])
         verifier.chmod(0o755)
-        fakeafs = smartplug_root / "fake-banyan"
-        fakeafs.write_text(
+        fakebanyan = smartplug_root / "fake-banyan"
+        fakebanyan.write_text(
             "#!/usr/bin/env bash\n"
             "case ${1:-} in doctor|verify) exit 0;; get) exit 1;; *) exit 1;; esac\n")
-        fakeafs.chmod(0o755)
+        fakebanyan.chmod(0o755)
         empty_ledger = smartplug_root / "empty-ledger.tsv"
         empty_ledger.write_text("")
-        proc = subprocess.run([str(verifier), "vol", str(fakeafs), str(empty_ledger)],
+        proc = subprocess.run([str(verifier), "vol", str(fakebanyan), str(empty_ledger)],
                               text=True, capture_output=True)
         check("smartplug-empty-ledger-verifier-fails",
               proc.returncode != 0
@@ -363,7 +363,7 @@ def test_restore_drill():
     script = str(ROOT / "scripts/qualification/restore_drill.py")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        stub = make_stub_afs(root)
+        stub = make_stub_banyan(root)
         backup = root / "backup"
         backup.mkdir()
         (backup / "VOLUME").write_text("stub")
@@ -496,7 +496,7 @@ def test_fault_matrix():
              "--i-know-this-writes", "--assume-prereqs-met",
              "--evidence-out", str(evidence),
              "--cmd", sys.executable, "-c", "raise SystemExit(0)"],
-            {"BANYAN_NETEM_OK": "1", "AFS_QUAL_TC": str(tc_stub),
+            {"BANYAN_NETEM_OK": "1", "BANYAN_QUAL_TC": str(tc_stub),
              "TC_LOG": str(tc_log)})
         check("netem-stubbed-live-pass",
               code == 0 and record["result"] == "pass", err[:400])
@@ -606,8 +606,8 @@ def test_wl_backup_plans():
         (volume / "VOLUME").write_text("stub")
         os.environ["WORLDLINE_HOME"] = str(home)
         remote = "user@backup-host:/srv/banyan/dev"
-        original = wl_backup.run_afs
-        wl_backup.run_afs = lambda banyan, args, timeout=0, key_file=None: (
+        original = wl_backup.run_banyan
+        wl_backup.run_banyan = lambda banyan, args, timeout=0, key_file=None: (
             0, dict(healthy), "")
         try:
             out = io.StringIO()
@@ -643,7 +643,7 @@ def test_wl_backup_plans():
                      "--output-dir", str(out_dir)])
             check("timer-plan-refuses-overwrite", code == 1)
         finally:
-            wl_backup.run_afs = original
+            wl_backup.run_banyan = original
 
 
 def main():

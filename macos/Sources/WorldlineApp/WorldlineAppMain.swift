@@ -77,7 +77,7 @@ struct WorldlineAppMain {
         var volume: String?
         var mountPointOverride: String?
         var worldline = "main"
-        var afsPath: String?
+        var banyanPath: String?
         var index = 0
         while index < args.count {
             let arg = args[index]
@@ -89,7 +89,7 @@ struct WorldlineAppMain {
             case "--volume": volume = value()
             case "--mountpoint": mountPointOverride = value()
             case "--worldline": worldline = value()
-            case "--banyan": afsPath = value()
+            case "--banyan": banyanPath = value()
             default:
                 FileHandle.standardError.write(Data("unknown mount option: \(arg)\n".utf8))
                 exit(2)
@@ -118,8 +118,8 @@ struct WorldlineAppMain {
                 exit(1)
             }
             var options = ["worldline=\(worldline)"]
-            if let afsPath {
-                options.append("banyan=\(afsPath)")
+            if let banyanPath {
+                options.append("banyan=\(banyanPath)")
             }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/sbin/mount")
