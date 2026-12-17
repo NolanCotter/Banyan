@@ -191,6 +191,14 @@ Residual limits, precisely:
   will not work at all — the forwarder speaks CONNECT only. The proxy
   authenticates nothing itself; the API credentials in the environment are
   what authorize the calls.
+- The in-namespace forwarder necessarily runs outside the Landlock
+  filesystem policy (it must reach the bridge socket). It is hardened
+  non-dumpable so the agent cannot ptrace-inject into it, and both
+  proxy processes die with the race — the forwarder with the agent
+  process group, the bridge by parent-death signal if the coordinator
+  is SIGKILLed. Each server caps concurrent tunnels at 64; a hostile
+  agent can still pin up to that many connections for the race duration,
+  which the semi-trusted threat model accepts.
 - POSIX shared memory under `/dev/shm` and filesystem Unix sockets in the
   branch/scratch are governed by the Landlock filesystem grants (denied
   for `/dev/shm`, allowed inside the writable dirs), as before; `ipc:
