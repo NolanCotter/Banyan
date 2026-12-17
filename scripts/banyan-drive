@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# A private, sparse ext4 container for a Linux AgentFS volume.
+# A private, sparse ext4 container for a Linux Banyan volume.
 set -euo pipefail
 umask 077
-afs=${AFS_BIN:-afs}
+banyan=${AFS_BIN:-banyan}
 if [[ $# -lt 3 ]]; then
-    echo "usage: afs-drive create IMAGE SIZE | mount IMAGE DIRECTORY [WORLDLINE] | run IMAGE AFS_COMMAND [ARGS...] | dev IMAGE DIRECTORY WORLDLINE COMMAND [ARGS...]" >&2
+    echo "usage: banyan-drive create IMAGE SIZE | mount IMAGE DIRECTORY [WORLDLINE] | run IMAGE AFS_COMMAND [ARGS...] | dev IMAGE DIRECTORY WORLDLINE COMMAND [ARGS...]" >&2
     exit 2
 fi
 op=$1 image=$2
@@ -60,10 +60,10 @@ fuse2fs -o fakeroot "$image" "$back" 9>&-
 mountpoint -q "$back" || exit 1
 vol=$back/volume
 case "$op" in
-    create) "$afs" init "$vol" ;;
-    mount) "$afs" mount "$vol" "$point" --worldline "${2:-main}" 9>&- ;;
+    create) "$banyan" init "$vol" ;;
+    mount) "$banyan" mount "$vol" "$point" --worldline "${2:-main}" 9>&- ;;
     dev)
-        "$afs" mount "$vol" "$point" --worldline "${2:-main}" 9>&- &
+        "$banyan" mount "$vol" "$point" --worldline "${2:-main}" 9>&- &
         child=$!
         shift 2
         until mountpoint -q "$point"; do
@@ -72,9 +72,9 @@ case "$op" in
         done
         # Never share compiler output between independently writable branches.
         export CARGO_TARGET_DIR
-        CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/afs-target.XXXXXXXX")
+        CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/banyan-target.XXXXXXXX")
         echo "Native target (retained): $CARGO_TARGET_DIR" >&2
         (cd "$point" && "$@" 9>&-)
         ;;
-    run) cmd=$1; shift; "$afs" "$cmd" "$vol" "$@" ;;
+    run) cmd=$1; shift; "$banyan" "$cmd" "$vol" "$@" ;;
 esac

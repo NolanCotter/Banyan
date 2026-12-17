@@ -1,15 +1,15 @@
-# AgentFS backup, restore, upgrade, and recovery runbook
+# Banyan backup, restore, upgrade, and recovery runbook
 
-This runbook covers AgentFS volume format v1 and its backup-based rollback
+This runbook covers Banyan volume format v1 and its backup-based rollback
 policy. Every future release must read v1 volumes; the immutable fixture test
 is part of the release gate. Keep an independent verified backup. This
 compatibility promise does not establish suitability for a particular
-workload or storage failure domain. Do not use AgentFS as the only copy of
+workload or storage failure domain. Do not use Banyan as the only copy of
 valuable data.
 
 ## Before first use
 
-Record the exact AgentFS binary version and SHA-256, the volume path, whether
+Record the exact Banyan binary version and SHA-256, the volume path, whether
 the volume uses an internal or external encryption key, the key's independent
 recovery location, and the filesystem/device hosting each copy. Keep at least
 one backup outside the failure domain of the primary volume. A second path on
@@ -21,7 +21,7 @@ protects against a controller that lies about flushes, media loss, filesystem
 bugs, or a whole-host failure.
 
 For a volume created before `volume.id` existed, reconcile its lineage first
-and run `afs adopt-volume-id VOLUME` before relying on lineage checks for
+and run `banyan adopt-volume-id VOLUME` before relying on lineage checks for
 backups or replicas. Never adopt two ambiguous copies independently.
 
 ## Create and verify a local backup
@@ -29,32 +29,32 @@ backups or replicas. Never adopt two ambiguous copies independently.
 Set paths explicitly and use a destination separate from the source:
 
 ```sh
-AFS=/opt/agentfs/releases/v0.1.139/afs
-VOLUME=/srv/agentfs/work
-BACKUP=/mnt/backup-disk/agentfs/work
-KEY=/secure-keys/agentfs-work.key # omit for internal-key volumes
+BANYAN=/opt/banyan/releases/v0.1.139/banyan
+VOLUME=/srv/banyan/work
+BACKUP=/mnt/backup-disk/banyan/work
+KEY=/secure-keys/banyan-work.key # omit for internal-key volumes
 
-"$AFS" --version
-"$AFS" doctor "$VOLUME"
-"$AFS" verify "$VOLUME"
-"$AFS" backup "$VOLUME" "$BACKUP"
-"$AFS" doctor "$BACKUP"
-"$AFS" verify "$BACKUP"
-"$AFS" inspect "$VOLUME"
-"$AFS" inspect "$BACKUP"
+"$BANYAN" --version
+"$BANYAN" doctor "$VOLUME"
+"$BANYAN" verify "$VOLUME"
+"$BANYAN" backup "$VOLUME" "$BACKUP"
+"$BANYAN" doctor "$BACKUP"
+"$BANYAN" verify "$BACKUP"
+"$BANYAN" inspect "$VOLUME"
+"$BANYAN" inspect "$BACKUP"
 ```
 
 For external-key volumes, pass the same key to every command that opens the
 volume, and store the key separately from the backup:
 
 ```sh
-"$AFS" --key-file "$KEY" doctor "$VOLUME"
-"$AFS" --key-file "$KEY" backup "$VOLUME" "$BACKUP"
-"$AFS" --key-file "$KEY" doctor "$BACKUP"
-"$AFS" --key-file "$KEY" verify "$BACKUP"
+"$BANYAN" --key-file "$KEY" doctor "$VOLUME"
+"$BANYAN" --key-file "$KEY" backup "$VOLUME" "$BACKUP"
+"$BANYAN" --key-file "$KEY" doctor "$BACKUP"
+"$BANYAN" --key-file "$KEY" verify "$BACKUP"
 ```
 
-The backup command coordinates with AgentFS writers. It refuses to back up
+The backup command coordinates with Banyan writers. It refuses to back up
 the source itself or a parent/child path that could overlap it. For an
 unmounted volume, use the ordinary command above. For a mounted volume, use
 `backup VOLUME DESTINATION --live`; this uses the snapshot lock so each
@@ -74,9 +74,9 @@ restored copy has passed verification and application-level checks:
 
 ```sh
 set -euo pipefail
-AFS=/opt/agentfs/releases/v0.1.139/afs
-BACKUP=/mnt/backup-disk/agentfs/work
-RESTORE=/srv/agentfs/recovered-work
+BANYAN=/opt/banyan/releases/v0.1.139/banyan
+BACKUP=/mnt/backup-disk/banyan/work
+RESTORE=/srv/banyan/recovered-work
 if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
   echo "restore destination already exists: $RESTORE" >&2
   exit 1
@@ -86,9 +86,9 @@ STAGING=$(mktemp -d "${RESTORE}.staging.XXXXXX")
 trap 'rm -rf -- "$STAGING"' EXIT
 cp -a -- "$BACKUP"/. "$STAGING"/
 sync -f "$STAGING"
-"$AFS" doctor "$STAGING"
-"$AFS" verify "$STAGING"
-"$AFS" inspect "$STAGING"
+"$BANYAN" doctor "$STAGING"
+"$BANYAN" verify "$STAGING"
+"$BANYAN" inspect "$STAGING"
 # Run application-level checks against STAGING before publication.
 if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
   echo "restore destination appeared during recovery: $RESTORE" >&2
@@ -98,7 +98,7 @@ mv -T -- "$STAGING" "$RESTORE"
 sync -f "$(dirname -- "$RESTORE")"
 ```
 
-For external-key volumes, use `--key-file "$KEY"` on all three AgentFS
+For external-key volumes, use `--key-file "$KEY"` on all three Banyan
 commands. The secret key is not copied into an external-key backup. Losing the
 key makes its encrypted chunks unreadable. Internal-key backups include
 `capability.key`; protect them with the same access controls as the source.
@@ -115,30 +115,30 @@ Asynchronous `replicate-ssh` publishes verified immutable generations; it is
 not synchronous write acknowledgement. Check the replica before an incident:
 
 ```sh
-"$AFS" status-ssh "$VOLUME" user@backup-host:/srv/agentfs/work
+"$BANYAN" status-ssh "$VOLUME" user@backup-host:/srv/banyan/work
 ```
 
 Restore the currently published generation to a fresh local path:
 
 ```sh
 set -euo pipefail
-AFS=/opt/agentfs/releases/v0.1.139/afs
-RESTORE=/srv/agentfs/recovered-work
+BANYAN=/opt/banyan/releases/v0.1.139/banyan
+RESTORE=/srv/banyan/recovered-work
 if [[ -e "$RESTORE" || -L "$RESTORE" ]]; then
   echo "restore destination already exists: $RESTORE" >&2
   exit 1
 fi
-"$AFS" restore-ssh user@backup-host:/srv/agentfs/work "$RESTORE"
-"$AFS" doctor "$RESTORE"
-"$AFS" verify "$RESTORE"
+"$BANYAN" restore-ssh user@backup-host:/srv/banyan/work "$RESTORE"
+"$BANYAN" doctor "$RESTORE"
+"$BANYAN" verify "$RESTORE"
 ```
 
 For external-key volumes, provide both the local and remote key paths:
 
 ```sh
-"$AFS" --key-file "$KEY" restore-ssh \
-  user@backup-host:/srv/agentfs/work "$RESTORE" \
-  --remote-key-file /secure-keys/agentfs-work.key
+"$BANYAN" --key-file "$KEY" restore-ssh \
+  user@backup-host:/srv/banyan/work "$RESTORE" \
+  --remote-key-file /secure-keys/banyan-work.key
 ```
 
 Restore refuses an existing destination and
@@ -221,7 +221,7 @@ pre-upgrade backup during rollback.
   2. Quiesce writers, cleanly unmount the primary and verify lease release.
      Keep all writers stopped. If a lease remains, wait for expiry and
      investigate any ongoing renewal. Never break a lease to finalize.
-  3. On each joint replica run `afs replication-claim "$volume" --joint-finalize`
+  3. On each joint replica run `banyan replication-claim "$volume" --joint-finalize`
      with one `--member` per destination in the exact new set. Skip replicas
      already bound to the plain new set. If interrupted, inspect membership
      again and resume only on replicas still joint.
@@ -239,7 +239,7 @@ Run the synthetic CLI backup/restore drill against the exact release binary
 before approving an upgrade or release:
 
 ```sh
-scripts/backup_restore_smoke.sh /absolute/path/to/afs
+scripts/backup_restore_smoke.sh /absolute/path/to/banyan
 ```
 
 It tests internal-key and external-key local backup, restore to a fresh path,
@@ -248,10 +248,10 @@ key. It uses temporary synthetic data; it is not a substitute for restoring
 an actual deployment backup on the deployment's storage and key-custody path.
 
 The key-custody and rollback drill exercises both binaries under a scrubbed
-environment (no inherited AgentFS state):
+environment (no inherited Banyan state):
 
 ```sh
-scripts/key_rollback_drill.sh /path/to/new/afs /path/to/retained-old/afs
+scripts/key_rollback_drill.sh /path/to/new/banyan /path/to/retained-old/banyan
 ```
 
 It checks that missing, wrong, and retired keys fail closed for internal-key
@@ -261,13 +261,13 @@ binary reads and writes the v1 volume, restored backup opens under the old
 binary with payload equality.
 
 **Service environments must not inherit fault-injection variables.**
-`AGENTFS_VOLUME_FAULT`, `AGENTFS_ERASURE_FAULT`,
-`AGENTFS_ERASURE_SCAN_FAULT`, `AGENTFS_SYNC_FAULT`, and `AGENTFS_SSH_BINARY`
+`BANYAN_VOLUME_FAULT`, `BANYAN_ERASURE_FAULT`,
+`BANYAN_ERASURE_SCAN_FAULT`, `BANYAN_SYNC_FAULT`, and `BANYAN_SSH_BINARY`
 are test-only hooks. Unset them in any daemon or supervisor environment that
-launches `afs`: a stray export can kill writers mid-commit (exit
+launches `banyan`: a stray export can kill writers mid-commit (exit
 137) or redirect SSH replication to an unintended binary.
 
-For each drill, record the date, AgentFS version/hash, source and backup
+For each drill, record the date, Banyan version/hash, source and backup
 storage failure domains, key-recovery result, backup head transaction and
 state digest, restore duration, verification output, application-level checks,
 and observed recovery point. A backup that has never been restored is not a

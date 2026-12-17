@@ -1,13 +1,13 @@
 import Foundation
 
-/// Argument-vector builders for the `afs` CLI.
+/// Argument-vector builders for the `banyan` CLI.
 ///
-/// Shapes verified against `src/bin/afs.rs` (`Commands::{Ls,Stat,Get,Put,
+/// Shapes verified against `src/bin/banyan.rs` (`Commands::{Ls,Stat,Get,Put,
 /// Rm,ReadRange,Stats,Worldlines}`) in this repository: positional volume
 /// and path, `--worldline` defaulting to `main`, `ls --json` printing
 /// `FileInfo` objects, `stat`/`stats` printing JSON, `worldlines --json`
 /// printing `[{worldline, stats}]`. Kept pure (no process spawning) so
-/// the contract is unit-testable without an `afs` binary.
+/// the contract is unit-testable without an `banyan` binary.
 public enum AfsCLICommand {
     public static func list(volume: String, worldline: String, prefix: String) -> [String] {
         ["ls", volume, prefix, "--worldline", worldline, "--json"]
@@ -92,7 +92,7 @@ public enum AfsCLICommand {
     }
 }
 
-/// `FileInfo` as emitted by `afs ls --json` / `afs stat`
+/// `FileInfo` as emitted by `banyan ls --json` / `banyan stat`
 /// (`src/types.rs`). Only the fields the projection consumes are decoded;
 /// unknown fields are ignored by `Decodable`.
 public struct AfsFileInfoJSON: Decodable, Equatable, Sendable {
@@ -114,7 +114,7 @@ public struct AfsFileInfoJSON: Decodable, Equatable, Sendable {
 }
 
 /// `VolumeStats` fields the capacity path consumes
-/// (`afs stats`, `worldlines --json`).
+/// (`banyan stats`, `worldlines --json`).
 public struct AfsVolumeStatsJSON: Decodable, Equatable, Sendable {
     public var filesInWorldline: UInt64
     public var logicalBytesInWorldline: UInt64
@@ -176,7 +176,7 @@ public enum AfsCLIResponse {
     }
 }
 
-/// `WorldlineBackend` over the local `afs` executable.
+/// `WorldlineBackend` over the local `banyan` executable.
 ///
 /// This is the development/harness backend: it proves the projection
 /// logic against a real volume, but a sandboxed FSKit extension may not

@@ -14,13 +14,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Forkweave</string>
+	<string>Banyan</string>
 	<key>FSModule</key>
 	<dict>
 		<key>__VERIFY_ON_MAC__FSTypeName</key>
 		<string>worldline</string>
 		<key>__VERIFY_ON_MAC__BundleDisplayName</key>
-		<string>Forkweave</string>
+		<string>Banyan</string>
 	</dict>
 </dict>
 </plist>

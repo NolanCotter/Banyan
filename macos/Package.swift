@@ -1,11 +1,11 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// Worldline macOS companion for AgentFS.
+// Worldline macOS companion for Banyan.
 //
 // Targets:
 // - WorldlineCore: pure Foundation logic (volume naming, capacity, Spotlight
-//   and login-item policy, the `afs` CLI backend). Builds and tests anywhere
+//   and login-item policy, the `banyan` CLI backend). Builds and tests anywhere
 //   Swift runs, including Linux.
 // - WorldlineFSKit: FSKit app-extension glue. Every file is wrapped in
 //   `#if canImport(FSKit)`, so non-macOS builds parse it out. It has NOT been

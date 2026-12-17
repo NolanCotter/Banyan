@@ -248,13 +248,13 @@ def _isolation_child_main(argv):
         if network == "loopback":
             _loopback_up()
     except Exception as exc:
-        print(f"forkweave isolation: refusing to exec provider: {exc}",
+        print(f"banyan isolation: refusing to exec provider: {exc}",
               file=sys.stderr)
         return 126
     try:
         os.execvp(argv[3], argv[3:])
     except OSError as exc:
-        print(f"forkweave isolation: cannot exec sandbox: {exc}",
+        print(f"banyan isolation: cannot exec sandbox: {exc}",
               file=sys.stderr)
         return 127
 
@@ -382,7 +382,7 @@ def detect_provider(template, environ, search_path, user_home, prefixes):
         if template["env"] and not env_present:
             warnings.append(
                 "none of " + ", ".join(template["env"]) + " is set in this shell; "
-                "export one before `forkweave race` if you rely on it, because "
+                "export one before `banyan race` if you rely on it, because "
                 "file-based auth under HOME is invisible in the sandbox")
         if config_present:
             warnings.append(
@@ -549,7 +549,7 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
     scratch = folder/label
     scratch.mkdir(mode=0o700)
     env = dict(PATH=os.defpath, HOME=str(scratch), TMPDIR=str(scratch),
-               LANG="C.UTF-8", WORLDLINE_AGENT=folder.name, FORKWEAVE_AGENT=folder.name)
+               LANG="C.UTF-8", WORLDLINE_AGENT=folder.name, BANYAN_AGENT=folder.name)
     for key in spec.get("env", []):
         if key in env or key.startswith(("LD_", "PYTHON")):
             raise ValueError(f"reserved variable {key}")
@@ -690,7 +690,7 @@ def main(argv):
     op = argv[0]
     # `setup` is a reserved race word (like status/cancel/recover) and is
     # handled before load(): providers.json is global, so easy setup must
-    # work before `forkweave init` and outside any Git checkout.
+    # work before `banyan init` and outside any Git checkout.
     if op == "race" and len(argv) > 1 and argv[1] == "setup":
         return setup_main(argv[2:])
     parser = argparse.ArgumentParser(prog=Path(sys.argv[0]).name+" "+op, description=__doc__)
@@ -783,5 +783,5 @@ def main(argv):
 
 if __name__ == "__main__":
     # Direct-script entry exists for the --isolation-exec/--isolation-probe
-    # helper subprocesses; normal races enter via scripts/forkweave.
+    # helper subprocesses; normal races enter via scripts/banyan.
     raise SystemExit(main(sys.argv[1:]))

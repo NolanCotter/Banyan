@@ -1,4 +1,4 @@
-//! Opt-in offline Git import for `forkweave init`.
+//! Opt-in offline Git import for `banyan init`.
 //!
 //! The daemon is not involved: this entry point opens the volume directly
 //! while its exclusive writer lock is free (daemon stopped), refuses any
@@ -11,8 +11,8 @@
 //! success is reported, so the caller can treat exit status + the JSON
 //! line as the publish gate for the drive.
 
-use agentfs::{StreamingWrite, Volume, WriteFile, WriteOptions};
 use anyhow::{bail, ensure, Context, Result};
+use banyan::{StreamingWrite, Volume, WriteFile, WriteOptions};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -25,10 +25,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 // POSIX projection attribute keys. These must match the keys the FUSE
 // projection in src/fuse.rs writes (POSIX_*_ATTR there); the library does
 // not export them to this binary crate.
-const POSIX_TYPE_ATTR: &str = "agentfs.posix.type";
-const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
-const POSIX_UID_ATTR: &str = "agentfs.posix.uid";
-const POSIX_GID_ATTR: &str = "agentfs.posix.gid";
+const POSIX_TYPE_ATTR: &str = "banyan.posix.type";
+const POSIX_MODE_ATTR: &str = "banyan.posix.mode";
+const POSIX_UID_ATTR: &str = "banyan.posix.uid";
+const POSIX_GID_ATTR: &str = "banyan.posix.gid";
 
 /// Maximum entries (files, symlinks, explicit dirs) in one `put_batch`.
 const MAX_BATCH_ENTRIES: usize = 512;

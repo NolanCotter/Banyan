@@ -1,8 +1,8 @@
-# AgentFS agent rules
+# Banyan agent rules
 
 First read and follow `/home/user/.agents/AGENTS.md` and the parent Home project rules.
 
-- Heavy Rust builds, tests, clippy, and benchmarks run on `user@192.0.2.9` per the `remote-builds` skill. Mirror this directory at `~/work/agentfs` there.
+- Heavy Rust builds, tests, clippy, and benchmarks run on `user@192.0.2.9` per the `remote-builds` skill. Mirror this directory at `~/work/banyan` there.
 - Use Forge (`~/.forge/bin/forge`) for Rust workflows.
 - Verification: `forge fmt -- --check`, `forge clippy --all-targets -- -D warnings`, `forge test`, and `forge build --release`.
 - Do not commit benchmark volumes or `target/`. Benchmark volumes belong under `/tmp` and use synthetic data only.

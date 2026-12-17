@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Load-under-fault soak: sustain durable write+read load against one volume,
-# SIGKILL the writer mid-run, prove the volume reopens healthy (afs doctor),
+# SIGKILL the writer mid-run, prove the volume reopens healthy (banyan doctor),
 # then resume the same load at the next file index. Repeat for N rounds.
 #
 # This is the workload-scale counterpart of the crash-matrix tests: kills land
@@ -8,7 +8,7 @@
 # reopen must reconcile journal/prepared-tx residue and report healthy.
 #
 # usage:
-#   load_under_fault.sh <afs-binary> <qualify_durable_load-bin> <workdir> \
+#   load_under_fault.sh <banyan-binary> <qualify_durable_load-bin> <workdir> \
 #       [rounds] [burst_seconds]
 #
 # Requires the qualify_durable_load example built with --resume support and
@@ -16,7 +16,7 @@
 
 set -uo pipefail
 
-AFS=${1:?afs binary}
+BANYAN=${1:?banyan binary}
 LOAD=${2:?qualify_durable_load binary}
 WORK=${3:?workdir}
 ROUNDS=${4:-4}
@@ -39,7 +39,7 @@ check() { # name, status
 }
 
 committed_count() {
-  "$AFS" ls "$VOL" load --json 2>/dev/null \
+  "$BANYAN" ls "$VOL" load --json 2>/dev/null \
     | python3 -c 'import json,sys
 try:
   d = json.load(sys.stdin)
@@ -56,13 +56,13 @@ print(idx + 1)'
 }
 
 doctor_healthy() {
-  "$AFS" doctor "$VOL" 2>/dev/null | jget 'd["healthy"]' | grep -qi true
+  "$BANYAN" doctor "$VOL" 2>/dev/null | jget 'd["healthy"]' | grep -qi true
 }
 
 mkdir -p "$WORK"
 rm -rf "$VOL"
 
-echo "load-under-fault: rounds=$ROUNDS burst=${BURST}s afs=$AFS"
+echo "load-under-fault: rounds=$ROUNDS burst=${BURST}s banyan=$BANYAN"
 echo "  workdir: $WORK"
 
 next_index=0
@@ -94,7 +94,7 @@ for round in $(seq 1 "$ROUNDS"); do
     check "doctor healthy after round $round" ok
   else
     check "doctor healthy after round $round" FAIL
-    "$AFS" doctor "$VOL" >"$WORK/doctor-$round.json" 2>&1 || true
+    "$BANYAN" doctor "$VOL" >"$WORK/doctor-$round.json" 2>&1 || true
   fi
 
   count=$(committed_count)
@@ -118,7 +118,7 @@ if [[ $next_index -gt 0 ]]; then
   verified=0
   for i in 0 $((next_index / 2)) $((next_index - 1)); do
     name=$(printf 'file-%08d.bin' "$i")
-    size=$("$AFS" stat "$VOL" "load/$name" 2>/dev/null \
+    size=$("$BANYAN" stat "$VOL" "load/$name" 2>/dev/null \
       | jget 'd.get("size") or d.get("bytes") or d.get("len") or 0' 2>/dev/null || echo 0)
     [[ $size == 4096 ]] && verified=$((verified + 1))
   done

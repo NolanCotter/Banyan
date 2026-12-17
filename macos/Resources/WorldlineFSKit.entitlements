@@ -4,7 +4,7 @@
      Xcode from this file; SwiftPM does not build app extensions).
      The single key below is Apple's documented FSKit module entitlement
      (com.apple.developer.fskit.fsmodule). Whether the extension also
-     needs sandbox exceptions to reach the volume directory and the afs
+     needs sandbox exceptions to reach the volume directory and the banyan
      binary must be decided on a Mac; see README.md "Integration notes". -->
 <plist version="1.0">
 <dict>

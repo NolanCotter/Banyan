@@ -2,7 +2,7 @@ import Foundation
 
 /// Virtual paths inside a projected worldline.
 ///
-/// AgentFS object keys are slash-separated and flat; the projection turns
+/// Banyan object keys are slash-separated and flat; the projection turns
 /// prefixes into directories. Paths here are always relative to the volume
 /// root, use `/` separators, and never escape the root: a `..` that would
 /// climb above the root makes normalization fail instead of being clamped,
@@ -14,7 +14,7 @@ public enum WorldlinePath {
     /// FUSE-projection marker for open-unlinked/replaced files, mirrored
     /// from `ORPHAN_PREFIX` in `src/fuse.rs`. Such objects are internal
     /// bookkeeping and must never surface as user files (or be indexed).
-    public static let internalOrphanPrefix = "\u{1}agentfs/orphan"
+    public static let internalOrphanPrefix = "\u{1}banyan/orphan"
 
     /// Normalizes `path` to root-relative form, or returns `nil` when the
     /// path is empty-named (empty string, only separators), escapes the

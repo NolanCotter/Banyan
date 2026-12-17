@@ -9,7 +9,7 @@ import WorldlineCore
 ///
 /// Subcommands:
 /// - `login status|on|off` — report or change launch-at-login.
-/// - `mount --volume <dir> [--worldline <name>] [--afs <path>]
+/// - `mount --volume <dir> [--worldline <name>] [--banyan <path>]
 ///        [--bundle-id <id>]` — mount one worldline as a Finder drive
 ///   via `FSClient.mountSingleVolume` (macOS only; signature verified
 ///   against Apple documentation 2026-12-14, not type-checked here).
@@ -39,11 +39,11 @@ struct WorldlineAppMain {
 
     static func printStatusAndUsage() {
         let status = LoginItemController.currentStatus
-        print("Forkweave macOS companion")
+        print("Banyan macOS companion")
         print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
         print("Usage:")
         print("  WorldlineApp login on|off|status")
-        print("  WorldlineApp mount --volume <dir> [--worldline <name>] [--afs <path>] [--bundle-id <id>]")
+        print("  WorldlineApp mount --volume <dir> [--worldline <name>] [--banyan <path>] [--bundle-id <id>]")
     }
 
     static func runLogin(args: [String]) {
@@ -57,7 +57,7 @@ struct WorldlineAppMain {
                 let status = try LoginItemController.setEnabled(true)
                 print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
                 if status == .requiresApproval {
-                    print("Approve Forkweave in System Settings → General → Login Items.")
+                    print("Approve Banyan in System Settings → General → Login Items.")
                 }
             case "off":
                 let status = try LoginItemController.setEnabled(false)
@@ -76,7 +76,7 @@ struct WorldlineAppMain {
         var volume: String?
         var worldline = "main"
         var afsPath: String?
-        var bundleID = "com.agentfs.Worldline.FSKit"
+        var bundleID = "com.banyan.Worldline.FSKit"
         var index = 0
         while index < args.count {
             let arg = args[index]
@@ -87,7 +87,7 @@ struct WorldlineAppMain {
             switch arg {
             case "--volume": volume = value()
             case "--worldline": worldline = value()
-            case "--afs": afsPath = value()
+            case "--banyan": afsPath = value()
             case "--bundle-id": bundleID = value()
             default:
                 FileHandle.standardError.write(Data("unknown mount option: \(arg)\n".utf8))
@@ -103,7 +103,7 @@ struct WorldlineAppMain {
         #if canImport(FSKit)
             var options = ["worldline=\(worldline)"]
             if let afsPath {
-                options.append("afs=\(afsPath)")
+                options.append("banyan=\(afsPath)")
             }
             let resource = FSPathURLResource(url: URL(fileURLWithPath: volume), writable: true)
             let semaphore = DispatchSemaphore(value: 0)

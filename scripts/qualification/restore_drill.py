@@ -5,7 +5,7 @@
     restore_drill.py --spec SPEC.json
     restore_drill.py --spec SPEC.json --evidence-out EVIDENCE.json
     # live drill into the spec's own fresh destination:
-    AGENTFS_RESTORE_DRILL_OK=1 restore_drill.py --spec SPEC.json \
+    BANYAN_RESTORE_DRILL_OK=1 restore_drill.py --spec SPEC.json \
         --i-know-this-writes --evidence-out EVIDENCE.json
 
 A spec (see ``restore_drill_template.json``) names ONE deployment
@@ -19,8 +19,8 @@ application-level check commands. The runner:
    external-key specs — the key file exists (its contents are never
    read or copied into evidence).
 2. Restores into a staging sibling (``cp -a`` + ``sync -f`` for local
-   sources, ``afs restore-ssh`` for remote sources), then runs
-   ``afs doctor``/``verify``/``inspect`` and compares the expected
+   sources, ``banyan restore-ssh`` for remote sources), then runs
+   ``banyan doctor``/``verify``/``inspect`` and compares the expected
    fields when the spec provides them.
 3. Runs the operator's application checks against the *staging* copy
    (``{RESTORED}`` in each check token is replaced with the staging
@@ -53,7 +53,7 @@ from qualify_common import (  # noqa: E402
     live_gate_reasons, prereq, run_cmd, sha256_file, tail,
 )
 
-REQUIRED_SPEC_KEYS = ("afs", "destination", "target_storage_label")
+REQUIRED_SPEC_KEYS = ("banyan", "destination", "target_storage_label")
 
 
 def load_spec(path):
@@ -120,10 +120,10 @@ def validate_spec(spec, path_exists=None):
                             Path(dest).absolute().parent.is_dir()
                             or Path(dest).absolute().parent.parent.is_dir(),
                             str(Path(dest).absolute().parent)))
-    afs = spec.get("afs")
-    items.append(prereq("afs-executable",
-                        bool(afs) and os.access(str(afs), os.X_OK),
-                        str(afs or "<unset>")))
+    banyan = spec.get("banyan")
+    items.append(prereq("banyan-executable",
+                        bool(banyan) and os.access(str(banyan), os.X_OK),
+                        str(banyan or "<unset>")))
     custody = spec.get("key_custody", "internal")
     items.append(prereq("key-custody-known", custody in ("internal", "external"),
                         f"key_custody={custody!r}"))
@@ -142,7 +142,7 @@ def validate_spec(spec, path_exists=None):
 
 
 def afs_argv(spec, command_and_args):
-    argv = [str(spec["afs"])]
+    argv = [str(spec["banyan"])]
     if spec.get("key_custody") == "external" and spec.get("key_file"):
         argv += ["--key-file", str(spec["key_file"])]
     return argv + [str(a) for a in command_and_args]
@@ -256,7 +256,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Deployment restore drill with evidence records.")
     parser.add_argument("--spec", required=True, help="restore drill spec JSON")
-    add_common_live_args(parser, "AGENTFS_RESTORE_DRILL_OK")
+    add_common_live_args(parser, "BANYAN_RESTORE_DRILL_OK")
     args = parser.parse_args(argv)
 
     record = base_record("deployment-restore-drill", Path(__file__).name)
@@ -277,7 +277,7 @@ def main(argv=None):
 
     items = validate_spec(spec)
     record["prerequisites"] = items
-    gate = live_gate_reasons(args, "AGENTFS_RESTORE_DRILL_OK")
+    gate = live_gate_reasons(args, "BANYAN_RESTORE_DRILL_OK")
     record["details"]["live_gate_reasons"] = gate
     unmet = [p for p in items if not p["ok"]]
 
@@ -299,9 +299,9 @@ def main(argv=None):
         emit(finish(record, "blocked"), args.evidence_out)
         return EXIT_BLOCKED
 
-    _, version, _ = file_probe_version(spec["afs"])
+    _, version, _ = file_probe_version(spec["banyan"])
     record["details"]["afs_version"] = version
-    record["details"]["afs_sha256"] = sha256_file(spec["afs"])
+    record["details"]["afs_sha256"] = sha256_file(spec["banyan"])
     try:
         ok, details = execute_live(spec)
     except OSError as exc:

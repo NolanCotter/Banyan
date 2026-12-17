@@ -1,4 +1,4 @@
-"""Hermetic checks for `forkweave race setup`: detection only, no execution,
+"""Hermetic checks for `banyan race setup`: detection only, no execution,
 no overwrite, and only sandbox-ready providers are written.
 
 Run: python3 tests/race_setup.py
@@ -14,7 +14,7 @@ import tempfile
 import types
 
 root = Path(__file__).resolve().parents[1]
-cli = root / "scripts" / "forkweave"
+cli = root / "scripts" / "banyan"
 # The happy-path stand-in is this interpreter via a `codex` symlink: its
 # resolved path lies under a Landlock-readable prefix on any sane host.
 python3 = Path(shutil.which("python3") or sys.executable).resolve()
@@ -43,7 +43,7 @@ def script(name):
 def run(args, extra_env=None, home=None):
     env = {k: v for k, v in os.environ.items()
            if k not in SECRET_KEYS and k != "WORLDLINE_HOME"}
-    env.update(FORKWEAVE_HOME=str(home or state), HOME=str(user_home),
+    env.update(BANYAN_HOME=str(home or state), HOME=str(user_home),
                PATH=os.pathsep.join([str(fakebin), python3_dir, "/usr/bin", "/bin"]))
     env.update(extra_env or {})
     return subprocess.run([str(cli), "race", "setup", *args], cwd=work, env=env,
@@ -64,7 +64,7 @@ script("claude")
 providers_file = state / "providers.json"
 
 # Check mode (the default) detects but writes nothing and runs nothing.
-# It also works outside a Git checkout, before `forkweave init`.
+# It also works outside a Git checkout, before `banyan init`.
 rep = report(run([]))
 codex = by_name(rep, "codex")
 assert rep["mode"] == "check" and rep["written"] == [] and rep["default"] is None

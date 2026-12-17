@@ -21,16 +21,16 @@
     /// Unary (one resource → one volume) file system.
     ///
     /// Resource contract: an `FSPathURLResource` whose URL is the
-    /// AgentFS volume directory (security-scoped when delivered by the
+    /// Banyan volume directory (security-scoped when delivered by the
     /// companion app). Module options select the projection:
     /// `worldline=<name>` (default `main`), `broker=<engine.sock>` for a
-    /// brokered worldlined backend, or `afs=<path-to-afs-binary>` for the
-    /// process-spawning development backend. When the volume is a Forkweave
+    /// brokered worldlined backend, or `banyan=<path-to-banyan-binary>` for the
+    /// process-spawning development backend. When the volume is a Banyan
     /// `volume` child and the parent `engine.sock` exists, the broker is
     /// selected automatically. The mounted Finder drive uses the name
     /// returned by `WorldlineVolumeName`.
     final class WorldlineFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
-        private let resources = DispatchQueue(label: "org.agentfs.worldline.resources")
+        private let resources = DispatchQueue(label: "org.banyan.worldline.resources")
         private let resourceLock = NSLock()
         private var loadedResource: FSPathURLResource?
         private var loadInProgress = false
@@ -44,7 +44,7 @@
         }
 
         private static func stableVolumeUUID(for url: URL) -> UUID {
-            let key = "agentfs-volume://" + canonicalResourcePath(url)
+            let key = "banyan-volume://" + canonicalResourcePath(url)
             let digest = SHA256.hash(data: Data(key.utf8))
             let bytes = Array(digest.prefix(16))
             return UUID(uuid: (
@@ -190,7 +190,7 @@
 
         struct MountOptions {
             var worldline = "main"
-            var afsPath = "/usr/local/bin/afs"
+            var afsPath = "/usr/local/bin/banyan"
             var brokerSocket: String?
 
             static func parse(_ taskOptions: [String]) -> MountOptions {
@@ -198,8 +198,8 @@
                 for option in taskOptions {
                     if option.hasPrefix("worldline=") {
                         parsed.worldline = String(option.dropFirst("worldline=".count))
-                    } else if option.hasPrefix("afs=") {
-                        parsed.afsPath = String(option.dropFirst("afs=".count))
+                    } else if option.hasPrefix("banyan=") {
+                        parsed.afsPath = String(option.dropFirst("banyan=".count))
                     } else if option.hasPrefix("broker=") {
                         parsed.brokerSocket = String(option.dropFirst("broker=".count))
                     }

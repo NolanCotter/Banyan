@@ -1,4 +1,4 @@
-use agentfs::Volume;
+use banyan::Volume;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -149,7 +149,7 @@ fn mount(volume: &Path, mountpoint: &Path) -> Option<MountGuard> {
         let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
         if mounts.lines().any(|line| {
             let mut parts = line.split_whitespace();
-            parts.next() == Some("agentfs")
+            parts.next() == Some("banyan")
                 && parts.next() == Some(mountpoint.to_str().unwrap_or(""))
                 && parts.next().is_some_and(|kind| kind.starts_with("fuse"))
         }) {
@@ -427,7 +427,7 @@ fn writable_mount_supports_posix_mutation_and_open_unlink_semantics() {
 
     let volume = Volume::open(&volume).unwrap();
     assert!(volume
-        .list("main", "\u{1}agentfs/orphan")
+        .list("main", "\u{1}banyan/orphan")
         .unwrap()
         .is_empty());
 }
@@ -490,7 +490,7 @@ fn writable_mount_unsynced_kill_recovers_whole_generations() {
     );
     match volume.get("main", "b") {
         Ok(b) => assert_eq!(b, gen2, "file b recovered torn"),
-        Err(agentfs::Error::FileNotFound(_, _)) => {}
+        Err(banyan::Error::FileNotFound(_, _)) => {}
         Err(error) => panic!("unexpected error reading b: {error:?}"),
     }
     // Orphan bookkeeping from the killed mount must not wedge reopening.
@@ -783,7 +783,7 @@ fn mount_mknod_creates_regular_files_and_real_fifos() {
     assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
 
     // FIFO bytes are pipe-buffer state owned by the kernel, not file content
-    // stored in AgentFS. Exercise the real rendezvous behavior with
+    // stored in Banyan. Exercise the real rendezvous behavior with
     // nonblocking endpoints so the test cannot hang if the node is faked.
     let read_fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
     assert!(
@@ -809,7 +809,7 @@ fn mount_mknod_creates_regular_files_and_real_fifos() {
     }
 
     // FIFOs may be hard-linked like other non-directory nodes. Both names
-    // share the same AgentFS object identity and therefore the same inode.
+    // share the same Banyan object identity and therefore the same inode.
     let fifo_link = root.join("a-fifo-link");
     fs::hard_link(&fifo, &fifo_link).unwrap();
     assert!(fs::symlink_metadata(&fifo_link)
@@ -888,7 +888,7 @@ fn set_times(path: &Path, atime_secs: i64, atime_nanos: i64, mtime_secs: i64, mt
 }
 
 fn read_attr_string(
-    volume: &agentfs::Volume,
+    volume: &banyan::Volume,
     worldline: &str,
     path: &str,
     key: &str,
@@ -916,43 +916,41 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
             .put("main", "dir/file.txt", b"payload".to_vec())
             .unwrap();
         // Pre-populate archival special files.
-        let mut fifo = agentfs::WriteFile::new("nodes/fifo", Vec::new());
+        let mut fifo = banyan::WriteFile::new("nodes/fifo", Vec::new());
+        fifo.attrs.insert("banyan.posix.type".into(), "fifo".into());
+        fifo.attrs.insert("banyan.posix.mode".into(), "640".into());
         fifo.attrs
-            .insert("agentfs.posix.type".into(), "fifo".into());
-        fifo.attrs.insert("agentfs.posix.mode".into(), "640".into());
+            .insert("banyan.posix.atime".into(), "10.000000001".into());
         fifo.attrs
-            .insert("agentfs.posix.atime".into(), "10.000000001".into());
+            .insert("banyan.posix.mtime".into(), "20.000000002".into());
         fifo.attrs
-            .insert("agentfs.posix.mtime".into(), "20.000000002".into());
+            .insert("banyan.posix.ctime".into(), "30.000000003".into());
         fifo.attrs
-            .insert("agentfs.posix.ctime".into(), "30.000000003".into());
-        fifo.attrs
-            .insert("agentfs.posix.btime".into(), "40.000000004".into());
-        let mut sock = agentfs::WriteFile::new("nodes/sock", Vec::new());
+            .insert("banyan.posix.btime".into(), "40.000000004".into());
+        let mut sock = banyan::WriteFile::new("nodes/sock", Vec::new());
         sock.attrs
-            .insert("agentfs.posix.type".into(), "socket".into());
-        sock.attrs.insert("agentfs.posix.mode".into(), "755".into());
-        let mut blk = agentfs::WriteFile::new("nodes/blk", Vec::new());
-        blk.attrs
-            .insert("agentfs.posix.type".into(), "block".into());
-        blk.attrs.insert("agentfs.posix.rdev".into(), "259".into());
-        blk.attrs.insert("agentfs.posix.mode".into(), "660".into());
-        let mut chr = agentfs::WriteFile::new("nodes/chr", Vec::new());
-        chr.attrs.insert("agentfs.posix.type".into(), "char".into());
-        chr.attrs.insert("agentfs.posix.rdev".into(), "1029".into());
-        chr.attrs.insert("agentfs.posix.mode".into(), "666".into());
+            .insert("banyan.posix.type".into(), "socket".into());
+        sock.attrs.insert("banyan.posix.mode".into(), "755".into());
+        let mut blk = banyan::WriteFile::new("nodes/blk", Vec::new());
+        blk.attrs.insert("banyan.posix.type".into(), "block".into());
+        blk.attrs.insert("banyan.posix.rdev".into(), "259".into());
+        blk.attrs.insert("banyan.posix.mode".into(), "660".into());
+        let mut chr = banyan::WriteFile::new("nodes/chr", Vec::new());
+        chr.attrs.insert("banyan.posix.type".into(), "char".into());
+        chr.attrs.insert("banyan.posix.rdev".into(), "1029".into());
+        chr.attrs.insert("banyan.posix.mode".into(), "666".into());
         volume
             .put_batch("main", vec![fifo, sock, blk, chr])
             .unwrap();
 
         // Open-unlink orphan attr preservation source file.
-        let mut doomed = agentfs::WriteFile::new("doomed", b"bye".to_vec());
+        let mut doomed = banyan::WriteFile::new("doomed", b"bye".to_vec());
         doomed
             .attrs
-            .insert("agentfs.posix.mode".into(), "751".into());
+            .insert("banyan.posix.mode".into(), "751".into());
         doomed
             .attrs
-            .insert("agentfs.posix.mtime".into(), "50.000000005".into());
+            .insert("banyan.posix.mtime".into(), "50.000000005".into());
         volume.put_batch("main", vec![doomed]).unwrap();
     }
 
@@ -976,7 +974,7 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
     assert!(chr_meta.file_type().is_char_device());
     assert_eq!(chr_meta.rdev(), 1029);
 
-    // Archival timestamps: utimensat stores agentfs.posix.atime/mtime and updates ctime.
+    // Archival timestamps: utimensat stores banyan.posix.atime/mtime and updates ctime.
     let file_path = root.join("dir/file.txt");
     set_times(&file_path, 100, 1, 200, 2);
     let meta = fs::metadata(&file_path).unwrap();
@@ -1011,15 +1009,15 @@ fn mount_projects_archival_timestamps_special_files_implicit_dir_materialization
     drop(_mount);
     let volume = Volume::open(&volume_path).unwrap();
     assert_eq!(
-        read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.atime").as_deref(),
+        read_attr_string(&volume, "main", "dir/file.txt", "banyan.posix.atime").as_deref(),
         Some("100.000000001")
     );
     assert_eq!(
-        read_attr_string(&volume, "main", "dir/file.txt", "agentfs.posix.mtime").as_deref(),
+        read_attr_string(&volume, "main", "dir/file.txt", "banyan.posix.mtime").as_deref(),
         Some("200.000000002")
     );
-    let dir_mode = read_attr_string(&volume, "main", "dir", "agentfs.posix.mode");
+    let dir_mode = read_attr_string(&volume, "main", "dir", "banyan.posix.mode");
     assert_eq!(dir_mode.as_deref(), Some("705"));
-    let dir_xattr = read_attr_string(&volume, "main", "dir", "agentfs.xattr.user.dir-note");
+    let dir_xattr = read_attr_string(&volume, "main", "dir", "banyan.xattr.user.dir-note");
     assert!(dir_xattr.is_some(), "implicit dir xattr should materialize");
 }

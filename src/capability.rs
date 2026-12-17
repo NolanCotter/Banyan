@@ -484,7 +484,7 @@ pub(crate) struct KeyBinding {
 /// wrong key file. Domain-separated so the value is not itself the token MAC
 /// or chunk-encryption key.
 pub(crate) fn key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("agentfs external key fingerprint v1", key)
+    blake3::derive_key("banyan external key fingerprint v1", key)
 }
 
 fn serialize_key_binding(binding: &KeyBinding) -> String {
@@ -494,7 +494,7 @@ fn serialize_key_binding(binding: &KeyBinding) -> String {
         "internal"
     };
     let mut body = format!(
-        "agentfs-key-binding-v1\nmode={mode}\ncurrent={}\n",
+        "banyan-key-binding-v1\nmode={mode}\ncurrent={}\n",
         hex_encode_bytes(&binding.current)
     );
     if let Some(previous) = &binding.previous {
@@ -507,7 +507,7 @@ fn serialize_key_binding(binding: &KeyBinding) -> String {
 
 pub(crate) fn parse_key_binding(text: &str) -> Option<KeyBinding> {
     let mut lines = text.lines();
-    if lines.next()? != "agentfs-key-binding-v1" {
+    if lines.next()? != "banyan-key-binding-v1" {
         return None;
     }
     let mode = lines.next()?.strip_prefix("mode=")?;

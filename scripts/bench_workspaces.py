@@ -37,7 +37,7 @@ def trial(base, backend, files, mib, repeat, counts):
     env = dict(
         os.environ,
         HOME=str(root),
-        FORKWEAVE_HOME=str(state),
+        BANYAN_HOME=str(state),
         WORLDLINE_HOME=str(state),
         GIT_CONFIG_NOSYSTEM="1",
     )
@@ -46,7 +46,7 @@ def trial(base, backend, files, mib, repeat, counts):
         return subprocess.check_output(cmd, cwd=repo, env=env)
 
     def fw(*args):
-        return json.loads(run("forkweave", *args))
+        return json.loads(run("banyan", *args))
 
     rng = random.Random(391)
     for i in range(files):
@@ -75,11 +75,11 @@ def trial(base, backend, files, mib, repeat, counts):
     active = []
     times = []
     try:
-        if backend in ("forkweave", "session"):
+        if backend in ("banyan", "session"):
             drive = fw("init", ".")["drive"]
         if backend == "session":
             client = subprocess.Popen(
-                ["forkweave", "session"],
+                ["banyan", "session"],
                 cwd=repo,
                 env=env,
                 text=True,
@@ -89,7 +89,7 @@ def trial(base, backend, files, mib, repeat, counts):
             assert json.loads(client.stdout.readline()) == {"ready": 1}
         setup = time.monotonic() - start
 
-        # Count Git administrative files and all Forkweave state. Do not
+        # Count Git administrative files and all Banyan state. Do not
         # traverse mounts, which would charge the same visible bytes repeatedly.
         def disk():
             if rival:
@@ -266,7 +266,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--session",
         action="store_true",
-        help="reuse a Forkweave client, counting its launch in setup",
+        help="reuse a Banyan client, counting its launch in setup",
     )
     parser.add_argument(
         "--rival",
@@ -274,7 +274,7 @@ if __name__ == "__main__":
         help="run only the selected Linux overlay backend in disposable repositories",
     )
     args = parser.parse_args()
-    mode = "session" if args.session else "forkweave"
+    mode = "session" if args.session else "banyan"
     if min(args.counts) < 1 or args.repeats < 1:
         parser.error("counts and repeats must be positive")
     if args.rival and (args.summarize or args.session):

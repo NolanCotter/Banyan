@@ -88,7 +88,7 @@ pub enum DagOp {
     /// The guest ABI is documented in README.md: exported memory, `alloc`, and
     /// `transform`; the packed i64 result is `(output_ptr << 32) | output_len`.
     /// With no `effects`, the guest is importless. Listing paths in `effects`
-    /// allows the guest to import `agentfs.read_file` and read exactly those
+    /// allows the guest to import `banyan.read_file` and read exactly those
     /// logical paths (bounded by `max_file_bytes` and a fixed read count);
     /// effectful executions bypass the deterministic-compute memo cache
     /// because their outputs depend on mutable volume state.
@@ -108,7 +108,7 @@ pub enum DagOp {
         effects: Vec<String>,
         #[serde(default)]
         max_file_bytes: Option<u64>,
-        /// Logical paths the guest may write via `agentfs.write_file`.
+        /// Logical paths the guest may write via `banyan.write_file`.
         /// Non-empty makes the op a mutation (serialized, staged into the
         /// overlay like `write` ops); writes are provenance-tagged with the
         /// operation id. Bounded cumulatively by `max_write_bytes`.
@@ -116,7 +116,7 @@ pub enum DagOp {
         write_effects: Vec<String>,
         #[serde(default)]
         max_write_bytes: Option<u64>,
-        /// Allow the guest to import `agentfs.tx` and read the volume's
+        /// Allow the guest to import `banyan.tx` and read the volume's
         /// current journal transaction id, captured when the operation
         /// executes. Like file effects, this bypasses the memo cache.
         #[serde(default)]
@@ -1355,12 +1355,12 @@ fn execute_mutation(
             };
             let mut provenance = provenance.clone();
             provenance.push(Provenance {
-                kind: "agentfs.operation".into(),
+                kind: "banyan.operation".into(),
                 reference: op.id().to_string(),
             });
             if let Some(input) = input {
                 provenance.push(Provenance {
-                    kind: "agentfs.derived_from".into(),
+                    kind: "banyan.derived_from".into(),
                     reference: input.clone(),
                 });
             }
@@ -1693,7 +1693,7 @@ fn read_logical_blob(
     Blob::from_reader(spool, reader, Some(meta.size))
 }
 
-/// Reader state behind the WASM `agentfs.read_file` trampoline. Lives on
+/// Reader state behind the WASM `banyan.read_file` trampoline. Lives on
 /// the `execute_pure` stack frame for the duration of the synchronous guest
 /// execution that uses its pointer.
 struct WasmFileReader<'a> {
@@ -1710,7 +1710,7 @@ fn wasm_file_reader_trampoline(ctx: *mut (), path: &str) -> Result<Vec<u8>> {
     read_logical_bytes(reader.volume, overlay, Some(&reader.worldline), path)
 }
 
-/// Writer state behind the WASM `agentfs.write_file` trampoline. Stages
+/// Writer state behind the WASM `banyan.write_file` trampoline. Stages
 /// guest writes into the DAG overlay (same provenance discipline as `write`
 /// ops) for the atomic flush that follows the graph.
 struct WasmFileWriter<'a> {
@@ -1734,11 +1734,11 @@ fn wasm_file_writer_trampoline(ctx: *mut (), path: &str, data: &[u8]) -> Result<
             attrs: BTreeMap::new(),
             provenance: vec![
                 Provenance {
-                    kind: "agentfs.operation".into(),
+                    kind: "banyan.operation".into(),
                     reference: writer.op_id.clone(),
                 },
                 Provenance {
-                    kind: "agentfs.wasm_write".into(),
+                    kind: "banyan.wasm_write".into(),
                     reference: path,
                 },
             ],
