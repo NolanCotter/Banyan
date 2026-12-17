@@ -3341,17 +3341,15 @@ fn validate_replication_epoch(path: &Path, epoch: u64) -> Result<()> {
     Ok(())
 }
 
-fn synchronous_control_path(
-    remote: &SshDestination,
-    config: SshRestoreConfig<'_>,
-) -> Result<PathBuf> {
+/// The validated per-user directory SSH multiplexing sockets live in.
+/// The directory name is predictable, so refuse a pre-planted symlink or
+/// foreign-owned directory instead of following it into socket creation.
+fn ssh_control_directory() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let uid = unsafe { libc::geteuid() };
     let directory = runtime.join(format!("agentfs-sync-{uid}"));
-    // The directory name is predictable, so refuse a pre-planted symlink or
-    // foreign-owned directory instead of following it into socket creation.
     match fs::create_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3371,6 +3369,14 @@ fn synchronous_control_path(
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(directory)
+}
+
+fn synchronous_control_path(
+    remote: &SshDestination,
+    config: SshRestoreConfig<'_>,
+) -> Result<PathBuf> {
+    let directory = ssh_control_directory()?;
     let key = format!(
         "{}:{}:{}:{:?}:{:?}:{}",
         remote.target,
@@ -3382,6 +3388,40 @@ fn synchronous_control_path(
     );
     let digest = blake3::hash(key.as_bytes()).to_hex();
     Ok(directory.join(format!("{}.sock", &digest.as_str()[..24])))
+}
+
+/// Multiplexing socket for erasure SSH sites, keyed on the connection
+/// parameters and this process. Erasure coordination costs several
+/// request-response round trips per site per phase, each a fresh TCP
+/// connect plus authentication when unmultiplexed — on a host where sshd
+/// session setup is slow that handshake, not the work, dominates every
+/// phase and can stretch renewal gaps past the lease TTL (measured: a
+/// localhost handshake alone costs seconds here). The replication path
+/// already multiplexes for the same reason. `None` when the control
+/// directory cannot be validated — callers fall back to one connection
+/// per operation, which is slower but never less correct.
+fn erasure_control_path(
+    target: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+) -> Option<PathBuf> {
+    let directory = ssh_control_directory().ok()?;
+    let key = format!(
+        "erasure:{}:{:?}:{:?}:{}",
+        target,
+        port,
+        identity_file,
+        std::process::id()
+    );
+    let digest = blake3::hash(key.as_bytes()).to_hex();
+    let path = directory.join(format!("{}.sock", &digest.as_str()[..24]));
+    // Unix socket paths are length-capped (macOS sun_path is 104 bytes);
+    // a long TMPDIR fallback could exceed it and fail every operation.
+    // Stay unmuxed there instead of failing transports that would work.
+    if path.as_os_str().len() > 100 {
+        return None;
+    }
+    Some(path)
 }
 
 struct SshReplicationEndpoint {
@@ -7129,12 +7169,21 @@ impl ErasureSite {
                 ssh_port,
                 identity_file,
                 ..
-            } => Ok(ssh_command(
-                target,
-                *ssh_port,
-                identity_file.as_deref(),
-                script,
-            )),
+            } => match erasure_control_path(target, *ssh_port, identity_file.as_deref()) {
+                Some(control_path) => Ok(ssh_control_command(
+                    target,
+                    *ssh_port,
+                    identity_file.as_deref(),
+                    script,
+                    &control_path,
+                )),
+                None => Ok(ssh_command(
+                    target,
+                    *ssh_port,
+                    identity_file.as_deref(),
+                    script,
+                )),
+            },
         }
     }
 
@@ -9249,6 +9298,17 @@ fn extend_lease_deadline(
     Ok(())
 }
 
+/// When the lease should next be renewed: once a third of the window
+/// published to the sites has elapsed. Anchoring the schedule to the
+/// deadline (which is stamped at the START of a renewal) rather than to
+/// the moment the renewal finished keeps a slow renewal from consuming
+/// the margin that is supposed to cover the work between renewals.
+fn next_renewal_at(lease: &ErasureLease, opts: &ErasureSpreadOptions) -> u64 {
+    lease
+        .deadline_unix_ms
+        .saturating_sub(opts.lease_ttl_ms.saturating_mul(2) / 3)
+}
+
 fn renew_lease_set(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
@@ -10060,7 +10120,7 @@ fn erasure_spread_inner(
     floors: &mut [u64],
     coordination_published: &mut bool,
 ) -> Result<serde_json::Value> {
-    let mut next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+    let mut next_renew_ms = next_renewal_at(lease, opts);
     // Per-site manifest listing, fetched once while the lease makes it
     // authoritative for the spread. Epoch-named entries carry their
     // pre-parsed manifest; legacy entries are read lazily below.
@@ -10077,7 +10137,7 @@ fn erasure_spread_inner(
     if erasure_now_unix_ms() >= next_renew_ms {
         renew_lease_set(sites, opts, lease, tracker)
             .with_context(|| "renewing erasure writer lease")?;
-        next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+        next_renew_ms = next_renewal_at(lease, opts);
     }
     let mut files = Vec::new();
     collect_tree_files(input, input, &mut files)?;
@@ -10232,7 +10292,7 @@ fn erasure_spread_inner(
         if erasure_now_unix_ms() >= next_renew_ms {
             renew_lease_set(sites, opts, lease, tracker)
                 .with_context(|| "renewing erasure writer lease")?;
-            next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+            next_renew_ms = next_renewal_at(lease, opts);
         }
     }
     let planned_keys: Vec<(String, serde_json::Value)> = planned
@@ -10275,7 +10335,7 @@ fn erasure_spread_inner(
     // not inherit a nearly-expired deadline.
     renew_coordination(sites, opts, lease, Some(&mut intent), tracker)
         .with_context(|| "renewing erasure writer lease")?;
-    next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+    next_renew_ms = next_renewal_at(lease, opts);
     erasure_arbitrate(
         sites,
         opts,
@@ -10319,7 +10379,7 @@ fn erasure_spread_inner(
             if erasure_now_unix_ms() >= next_renew_ms {
                 renew_coordination(sites, opts, lease, Some(&mut intent), tracker)
                     .with_context(|| "renewing erasure writer lease")?;
-                next_renew_ms = erasure_now_unix_ms() + opts.lease_ttl_ms / 3;
+                next_renew_ms = next_renewal_at(lease, opts);
             }
             // The shard must verify against the manifest's declared
             // digest whether or not the manifest itself is adopted —
@@ -16303,6 +16363,89 @@ mod tests {
             assert_eq!(
                 std::fs::read(input.join(relative)).unwrap(),
                 std::fs::read(output.join(relative)).unwrap()
+            );
+        }
+    }
+
+    /// A host whose sshd is slow to set up a session must not fence a
+    /// healthy writer out of its own lease: coordination does several
+    /// round trips per site per phase, and when every one of them pays a
+    /// fresh handshake the renewal gap outgrows the TTL and the spread
+    /// forfeits ("lease lapsed before renewal"). The wrapper below models
+    /// exactly that: it sleeps only when a new connection would have to
+    /// authenticate (no live control socket yet), so an unmuxed transport
+    /// pays the delay on every operation while a multiplexed one pays it
+    /// once. Fencing is untouched: the lapse rule still refuses a writer
+    /// whose deadline truly passed (see erasure_lapsed_lease_still_forfeits).
+    #[test]
+    fn erasure_slow_handshake_renewal_survives() {
+        if std::env::var("AGENTFS_FAULT_CHILD").is_ok() {
+            erasure_coord_child(true);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        if erasure_fault_remote_sites(temp.path()).is_none() {
+            eprintln!("skipping: ssh localhost unavailable");
+            return;
+        }
+        erasure_fault_fixture(temp.path());
+        let wrapper = temp.path().join("slow-ssh.sh");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+ctrl=""
+for arg in "$@"; do
+  case "$arg" in
+    ControlPath=*) ctrl="${arg#ControlPath=}" ;;
+  esac
+done
+if [ -z "$ctrl" ] || [ ! -S "$ctrl" ]; then
+  sleep "${AGENTFS_SLOW_SSH_S:-1}"
+fi
+exec ssh "$@"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = erasure_spawn_child(
+            "erasure_slow_handshake_renewal_survives",
+            temp.path(),
+            &[
+                ("AGENTFS_CHILD_WRITER", "w-slow"),
+                ("AGENTFS_CHILD_INPUT", "a"),
+                ("AGENTFS_CHILD_TTL_MS", "120_000"),
+                ("AGENTFS_CHILD_WAIT_MS", "180_000"),
+                (
+                    "AGENTFS_SSH_BINARY",
+                    wrapper.to_str().expect("temp path is UTF-8"),
+                ),
+                ("AGENTFS_SLOW_SSH_S", "1"),
+            ],
+        );
+        let output = erasure_wait_bounded(child, std::time::Duration::from_secs(600));
+        assert!(
+            output.status.success(),
+            "slow-handshake writer must renew inside its TTL: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The committed generation gathers back byte-identically from the
+        // same mixed site set.
+        let mapped: Vec<Option<(usize, super::ErasureSite)>> =
+            erasure_fault_mixed_sites(temp.path())
+                .unwrap()
+                .into_iter()
+                .enumerate()
+                .map(|(index, site)| Some((index, site)))
+                .collect();
+        let restored = temp.path().join("restored");
+        super::erasure_gather_sites(&mapped, &restored).unwrap();
+        let input = erasure_fault_fixture(temp.path());
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(restored.join(relative)).unwrap(),
+                "{relative} must restore byte-identically"
             );
         }
     }
@@ -26731,6 +26874,63 @@ mod tests {
             .unwrap();
         let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
         assert_eq!(site_error.kind, super::ErasureSiteErrorKind::Fenced);
+    }
+
+    /// The forfeit rule survives every liveness improvement: a writer
+    /// whose published deadline already passed must still refuse. A peer
+    /// could have claimed seniority in the lapse gap, so continuing would
+    /// risk reporting success on a shadowed generation.
+    #[test]
+    fn erasure_lapsed_lease_still_forfeits() {
+        let temp = tempfile::tempdir().unwrap();
+        let sites = erasure_fault_local_sites(temp.path());
+        let opts = erasure_coord_opts("w-lapsed");
+        let mut lease = super::ErasureLease {
+            writer: "w-lapsed".to_string(),
+            epoch: 3,
+            deadline_unix_ms: super::erasure_now_unix_ms().saturating_sub(1),
+            nonce: 11,
+        };
+        let error = super::extend_lease_deadline(&sites, &opts, &mut lease)
+            .expect_err("a lapsed lease must be refused");
+        let site_error = error.downcast_ref::<super::ErasureSiteError>().unwrap();
+        assert_eq!(site_error.kind, super::ErasureSiteErrorKind::Fenced);
+        assert!(
+            format!("{error:#}").contains("lapsed before renewal"),
+            "the refusal must name the lapse: {error:#}"
+        );
+        // Nothing was written: a refused writer leaves no fresh deadline.
+        for site in &sites {
+            assert!(
+                site.read_object_bounded(&super::erasure_lease_rel("w-lapsed"), 4096)
+                    .unwrap()
+                    .is_none(),
+                "lapsed writer must not publish a renewal"
+            );
+        }
+    }
+
+    /// The renewal schedule is anchored to the published deadline, not to
+    /// the moment the previous renewal finished: a slow renewal must not
+    /// silently consume the margin that covers the work between renewals.
+    #[test]
+    fn erasure_renewal_schedule_anchors_to_published_deadline() {
+        let opts = super::ErasureSpreadOptions {
+            writer: "w-anchor".to_string(),
+            lease_ttl_ms: 120_000,
+            lease_wait_ms: 1_000,
+        };
+        let lease = super::ErasureLease {
+            writer: "w-anchor".to_string(),
+            epoch: 1,
+            deadline_unix_ms: 1_000_000,
+            nonce: 3,
+        };
+        assert_eq!(
+            super::next_renewal_at(&lease, &opts),
+            920_000,
+            "renew one third into the published window"
+        );
     }
 
     #[test]
