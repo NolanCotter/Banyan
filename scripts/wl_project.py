@@ -104,6 +104,12 @@ def offline_import_binary():
     sibling = CLI.with_name("worldlined")
     if sibling.is_file():
         return sibling
+    # Match binary() in the wrapper: the repo layout keeps engine binaries
+    # under target/<profile>/, never next to the Python scripts.
+    for profile in ("release", "debug"):
+        candidate = CLI.parent.parent/"target"/profile/"worldlined"
+        if candidate.is_file():
+            return candidate
     return shutil.which("worldlined")
 
 

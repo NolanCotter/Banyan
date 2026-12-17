@@ -27,8 +27,10 @@ state = base / "state"
 user_home = base / "user-home"
 fakebin = base / "bin"
 work = base / "work"
-for folder in (state, user_home, fakebin, work):
+pyshim = base / "pyshim"
+for folder in (state, user_home, fakebin, work, pyshim):
     folder.mkdir(parents=True)
+(pyshim / "python3").symlink_to(python3)
 marker = base / "executed"
 SECRET_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 
@@ -44,7 +46,8 @@ def run(args, extra_env=None, home=None):
     env = {k: v for k, v in os.environ.items()
            if k not in SECRET_KEYS and k != "WORLDLINE_HOME"}
     env.update(BANYAN_HOME=str(home or state), HOME=str(user_home),
-               PATH=os.pathsep.join([str(fakebin), python3_dir, "/usr/bin", "/bin"]))
+               PATH=os.pathsep.join([str(fakebin), str(pyshim)]),
+               WORLDLINE_PROVIDER_SCAN_DIRS="")
     env.update(extra_env or {})
     return subprocess.run([str(cli), "race", "setup", *args], cwd=work, env=env,
                           capture_output=True, text=True, timeout=60)
@@ -107,7 +110,8 @@ assert by_name(rep, "claude")["found"] and not by_name(rep, "claude")["sandbox_r
 config = json.loads(providers_file.read_text())
 assert config["default"] == "codex" and list(config["providers"]) == ["codex"]
 assert config["providers"]["codex"] == {
-    "argv": [str(python3), "exec", "--skip-git-repo-check"]}
+    "argv": [str(python3), "exec", "--skip-git-repo-check"],
+    "allowlist": ["api.openai.com", "chatgpt.com", ".chatgpt.com"]}
 assert config["benchmarks"] == {}
 assert stat.S_IMODE(providers_file.stat().st_mode) == 0o600
 assert not marker.exists()
@@ -162,7 +166,8 @@ assert code == 0 and rep["written"] == ["codex", "claude"] and rep["default"] ==
 assert by_name(rep, "codex")["template"]["env"] == ["OPENAI_API_KEY"]
 assert by_name(rep, "codex")["config_present"] == [".codex"]
 assert by_name(rep, "claude")["template"] == {
-    "argv": [str((fakebin2 / "claude").resolve()), "-p"], "input": "stdin"}
+    "argv": [str((fakebin2 / "claude").resolve()), "-p"], "input": "stdin",
+    "allowlist": ["api.anthropic.com"]}
 assert any("none of ANTHROPIC_API_KEY" in w for w in by_name(rep, "claude")["warnings"])
 assert "unit-secret-value" not in json.dumps(rep)
 assert "unit-secret-value" not in (state3 / "providers.json").read_text()
