@@ -20,8 +20,8 @@ final class ArchiveMetadataTests: XCTestCase {
     }
 
     func testPersistentLookupAndDirectoryMetadata() throws {
-        guard let banyan = ProcessInfo.processInfo.environment["WORLDLINE_TEST_AFS"] else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS to run engine integration")
+        guard let banyan = ProcessInfo.processInfo.environment["WORLDLINE_TEST_BANYAN"] else {
+            throw XCTSkip("Set WORLDLINE_TEST_BANYAN to run engine integration")
         }
         let volume = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: volume) }

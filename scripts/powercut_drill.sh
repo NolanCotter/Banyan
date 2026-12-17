@@ -196,20 +196,20 @@ validate_work_root "$work_root"
 # A set-but-not-executable BANYAN_BIN is a refusal, never a silent
 # fallback to a different binary.
 
-afs_bin=
+banyan_bin=
 if [[ -n ${BANYAN_BIN:-} ]]; then
   [[ -x $BANYAN_BIN ]] \
     || refuse "BANYAN_BIN is set but not executable: $BANYAN_BIN"
-  afs_bin=$BANYAN_BIN
+  banyan_bin=$BANYAN_BIN
 elif command -v banyan >/dev/null 2>&1; then
-  afs_bin=$(command -v banyan)
+  banyan_bin=$(command -v banyan)
 elif [[ -x $repo/target/release/banyan ]]; then
-  afs_bin=$repo/target/release/banyan
+  banyan_bin=$repo/target/release/banyan
 fi
 
-afs_version=
-if [[ -n $afs_bin ]]; then
-  afs_version=$("$afs_bin" --version 2>/dev/null || printf 'unknown')
+banyan_version=
+if [[ -n $banyan_bin ]]; then
+  banyan_version=$("$banyan_bin" --version 2>/dev/null || printf 'unknown')
 fi
 
 # Durable commit boundaries on the `banyan put` path (src/volume.rs
@@ -235,8 +235,8 @@ print_plan() {
     echo "  live requested:    no"
   fi
   echo "  env gate:          BANYAN_POWERDRILL_OK=${BANYAN_POWERDRILL_OK:-<unset>} (live requires exactly 1)"
-  echo "  banyan binary:        ${afs_bin:-<not found>}"
-  echo "  banyan version:       ${afs_version:-<unknown>}"
+  echo "  banyan binary:        ${banyan_bin:-<not found>}"
+  echo "  banyan version:       ${banyan_version:-<unknown>}"
   echo "  binary order:      \$BANYAN_BIN, then PATH, then $repo/target/release/banyan"
   echo "  work root:         $work_root_resolved"
   echo "  scratch (per run): $work_root_resolved/banyan-powercut-drill.XXXXXX (fresh, removed on exit)"
@@ -286,7 +286,7 @@ fi
   || refuse "live mode requires BANYAN_POWERDRILL_OK=1 (set it explicitly; there is no prompt)"
 [[ $saw_knows_writes -eq 1 ]] \
   || refuse "live mode requires --i-know-this-writes"
-[[ -n $afs_bin && -x $afs_bin ]] \
+[[ -n $banyan_bin && -x $banyan_bin ]] \
   || refuse "no usable banyan binary (\$BANYAN_BIN, PATH, $repo/target/release/banyan)"
 if [[ -n $transform_cmd && ! -x $transform_cmd ]]; then
   refuse "BANYAN_POWERDRILL_TRANSFORM_CMD is set but not executable: $transform_cmd"
@@ -294,11 +294,11 @@ fi
 
 # Probe the real CLI forms before creating anything.
 for sub in init put get doctor verify; do
-  "$afs_bin" "$sub" --help >/dev/null 2>&1 \
+  "$banyan_bin" "$sub" --help >/dev/null 2>&1 \
     || refuse "banyan subcommand not available in expected form: $sub --help"
 done
 
-note "live drill: banyan=$afs_bin ($afs_version) rounds=$rounds root=$work_root_resolved"
+note "live drill: banyan=$banyan_bin ($banyan_version) rounds=$rounds root=$work_root_resolved"
 
 scratch=
 cleanup_scratch() {
@@ -337,8 +337,8 @@ get_out="$log_dir/get.out"
 
 # banyan without any inherited fault env: baseline and reopen calls must
 # never be killable by an operator-exported BANYAN_VOLUME_FAULT.
-afs_plain() {
-  env -u BANYAN_VOLUME_FAULT -u BANYAN_VOLUME_FAULT_N "$afs_bin" "$@"
+banyan_plain() {
+  env -u BANYAN_VOLUME_FAULT -u BANYAN_VOLUME_FAULT_N "$banyan_bin" "$@"
 }
 
 pass=0
@@ -358,7 +358,7 @@ assert_acked() {
   [[ -s $ledger ]] || fail "acknowledged-write ledger is empty"
   while IFS=$'\t' read -r vpath payload; do
     [[ -n $vpath ]] || continue
-    afs_plain get "$vol" "$vpath" >"$get_out" 2>"$log_dir/get.err" \
+    banyan_plain get "$vol" "$vpath" >"$get_out" 2>"$log_dir/get.err" \
       || fail "acknowledged write lost after reopen: $vpath ($(head -1 "$log_dir/get.err"))"
     cmp -- "$payload" "$get_out" \
       || fail "acknowledged write corrupt after reopen: $vpath"
@@ -369,9 +369,9 @@ assert_acked() {
 # reopened volume, and all acknowledged writes must survive.
 check_volume() {
   local label=$1
-  afs_plain doctor "$vol" >"$log_dir/doctor-$label.log" 2>&1 \
+  banyan_plain doctor "$vol" >"$log_dir/doctor-$label.log" 2>&1 \
     || fail "doctor unhealthy after $label (see scratch log doctor-$label.log)"
-  afs_plain verify "$vol" >"$log_dir/verify-$label.log" 2>&1 \
+  banyan_plain verify "$vol" >"$log_dir/verify-$label.log" 2>&1 \
     || fail "verify failed after $label (see scratch log verify-$label.log)"
   assert_acked
 }
@@ -394,12 +394,12 @@ out.write(data)
 }
 
 note "init scratch volume: $vol"
-afs_plain init "$vol" >"$log_dir/init.log" 2>&1 \
+banyan_plain init "$vol" >"$log_dir/init.log" 2>&1 \
   || fail "banyan init failed (see scratch log init.log)"
 
 printf 'banyan-powercut-drill seed (acknowledged before any fault)\n' \
   >"$log_dir/seed.payload"
-afs_plain put "$vol" seed.txt --file "$log_dir/seed.payload" \
+banyan_plain put "$vol" seed.txt --file "$log_dir/seed.payload" \
   >"$log_dir/put-seed.log" 2>&1 \
   || fail "seed put failed (see scratch log put-seed.log)"
 printf 'seed.txt\t%s\n' "$log_dir/seed.payload" >>"$ledger"
@@ -420,7 +420,7 @@ for ((round = 1; round <= rounds; round++)); do
 
   rc=0
   BANYAN_VOLUME_FAULT=$point BANYAN_VOLUME_FAULT_N=1 \
-    "$afs_bin" put "$vol" "$vpath" --file "$payload" \
+    "$banyan_bin" put "$vol" "$vpath" --file "$payload" \
     >"$log_dir/put-$round.log" 2>&1 || rc=$?
 
   if [[ $rc -eq 0 ]]; then
@@ -448,7 +448,7 @@ for ((round = 1; round <= rounds; round++)); do
   check_volume "round-$round"
 
   if [[ $rc -eq 137 ]]; then
-    if afs_plain get "$vol" "$vpath" >"$get_out" 2>/dev/null; then
+    if banyan_plain get "$vol" "$vpath" >"$get_out" 2>/dev/null; then
       cmp -- "$payload" "$get_out" \
         || fail "round $round: killed in-flight write is present but torn/corrupt: $vpath"
       present_inflight=$((present_inflight + 1))

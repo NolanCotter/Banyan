@@ -105,7 +105,7 @@ degradation (about 38→17 writes/s, write p99 roughly doubling to ~200 ms),
 ruling out contention and exposing a real defect: `apply_commit_parts`
 rescanned every file in the worldline on each commit to count object
 references for hard-link propagation, an O(files) cost per commit and
-O(files²) cumulative. `AFS_TIMING` profiling isolated the growth to the apply
+O(files²) cumulative. `BANYAN_TIMING` profiling isolated the growth to the apply
 phase (0.26→6.2 ms at ~4.3k files; every other bucket flat). The fix adds a
 per-worldline `object_refs` index maintained incrementally by
 `apply_commit_parts`, so commits that touch only unshared objects skip the

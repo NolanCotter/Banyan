@@ -2923,7 +2923,7 @@ impl Volume {
         prepare_elapsed: std::time::Duration,
         append_elapsed: std::time::Duration,
     ) -> Result<(u64, CommitSync)> {
-        let timing = std::env::var_os("AFS_TIMING").is_some();
+        let timing = std::env::var_os("BANYAN_TIMING").is_some();
         // Bound WAL memory on long-lived writers: once enough payloads have
         // accumulated, drain them to slabs before appending this commit. The
         // drain is a bulk slab fdatasync + one marker sync, amortized over

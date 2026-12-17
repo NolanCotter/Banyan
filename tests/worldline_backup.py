@@ -274,12 +274,12 @@ def real_mode(banyan):
     volume = home_dir / "drives" / "dev" / "volume"
     subprocess.run([banyan, "init", str(volume)], check=True, capture_output=True)
 
-    def afs_run(*args, **kw):
+    def banyan_run(*args, **kw):
         return subprocess.run([banyan, *args], text=True, capture_output=True, **kw)
 
     payload1 = b"worldline-backup-real-1\n"
     (base / "one.txt").write_bytes(payload1)
-    assert afs_run("put", str(volume), "one.txt", "--file", str(base / "one.txt")).returncode == 0
+    assert banyan_run("put", str(volume), "one.txt", "--file", str(base / "one.txt")).returncode == 0
 
     replica = base / "replica"
     remote = f"{getpass.getuser()}@localhost:{replica}"
@@ -303,7 +303,7 @@ def real_mode(banyan):
 
     payload2 = b"worldline-backup-real-2\n"
     (base / "two.txt").write_bytes(payload2)
-    assert afs_run("put", str(volume), "/two.txt", "--file",
+    assert banyan_run("put", str(volume), "/two.txt", "--file",
                    str(base / "two.txt")).returncode == 0
     code, out, err = call(["run", "dev"] + common)
     check("real incremental round", code == 0
@@ -311,7 +311,7 @@ def real_mode(banyan):
 
     payload3 = b"worldline-backup-real-3\n"
     (base / "three.txt").write_bytes(payload3)
-    assert afs_run("put", str(volume), "/three.txt", "--file",
+    assert banyan_run("put", str(volume), "/three.txt", "--file",
                    str(base / "three.txt")).returncode == 0
     code, out, err = call(["run", "dev", "--background"] + common)
     check("real background launches", code == 0 and out["background"] is True,
@@ -338,7 +338,7 @@ def real_mode(banyan):
           and out["checks"]["verify"] is True, (code, out, err))
     for name, payload in (("one.txt", payload1), ("/two.txt", payload2),
                           ("/three.txt", payload3)):
-        got = afs_run("get", str(fresh), name)
+        got = banyan_run("get", str(fresh), name)
         check(f"real restored payload {name}", got.returncode == 0
               and got.stdout.encode() == payload, got)
     code, out, err = call(["restore", "dev", str(fresh)] + common)

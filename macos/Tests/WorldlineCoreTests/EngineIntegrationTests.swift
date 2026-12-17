@@ -24,8 +24,8 @@ final class EngineIntegrationTests: XCTestCase {
 
     func testRealBranchIO() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let executable = env["WORLDLINE_TEST_AFS"] else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute banyan executable path")
+        guard let executable = env["WORLDLINE_TEST_BANYAN"] else {
+            throw XCTSkip("Set WORLDLINE_TEST_BANYAN to an absolute banyan executable path")
         }
         let volume = FileManager.default.temporaryDirectory
             .appendingPathComponent("worldline-\(UUID().uuidString)").path
@@ -67,10 +67,10 @@ final class EngineIntegrationTests: XCTestCase {
 
     func testBrokeredBackendAgainstWorldlined() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let banyan = env["WORLDLINE_TEST_AFS"],
+        guard let banyan = env["WORLDLINE_TEST_BANYAN"],
             let worldlined = env["WORLDLINE_TEST_WORLDLINED"]
         else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS and WORLDLINE_TEST_WORLDLINED to absolute binary paths")
+            throw XCTSkip("Set WORLDLINE_TEST_BANYAN and WORLDLINE_TEST_WORLDLINED to absolute binary paths")
         }
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("worldline-daemon-\(UUID().uuidString)").path
@@ -142,8 +142,8 @@ final class EngineIntegrationTests: XCTestCase {
 
     func testRealNamespaceAndMetadataOperations() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let executable = env["WORLDLINE_TEST_AFS"] else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute banyan executable path")
+        guard let executable = env["WORLDLINE_TEST_BANYAN"] else {
+            throw XCTSkip("Set WORLDLINE_TEST_BANYAN to an absolute banyan executable path")
         }
         let volume = FileManager.default.temporaryDirectory
             .appendingPathComponent("worldline-\(UUID().uuidString)").path

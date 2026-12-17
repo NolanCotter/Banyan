@@ -389,14 +389,14 @@ if bundle_path:
     # The signed release manifest duplicates some fields for compatibility.
     # Those fields are attestations too: do not let them disagree with the
     # bundle contents merely because publish/fetch normally uses --bundle.
-    afs_entry = expected_contents.get("banyan") or {}
+    banyan_entry = expected_contents.get("banyan") or {}
     worldlined_entry = expected_contents.get("worldlined") or {}
-    if manifest.get("binary_sha256") != afs_entry.get("sha256"):
+    if manifest.get("binary_sha256") != banyan_entry.get("sha256"):
         fail("bundle: manifest binary_sha256 disagrees with bundle contents[banyan]")
     binaries = manifest.get("binaries")
     if not isinstance(binaries, dict):
         fail("bundle: manifest is missing the binaries cross-check block")
-    if binaries.get("banyan") != afs_entry.get("sha256"):
+    if binaries.get("banyan") != banyan_entry.get("sha256"):
         fail("bundle: manifest binaries.banyan disagrees with bundle contents[banyan]")
     if binaries.get("worldlined") != worldlined_entry.get("sha256"):
         fail("bundle: manifest binaries.worldlined disagrees with bundle contents[worldlined]")

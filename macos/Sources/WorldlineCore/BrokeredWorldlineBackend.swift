@@ -59,7 +59,7 @@ public struct BrokeredWorldlineBackend: WorldlineBackend {
                 "op": "list", "branch": worldline, "prefix": prefix,
                 "offset": offset, "limit": pageSize
             ])
-            let page = try AfsCLIResponse.decodeList(resultData(result))
+            let page = try BanyanCLIResponse.decodeList(resultData(result))
             entries.append(contentsOf: page)
             if page.count < pageSize { break }
             offset += page.count
@@ -69,7 +69,7 @@ public struct BrokeredWorldlineBackend: WorldlineBackend {
 
     public func stat(worldline: String, path: String) throws -> WorldlineAttributes {
         let result = try rpc(["op": "stat", "branch": worldline, "path": path])
-        return try AfsCLIResponse.decodeStat(resultData(result))
+        return try BanyanCLIResponse.decodeStat(resultData(result))
     }
 
     public func read(worldline: String, path: String, offset: UInt64, length: Int) throws -> Data {
@@ -168,7 +168,7 @@ public struct BrokeredWorldlineBackend: WorldlineBackend {
 
     public func logicalOccupancy(worldline: String) throws -> (bytes: UInt64, files: UInt64) {
         let result = try rpc(["op": "usage", "branch": worldline])
-        let stats = try AfsCLIResponse.decodeStats(resultData(result))
+        let stats = try BanyanCLIResponse.decodeStats(resultData(result))
         return (stats.logicalBytesInWorldline, stats.filesInWorldline)
     }
 

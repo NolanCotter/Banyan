@@ -99,7 +99,7 @@ def discover_default_route_iface():
 
 
 def matrix_prerequisites(args, iface_exists=None, route_text=None):
-    tc_binary = os.environ.get("AFS_QUAL_TC", "tc")
+    tc_binary = os.environ.get("BANYAN_QUAL_TC", "tc")
     items = [check_tool("tc", tc_binary)]
     if not args.assume_prereqs_met:
         items.append(check_is_root())
@@ -253,7 +253,7 @@ def main(argv=None):
         emit(finish(record, "blocked"), args.evidence_out)
         return EXIT_BLOCKED
 
-    tc = os.environ.get("AFS_QUAL_TC", "tc")
+    tc = os.environ.get("BANYAN_QUAL_TC", "tc")
     rows = [run_case(tc, args.iface, c, args.cmd, args.case_timeout)
             for c in cases]
     record["details"]["cases"] = rows

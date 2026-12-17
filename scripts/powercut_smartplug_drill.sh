@@ -78,7 +78,7 @@ saw_dry_run=0
 saw_knows_writes=0
 dut=
 plug_ctl=
-dut_afs=
+dut_banyan=
 dut_workdir=/var/tmp/banyan-smartplug
 rounds=5
 idle_lo=8
@@ -95,8 +95,8 @@ while [[ $# -gt 0 ]]; do
     --dut=*) dut=${1#--dut=} ;;
     --plug-ctl) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; plug_ctl=$2; shift ;;
     --plug-ctl=*) plug_ctl=${1#--plug-ctl=} ;;
-    --dut-banyan) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_afs=$2; shift ;;
-    --dut-banyan=*) dut_afs=${1#--dut-banyan=} ;;
+    --dut-banyan) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_banyan=$2; shift ;;
+    --dut-banyan=*) dut_banyan=${1#--dut-banyan=} ;;
     --dut-workdir) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_workdir=$2; shift ;;
     --dut-workdir=*) dut_workdir=${1#--dut-workdir=} ;;
     --rounds) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; rounds=$2; shift ;;
@@ -199,19 +199,19 @@ note "preflight: DUT reachability"
 ssh_dut true || refuse "DUT not reachable over ssh: $dut"
 
 # resolve banyan on the DUT
-if [[ -z $dut_afs ]]; then
-  dut_afs=$(ssh_dut 'command -v banyan || { [ -x /usr/local/bin/banyan ] && echo /usr/local/bin/banyan; } || { [ -x "$HOME/.local/bin/banyan" ] && echo "$HOME/.local/bin/banyan"; }' || true)
+if [[ -z $dut_banyan ]]; then
+  dut_banyan=$(ssh_dut 'command -v banyan || { [ -x /usr/local/bin/banyan ] && echo /usr/local/bin/banyan; } || { [ -x "$HOME/.local/bin/banyan" ] && echo "$HOME/.local/bin/banyan"; }' || true)
 fi
-if [[ -z $dut_afs ]]; then
+if [[ -z $dut_banyan ]]; then
   [[ -n ${BANYAN_BIN:-} && -x ${BANYAN_BIN:-} ]] \
     || refuse "no banyan on DUT and \$BANYAN_BIN not set/executable for staging"
   ssh_dut "mkdir -p $dut_workdir/bin"
   scp -q "$BANYAN_BIN" "$dut:$dut_workdir/bin/banyan" \
     || refuse "failed to stage banyan onto the DUT"
-  dut_afs="$dut_workdir/bin/banyan"
+  dut_banyan="$dut_workdir/bin/banyan"
 fi
-dut_version=$(ssh_dut "$dut_afs --version" 2>/dev/null || echo unknown)
-note "DUT banyan: $dut_afs ($dut_version)"
+dut_version=$(ssh_dut "$dut_banyan --version" 2>/dev/null || echo unknown)
+note "DUT banyan: $dut_banyan ($dut_version)"
 
 # DUT workdir must be persistent (not tmpfs): tmpfs mounts vanish on reboot,
 # which would make 'survived' assertions vacuous.
@@ -308,7 +308,7 @@ done
 note "preflight cut passed: DUT powered down and returned"
 
 # init volume once (idempotent across rounds: reuse if already initialized)
-ssh_dut "[ -d $dut_workdir/vol/journal ] || $dut_afs init $dut_workdir/vol" \
+ssh_dut "[ -d $dut_workdir/vol/journal ] || $dut_banyan init $dut_workdir/vol" \
   || die "DUT volume init failed"
 note "DUT volume ready: $dut_workdir/vol"
 
@@ -326,7 +326,7 @@ for ((round = 1; round <= rounds; round++)); do
     <"$scratch/writer.sh"
   # shellcheck disable=SC2029
   ssh -o ConnectTimeout=8 -o BatchMode=yes "$dut" \
-    "$dut_workdir/bin/writer.sh $dut_workdir/vol $dut_afs $next_seq $dut_workdir/log" \
+    "$dut_workdir/bin/writer.sh $dut_workdir/vol $dut_banyan $next_seq $dut_workdir/log" \
     >"$scratch/writer-out-$round.log" 2>"$scratch/writer-err-$round.log" &
   writer_ssh=$!
 
@@ -369,7 +369,7 @@ for ((round = 1; round <= rounds; round++)); do
   ssh_dut "cat >$dut_workdir/bin/verify.sh && chmod +x $dut_workdir/bin/verify.sh" \
     <"$scratch/verify.sh"
   scp -q "$ledger" "$dut:$dut_workdir/log/ledger.tsv"
-  verdict=$(ssh_dut "$dut_workdir/bin/verify.sh $dut_workdir/vol $dut_afs $dut_workdir/log/ledger.tsv" \
+  verdict=$(ssh_dut "$dut_workdir/bin/verify.sh $dut_workdir/vol $dut_banyan $dut_workdir/log/ledger.tsv" \
     2>"$scratch/verify-err-$round.log") || die "round $round: $verdict"
   echo "==> round $round: $verdict"
   verified_total=$((verified_total + 1))

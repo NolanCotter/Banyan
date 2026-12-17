@@ -75,7 +75,7 @@ struct WorldlineAppMain {
     static func runMount(args: [String]) {
         var volume: String?
         var worldline = "main"
-        var afsPath: String?
+        var banyanPath: String?
         var bundleID = "com.banyan.Worldline.FSKit"
         var index = 0
         while index < args.count {
@@ -87,7 +87,7 @@ struct WorldlineAppMain {
             switch arg {
             case "--volume": volume = value()
             case "--worldline": worldline = value()
-            case "--banyan": afsPath = value()
+            case "--banyan": banyanPath = value()
             case "--bundle-id": bundleID = value()
             default:
                 FileHandle.standardError.write(Data("unknown mount option: \(arg)\n".utf8))
@@ -102,8 +102,8 @@ struct WorldlineAppMain {
 
         #if canImport(FSKit)
             var options = ["worldline=\(worldline)"]
-            if let afsPath {
-                options.append("banyan=\(afsPath)")
+            if let banyanPath {
+                options.append("banyan=\(banyanPath)")
             }
             let resource = FSPathURLResource(url: URL(fileURLWithPath: volume), writable: true)
             let semaphore = DispatchSemaphore(value: 0)
