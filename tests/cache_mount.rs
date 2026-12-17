@@ -2,11 +2,11 @@
 //!
 //! The mount process is this test binary re-executed as a helper child
 //! (its `cache_mount_helper_child` test mounts and blocks), because the
-//! opt-in constructor lives on `AgentFuse` and the `afs` CLI has no
+//! opt-in constructor lives on `AgentFuse` and the `banyan` CLI has no
 //! cache flag yet. The `off` helper mode mounts through the pre-existing
 //! `mount_writable` path for comparison.
 
-use agentfs::{AgentFuse, Volume};
+use banyan::{AgentFuse, Volume};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -17,11 +17,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HELPER_ENV: &str = "AGENTFS_CACHE_MOUNT_HELPER";
-const VOLUME_ENV: &str = "AGENTFS_CACHE_MOUNT_VOLUME";
-const MOUNTPOINT_ENV: &str = "AGENTFS_CACHE_MOUNT_POINT";
-const WORLDLINE_ENV: &str = "AGENTFS_CACHE_MOUNT_WORLDLINE";
-const CACHE_ROOT_ENV: &str = "AGENTFS_CACHE_MOUNT_CACHE_ROOT";
+const HELPER_ENV: &str = "BANYAN_CACHE_MOUNT_HELPER";
+const VOLUME_ENV: &str = "BANYAN_CACHE_MOUNT_VOLUME";
+const MOUNTPOINT_ENV: &str = "BANYAN_CACHE_MOUNT_POINT";
+const WORLDLINE_ENV: &str = "BANYAN_CACHE_MOUNT_WORLDLINE";
+const CACHE_ROOT_ENV: &str = "BANYAN_CACHE_MOUNT_CACHE_ROOT";
 
 /// Helper-child entry point. Inert in a normal test run; when the
 /// parent test re-executes this binary with the helper env set, it
@@ -40,7 +40,7 @@ fn cache_mount_helper_child() {
         AgentFuse::mount_writable_with_native_caches(volume, worldline, &mountpoint, cache_root)
             .expect("helper mount");
     } else {
-        agentfs::mount_writable(volume, worldline, &mountpoint).expect("helper mount");
+        banyan::mount_writable(volume, worldline, &mountpoint).expect("helper mount");
     }
     std::process::exit(0);
 }
@@ -125,7 +125,7 @@ fn spawn_mount(
         let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
         if mounts.lines().any(|line| {
             let mut parts = line.split_whitespace();
-            parts.next() == Some("agentfs")
+            parts.next() == Some("banyan")
                 && parts.next() == Some(mountpoint.to_str().unwrap_or(""))
                 && parts.next().is_some_and(|kind| kind.starts_with("fuse"))
         }) {

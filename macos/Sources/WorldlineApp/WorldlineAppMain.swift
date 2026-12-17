@@ -10,7 +10,7 @@ import WorldlineCore
 /// Subcommands:
 /// - `login status|on|off` — report or change launch-at-login.
 /// - `mount --volume <dir> [--mountpoint <dir>] [--worldline <name>]
-///        [--afs <path>]` — mount one worldline as a Finder drive by
+///        [--banyan <path>]` — mount one worldline as a Finder drive by
 ///   invoking the system `mount` tool for the registered `worldline`
 ///   file-system type (macOS only). FSKit offers no programmatic mount
 ///   API; `mount -t` is the documented mechanism.
@@ -40,11 +40,11 @@ struct WorldlineAppMain {
 
     static func printStatusAndUsage() {
         let status = LoginItemController.currentStatus
-        print("Forkweave macOS companion")
+        print("Banyan macOS companion")
         print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
         print("Usage:")
         print("  WorldlineApp login on|off|status")
-        print("  WorldlineApp mount --volume <dir> [--mountpoint <dir>] [--worldline <name>] [--afs <path>]")
+        print("  WorldlineApp mount --volume <dir> [--mountpoint <dir>] [--worldline <name>] [--banyan <path>]")
     }
 
     static func runLogin(args: [String]) {
@@ -58,7 +58,7 @@ struct WorldlineAppMain {
                 let status = try LoginItemController.setEnabled(true)
                 print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
                 if status == .requiresApproval {
-                    print("Approve Forkweave in System Settings → General → Login Items.")
+                    print("Approve Banyan in System Settings → General → Login Items.")
                 }
             case "off":
                 let status = try LoginItemController.setEnabled(false)
@@ -89,7 +89,7 @@ struct WorldlineAppMain {
             case "--volume": volume = value()
             case "--mountpoint": mountPointOverride = value()
             case "--worldline": worldline = value()
-            case "--afs": afsPath = value()
+            case "--banyan": afsPath = value()
             default:
                 FileHandle.standardError.write(Data("unknown mount option: \(arg)\n".utf8))
                 exit(2)
@@ -110,7 +110,7 @@ struct WorldlineAppMain {
             // (`mount -t <type>`, per Apple's FSKit documentation).
             var options = ["worldline=\(worldline)"]
             if let afsPath {
-                options.append("afs=\(afsPath)")
+                options.append("banyan=\(afsPath)")
             }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/sbin/mount")

@@ -10,10 +10,10 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-PRIMARY = ("forkweave", "forkweave-mcp", "forkweave-remote")
+PRIMARY = ("banyan", "banyan-mcp", "banyan-remote")
 ALIASES = ("worldline", "worldline-mcp", "worldline-remote")
 COMMANDS = PRIMARY + ALIASES
-BINARIES = ("afs", "worldlined")
+BINARIES = ("banyan", "worldlined")
 MODULES = ("wl_install", "wl_project", "wl_race", "wl_sandbox", "wl_dashboard", "wl_backup", "wl_recovery")
 
 
@@ -37,7 +37,7 @@ def bundle(dest, binaries):
     shutil.copytree(HERE/"dashboard",dest/"dashboard")
     for name in COMMANDS:
         subprocess.run([dest/name,"--help"],check=True,stdout=subprocess.DEVNULL)
-    subprocess.run([dest/"afs","--version"],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run([dest/"banyan","--version"],check=True,stdout=subprocess.DEVNULL)
     (dest/".worldline-bundle").write_text("1\n")
 
 
@@ -69,7 +69,7 @@ def install(prefix,remove):
         missing=[key for key,val in diagnostics().items() if not val]
         if missing:
             raise RuntimeError("missing "+", ".join(missing)+" — install Git, Python 3.10+, FUSE 3 and allow access to /dev/fuse")
-        override=os.environ.get("FORKWEAVE_BIN_DIR") or os.environ.get("WORLDLINE_BIN_DIR")
+        override=os.environ.get("BANYAN_BIN_DIR") or os.environ.get("WORLDLINE_BIN_DIR")
         binaries=Path(override) if override else HERE
         if not (binaries/"worldlined").exists() and not override:
             target=os.environ.get("CARGO_TARGET_DIR")
@@ -79,7 +79,7 @@ def install(prefix,remove):
             forge=Path(os.environ.get("FORGE",Path.home()/".forge/bin/forge"))
             tool=str(forge) if forge.is_file() else (shutil.which("forge") or shutil.which("cargo"))
             if tool:
-                subprocess.run([tool,"build","--release","--locked","--bin","afs","--bin","worldlined"],
+                subprocess.run([tool,"build","--release","--locked","--bin","banyan","--bin","worldlined"],
                                cwd=HERE.parent,check=True)
             elif not (target_release/"worldlined").exists():
                 raise RuntimeError("install Forge or Cargo, or use the prebuilt bundle")
@@ -107,13 +107,13 @@ def install(prefix,remove):
 
 def main(argv):
     op=argv[0]
-    program = "worldline" if Path(sys.argv[0]).name == "worldline" else "forkweave"
+    program = "worldline" if Path(sys.argv[0]).name == "worldline" else "banyan"
     parser=argparse.ArgumentParser(prog=program+" "+op,description=__doc__)
     if op in ("install","uninstall"):
         parser.add_argument("--prefix",type=Path,default=Path(os.environ.get("PREFIX",Path.home()/".local")))
     args=parser.parse_args(argv[1:])
     if op=="version":
-        engine=HERE/"afs" if (HERE/"afs").exists() else "afs"
+        engine=HERE/"banyan" if (HERE/"banyan").exists() else "banyan"
         print(program.capitalize()+" · "+subprocess.check_output([engine,"--version"],text=True).strip())
         return 0
     if op=="doctor":

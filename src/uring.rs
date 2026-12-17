@@ -16,7 +16,7 @@ thread_local! {
 }
 
 fn writev_supported() -> bool {
-    if std::env::var_os("AGENTFS_DISABLE_IO_URING").is_some() {
+    if std::env::var_os("BANYAN_DISABLE_IO_URING").is_some() {
         return false;
     }
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -101,7 +101,7 @@ fn consume_written(pieces: &[&[u8]], state: &mut (usize, usize), mut written: us
 }
 
 fn read_supported() -> bool {
-    if std::env::var_os("AGENTFS_DISABLE_IO_URING").is_some() {
+    if std::env::var_os("BANYAN_DISABLE_IO_URING").is_some() {
         return false;
     }
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -246,7 +246,7 @@ fn wait_for_tagged_completion(ring: &mut IoUring, user_data: u64) -> io::Result<
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) if std::time::Instant::now() >= deadline => {
                 eprintln!(
-                    "agentfs: io_uring completion wait failed for 60s; aborting instead of freeing buffers the kernel may still reference"
+                    "banyan: io_uring completion wait failed for 60s; aborting instead of freeing buffers the kernel may still reference"
                 );
                 std::process::abort();
             }

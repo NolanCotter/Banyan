@@ -460,7 +460,7 @@ pub struct VerifyReport {
     pub bad_chunks: usize,
 }
 
-/// Deep volume health report (`afs doctor` / `Volume::doctor`).
+/// Deep volume health report (`banyan doctor` / `Volume::doctor`).
 ///
 /// `healthy` covers stored truth only: chunk contents rehash cleanly,
 /// every namespace chunk reference resolves to an indexed chunk whose

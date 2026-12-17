@@ -9,8 +9,8 @@ final class EngineIntegrationTests: XCTestCase {
             let number: UInt32 = kind == "char" || kind == "block" ? 259 : 0
             try backend.createSpecial(worldline: "swift", path: path, type: kind, rdev: number)
             let entry = try backend.stat(worldline: "swift", path: path)
-            XCTAssertEqual(entry.attrs["agentfs.posix.type"], kind)
-            XCTAssertEqual(entry.attrs["agentfs.posix.rdev"], String(number))
+            XCTAssertEqual(entry.attrs["banyan.posix.type"], kind)
+            XCTAssertEqual(entry.attrs["banyan.posix.rdev"], String(number))
             XCTAssertThrowsError(try backend.createSpecial(worldline: "swift", path: path, type: "fifo", rdev: 0))
             XCTAssertEqual(try backend.stat(worldline: "swift", path: path).objectID, entry.objectID)
         }
@@ -19,13 +19,13 @@ final class EngineIntegrationTests: XCTestCase {
         try backend.createDirectory(worldline: "swift", path: "special")
         XCTAssertThrowsError(try backend.createDirectory(worldline: "swift", path: "special"))
         XCTAssertTrue(try backend.stat(worldline: "swift", path: "special").isDirectoryMarker)
-        XCTAssertEqual(try backend.stat(worldline: "swift", path: "special/block").attrs["agentfs.posix.rdev"], "259")
+        XCTAssertEqual(try backend.stat(worldline: "swift", path: "special/block").attrs["banyan.posix.rdev"], "259")
     }
 
     func testRealBranchIO() throws {
         let env = ProcessInfo.processInfo.environment
         guard let executable = env["WORLDLINE_TEST_AFS"] else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute afs executable path")
+            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute banyan executable path")
         }
         let volume = FileManager.default.temporaryDirectory
             .appendingPathComponent("worldline-\(UUID().uuidString)").path
@@ -67,7 +67,7 @@ final class EngineIntegrationTests: XCTestCase {
 
     func testBrokeredBackendAgainstWorldlined() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let afs = env["WORLDLINE_TEST_AFS"],
+        guard let banyan = env["WORLDLINE_TEST_AFS"],
             let worldlined = env["WORLDLINE_TEST_WORLDLINED"]
         else {
             throw XCTSkip("Set WORLDLINE_TEST_AFS and WORLDLINE_TEST_WORLDLINED to absolute binary paths")
@@ -77,7 +77,7 @@ final class EngineIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root)
         let volume = root + "/volume"
-        for arguments in [[afs, "init", volume], [afs, "fork", volume, "main", "swift"]] {
+        for arguments in [[banyan, "init", volume], [banyan, "fork", volume, "main", "swift"]] {
             let child = Process()
             child.executableURL = URL(fileURLWithPath: arguments[0])
             child.arguments = Array(arguments.dropFirst())
@@ -143,7 +143,7 @@ final class EngineIntegrationTests: XCTestCase {
     func testRealNamespaceAndMetadataOperations() throws {
         let env = ProcessInfo.processInfo.environment
         guard let executable = env["WORLDLINE_TEST_AFS"] else {
-            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute afs executable path")
+            throw XCTSkip("Set WORLDLINE_TEST_AFS to an absolute banyan executable path")
         }
         let volume = FileManager.default.temporaryDirectory
             .appendingPathComponent("worldline-\(UUID().uuidString)").path

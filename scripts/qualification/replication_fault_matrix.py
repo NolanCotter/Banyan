@@ -2,12 +2,12 @@
 """tc/netem replication network-fault matrix runner.
 
     # plan only (default; touches nothing, needs no privileges):
-    replication_fault_matrix.py --iface afs-q0 --cmd CMD [ARGS...]
+    replication_fault_matrix.py --iface banyan-q0 --cmd CMD [ARGS...]
     replication_fault_matrix.py --list-cases
     # live (root + a dedicated test interface/veth, exact confirmation):
-    AGENTFS_NETEM_OK=1 replication_fault_matrix.py --iface afs-q0 \
-        --confirm-iface afs-q0 --i-know-this-writes \
-        --cmd scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/afs
+    BANYAN_NETEM_OK=1 replication_fault_matrix.py --iface banyan-q0 \
+        --confirm-iface banyan-q0 --i-know-this-writes \
+        --cmd scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/banyan
 
 Each case applies one ``tc netem`` profile to ``--iface``, runs the
 operator's replication workload command once, records its exit code
@@ -191,9 +191,9 @@ def build_parser():
         description="tc/netem replication fault matrix with evidence.")
     parser.add_argument("--list-cases", action="store_true",
                         help="print the case table and exit")
-    add_common_live_args(parser, "AGENTFS_NETEM_OK")
-    parser.add_argument("--iface", default="afs-q0",
-                        help="dedicated test interface (default afs-q0)")
+    add_common_live_args(parser, "BANYAN_NETEM_OK")
+    parser.add_argument("--iface", default="banyan-q0",
+                        help="dedicated test interface (default banyan-q0)")
     parser.add_argument("--confirm-iface",
                         help="must exactly equal --iface to apply faults")
     parser.add_argument("--cases", default=",".join(CASES),
@@ -230,7 +230,7 @@ def main(argv=None):
     })
     items = matrix_prerequisites(args)
     record["prerequisites"] = items
-    gate = live_gate_reasons(args, "AGENTFS_NETEM_OK")
+    gate = live_gate_reasons(args, "BANYAN_NETEM_OK")
     record["details"]["live_gate_reasons"] = gate
     unmet = [p for p in items if not p["ok"]]
 

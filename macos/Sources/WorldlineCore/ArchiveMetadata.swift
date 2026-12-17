@@ -24,7 +24,7 @@ public enum ArchiveMetadata {
         return timespec(tv_sec: seconds, tv_nsec: nanos)
     }
 
-    public static let documentName = "org.agentfs.document-id"
+    public static let documentName = "org.banyan.document-id"
 
     public static func documentID(volume: UUID, worldline: String, object: UInt64) -> String {
         "\(volume.uuidString)/\(worldline.utf8.count):\(worldline)/\(object)"

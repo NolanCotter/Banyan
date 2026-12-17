@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Exercise scripts/wl_backup.py against a stub afs, or a real engine over SSH.
+"""Exercise scripts/wl_backup.py against a stub banyan, or a real engine over SSH.
 
-Default mode is hermetic: a stub ``afs`` executable (JSON control file in
+Default mode is hermetic: a stub ``banyan`` executable (JSON control file in
 $WL_STUB_CONTROL) mimics inspect/replicate-ssh/status-ssh/restore-ssh/
 doctor/verify, so retry, state, background, config and restore-refusal
 logic are tested without FUSE, SSH or a build.
 
 Real mode needs an isolated loopback sshd (scripts/with_test_sshd.sh sets
-AGENTFS_SSH_BINARY / AGENTFS_TEST_SSH_PORT) and a real afs binary:
+BANYAN_SSH_BINARY / BANYAN_TEST_SSH_PORT) and a real banyan binary:
 
-    scripts/with_test_sshd.sh python3 tests/worldline_backup.py --real /path/to/afs
+    scripts/with_test_sshd.sh python3 tests/worldline_backup.py --real /path/to/banyan
 
 It builds a synthetic Worldline-shaped volume (drives/dev/volume) in a
 temporary WORLDLINE_HOME, replicates it to a loopback replica, checks the
@@ -64,7 +64,7 @@ def emit(obj):
     print(json.dumps(obj))
 
 if cmd == "--version":
-    print("afs stub")
+    print("banyan stub")
 elif cmd == "inspect":
     emit({"last_tx": control.get("tx", 7), "state_digest": control.get("digest", "d1"),
           "volume_identity": control.get("identity", "src-id"),
@@ -114,7 +114,7 @@ elif cmd == "doctor":
 elif cmd == "verify":
     emit({"healthy": True, "bad_chunks": 0})
 else:
-    print(f"stub afs: unknown command {cmd!r}", file=sys.stderr)
+    print(f"stub banyan: unknown command {cmd!r}", file=sys.stderr)
     sys.exit(2)
 '''
 
@@ -127,7 +127,7 @@ def stub_mode():
     control_path = base / "control.json"
     bin_dir = base / "bin"
     bin_dir.mkdir()
-    stub = bin_dir / "afs"
+    stub = bin_dir / "banyan"
     stub.write_text("#!/usr/bin/env python3\n" + STUB)
     stub.chmod(0o755)
     os.environ["WL_STUB_CONTROL"] = str(control_path)
@@ -155,8 +155,8 @@ def stub_mode():
     def replicate_calls():
         return [c for c in control()["calls"] if c and c[0] == "replicate-ssh"]
 
-    remote = "backup@example-host:/srv/agentfs/dev"
-    common = ["--afs", str(stub), "--retries", "2", "--retry-delay", "0"]
+    remote = "backup@example-host:/srv/banyan/dev"
+    common = ["--banyan", str(stub), "--retries", "2", "--retry-delay", "0"]
 
     drive("dev")
     set_control(fail_replicate=1)
@@ -168,20 +168,20 @@ def stub_mode():
     drive("exhaust")
     set_control(fail_replicate=9)
     code, out, err = call(["run", "exhaust", "--remote", remote,
-                           "--afs", str(stub), "--retries", "1",
+                           "--banyan", str(stub), "--retries", "1",
                            "--retry-delay", "0"])
     check("retries-exhausted exit", code == 1 and out["status"] == "failed", (code, out, err))
     check("retries-exhausted attempts", len(state("exhaust")["attempts"]) == 2)
 
     drive("bare")
     set_control()
-    code, out, err = call(["bare", "--remote", remote, "--afs", str(stub)])
+    code, out, err = call(["bare", "--remote", remote, "--banyan", str(stub)])
     check("bare drive defaults to run", code == 0 and out["status"] == "succeeded", (code, err))
 
     drive("locked")
     set_control(writer_locked=True)
     code, out, err = call(["run", "locked", "--remote", remote,
-                           "--afs", str(stub), "--retries", "0",
+                           "--banyan", str(stub), "--retries", "0",
                            "--require-quiesced"])
     check("require-quiesced refuses live writer", code == 1, (code, err))
     check("require-quiesced never replicates", replicate_calls() == [], control()["calls"])
@@ -191,12 +191,12 @@ def stub_mode():
     drive("badremote")
     set_control()
     code, out, err = call(["run", "badremote", "--remote", "relative/path",
-                           "--afs", str(stub)])
+                           "--banyan", str(stub)])
     check("bad remote fails fast", code == 1 and replicate_calls() == [], (code, err))
 
     drive("keys")
     set_control()
-    code, out, err = call(["run", "keys", "--remote", remote, "--afs", str(stub),
+    code, out, err = call(["run", "keys", "--remote", remote, "--banyan", str(stub),
                            "--key-file", str(base / "k")])
     check("key pairing enforced", code == 1 and replicate_calls() == [], (code, err))
 
@@ -204,16 +204,16 @@ def stub_mode():
     set_control()
     config = base / "backup.json"
     config.write_text(json.dumps({"remote": remote, "retries": 0}))
-    code, out, err = call(["run", "cfg", "--config", str(config), "--afs", str(stub)])
+    code, out, err = call(["run", "cfg", "--config", str(config), "--banyan", str(stub)])
     check("config supplies remote", code == 0, (code, err))
     config.write_text(json.dumps({"remote": "relative/bad", "retries": 0}))
     code, out, err = call(["run", "cfg", "--config", str(config), "--remote", remote,
-                           "--afs", str(stub)])
+                           "--banyan", str(stub)])
     check("flag overrides config", code == 0, (code, err))
 
     drive("laggy")
     set_control(lag=2)
-    code, out, err = call(["status", "laggy", "--remote", remote, "--afs", str(stub)])
+    code, out, err = call(["status", "laggy", "--remote", remote, "--banyan", str(stub)])
     check("status reports lag, still clean", code == 0
           and out["lag_transactions"] == 2
           and out["state_matches_source"] is False
@@ -221,7 +221,7 @@ def stub_mode():
 
     drive("bg")
     set_control(fail_replicate=1)
-    code, out, err = call(["run", "bg", "--remote", remote, "--afs", str(stub),
+    code, out, err = call(["run", "bg", "--remote", remote, "--banyan", str(stub),
                            "--background", "--retries", "2", "--retry-delay", "0.05"])
     check("background launches detached", code == 0 and out["background"] is True
           and out["pid"] != os.getpid(), (code, out, err))
@@ -239,43 +239,43 @@ def stub_mode():
     set_control()
     fresh = base / "restored"
     code, out, err = call(["restore", "rest", str(fresh), "--remote", remote,
-                           "--afs", str(stub)])
+                           "--banyan", str(stub)])
     check("restore fresh succeeds", code == 0 and out["healthy"] is True, (code, out, err))
     check("restore payload present", (fresh / "payload.txt").read_text() == "stub-payload\n")
     check("restore post-verified", out["checks"]["doctor"] is True
           and out["checks"]["verify"] is True
           and out["checks"]["inspect"]["state_digest"] == "d1", out)
     code, out, err = call(["restore", "rest", str(fresh), "--remote", remote,
-                           "--afs", str(stub)])
+                           "--banyan", str(stub)])
     check("restore refuses existing path", code == 1, (code, err))
 
     drive("wrongid")
     set_control(restore_identity="someone-else")
     fresh2 = base / "restored-wrong"
     code, out, err = call(["restore", "wrongid", str(fresh2), "--remote", remote,
-                           "--afs", str(stub)])
+                           "--banyan", str(stub)])
     check("restore identity mismatch fails closed", code == 1
           and out["healthy"] is False and fresh2.exists(), (code, out, err))
 
     print(f"STUB PASS ({len(PASS)} checks): {base}")
 
 
-def real_mode(afs):
+def real_mode(banyan):
     import subprocess
-    if not os.environ.get("AGENTFS_SSH_BINARY"):
+    if not os.environ.get("BANYAN_SSH_BINARY"):
         print("real mode requires scripts/with_test_sshd.sh "
-              "(AGENTFS_SSH_BINARY unset); skipping", file=sys.stderr)
+              "(BANYAN_SSH_BINARY unset); skipping", file=sys.stderr)
         return 2
-    afs = str(Path(afs).resolve())
+    banyan = str(Path(banyan).resolve())
     base = Path(tempfile.mkdtemp(prefix="wl-backup-real-"))
     home_dir = base / "home"
     home_dir.mkdir(parents=True)
     os.environ["WORLDLINE_HOME"] = str(home_dir)
     volume = home_dir / "drives" / "dev" / "volume"
-    subprocess.run([afs, "init", str(volume)], check=True, capture_output=True)
+    subprocess.run([banyan, "init", str(volume)], check=True, capture_output=True)
 
     def afs_run(*args, **kw):
-        return subprocess.run([afs, *args], text=True, capture_output=True, **kw)
+        return subprocess.run([banyan, *args], text=True, capture_output=True, **kw)
 
     payload1 = b"worldline-backup-real-1\n"
     (base / "one.txt").write_bytes(payload1)
@@ -283,10 +283,10 @@ def real_mode(afs):
 
     replica = base / "replica"
     remote = f"{getpass.getuser()}@localhost:{replica}"
-    extra = ["--remote-afs", afs]
-    if os.environ.get("AGENTFS_TEST_SSH_PORT"):
-        extra += ["--ssh-port", os.environ["AGENTFS_TEST_SSH_PORT"]]
-    common = ["--afs", afs, "--remote", remote] + extra
+    extra = ["--remote-banyan", banyan]
+    if os.environ.get("BANYAN_TEST_SSH_PORT"):
+        extra += ["--ssh-port", os.environ["BANYAN_TEST_SSH_PORT"]]
+    common = ["--banyan", banyan, "--remote", remote] + extra
 
     code, out, err = call(["run", "dev"] + common + ["--retries", "1",
                                                       "--retry-delay", "1"])

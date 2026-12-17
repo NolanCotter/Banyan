@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-server = Path(__file__).resolve().parents[1] / "scripts/forkweave-mcp"
+server = Path(__file__).resolve().parents[1] / "scripts/banyan-mcp"
 
 
 def message(method, ident=None, **params):
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
     refs.mkdir()
     (refs / "dev").write_text("dev")
     (refs / "other").write_text("dev")
-    env = dict(os.environ, FORKWEAVE_HOME=directory)
+    env = dict(os.environ, BANYAN_HOME=directory)
     wrong = subprocess.run([server, "other", "--allow-merge"], env=env, input=b"", capture_output=True)
     assert wrong.returncode and b"not a branch" in wrong.stderr, wrong
     ready = message("notifications/initialized")
@@ -38,14 +38,14 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     output = subprocess.check_output([server, "dev"], input=b"".join(requests), env=env)
     replies = [json.loads(line) for line in output.splitlines()]
-    legacy_env=dict(env,FORKWEAVE_HOME="",WORLDLINE_HOME=directory)
+    legacy_env=dict(env,BANYAN_HOME="",WORLDLINE_HOME=directory)
     legacy_out=subprocess.check_output([server.with_name("worldline-mcp"), "dev"],
         input=message("initialize", 2, protocolVersion="2025-06-18"),env=legacy_env)
     assert json.loads(legacy_out)["result"]["serverInfo"]["name"] == "worldline"
     assert len(replies) == 11, replies
     assert all("error" in replies[i - 1] for i in (1, 3, 5, 6, 7, 8))
     assert replies[1]["result"]["protocolVersion"] == "2025-06-18"
-    assert replies[1]["result"]["serverInfo"]["name"] == "forkweave"
+    assert replies[1]["result"]["serverInfo"]["name"] == "banyan"
     assert len(replies[3]["result"]["tools"]) == 5
     assert replies[-3]["error"]["code"] == -32700
     assert "error" in replies[-2]

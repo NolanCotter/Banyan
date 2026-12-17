@@ -1,7 +1,7 @@
 # Containment theorem
 
 This document states exactly which silent-overwrite and silent-loss
-failures AgentFS contains, under which assumptions, and which named test
+failures Banyan contains, under which assumptions, and which named test
 backs each guarantee. "Contains X" means: X cannot complete silently —
 the operation either refuses with a typed error, or the divergent state
 is never acknowledged by the quorum/generation that owns the truth and
@@ -44,9 +44,9 @@ replace their `blocked` evidence records (see N3/N4/N7).
   before mounting a writer with the new set. `failover-ssh` runs only
   after the old primary is confirmed quiesced. Removing
   `replication.fenced` is a deliberate return-to-service decision.
-  Fault-injection env vars (`AGENTFS_VOLUME_FAULT`,
-  `AGENTFS_ERASURE_FAULT`, `AGENTFS_ERASURE_SCAN_FAULT`,
-  `AGENTFS_SYNC_FAULT`, `AGENTFS_SSH_BINARY`) are unset in service
+  Fault-injection env vars (`BANYAN_VOLUME_FAULT`,
+  `BANYAN_ERASURE_FAULT`, `BANYAN_ERASURE_SCAN_FAULT`,
+  `BANYAN_SYNC_FAULT`, `BANYAN_SSH_BINARY`) are unset in service
   environments (see OPERATIONS.md).
 - **A6 — Member identity is the configured destination string.**
   Membership entries and startup-barrier intersection compare the exact
@@ -242,7 +242,7 @@ replace their `blocked` evidence records (see N3/N4/N7).
 ### Erasure spread/gather coordination
 
 Notation follows README's G1–G10. The containment core, restated with
-its current test anchors (all in `src/bin/afs.rs` unless noted):
+its current test anchors (all in `src/bin/banyan.rs` unless noted):
 
 - **G1 — At most one divergent success per lineage** across races,
   skew, hiding, and seeded interleavings. Tests:
@@ -387,10 +387,10 @@ by default and run explicitly per release.
   SSH, on loopback AND cross-host.** `sync_ssh_e2e.sh` ran **14/14
   PASS** on deployed v0.1.142 twice: (a) under an isolated loopback
   OpenSSH sshd (`scripts/with_test_sshd.sh
-  scripts/sync_ssh_e2e.sh <afs>`), and (b) cross-host with replicas
+  scripts/sync_ssh_e2e.sh <banyan>`), and (b) cross-host with replicas
   living on a second machine over real LAN ssh+rsync
-  (`AFS_E2E_DEST=user@host AFS_E2E_REMOTE_AFS=/path/to/afs
-  scripts/sync_ssh_e2e.sh <afs>` — replica seeding, inspect, hide,
+  (`AFS_E2E_DEST=user@host AFS_E2E_REMOTE_AFS=/path/to/banyan
+  scripts/sync_ssh_e2e.sh <banyan>` — replica seeding, inspect, hide,
   and verify all ran through real ssh). The drill exercises the
   actual SSH+rsync paths and real FUSE mounts (no mocks):
   `replicate-ssh` publish + incremental generations + `status-ssh` +
@@ -438,7 +438,7 @@ by default and run explicitly per release.
   and refuses claims against the other's live lease until it
   lapses). The upgrade-order constraint behind phase B is now
   *enforced* rather than only documented (v0.1.150): replicas expose
-  their `agentfs_build` in `inspect` (old binaries omit it and are
+  their `banyan_build` in `inspect` (old binaries omit it and are
   treated as unversioned — serde ignores the field both directions,
   proven against v0.1.146 in the same drill), and adoption surfaces —
   startup validation, mid-mount reintegration, post-catch-up

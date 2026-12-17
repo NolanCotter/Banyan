@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Guarded PHYSICAL power-cut drill for AgentFS volumes.
+# Guarded PHYSICAL power-cut drill for Banyan volumes.
 #
 # This is the hardware tier above the process-kill model: a sacrificial
 # device (the DUT) writes durable commits to a volume on its own disk
@@ -11,19 +11,19 @@
 #   controller  this host — holds the acked-ledger, drives the plug, ssh's
 #               into the DUT. Never loses power during the drill.
 #   DUT         sacrificial device reachable over ssh. Runs a resident
-#               afs writer loop against a volume on its own persistent
+#               banyan writer loop against a volume on its own persistent
 #               disk. Expected to survive repeated hard power cuts; its
 #               root filesystem may still be damaged — that is what
 #               "sacrificial" means.
 #   plug        a smart plug (or switched PDU) driven by an operator
-#               helper executable via AGENTFS_PLUG_CTL, invoked as
+#               helper executable via BANYAN_PLUG_CTL, invoked as
 #               "<ctl> on|off|state" (state prints exactly 'on'/'off').
 #               Examples: a `kasa`-CLI wrapper, a Tasmota curl helper, a
 #               Shelly RPC wrapper. This script never speaks a plug
 #               protocol itself.
 #
 # Default mode is --dry-run: print the plan, touch nothing. A live run
-# requires BOTH --i-know-this-writes and AGENTFS_POWERDRILL_OK=1.
+# requires BOTH --i-know-this-writes and BANYAN_POWERDRILL_OK=1.
 #
 # scripts/qualification/powerloss_drill.py --mode smartplug (physical
 # plug) and --mode hypervisor (operator hard-power helper in the same
@@ -33,7 +33,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 usage: powercut_smartplug_drill.sh [--dry-run] [--i-know-this-writes]
-        --dut USER@HOST --plug-ctl PATH [--dut-afs PATH]
+        --dut USER@HOST --plug-ctl PATH [--dut-banyan PATH]
         [--dut-workdir DIR] [--rounds N] [--idle-cut-secs LO:HI]
         [--off-secs N] [--boot-timeout-secs N] [--work-root DIR]
 
@@ -43,13 +43,13 @@ Required for live mode:
                            'state' must print exactly 'on' or 'off' and
                            exit 0. Examples: kasa/Tasmota/Shelly/PDU wrapper.
   --i-know-this-writes     explicit acknowledgment (no prompt, ever)
-  AGENTFS_POWERDRILL_OK=1  env acknowledgment (no prompt, ever)
+  BANYAN_POWERDRILL_OK=1  env acknowledgment (no prompt, ever)
 
 Optional:
-  --dut-afs PATH           afs binary path on the DUT (default:
-                           /usr/local/bin/afs then ~/.local/bin/afs)
+  --dut-banyan PATH           banyan binary path on the DUT (default:
+                           /usr/local/bin/banyan then ~/.local/bin/banyan)
   --dut-workdir DIR        persistent scratch dir ON the DUT disk that the
-                           plug cuts (default /var/tmp/agentfs-smartplug;
+                           plug cuts (default /var/tmp/banyan-smartplug;
                            must not live on tmpfs — the volume surviving a
                            real cut is the drill premise). Refused if it
                            contains 'prod' or resolves under the DUT $HOME.
@@ -62,10 +62,10 @@ Optional:
                            same interlocks as powercut_drill.sh)
 
 Environment:
-  AGENTFS_POWERDRILL_OK=1  required for live mode
-  AGENTFS_POWERDRILL_ROOT  default --work-root
-  AGENTFS_BIN              controller-side afs binary to STAGE onto the DUT
-                           when --dut-afs is unset and the DUT has none
+  BANYAN_POWERDRILL_OK=1  required for live mode
+  BANYAN_POWERDRILL_ROOT  default --work-root
+  BANYAN_BIN              controller-side banyan binary to STAGE onto the DUT
+                           when --dut-banyan is unset and the DUT has none
 EOF
 }
 
@@ -79,13 +79,13 @@ saw_knows_writes=0
 dut=
 plug_ctl=
 dut_afs=
-dut_workdir=/var/tmp/agentfs-smartplug
+dut_workdir=/var/tmp/banyan-smartplug
 rounds=5
 idle_lo=8
 idle_hi=40
 off_secs=15
 boot_timeout=180
-work_root=${AGENTFS_POWERDRILL_ROOT:-${TMPDIR:-/tmp}}
+work_root=${BANYAN_POWERDRILL_ROOT:-${TMPDIR:-/tmp}}
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -95,8 +95,8 @@ while [[ $# -gt 0 ]]; do
     --dut=*) dut=${1#--dut=} ;;
     --plug-ctl) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; plug_ctl=$2; shift ;;
     --plug-ctl=*) plug_ctl=${1#--plug-ctl=} ;;
-    --dut-afs) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_afs=$2; shift ;;
-    --dut-afs=*) dut_afs=${1#--dut-afs=} ;;
+    --dut-banyan) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_afs=$2; shift ;;
+    --dut-banyan=*) dut_afs=${1#--dut-banyan=} ;;
     --dut-workdir) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; dut_workdir=$2; shift ;;
     --dut-workdir=*) dut_workdir=${1#--dut-workdir=} ;;
     --rounds) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; rounds=$2; shift ;;
@@ -158,8 +158,8 @@ smartplug-drill: DRY-RUN (nothing will be touched)
   rounds:            $rounds   idle-cut: ${idle_lo}..${idle_hi}s
   off dwell:         ${off_secs}s   boot timeout: ${boot_timeout}s
 plan:
-  1. preflight: DUT reachable over ssh; afs present on DUT (or staged from
-     \$AGENTFS_BIN); dut-workdir created on persistent DUT storage; plug
+  1. preflight: DUT reachable over ssh; banyan present on DUT (or staged from
+     \$BANYAN_BIN); dut-workdir created on persistent DUT storage; plug
      helper 'state' reads cleanly
   2. preflight CUT (mandatory for live): plug off -> DUT ssh must die ->
      plug on -> DUT must return. Proves the plug controls THIS device
@@ -171,13 +171,13 @@ plan:
      appended on THIS host (power-independent)
   4. random ${idle_lo}..${idle_hi}s of active writes, then plug OFF for
      ${off_secs}s, then ON; wait for DUT ssh (<= ${boot_timeout}s)
-  5. verify on the DUT: afs doctor + afs verify rc=0, then the acked
+  5. verify on the DUT: banyan doctor + banyan verify rc=0, then the acked
      ledger replays: every acked object must read back with the ledgered
      sha256 — never lost, never torn
   6. object seqs past the last ACK may be absent or present but NEVER torn
   7. writer restarts with the controller-held next seq; volume persists
 safety interlocks:
-  - dry-run by default; live needs --i-know-this-writes AND AGENTFS_POWERDRILL_OK=1
+  - dry-run by default; live needs --i-know-this-writes AND BANYAN_POWERDRILL_OK=1
   - 'prod'-looking DUT names, DUT workdirs, and work roots refused
   - rounds bounded 1..50; plug accessed only through the operator helper
   - ledger append accepts only complete 'ACK <digits> <64-hex>' lines — a
@@ -188,8 +188,8 @@ EOF
 fi
 
 # --- live-mode gates -------------------------------------------------------
-[[ ${AGENTFS_POWERDRILL_OK:-} == 1 ]] \
-  || refuse "live mode requires AGENTFS_POWERDRILL_OK=1"
+[[ ${BANYAN_POWERDRILL_OK:-} == 1 ]] \
+  || refuse "live mode requires BANYAN_POWERDRILL_OK=1"
 command -v ssh >/dev/null || die "ssh not found on controller"
 command -v scp >/dev/null || die "scp not found on controller"
 
@@ -198,20 +198,20 @@ ssh_dut() { ssh -o ConnectTimeout=8 -o BatchMode=yes -o StrictHostKeyChecking=ac
 note "preflight: DUT reachability"
 ssh_dut true || refuse "DUT not reachable over ssh: $dut"
 
-# resolve afs on the DUT
+# resolve banyan on the DUT
 if [[ -z $dut_afs ]]; then
-  dut_afs=$(ssh_dut 'command -v afs || { [ -x /usr/local/bin/afs ] && echo /usr/local/bin/afs; } || { [ -x "$HOME/.local/bin/afs" ] && echo "$HOME/.local/bin/afs"; }' || true)
+  dut_afs=$(ssh_dut 'command -v banyan || { [ -x /usr/local/bin/banyan ] && echo /usr/local/bin/banyan; } || { [ -x "$HOME/.local/bin/banyan" ] && echo "$HOME/.local/bin/banyan"; }' || true)
 fi
 if [[ -z $dut_afs ]]; then
-  [[ -n ${AGENTFS_BIN:-} && -x ${AGENTFS_BIN:-} ]] \
-    || refuse "no afs on DUT and \$AGENTFS_BIN not set/executable for staging"
+  [[ -n ${BANYAN_BIN:-} && -x ${BANYAN_BIN:-} ]] \
+    || refuse "no banyan on DUT and \$BANYAN_BIN not set/executable for staging"
   ssh_dut "mkdir -p $dut_workdir/bin"
-  scp -q "$AGENTFS_BIN" "$dut:$dut_workdir/bin/afs" \
-    || refuse "failed to stage afs onto the DUT"
-  dut_afs="$dut_workdir/bin/afs"
+  scp -q "$BANYAN_BIN" "$dut:$dut_workdir/bin/banyan" \
+    || refuse "failed to stage banyan onto the DUT"
+  dut_afs="$dut_workdir/bin/banyan"
 fi
 dut_version=$(ssh_dut "$dut_afs --version" 2>/dev/null || echo unknown)
-note "DUT afs: $dut_afs ($dut_version)"
+note "DUT banyan: $dut_afs ($dut_version)"
 
 # DUT workdir must be persistent (not tmpfs): tmpfs mounts vanish on reboot,
 # which would make 'survived' assertions vacuous.
@@ -227,10 +227,10 @@ case $plug_state in on|off) ;; *) refuse "plug helper 'state' must print on|off,
 note "plug helper OK (state=$plug_state): $plug_ctl"
 
 # --- controller-side scratch ------------------------------------------------
-scratch=$(mktemp -d "$work_root/agentfs-smartplug-drill.XXXXXX")
+scratch=$(mktemp -d "$work_root/banyan-smartplug-drill.XXXXXX")
 cleanup() {
   if [[ -n ${scratch:-} && -d $scratch ]]; then
-    case $scratch in "$work_root"/agentfs-smartplug-drill.*) rm -rf "$scratch";; esac
+    case $scratch in "$work_root"/banyan-smartplug-drill.*) rm -rf "$scratch";; esac
   fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -242,13 +242,13 @@ writer_script() {
   cat <<'EOS'
 #!/usr/bin/env bash
 set -u
-vol=$1; afs=$2; seq=$3; tmp=$4
+vol=$1; banyan=$2; seq=$3; tmp=$4
 while :; do
   p="$tmp/payload"
-  { printf 'agentfs-smartplug seq=%d\n' "$seq"
-    i=0; while [ $i -lt 511 ]; do printf 'agentfs-smartplug fill %d\n' "$seq"; i=$((i+1)); done
+  { printf 'banyan-smartplug seq=%d\n' "$seq"
+    i=0; while [ $i -lt 511 ]; do printf 'banyan-smartplug fill %d\n' "$seq"; i=$((i+1)); done
   } | head -c 16384 >"$p"
-  if "$afs" put "$vol" "obj-$seq.bin" --file "$p" >/dev/null 2>&1; then
+  if "$banyan" put "$vol" "obj-$seq.bin" --file "$p" >/dev/null 2>&1; then
     sha=$(sha256sum "$p" | awk '{print $1}')
     printf 'ACK %d %s\n' "$seq" "$sha"
   else
@@ -262,16 +262,16 @@ EOS
 verify_script() {
   cat <<'EOS'
 #!/usr/bin/env bash
-# args: VOL AFS LEDGER_FILE -> prints VERIFY_OK|VERIFY_FAIL lines
+# args: VOL BANYAN LEDGER_FILE -> prints VERIFY_OK|VERIFY_FAIL lines
 set -u
-vol=$1; afs=$2; led=$3
-"$afs" doctor "$vol" >/dev/null 2>&1 || { echo "VERIFY_FAIL doctor"; exit 1; }
-"$afs" verify "$vol" >/dev/null 2>&1 || { echo "VERIFY_FAIL verify"; exit 1; }
+vol=$1; banyan=$2; led=$3
+"$banyan" doctor "$vol" >/dev/null 2>&1 || { echo "VERIFY_FAIL doctor"; exit 1; }
+"$banyan" verify "$vol" >/dev/null 2>&1 || { echo "VERIFY_FAIL verify"; exit 1; }
 lost=0; torn=0; checked=0
 tmpget=$(mktemp /tmp/sp-get.XXXXXX)
 while IFS=$'\t' read -r seq sha; do
   [ -n "$seq" ] || continue
-  if "$afs" get "$vol" "obj-$seq.bin" >"$tmpget" 2>/dev/null; then
+  if "$banyan" get "$vol" "obj-$seq.bin" >"$tmpget" 2>/dev/null; then
     got=$(sha256sum "$tmpget" | awk '{print $1}')
     [ "$got" = "$sha" ] || torn=$((torn+1))
   else

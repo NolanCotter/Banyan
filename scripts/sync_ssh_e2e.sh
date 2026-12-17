@@ -13,14 +13,14 @@
 # Two destination modes:
 #
 # Loopback (default, hermetic): run under scripts/with_test_sshd.sh, which
-# provides an isolated OpenSSH sshd on 127.0.0.1 plus AGENTFS_SSH_BINARY:
-#   scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/afs
+# provides an isolated OpenSSH sshd on 127.0.0.1 plus BANYAN_SSH_BINARY:
+#   scripts/with_test_sshd.sh scripts/sync_ssh_e2e.sh /path/to/banyan
 #
 # Cross-host (operator ssh config): point destinations at any reachable
 # ssh target; the replica volumes then live on that host, seeded and
-# inspected over real ssh+rsync. The remote side needs a working afs:
-#   AFS_E2E_DEST=user@192.0.2.161 AFS_E2E_REMOTE_AFS=/home/user/.local/bin/afs \
-#     scripts/sync_ssh_e2e.sh /path/to/afs
+# inspected over real ssh+rsync. The remote side needs a working banyan:
+#   AFS_E2E_DEST=user@192.0.2.161 AFS_E2E_REMOTE_AFS=/home/user/.local/bin/banyan \
+#     scripts/sync_ssh_e2e.sh /path/to/banyan
 #
 # Replica-set size: AFS_E2E_REPLICAS=N (3..9, default 3). Phase B still
 # mounts the first two members all-required; phases C–F adopt all N at
@@ -28,20 +28,20 @@
 # N-QUORUM hideable minority (for N=3 this is identical to the original
 # fixed repA/repB/repC drill).
 #
-# usage: sync_ssh_e2e.sh AFS
+# usage: sync_ssh_e2e.sh BANYAN
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
-  echo "usage: sync_ssh_e2e.sh AFS" >&2
+  echo "usage: sync_ssh_e2e.sh BANYAN" >&2
   exit 2
 fi
-AFS=$(realpath "$1")
-[[ -x $AFS ]] || { echo "afs executable not found: $AFS" >&2; exit 2; }
+BANYAN=$(realpath "$1")
+[[ -x $BANYAN ]] || { echo "banyan executable not found: $BANYAN" >&2; exit 2; }
 command -v fusermount >/dev/null || { echo "fusermount required for the sync-mount phases" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required for JSON assertions" >&2; exit 2; }
 
 DEST="${AFS_E2E_DEST:-$(id -un)@localhost}"
-REMOTE_AFS="${AFS_E2E_REMOTE_AFS:-$AFS}"
+REMOTE_AFS="${AFS_E2E_REMOTE_AFS:-$BANYAN}"
 
 loopback() { [[ -z ${AFS_E2E_DEST:-} ]]; }
 
@@ -54,7 +54,7 @@ rsh() {
 }
 # rinspect <replica-path>: inspect a replica volume wherever it lives.
 rinspect() {
-  if loopback; then "$AFS" inspect "$1"; else
+  if loopback; then "$BANYAN" inspect "$1"; else
     rsh "$REMOTE_AFS" inspect "$1"
   fi
 }
@@ -69,13 +69,13 @@ rep_mv()    { rsh mv "$1" "$2"; }
 rep_chmod() { rsh chmod "$1" "$2"; }
 rep_exists() { rsh test -e "$1"; }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-ssh-e2e.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-ssh-e2e.XXXXXX")
 # Remote-side workspace for replica volumes and async destinations. For
 # loopback it is the same scratch dir; cross-host it lives on DEST.
 if loopback; then
   rwork="$work"
 else
-  rwork=$(rsh mktemp -d "/tmp/agentfs-ssh-e2e-remote.XXXXXX")
+  rwork=$(rsh mktemp -d "/tmp/banyan-ssh-e2e-remote.XXXXXX")
 fi
 mnt_pid=
 cleanup() {
@@ -151,45 +151,45 @@ mkdir -p "$work/mnt"
 
 # ---------- phase A: async generation publish over SSH --------------------
 say "phase A: async replicate-ssh publish/status/restore/tamper (dest $DEST)"
-"$AFS" init "$src" >/dev/null
+"$BANYAN" init "$src" >/dev/null
 mkdir -p "$work/input/sub"
 printf 'e2e-fixture-1\n' >"$work/input/file1.txt"
 head -c 65536 /dev/urandom >"$work/input/sub/blob.bin"
-"$AFS" import "$src" "$work/input" >/dev/null
-"$AFS" replicate-ssh "$src" "$DEST:$rwork/replica" --remote-afs "$REMOTE_AFS" >"$work/rep1.json"
+"$BANYAN" import "$src" "$work/input" >/dev/null
+"$BANYAN" replicate-ssh "$src" "$DEST:$rwork/replica" --remote-banyan "$REMOTE_AFS" >"$work/rep1.json"
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["healthy"] and d["bad_chunks"]==0 and d["source_last_tx"]==d["destination_last_tx"]>0,d' "$work/rep1.json" \
   || fail "replicate-ssh report unhealthy: $(cat "$work/rep1.json")"
 ok "replicate-ssh published a verified generation over ssh"
 
-"$AFS" status-ssh "$src" "$DEST:$rwork/replica" --remote-afs "$REMOTE_AFS" >"$work/status1.json"
+"$BANYAN" status-ssh "$src" "$DEST:$rwork/replica" --remote-banyan "$REMOTE_AFS" >"$work/status1.json"
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["healthy"] and d["state_matches_source"] and d["lag_transactions"]==0,d' "$work/status1.json" \
   || fail "status-ssh disagrees with source: $(cat "$work/status1.json")"
 ok "status-ssh reports state_matches_source, zero lag"
 
-printf 'e2e-fixture-2\n' | "$AFS" put "$src" /file2.txt >/dev/null
-"$AFS" replicate-ssh "$src" "$DEST:$rwork/replica" --remote-afs "$REMOTE_AFS" >"$work/rep2.json"
+printf 'e2e-fixture-2\n' | "$BANYAN" put "$src" /file2.txt >/dev/null
+"$BANYAN" replicate-ssh "$src" "$DEST:$rwork/replica" --remote-banyan "$REMOTE_AFS" >"$work/rep2.json"
 python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["healthy"] and d["source_last_tx"]==2,d' "$work/rep2.json" \
   || fail "incremental replicate-ssh failed: $(cat "$work/rep2.json")"
 ok "incremental replicate-ssh published a second generation"
 
-"$AFS" restore-ssh "$DEST:$rwork/replica" "$work/restored" --remote-afs "$REMOTE_AFS" >"$work/restore.json"
-s_digest=$("$AFS" inspect "$src" | jget 'd["state_digest"]')
-r_digest=$("$AFS" inspect "$work/restored" | jget 'd["state_digest"]')
+"$BANYAN" restore-ssh "$DEST:$rwork/replica" "$work/restored" --remote-banyan "$REMOTE_AFS" >"$work/restore.json"
+s_digest=$("$BANYAN" inspect "$src" | jget 'd["state_digest"]')
+r_digest=$("$BANYAN" inspect "$work/restored" | jget 'd["state_digest"]')
 [[ $s_digest == "$r_digest" ]] || fail "restored digest mismatch: $s_digest != $r_digest"
-"$AFS" get "$work/restored" /file1.txt | grep -q e2e-fixture-1 || fail "restored content wrong"
+"$BANYAN" get "$work/restored" /file1.txt | grep -q e2e-fixture-1 || fail "restored content wrong"
 ok "restore-ssh round trip reproduces the source state digest"
 
 slab=$(rsh find -L "$rwork/replica" -type f -name '*.slab' | head -1)
 [[ -n $slab ]] || fail "no slab found inside published generation"
 printf 'XX' | rsh dd "of=$slab" bs=1 seek=64 conv=notrunc 2>/dev/null
-expect_fail "bad chunks|unhealthy" "$AFS" status-ssh "$src" "$DEST:$rwork/replica" --remote-afs "$REMOTE_AFS"
+expect_fail "bad chunks|unhealthy" "$BANYAN" status-ssh "$src" "$DEST:$rwork/replica" --remote-banyan "$REMOTE_AFS"
 ok "tampered published generation is detected by status-ssh"
 
 # ---------- phase B: synchronous mount --sync-ssh -------------------------
 say "phase B: mount --sync-ssh per-commit replication (2 replicas, all-required)"
 rep_seed "$repA"; rep_seed "$repB"
-"$AFS" mount "$src" "$work/mnt" \
-  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  --sync-ssh "$DEST:$repA" --sync-ssh "$DEST:$repB" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountB.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 60 || { cat "$work/mountB.log" >&2; fail "sync mount did not come up"; }
@@ -198,14 +198,14 @@ mkdir "$work/mnt/subdir"; head -c 32768 /dev/urandom >"$work/mnt/subdir/m.bin"; 
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 : >"$work/digests"
 for v in "$src" "$repA" "$repB"; do
-  if [[ $v == "$src" ]]; then "$AFS" inspect "$v" | jget 'd["state_digest"]' >>"$work/digests";
+  if [[ $v == "$src" ]]; then "$BANYAN" inspect "$v" | jget 'd["state_digest"]' >>"$work/digests";
   else rinspect "$v" | jget 'd["state_digest"]' >>"$work/digests"; fi
 done
 [[ $(sort -u "$work/digests" | wc -l) == 1 ]] || fail "replica digests diverged: $(cat "$work/digests")"
 ok "writable commits replicated synchronously to both replicas over ssh"
 
-"$AFS" status-sync-ssh "$src" --replica "$DEST:$repA" --replica "$DEST:$repB" \
-  --remote-afs "$REMOTE_AFS" >"$work/syncstatus.json"
+"$BANYAN" status-sync-ssh "$src" --replica "$DEST:$repA" --replica "$DEST:$repB" \
+  --remote-banyan "$REMOTE_AFS" >"$work/syncstatus.json"
 python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
 assert d["majority_agrees_with_source"], d
@@ -219,8 +219,8 @@ say "phase C: membership barrier, degraded-minority startup, catch-up (N=$N quor
 for i in $(seq 3 "$N"); do rep_seed "${replicas[$((i - 1))]}"; done
 # A different member set without --adopt-sync-membership must refuse before
 # FUSE attaches: run it in the background and require an early exit.
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountC-refuse.log" 2>&1 &
 mnt_pid=$!
 sleep 15
@@ -258,15 +258,15 @@ ok "refused reconfiguration stranded no claim artifacts on any replica"
 # Adopt the N-member set while the hideable minority (N-QUORUM members) is
 # absent: the probes fail → degraded minority → mount still serves at quorum.
 for i in "${!HIDDEN[@]}"; do rep_mv "${HIDDEN[$i]}" "${HIDDEN[$i]}.held"; done
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --adopt-sync-membership --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --adopt-sync-membership --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountC.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 60 || { cat "$work/mountC.log" >&2; fail "degraded-minority mount refused"; }
 for v in "${HIDDEN[@]}"; do rep_exists "$v" && fail "degraded replica destination unexpectedly exists"; done
 printf 'degraded-write\n' >"$work/mnt/degraded.txt"; sync
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
-[[ $(rinspect "$repA" | jget 'd["last_tx"]') == $("$AFS" inspect "$src" | jget 'd["last_tx"]') ]] \
+[[ $(rinspect "$repA" | jget 'd["last_tx"]') == $("$BANYAN" inspect "$src" | jget 'd["last_tx"]') ]] \
   || fail "quorum replica did not track source during degraded-minority write"
 ok "degraded-minority startup: mount serves writes at quorum while ${#HIDDEN[@]} replica(s) unreachable"
 
@@ -274,14 +274,14 @@ ok "degraded-minority startup: mount serves writes at quorum while ${#HIDDEN[@]}
 # → next mount must catch them up via journal frames
 for i in "${!HIDDEN[@]}"; do rep_mv "${HIDDEN[$i]}.held" "${HIDDEN[$i]}"; done
 wait_unleased "${replicas[@]:0:QUORUM}" || fail "phase C replica lease never expired"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountC2.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountC2.log" >&2; fail "catch-up mount did not come up"; }
 printf 'post-catchup\n' >"$work/mnt/post-catchup.txt"; sync
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
-s_digest=$("$AFS" inspect "$src" | jget 'd["state_digest"]')
+s_digest=$("$BANYAN" inspect "$src" | jget 'd["state_digest"]')
 for v in "${HIDDEN[@]}"; do
   [[ $(rinspect "$v" | jget 'd["state_digest"]') == "$s_digest" ]] \
     || fail "lagging replica $v did not catch up at startup"
@@ -291,14 +291,14 @@ ok "lagging replica(s) caught up from journal frames at mount startup"
 # ---------- phase D: mid-run replica loss tolerated by quorum -------------
 say "phase D: mid-run replica transport failure"
 wait_unleased "${replicas[@]}" || fail "phase D replica lease never expired"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountD.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountD.log" >&2; fail "phase D mount did not come up"; }
 for v in "${HIDDEN[@]}"; do rep_chmod 000 "$v"; done   # minority transports fail mid-run
 printf 'mid-run-failure\n' >"$work/mnt/after-fail.txt"; sync
-src_tx=$("$AFS" inspect "$src" | jget 'd["last_tx"]')
+src_tx=$("$BANYAN" inspect "$src" | jget 'd["last_tx"]')
 [[ $(rinspect "$repA" | jget 'd["last_tx"]') == "$src_tx" ]] \
   || fail "write not committed at quorum after mid-run replica loss"
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
@@ -308,8 +308,8 @@ ok "mid-run replica loss tolerated: writes still acknowledged at quorum"
 # ---------- phase E: SIGKILL interruption + prepared-tx reconcile ---------
 say "phase E: kill mid-commit, reconcile on remount"
 wait_unleased "${replicas[@]}" || fail "phase E replica lease never expired"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountE.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountE.log" >&2; fail "phase E mount did not come up"; }
@@ -319,16 +319,16 @@ fusermount -u "$work/mnt" 2>/dev/null || true
 
 # Remounting inside the lease TTL must fence; succeed once leases clear.
 wait_unleased "${replicas[@]}" || fail "replica lease never expired"
-"$AFS" mount "$src" "$work/mnt" \
-  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-afs "$REMOTE_AFS" \
+"$BANYAN" mount "$src" "$work/mnt" \
+  "${ssh_args[@]}" --sync-ssh-quorum "$QUORUM" --sync-remote-banyan "$REMOTE_AFS" \
   >"$work/mountE2.log" 2>&1 &
 mnt_pid=$!
 wait_mounted "$work/mnt" 90 || { cat "$work/mountE2.log" >&2; fail "post-kill remount did not come up"; }
 fusermount -u "$work/mnt"; wait "$mnt_pid" 2>/dev/null || true; mnt_pid=
 # Post-kill invariant: every replica converged to the source head with no
 # prepared residue left behind.
-s_digest=$("$AFS" inspect "$src" | jget 'd["state_digest"]')
-s_tx=$("$AFS" inspect "$src" | jget 'd["last_tx"]')
+s_digest=$("$BANYAN" inspect "$src" | jget 'd["state_digest"]')
+s_tx=$("$BANYAN" inspect "$src" | jget 'd["last_tx"]')
 for v in "${replicas[@]}"; do
   rinspect "$v" >"$work/rep-inspect.json"
   python3 -c 'import json,sys
@@ -338,28 +338,28 @@ assert d["last_tx"]==int(sys.argv[2]) and d["state_digest"]==sys.argv[3], d' \
     "$work/rep-inspect.json" "$s_tx" "$s_digest" \
     || fail "replica $v not reconciled after kill: $(cat "$work/rep-inspect.json")"
 done
-rsh "$REMOTE_AFS" verify "$repA" >/dev/null 2>&1 || "$AFS" verify "$repA" >/dev/null 2>&1 \
+rsh "$REMOTE_AFS" verify "$repA" >/dev/null 2>&1 || "$BANYAN" verify "$repA" >/dev/null 2>&1 \
   || fail "replica verify failed after kill"
 ok "SIGKILL mid-commit reconciled: all replicas converge, no prepared residue"
 
 # ---------- phase F: failover-ssh promotion -------------------------------
 say "phase F: failover-ssh promotion of the fenced set"
 wait_unleased "${replicas[@]}" || fail "phase F replica lease never expired"
-"$AFS" failover-ssh "$src" "$work/promoted" \
-  "${failover_args[@]}" --remote-afs "$REMOTE_AFS" >"$work/failover.json"
+"$BANYAN" failover-ssh "$src" "$work/promoted" \
+  "${failover_args[@]}" --remote-banyan "$REMOTE_AFS" >"$work/failover.json"
 python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
 assert d["claimed_epochs"]>=2 and d["bad_chunks"]==0,d' "$work/failover.json" \
   || fail "failover report unhealthy: $(cat "$work/failover.json")"
 [[ -f "$src/replication.fenced" ]] || fail "old primary not fenced by failover"
-expect_fail "fenced" bash -c "printf x | '$AFS' put '$src' /post-fence.txt"
-[[ $("$AFS" inspect "$work/promoted" | jget 'd["state_digest"]') == "$s_digest" ]] \
+expect_fail "fenced" bash -c "printf x | '$BANYAN' put '$src' /post-fence.txt"
+[[ $("$BANYAN" inspect "$work/promoted" | jget 'd["state_digest"]') == "$s_digest" ]] \
   || fail "promoted volume digest mismatch"
 ok "failover-ssh fenced the old primary and promoted a verified replica copy"
 
 expect_fail "fenc|epoch|majority" \
-  "$AFS" failover-ssh "$src" "$work/promoted2" \
-  "${failover_args[@]}" --remote-afs "$REMOTE_AFS"
+  "$BANYAN" failover-ssh "$src" "$work/promoted2" \
+  "${failover_args[@]}" --remote-banyan "$REMOTE_AFS"
 ok "second failover over the fenced set refused"
 
 echo "SYNC_SSH_E2E: $pass checks passed"

@@ -1,16 +1,16 @@
 import Foundation
 
-/// One file in a worldline, as the projection needs it. AgentFS keys are
+/// One file in a worldline, as the projection needs it. Banyan keys are
 /// flat files; directories are synthesized from path prefixes by the
 /// caller, except explicit directory-marker entries (see
 /// `PosixObjectMarker`), which the caller must treat as directories.
 public struct WorldlineEntry: Equatable, Sendable {
     public var path: String
-    /// AgentFS object identity (`FileInfo.object`); stable across renames.
+    /// Banyan object identity (`FileInfo.object`); stable across renames.
     public var objectID: UInt64
     public var size: UInt64
     public var modifiedTx: UInt64
-    /// AgentFS file attrs (`FileInfo.attrs`). Carried through so the
+    /// Banyan file attrs (`FileInfo.attrs`). Carried through so the
     /// projection can recognize explicit POSIX directory markers (see
     /// `PosixObjectMarker`) without re-stat'ing every listed entry.
     public var attrs: [String: String]
@@ -68,17 +68,17 @@ public struct WorldlineAttributes: Equatable, Sendable {
     }
 }
 
-/// Explicit POSIX object markers stored in AgentFS file attrs.
+/// Explicit POSIX object markers stored in Banyan file attrs.
 ///
 /// The Linux FUSE projection (`POSIX_DIR_ATTR` in `src/fuse.rs`)
-/// represents an explicitly created directory as a real, empty AgentFS
-/// object whose attrs carry `agentfs.posix.type=dir`, so that empty
+/// represents an explicitly created directory as a real, empty Banyan
+/// object whose attrs carry `banyan.posix.type=dir`, so that empty
 /// directories persist (implicit path prefixes alone cannot). Matching
 /// is exact and case-sensitive, mirroring the FUSE check. `fifo` is
 /// deliberately not classified here: the FSKit projection does not support
 /// that type yet.
 public enum PosixObjectMarker {
-    public static let typeAttributeKey = "agentfs.posix.type"
+    public static let typeAttributeKey = "banyan.posix.type"
     public static let directoryValue = "dir"
 
     public static func isDirectory(attrs: [String: String]) -> Bool {
@@ -94,9 +94,9 @@ public enum PosixObjectMarker {
 
 /// POSIX ownership/mode metadata keys shared with the Linux FUSE projection.
 public enum PosixMetadata {
-    public static let modeAttributeKey = "agentfs.posix.mode"
-    public static let uidAttributeKey = "agentfs.posix.uid"
-    public static let gidAttributeKey = "agentfs.posix.gid"
+    public static let modeAttributeKey = "banyan.posix.mode"
+    public static let uidAttributeKey = "banyan.posix.uid"
+    public static let gidAttributeKey = "banyan.posix.gid"
 
     public static func encodeMode(_ mode: UInt32) -> String {
         String(mode & 0o7777, radix: 8)
@@ -110,11 +110,11 @@ public enum PosixMetadata {
 /// xattr encoding shared with the Linux FUSE projection. macOS xattr names
 /// are flat, while Linux accepts user xattrs as `user.<name>`; the portable
 /// projection therefore stores every macOS xattr as
-/// `agentfs.xattr.user.<macOS-name>` with lowercase hex-encoded bytes. This
+/// `banyan.xattr.user.<macOS-name>` with lowercase hex-encoded bytes. This
 /// is reversible and lets a macOS xattr named `note` round-trip as the
 /// Linux user xattr `user.note`.
 public enum PosixXattr {
-    public static let attributePrefix = "agentfs.xattr."
+    public static let attributePrefix = "banyan.xattr."
     public static let linuxUserNamespace = "user."
 
     public static func storageKey(forName name: String) -> String? {

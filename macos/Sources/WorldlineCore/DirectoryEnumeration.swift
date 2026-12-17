@@ -12,7 +12,7 @@ import Foundation
 /// FSKit-only volume layer).
 public enum DirectoryEnumeration {
     /// One packed enumeration entry, reduced to the fields the verifier
-    /// hashes. `attrs` is the AgentFS file-attrs dictionary that already
+    /// hashes. `attrs` is the Banyan file-attrs dictionary that already
     /// carries POSIX mode/uid/gid and xattrs for listed entries.
     public struct Entry: Equatable, Sendable {
         public var name: String

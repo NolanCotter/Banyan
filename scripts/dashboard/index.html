@@ -2,7 +2,7 @@
 <html lang="en">
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Forkweave · Project</title>
+  <title>Banyan · Project</title>
   <style>
     * {
       box-sizing: border-box;
@@ -393,7 +393,7 @@
               d="M2 11Q11 11 16 5H34Q29 12 21 12H2ZM2 19Q11 19 16 13H31Q26 20 18 20H2ZM2 27Q11 27 16 21H25Q19 31 2 31Z"
               fill="#5139e9"
             /></svg
-          >Forkweave
+          >Banyan
         </div>
         <span id="name"></span>
       </div>
@@ -551,7 +551,7 @@
       if (!rows.length) {
         $("detail").textContent = s.latest
           ? "Waiting for agent results…"
-          : "Run forkweave race in this project to compare changes.";
+          : "Run banyan race in this project to compare changes.";
         return;
       }
       const a = rows.find((r) => r.agent === selected) || rows[0];

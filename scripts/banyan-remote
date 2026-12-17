@@ -2,9 +2,9 @@
 """Run a command on a build host against a mirrored copy of a local mount.
 
 Usage:
-    forkweave-remote /absolute/mount --host build-server -- forge build
+    banyan-remote /absolute/mount --host build-server -- forge build
 
-The local mount (typically a live AgentFS FUSE worldline projection) is
+The local mount (typically a live Banyan FUSE worldline projection) is
 scanned into a content-addressed chunk manifest.  Only chunks missing from
 the remote chunk store are transferred, the remote tree is materialized,
 and the command runs there with its caches (CARGO_TARGET_DIR, CCACHE_DIR,
@@ -39,7 +39,7 @@ import uuid
 from pathlib import Path
 
 MANIFEST_VERSION = 1
-DEFAULT_CHUNK_SIZE = 256 * 1024  # matches AgentFS CHUNK_SIZE (256 KiB)
+DEFAULT_CHUNK_SIZE = 256 * 1024  # matches Banyan CHUNK_SIZE (256 KiB)
 MIN_CHUNK_SIZE = 16
 MAX_CHUNK_SIZE = 16 * 1024 * 1024
 DEFAULT_EXCLUDES = (
@@ -66,7 +66,7 @@ class RemoteError(Exception):
     """The remote side reported a failure or an inconsistent state."""
 
 
-PROGRAM = "worldline-remote" if Path(sys.argv[0]).name.startswith("worldline-remote") else "forkweave-remote"
+PROGRAM = "worldline-remote" if Path(sys.argv[0]).name.startswith("worldline-remote") else "banyan-remote"
 
 
 def log(message):
@@ -614,7 +614,7 @@ class SshTransport(Transport):
     def __init__(self, host, remote_root, ssh_bin=None):
         super().__init__(remote_root)
         self.host = host
-        self.ssh_bin = ssh_bin or os.environ.get("FORKWEAVE_REMOTE_SSH") or os.environ.get("WORLDLINE_REMOTE_SSH", "ssh")
+        self.ssh_bin = ssh_bin or os.environ.get("BANYAN_REMOTE_SSH") or os.environ.get("WORLDLINE_REMOTE_SSH", "ssh")
 
     def helper_path(self):
         return f"{self.remote_root}/worldline-remote.py"
@@ -841,7 +841,7 @@ def parse_args(argv):
     parser.add_argument("--workspace-key", help=argparse.SUPPRESS)
     parser.add_argument("--cache-dir", metavar="DIR",
                         help="local chunk-cache root (default: "
-                             "$FORKWEAVE_REMOTE_CACHE or ~/.cache/worldline-remote)")
+                             "$BANYAN_REMOTE_CACHE or ~/.cache/worldline-remote)")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
                         help=f"fixed chunk size in bytes (default {DEFAULT_CHUNK_SIZE})")
     parser.add_argument("--exclude", action="append", default=[],
@@ -915,7 +915,7 @@ def main(argv=None):
     excludes = list(DEFAULT_EXCLUDES) + args.exclude
 
     cache_root = Path(args.cache_dir).expanduser() if args.cache_dir else \
-        Path(os.environ.get("FORKWEAVE_REMOTE_CACHE") or os.environ.get("WORLDLINE_REMOTE_CACHE",
+        Path(os.environ.get("BANYAN_REMOTE_CACHE") or os.environ.get("WORLDLINE_REMOTE_CACHE",
                             Path.home() / ".cache" / "worldline-remote"))
     workspace_cache = cache_root / ident
     workspace_cache.mkdir(parents=True, exist_ok=True)
