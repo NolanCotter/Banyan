@@ -543,7 +543,7 @@ def _isolation_child_main(argv):
                  port, sock],
                 env={"PATH": os.defpath, "LANG": "C.UTF-8"},
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 20
             ready = False
             while time.monotonic() < deadline:
                 if forwarder.poll() is not None:
@@ -1039,7 +1039,7 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         # Fail closed: the agent must never start without a live bridge.
         ready_line = b""
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline and b"\n" not in ready_line:
             if bridge.poll() is not None:
                 break
