@@ -1,5 +1,6 @@
 """Cancellation and offline recovery of interrupted races with real drives."""
 import json
+import sys
 import os
 from pathlib import Path
 import signal
@@ -8,6 +9,7 @@ import tempfile
 import time
 
 cli = Path(__file__).resolve().parents[1]/"scripts/worldline"
+PY3 = str(Path(sys.executable).resolve())
 base = Path(tempfile.mkdtemp(prefix="wl-raceint-"))
 home = base/"state"
 home.mkdir()
@@ -29,7 +31,7 @@ git("add",".")
 git("commit","-qm","initial")
 state = wl("init",".")
 code = "import time; time.sleep(120)"
-providers = {"default":"slow","providers":{"slow":{"argv":["/usr/bin/python3","-c",code]}}}
+providers = {"default":"slow","providers":{"slow":{"argv":[PY3,"-c",code]}}}
 (home/"providers.json").write_text(json.dumps(providers))
 
 import hashlib

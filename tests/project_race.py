@@ -1,11 +1,13 @@
 """Real Git, FUSE, Landlock and process integration with deterministic adapters."""
 from pathlib import Path
 import json
+import sys
 import os
 import subprocess
 import tempfile
 
 cli = Path(__file__).resolve().parents[1]/"scripts/banyan"
+PY3 = str(Path(sys.executable).resolve())
 base = Path(tempfile.mkdtemp(prefix="wl-race-"))
 home = base/"state"
 home.mkdir()
@@ -39,10 +41,11 @@ else:
 p.write_text(os.environ['WORLDLINE_AGENT'])
 """ % str(repo/"hello")
 providers = {"default":"a","providers":{
- "a":{"argv":["/usr/bin/python3","-c",code]},
- "b":{"argv":["/usr/bin/python3","-c",code],"input":"stdin"},
+ "a":{"argv":[PY3,"-c",code]},
+ "b":{"argv":[PY3,"-c",code],"input":"stdin"},
  "fail":{"argv":["/bin/sh","-c","exit 17"]}},
- "benchmarks":{"check":{"argv":["/bin/sh","-c",'test "$(cat hello)" = "$WORLDLINE_AGENT"']}}}
+ "benchmarks":{"check":{"argv":[PY3,"-c",
+   "import os,pathlib,sys;sys.exit(0 if pathlib.Path('hello').read_text()==os.environ['WORLDLINE_AGENT'] else 1)"]}}}
 (home/"providers.json").write_text(json.dumps(providers))
 def physical(path):
     total=0; seen=set()

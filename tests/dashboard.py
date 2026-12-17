@@ -1,5 +1,6 @@
 """Exercise loopback access and stale action guards against a real project."""
 import json
+import sys
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,7 @@ import urllib.request
 import urllib.error
 
 cli = Path(__file__).resolve().parents[1]/"scripts/banyan"
+PY3 = str(Path(sys.executable).resolve())
 base = Path(tempfile.mkdtemp(prefix="wl-dash-"))
 home = base/"state"
 home.mkdir()
@@ -26,7 +28,7 @@ git("add",".")
 git("commit","-qm","initial")
 state = wl("init",".")
 code = "import pathlib; pathlib.Path('hello').write_text('done')"
-providers = {"default":"a","providers":{"a":{"argv":["/usr/bin/python3","-c",code]}}}
+providers = {"default":"a","providers":{"a":{"argv":[PY3,"-c",code]}}}
 (home/"providers.json").write_text(json.dumps(providers))
 rows = wl("race","finish it","--agents","1","--timeout","120")
 assert rows[0]["status"]=="ready", rows
