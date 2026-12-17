@@ -2,18 +2,18 @@
 """Controlled power-loss qualification drills (dm-flakey / hypervisor / smart plug).
 
     # process-kill model (existing drill, evidence-wrapped):
-    powerloss_drill.py --mode process-kill [--afs PATH] [--rounds N] ...
+    powerloss_drill.py --mode process-kill [--banyan PATH] [--rounds N] ...
     # physical device under test behind a smart plug (existing drill):
     powerloss_drill.py --mode smartplug --dut USER@HOST --plug-ctl PATH ...
     # hypervisor hard power cut (same helper contract as a smart plug):
     powerloss_drill.py --mode hypervisor --dut USER@HOST --guest-ctl PATH ...
     # dm-flakey in-guest (root; loop file created by this script):
-    powerloss_drill.py --mode dm-flakey --afs PATH --confirm-loop-file ABS_PATH ...
+    powerloss_drill.py --mode dm-flakey --banyan PATH --confirm-loop-file ABS_PATH ...
 
 Default mode is --dry-run: prerequisite checks and the exact plan are
 printed as a JSON evidence record with ``result: "dry-run"``; nothing
 is touched. Live mode requires ``--i-know-this-writes`` AND
-``AGENTFS_POWERDRILL_OK=1``. Exit codes: 0 pass/dry-run, 1 fail,
+``BANYAN_POWERDRILL_OK=1``. Exit codes: 0 pass/dry-run, 1 fail,
 2 usage/refusal, 3 blocked (prerequisites unmet; nothing executed).
 
 Safety invariants (dm-flakey mode):
@@ -59,9 +59,9 @@ from qualify_common import (  # noqa: E402
 )
 
 REPO = Path(__file__).resolve().parents[2]
-DM_NAME = "agentfs-qual-flakey"
-DRILL_WORK_DIR_NAME = "agentfs-dmflakey-work"
-BACKING_FILE_NAME = "agentfs-dmflakey-backing.img"
+DM_NAME = "banyan-qual-flakey"
+DRILL_WORK_DIR_NAME = "banyan-dmflakey-work"
+BACKING_FILE_NAME = "banyan-dmflakey-backing.img"
 DM_SIZE_BYTES = 256 * 1024 * 1024
 DM_SECTORS = DM_SIZE_BYTES // 512
 
@@ -108,7 +108,7 @@ def validate_work_root(work_root):
     return resolved, reasons
 
 
-def dm_preflight(afs, work_root, confirm_loop_file,
+def dm_preflight(banyan, work_root, confirm_loop_file,
                  mapper_exists=None, path_exists=None):
     """Prerequisite list for live dm-flakey mode. Probes are injectable."""
     path_exists = path_exists or (lambda p: Path(p).exists())
@@ -126,8 +126,8 @@ def dm_preflight(afs, work_root, confirm_loop_file,
         check_tool("mount"),
         check_tool("umount"),
         prereq("work-root", not root_reasons, "; ".join(root_reasons) or str(resolved)),
-        prereq("afs-executable", bool(afs) and os.access(str(afs), os.X_OK),
-               str(afs or "<unset>")),
+        prereq("banyan-executable", bool(banyan) and os.access(str(banyan), os.X_OK),
+               str(banyan or "<unset>")),
         prereq("drill-work-dir-fresh", not path_exists(drill_work),
                f"{drill_work} must not already exist"),
         prereq("backing-file-fresh", not path_exists(backing),
@@ -151,8 +151,8 @@ def delegated_argv(args):
     """argv for the delegated bash drills (process-kill / smartplug)."""
     if args.mode == "process-kill":
         argv = [str(REPO / "scripts" / "powercut_drill.sh")]
-        if args.afs:
-            # Delegated drill resolves $AGENTFS_BIN itself; handled by env.
+        if args.banyan:
+            # Delegated drill resolves $BANYAN_BIN itself; handled by env.
             pass
         argv += ["--rounds", str(args.rounds), "--work-root", args.work_root]
         return argv
@@ -161,7 +161,7 @@ def delegated_argv(args):
             "--dut", args.dut, "--plug-ctl", ctl,
             "--rounds", str(args.rounds), "--work-root", args.work_root]
     if args.dut_afs:
-        argv += ["--dut-afs", args.dut_afs]
+        argv += ["--dut-banyan", args.dut_afs]
     if args.dut_workdir:
         argv += ["--dut-workdir", args.dut_workdir]
     return argv
@@ -280,7 +280,7 @@ def run_dm_flakey_live(args, backing):
         mountpoint.mkdir(parents=True, exist_ok=True)
         _must(["mount", mapper, str(mountpoint)], "mount")
         mounted = True
-        _must([str(args.afs), "init", str(volume)], "afs init")
+        _must([str(args.banyan), "init", str(volume)], "banyan init")
 
         sequence = 0
         for round_no in range(1, args.rounds + 1):
@@ -291,9 +291,9 @@ def run_dm_flakey_live(args, backing):
                 sequence += 1
                 payload = work / f"payload-{sequence}.bin"
                 payload.write_bytes(
-                    (f"agentfs-dmflakey seq={sequence}\n" * 8000)[:16384].encode())
-                _must([str(args.afs), "put", str(volume),
-                       f"obj-{sequence}.bin", "--file", str(payload)], "afs put")
+                    (f"banyan-dmflakey seq={sequence}\n" * 8000)[:16384].encode())
+                _must([str(args.banyan), "put", str(volume),
+                       f"obj-{sequence}.bin", "--file", str(payload)], "banyan put")
                 digest = hashlib.sha256(payload.read_bytes()).hexdigest()
                 with ledger.open("a") as handle:
                     handle.write(f"{sequence}\t{digest}\n")
@@ -303,11 +303,11 @@ def run_dm_flakey_live(args, backing):
             sequence += 1
             payload = work / f"payload-{sequence}.bin"
             payload.write_bytes(
-                (f"agentfs-dmflakey seq={sequence} dropped\n" * 8000)[:16384].encode())
+                (f"banyan-dmflakey seq={sequence} dropped\n" * 8000)[:16384].encode())
             # The lying device may let this put "succeed". Whether it is
             # recorded acknowledged is decided by the verify phase below,
             # not trusted here: the object is checked, never ledgered.
-            drop_code, _, _ = run_cmd([str(args.afs), "put", str(volume),
+            drop_code, _, _ = run_cmd([str(args.banyan), "put", str(volume),
                                        f"obj-{sequence}.bin", "--file", str(payload)])
             dropped_sequences.append(sequence)
             if drop_code != 0:
@@ -328,7 +328,7 @@ def run_dm_flakey_live(args, backing):
 
         dropped_still_present = []
         for seq in dropped_sequences:
-            code, _, _ = run_cmd([str(args.afs), "get", str(volume),
+            code, _, _ = run_cmd([str(args.banyan), "get", str(volume),
                                   f"obj-{seq}.bin"])
             if code == 0:
                 dropped_still_present.append(seq)
@@ -339,7 +339,7 @@ def run_dm_flakey_live(args, backing):
                 continue
             seq, digest = line.split("\t")
             checked += 1
-            code, out, _ = run_cmd([str(args.afs), "get", str(volume),
+            code, out, _ = run_cmd([str(args.banyan), "get", str(volume),
                                     f"obj-{seq}.bin"])
             if code != 0:
                 lost.append(int(seq))
@@ -349,9 +349,9 @@ def run_dm_flakey_live(args, backing):
             if hashlib.sha256(out.encode()).hexdigest() != digest:
                 torn.append(int(seq))
         doctor_code, doctor_out, doctor_err = run_cmd(
-            [str(args.afs), "doctor", str(volume)])
+            [str(args.banyan), "doctor", str(volume)])
         verify_code, verify_out, verify_err = run_cmd(
-            [str(args.afs), "verify", str(volume)])
+            [str(args.banyan), "verify", str(volume)])
 
         ok = (not lost and not torn and not dropped_still_present
               and not dropped_put_failures
@@ -401,17 +401,17 @@ def build_parser():
     parser.add_argument("--mode", required=True,
                         choices=("dm-flakey", "hypervisor", "smartplug",
                                  "process-kill"))
-    add_common_live_args(parser, "AGENTFS_POWERDRILL_OK")
-    parser.add_argument("--afs", help="afs binary (dm-flakey/process-kill modes)")
+    add_common_live_args(parser, "BANYAN_POWERDRILL_OK")
+    parser.add_argument("--banyan", help="banyan binary (dm-flakey/process-kill modes)")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--work-root", default=os.environ.get(
-        "AGENTFS_POWERDRILL_ROOT", tempfile.gettempdir()))
+        "BANYAN_POWERDRILL_ROOT", tempfile.gettempdir()))
     parser.add_argument("--confirm-loop-file",
                         help="dm-flakey: exact backing-file path to create")
     parser.add_argument("--dut", help="smartplug/hypervisor: ssh target USER@HOST")
     parser.add_argument("--plug-ctl", help="smartplug: on|off|state helper path")
     parser.add_argument("--guest-ctl", help="hypervisor: on|off|state helper path")
-    parser.add_argument("--dut-afs")
+    parser.add_argument("--dut-banyan")
     parser.add_argument("--dut-workdir")
     return parser
 
@@ -429,7 +429,7 @@ def main(argv=None):
 
     backing = None
     if args.mode == "dm-flakey":
-        items, backing = dm_preflight(args.afs, args.work_root,
+        items, backing = dm_preflight(args.banyan, args.work_root,
                                       args.confirm_loop_file)
         record["prerequisites"] = items
         record["details"]["backing_file"] = str(backing)
@@ -443,10 +443,10 @@ def main(argv=None):
                    "scripts/powercut_drill.sh"),
             check_tool("bash"),
         ]
-        if args.afs:
+        if args.banyan:
             record["prerequisites"].append(prereq(
-                "afs-executable", Path(args.afs).is_file(),
-                f"{args.afs} (passed to delegate via AGENTFS_BIN)"))
+                "banyan-executable", Path(args.banyan).is_file(),
+                f"{args.banyan} (passed to delegate via BANYAN_BIN)"))
     else:  # smartplug / hypervisor (delegated, identical helper contract)
         ctl = args.plug_ctl if args.mode == "smartplug" else args.guest_ctl
         record["prerequisites"] = [
@@ -462,14 +462,14 @@ def main(argv=None):
         record["details"]["failure_injector"] = (
             "smart plug" if args.mode == "smartplug" else "hypervisor hard power cut")
 
-    gate = live_gate_reasons(args, "AGENTFS_POWERDRILL_OK")
+    gate = live_gate_reasons(args, "BANYAN_POWERDRILL_OK")
     record["details"]["live_gate_reasons"] = gate
     dry_run = not args.i_know_this_writes
 
     if dry_run:
         record["details"]["plan"] = (
             "dm-flakey: create fresh backing file, loop+mkfs.ext4, flakey "
-            "mapper passthrough, mount, afs init, per round 2 acked puts + "
+            "mapper passthrough, mount, banyan init, per round 2 acked puts + "
             "1 durable put in a drop-writes window, sync writeback into the "
             "dropping device, restore table, remount, require dropped writes "
             "to stay absent, then doctor+verify and "
@@ -497,13 +497,13 @@ def main(argv=None):
 
     # Live execution.
     if args.mode == "dm-flakey":
-        _, version, _ = file_probe_version(args.afs)
+        _, version, _ = file_probe_version(args.banyan)
         record["details"]["afs_version"] = version
         try:
-            record["details"]["afs_sha256"] = sha256_file(args.afs)
+            record["details"]["afs_sha256"] = sha256_file(args.banyan)
         except OSError as exc:
             record["blocked_reasons"] = [
-                f"cannot hash afs artifact before live drill: {exc}"]
+                f"cannot hash banyan artifact before live drill: {exc}"]
             emit(finish(record, "blocked"), args.evidence_out)
             return EXIT_BLOCKED
         try:
@@ -518,9 +518,9 @@ def main(argv=None):
         return EXIT_OK if details["verdict"] == "pass" else EXIT_FAIL
 
     env = dict(os.environ)
-    env["AGENTFS_POWERDRILL_OK"] = "1"
-    if args.mode == "process-kill" and args.afs:
-        env["AGENTFS_BIN"] = args.afs
+    env["BANYAN_POWERDRILL_OK"] = "1"
+    if args.mode == "process-kill" and args.banyan:
+        env["BANYAN_BIN"] = args.banyan
     argv = delegated_argv(args) + ["--i-know-this-writes"]
     record["details"]["delegate_argv"] = argv
     code, out, err = run_cmd(argv)

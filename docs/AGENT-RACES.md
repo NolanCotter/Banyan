@@ -1,8 +1,8 @@
 # Git projects and parallel experiments
 
-Run `forkweave init .` in a clean Git checkout with a commit. Forkweave imports
+Run `banyan init .` in a clean Git checkout with a commit. Banyan imports
 tracked blobs, executable bits and symbolic links once. It leaves ignored
-files and Git internals behind. Submodules are refused. Run `forkweave status`
+files and Git internals behind. Submodules are refused. Run `banyan status`
 inside the checkout to find the drive and mount list. Repeating init opens
 the existing binding. A moved HEAD blocks export.
 
@@ -10,17 +10,17 @@ the existing binding. A moved HEAD blocks export.
 
 ### Easy setup
 
-If you already have a coding CLI installed, let Forkweave detect it:
+If you already have a coding CLI installed, let Banyan detect it:
 
 ```sh
-forkweave race setup            # detect only: writes nothing, runs nothing
-forkweave race setup --write    # explicit opt-in: create providers.json
-forkweave race setup --write --provider codex --provider claude --default claude
-forkweave race "Optimize the database" --agents 2
+banyan race setup            # detect only: writes nothing, runs nothing
+banyan race setup --write    # explicit opt-in: create providers.json
+banyan race setup --write --provider codex --provider claude --default claude
+banyan race "Optimize the database" --agents 2
 ```
 
-`setup` works before `forkweave init` and outside any checkout, because
-`providers.json` is global (`$FORKWEAVE_HOME/providers.json`, default
+`setup` works before `banyan init` and outside any checkout, because
+`providers.json` is global (`$BANYAN_HOME/providers.json`, default
 `~/.local/share/worldline/providers.json`). Like `status`, `cancel` and
 `recover`, `setup` is a reserved race word, so it cannot be used alone as
 task text. The JSON report lists, per provider, the candidate paths found,
@@ -59,7 +59,7 @@ Safety guarantees of `race setup`:
   followed for this check and the resolved absolute path is written.
 - **Env by name, only if set.** A template's `env` list contains only the
   candidate keys present in the setup shell. Re-export the same key in the
-  shell that runs `forkweave race`, or add the name to `providers.json`
+  shell that runs `banyan race`, or add the name to `providers.json`
   manually.
 
 Limits you should know before trusting a written template: race agents
@@ -73,7 +73,7 @@ under HOME) lives outside the sandbox prefixes or off the sandbox
 `PATH` (`/bin:/usr/bin`) may still fail when the race starts. Setup does
 not add benchmarks; add your own under `"benchmarks"` as below.
 
-Create `$FORKWEAVE_HOME/providers.json` (default
+Create `$BANYAN_HOME/providers.json` (default
 `~/.local/share/worldline/providers.json`) outside the checkout. Use a trusted
 command that supports noninteractive execution. An argv provider receives the
 task as one final argument. A stdin provider receives the exact task bytes.
@@ -165,13 +165,13 @@ Residual limits, precisely:
   "private"` covers System V IPC only.
 
 ```sh
-forkweave race "Optimize the database" --agents 5 --provider codex --provider claude --benchmark unit
-forkweave race status
-forkweave compare
-forkweave inspect agent-3
-forkweave reject agent-2
-forkweave accept agent-3
-forkweave commit agent-3 -m "Optimize the database"
+banyan race "Optimize the database" --agents 5 --provider codex --provider claude --benchmark unit
+banyan race status
+banyan compare
+banyan inspect agent-3
+banyan reject agent-2
+banyan accept agent-3
+banyan commit agent-3 -m "Optimize the database"
 ```
 
 The foreground race rotates the named adapters across 1–32 branches restored
@@ -180,20 +180,20 @@ Use another terminal for status. Each result records its branch, elapsed times,
 exit codes and changed paths. Inspect reports the log directory. Files are
 private to the local user. A failed provider or benchmark prevents acceptance.
 
-Acceptance performs a strict merge into the Forkweave drive. Commit exports
+Acceptance performs a strict merge into the Banyan drive. Commit exports
 the selected branch into a new Git ref under `refs/heads/worldline/`.
 Inspect it with `git log` or `git diff HEAD <ref>`. Existing refs, the index
 and checkout are preserved. Race commands address the latest run for that
 checkout. Earlier workspaces and logs stay on disk.
 
-Use `forkweave race cancel` to request cancellation. The running coordinator
+Use `banyan race cancel` to request cancellation. The running coordinator
 terminates active command groups and releases its mounts. If the coordinator
 dies, verify that no processes are still writing and inspect the mounts before
-using `forkweave race recover`. It requires the project lock and refuses to
+using `banyan race recover`. It requires the project lock and refuses to
 mark a mounted branch abandoned. Evaluated branches have immutable snapshots.
 The accepted result and Git export both use the frozen contents.
 
-Run `forkweave dashboard` inside the checkout. Open the printed loopback URL,
+Run `banyan dashboard` inside the checkout. Open the printed loopback URL,
 including its private fragment. The server displays real drive allocation,
 logical usage, branches, mounted workspaces, past runs and change sizes.
 It refreshes every ten seconds. Only ready results from the latest run can

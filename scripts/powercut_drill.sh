@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Guarded power-cut drill for AgentFS volumes (process-kill model only).
+# Guarded power-cut drill for Banyan volumes (process-kill model only).
 #
 # Default mode is --dry-run: print the plan, touch nothing. A live run
 # writes only to a fresh scratch volume under /tmp or /mnt/sde, arms the
-# existing AGENTFS_VOLUME_FAULT durable-boundary hooks so the writer
+# existing BANYAN_VOLUME_FAULT durable-boundary hooks so the writer
 # process dies (exit 137, the kill -9 stand-in) at a randomized commit
-# point, then reopens with `afs doctor` / `afs verify` and asserts that
+# point, then reopens with `banyan doctor` / `banyan verify` and asserts that
 # every acknowledged write survives byte-identical. This version never
 # exercises host power control; the modeled power-cut transform is only
 # ever delegated to an operator-supplied helper (see
-# AGENTFS_POWERDRILL_TRANSFORM_CMD) -- the script never edits volume
+# BANYAN_POWERDRILL_TRANSFORM_CMD) -- the script never edits volume
 # files itself.
 #
 # For a unified evidence record across power-loss tiers, drive this
@@ -25,23 +25,23 @@ usage: powercut_drill.sh [--dry-run] [--i-know-this-writes]
                          [--rounds N] [--work-root DIR]
 
 Default (and --dry-run): print the drill plan and touch nothing.
-Live mode requires BOTH --i-know-this-writes and AGENTFS_POWERDRILL_OK=1
+Live mode requires BOTH --i-know-this-writes and BANYAN_POWERDRILL_OK=1
 in the environment (that env var is the acknowledgment; there is no
 interactive prompt). Live writes go only to a fresh scratch directory
-created per run under --work-root (default $AGENTFS_POWERDRILL_ROOT or
+created per run under --work-root (default $BANYAN_POWERDRILL_ROOT or
 ${TMPDIR:-/tmp}), which must resolve under /tmp or /mnt/sde and must not
 contain "prod". The scratch directory is removed on exit.
 
 Environment:
-  AGENTFS_POWERDRILL_OK=1          required for live mode
-  AGENTFS_POWERDRILL_ROOT=DIR      default --work-root
-  AGENTFS_POWERDRILL_TRANSFORM_CMD optional executable helper invoked as
+  BANYAN_POWERDRILL_OK=1          required for live mode
+  BANYAN_POWERDRILL_ROOT=DIR      default --work-root
+  BANYAN_POWERDRILL_TRANSFORM_CMD optional executable helper invoked as
                                    "helper VOLUME FAULT_POINT" after a
                                    faulted writer dies, before reopening;
                                    unset means the transform step is
                                    skipped (process-kill baseline only)
-  AGENTFS_BIN=PATH                 afs binary (else PATH, else
-                                   ./target/release/afs in this repo)
+  BANYAN_BIN=PATH                 banyan binary (else PATH, else
+                                   ./target/release/banyan in this repo)
 EOF
 }
 
@@ -66,7 +66,7 @@ note() {
 saw_dry_run=0
 saw_knows_writes=0
 rounds=5
-work_root=${AGENTFS_POWERDRILL_ROOT:-${TMPDIR:-/tmp}}
+work_root=${BANYAN_POWERDRILL_ROOT:-${TMPDIR:-/tmp}}
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -191,20 +191,20 @@ validate_work_root() {
 work_root_resolved=
 validate_work_root "$work_root"
 
-# --- afs binary resolution ----------------------------------------------
-# Order: $AGENTFS_BIN, then PATH, then ./target/release/afs in this repo.
-# A set-but-not-executable AGENTFS_BIN is a refusal, never a silent
+# --- banyan binary resolution ----------------------------------------------
+# Order: $BANYAN_BIN, then PATH, then ./target/release/banyan in this repo.
+# A set-but-not-executable BANYAN_BIN is a refusal, never a silent
 # fallback to a different binary.
 
 afs_bin=
-if [[ -n ${AGENTFS_BIN:-} ]]; then
-  [[ -x $AGENTFS_BIN ]] \
-    || refuse "AGENTFS_BIN is set but not executable: $AGENTFS_BIN"
-  afs_bin=$AGENTFS_BIN
-elif command -v afs >/dev/null 2>&1; then
-  afs_bin=$(command -v afs)
-elif [[ -x $repo/target/release/afs ]]; then
-  afs_bin=$repo/target/release/afs
+if [[ -n ${BANYAN_BIN:-} ]]; then
+  [[ -x $BANYAN_BIN ]] \
+    || refuse "BANYAN_BIN is set but not executable: $BANYAN_BIN"
+  afs_bin=$BANYAN_BIN
+elif command -v banyan >/dev/null 2>&1; then
+  afs_bin=$(command -v banyan)
+elif [[ -x $repo/target/release/banyan ]]; then
+  afs_bin=$repo/target/release/banyan
 fi
 
 afs_version=
@@ -212,7 +212,7 @@ if [[ -n $afs_bin ]]; then
   afs_version=$("$afs_bin" --version 2>/dev/null || printf 'unknown')
 fi
 
-# Durable commit boundaries on the `afs put` path (src/volume.rs
+# Durable commit boundaries on the `banyan put` path (src/volume.rs
 # volume_fault call sites). A fault-armed put that exits 0 never
 # reached its point and is treated as an acknowledged write.
 fault_points=(
@@ -222,7 +222,7 @@ fault_points=(
   commit-journal-synced
 )
 
-transform_cmd=${AGENTFS_POWERDRILL_TRANSFORM_CMD:-}
+transform_cmd=${BANYAN_POWERDRILL_TRANSFORM_CMD:-}
 
 # --- dry-run plan ---------------------------------------------------------
 
@@ -234,42 +234,42 @@ print_plan() {
   else
     echo "  live requested:    no"
   fi
-  echo "  env gate:          AGENTFS_POWERDRILL_OK=${AGENTFS_POWERDRILL_OK:-<unset>} (live requires exactly 1)"
-  echo "  afs binary:        ${afs_bin:-<not found>}"
-  echo "  afs version:       ${afs_version:-<unknown>}"
-  echo "  binary order:      \$AGENTFS_BIN, then PATH, then $repo/target/release/afs"
+  echo "  env gate:          BANYAN_POWERDRILL_OK=${BANYAN_POWERDRILL_OK:-<unset>} (live requires exactly 1)"
+  echo "  banyan binary:        ${afs_bin:-<not found>}"
+  echo "  banyan version:       ${afs_version:-<unknown>}"
+  echo "  binary order:      \$BANYAN_BIN, then PATH, then $repo/target/release/banyan"
   echo "  work root:         $work_root_resolved"
-  echo "  scratch (per run): $work_root_resolved/agentfs-powercut-drill.XXXXXX (fresh, removed on exit)"
+  echo "  scratch (per run): $work_root_resolved/banyan-powercut-drill.XXXXXX (fresh, removed on exit)"
   echo "  rounds:            $rounds"
   echo "  fault points:      ${fault_points[*]}"
   if [[ -n $transform_cmd ]]; then
     echo "  power-cut transform: $transform_cmd VOLUME FAULT_POINT (operator-supplied helper)"
   else
-    echo "  power-cut transform: SKIPPED (no helper via AGENTFS_POWERDRILL_TRANSFORM_CMD; process-kill baseline only)"
+    echo "  power-cut transform: SKIPPED (no helper via BANYAN_POWERDRILL_TRANSFORM_CMD; process-kill baseline only)"
   fi
   echo "plan:"
-  echo "  1. refuse live mode unless AGENTFS_POWERDRILL_OK=1 and --i-know-this-writes (no prompt, ever)"
+  echo "  1. refuse live mode unless BANYAN_POWERDRILL_OK=1 and --i-know-this-writes (no prompt, ever)"
   echo "  2. refuse unless resolved work root is under /tmp or /mnt/sde, not under \$HOME, contains no 'prod'"
-  echo "  3. probe afs subcommands: init put get doctor verify (real CLI help forms)"
+  echo "  3. probe banyan subcommands: init put get doctor verify (real CLI help forms)"
   echo "  4. mktemp -d fresh scratch dir under the work root; trap removes it on exit"
-  echo "  5. afs init scratch/vol; afs put seed.txt (no fault env); record it as acknowledged"
-  echo "  6. per round: pick a fault point at random; AGENTFS_VOLUME_FAULT=<point>"
-  echo "     AGENTFS_VOLUME_FAULT_N=1 afs put vol inflight-<round>.txt --file <64KiB payload>"
+  echo "  5. banyan init scratch/vol; banyan put seed.txt (no fault env); record it as acknowledged"
+  echo "  6. per round: pick a fault point at random; BANYAN_VOLUME_FAULT=<point>"
+  echo "     BANYAN_VOLUME_FAULT_N=1 banyan put vol inflight-<round>.txt --file <64KiB payload>"
   echo "     (never --relaxed: the durable commit path is what is being drilled)"
   echo "     exit 0   -> point not reached; the write is acknowledged and ledgered"
   echo "     exit 137 -> writer hard-killed at the boundary; the write is NOT acknowledged"
   echo "     other    -> drill fails"
   echo "  7. on exit 137 only: run the operator transform helper if one is configured;"
   echo "     the script itself never truncates, renames, or edits volume files"
-  echo "  8. reopen the volume: afs doctor (must exit 0) and afs verify (must exit 0)"
-  echo "  9. assert every acknowledged write still reads back byte-identical (afs get + cmp)"
+  echo "  8. reopen the volume: banyan doctor (must exit 0) and banyan verify (must exit 0)"
+  echo "  9. assert every acknowledged write still reads back byte-identical (banyan get + cmp)"
   echo " 10. assert a killed in-flight write is either cleanly absent or byte-identical, never torn"
   echo " 11. repeat; print PASS with round/killed/acknowledged counts; scratch is removed"
   echo "safety interlocks:"
-  echo "  - dry-run by default; live needs --i-know-this-writes AND AGENTFS_POWERDRILL_OK=1"
+  echo "  - dry-run by default; live needs --i-know-this-writes AND BANYAN_POWERDRILL_OK=1"
   echo "  - both mode flags together: refusal"
   echo "  - work root resolved under /tmp or /mnt/sde only; \$HOME, ~/, '..', and any 'prod' refused"
-  echo "  - fault env is stripped (env -u) from every non-faulted afs call"
+  echo "  - fault env is stripped (env -u) from every non-faulted banyan call"
   echo "  - no host power control, no device-mapper, no emulator launch: process kill + reopen only"
   echo "  - scratch dir is created fresh per run and removed on exit (trap-guarded rm -rf)"
   echo "  - rounds bounded to 1..50; fixed 64KiB synthetic payloads; logs stay inside the scratch dir"
@@ -282,29 +282,29 @@ fi
 
 # --- live-mode gates (re-checked after the dry-run exit) ------------------
 
-[[ ${AGENTFS_POWERDRILL_OK:-} == 1 ]] \
-  || refuse "live mode requires AGENTFS_POWERDRILL_OK=1 (set it explicitly; there is no prompt)"
+[[ ${BANYAN_POWERDRILL_OK:-} == 1 ]] \
+  || refuse "live mode requires BANYAN_POWERDRILL_OK=1 (set it explicitly; there is no prompt)"
 [[ $saw_knows_writes -eq 1 ]] \
   || refuse "live mode requires --i-know-this-writes"
 [[ -n $afs_bin && -x $afs_bin ]] \
-  || refuse "no usable afs binary (\$AGENTFS_BIN, PATH, $repo/target/release/afs)"
+  || refuse "no usable banyan binary (\$BANYAN_BIN, PATH, $repo/target/release/banyan)"
 if [[ -n $transform_cmd && ! -x $transform_cmd ]]; then
-  refuse "AGENTFS_POWERDRILL_TRANSFORM_CMD is set but not executable: $transform_cmd"
+  refuse "BANYAN_POWERDRILL_TRANSFORM_CMD is set but not executable: $transform_cmd"
 fi
 
 # Probe the real CLI forms before creating anything.
 for sub in init put get doctor verify; do
   "$afs_bin" "$sub" --help >/dev/null 2>&1 \
-    || refuse "afs subcommand not available in expected form: $sub --help"
+    || refuse "banyan subcommand not available in expected form: $sub --help"
 done
 
-note "live drill: afs=$afs_bin ($afs_version) rounds=$rounds root=$work_root_resolved"
+note "live drill: banyan=$afs_bin ($afs_version) rounds=$rounds root=$work_root_resolved"
 
 scratch=
 cleanup_scratch() {
   if [[ -n ${scratch:-} && -d $scratch ]]; then
     case $scratch in
-      "$work_root_resolved"/agentfs-powercut-drill.*)
+      "$work_root_resolved"/banyan-powercut-drill.*)
         rm -rf -- "$scratch"
         ;;
       *)
@@ -317,11 +317,11 @@ trap cleanup_scratch EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-scratch=$(mktemp -d "$work_root_resolved/agentfs-powercut-drill.XXXXXX")
+scratch=$(mktemp -d "$work_root_resolved/banyan-powercut-drill.XXXXXX")
 allowed_root "$scratch" \
   || refuse "scratch dir escaped the allowed roots: $scratch"
 case $scratch in
-  "$work_root_resolved"/agentfs-powercut-drill.*)
+  "$work_root_resolved"/banyan-powercut-drill.*)
     ;;
   *)
     refuse "scratch dir does not match the expected pattern: $scratch"
@@ -335,10 +335,10 @@ ledger="$log_dir/acked.tsv"
 : >"$ledger"
 get_out="$log_dir/get.out"
 
-# afs without any inherited fault env: baseline and reopen calls must
-# never be killable by an operator-exported AGENTFS_VOLUME_FAULT.
+# banyan without any inherited fault env: baseline and reopen calls must
+# never be killable by an operator-exported BANYAN_VOLUME_FAULT.
 afs_plain() {
-  env -u AGENTFS_VOLUME_FAULT -u AGENTFS_VOLUME_FAULT_N "$afs_bin" "$@"
+  env -u BANYAN_VOLUME_FAULT -u BANYAN_VOLUME_FAULT_N "$afs_bin" "$@"
 }
 
 pass=0
@@ -383,7 +383,7 @@ make_payload() {
 import sys
 round_no = int(sys.argv[1])
 out = sys.stdout.buffer
-chunk = b"agentfs-powercut-drill round=%d\n" % round_no
+chunk = b"banyan-powercut-drill round=%d\n" % round_no
 data = (chunk * (65536 // len(chunk) + 1))[:65536]
 out.write(data)
 ' "$round" >"$out"
@@ -395,9 +395,9 @@ out.write(data)
 
 note "init scratch volume: $vol"
 afs_plain init "$vol" >"$log_dir/init.log" 2>&1 \
-  || fail "afs init failed (see scratch log init.log)"
+  || fail "banyan init failed (see scratch log init.log)"
 
-printf 'agentfs-powercut-drill seed (acknowledged before any fault)\n' \
+printf 'banyan-powercut-drill seed (acknowledged before any fault)\n' \
   >"$log_dir/seed.payload"
 afs_plain put "$vol" seed.txt --file "$log_dir/seed.payload" \
   >"$log_dir/put-seed.log" 2>&1 \
@@ -419,7 +419,7 @@ for ((round = 1; round <= rounds; round++)); do
   note "round $round/$rounds: fault point $point"
 
   rc=0
-  AGENTFS_VOLUME_FAULT=$point AGENTFS_VOLUME_FAULT_N=1 \
+  BANYAN_VOLUME_FAULT=$point BANYAN_VOLUME_FAULT_N=1 \
     "$afs_bin" put "$vol" "$vpath" --file "$payload" \
     >"$log_dir/put-$round.log" 2>&1 || rc=$?
 

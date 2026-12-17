@@ -23,7 +23,7 @@ ssh_keygen=$(command -v ssh-keygen) || {
   exit 2
 }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-test-sshd.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-test-sshd.XXXXXX")
 server_pid=
 cleanup() {
   if [[ -n "$server_pid" ]]; then
@@ -73,9 +73,9 @@ mkdir -p -- "$work/bin"
 cat >"$work/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-port=${AGENTFS_TEST_SSH_PORT:?}
-key=${AGENTFS_TEST_SSH_KEY:?}
-real_ssh=${AGENTFS_REAL_SSH:?}
+port=${BANYAN_TEST_SSH_PORT:?}
+key=${BANYAN_TEST_SSH_KEY:?}
+real_ssh=${BANYAN_REAL_SSH:?}
 has_port=false
 original=("$@")
 index=0
@@ -106,8 +106,8 @@ args=(-F /dev/null -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes
 if [[ "$has_port" == false ]]; then
   args+=(-p "$port")
 fi
-if [[ -n "${AGENTFS_TEST_SSH_PROXY_COMMAND:-}" ]]; then
-  args+=(-o "ProxyCommand=${AGENTFS_TEST_SSH_PROXY_COMMAND} %h %p")
+if [[ -n "${BANYAN_TEST_SSH_PROXY_COMMAND:-}" ]]; then
+  args+=(-o "ProxyCommand=${BANYAN_TEST_SSH_PROXY_COMMAND} %h %p")
 else
   # Reuse one connection per host:port:user when no fault-relay proxy is
   # armed — per-op session setup on this harness costs ~3-4s, which is what
@@ -115,17 +115,17 @@ else
   # load (the severed-upload resume flake class). Relay drills keep
   # per-op connections because the proxy delay/cut model needs them.
   args+=(-o ControlMaster=auto -o ControlPersist=60
-         -o "ControlPath=${AGENTFS_TEST_SSH_WORK:?}/ctl-%h-%p-%r")
+         -o "ControlPath=${BANYAN_TEST_SSH_WORK:?}/ctl-%h-%p-%r")
 fi
 exec "$real_ssh" "${args[@]}" "${original[@]}"
 EOF
 chmod 700 "$work/bin/ssh"
 
-export AGENTFS_TEST_SSH_PORT="$port"
-export AGENTFS_TEST_SSH_KEY="$work/client_key"
-export AGENTFS_TEST_SSH_WORK="$work"
-export AGENTFS_REAL_SSH="$real_ssh"
-export AGENTFS_SSH_BINARY="$work/bin/ssh"
+export BANYAN_TEST_SSH_PORT="$port"
+export BANYAN_TEST_SSH_KEY="$work/client_key"
+export BANYAN_TEST_SSH_WORK="$work"
+export BANYAN_REAL_SSH="$real_ssh"
+export BANYAN_SSH_BINARY="$work/bin/ssh"
 export PATH="$work/bin:$PATH"
 
 ready=false

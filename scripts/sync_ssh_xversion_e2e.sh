@@ -2,8 +2,8 @@
 # sync_ssh_xversion_e2e.sh [AFS_OLD [AFS_NEW]] — mixed-version quorum drills.
 #
 # Proves (or documents as a known constraint) that replicas running
-# DIFFERENT afs versions interoperate correctly on the real ssh path.
-# --sync-remote-afs takes a single path, so this script generates a small
+# DIFFERENT banyan versions interoperate correctly on the real ssh path.
+# --sync-remote-banyan takes a single path, so this script generates a small
 # dispatch shim: replica dirs are named rep146* / rep148* and the shim
 # execs the matching binary by scanning its arguments for the marker.
 #
@@ -21,11 +21,11 @@
 #
 # Run under the hermetic sshd harness:
 #   scripts/with_test_sshd.sh scripts/sync_ssh_xversion_e2e.sh \
-#       ~/afs-v0.1.146-bin ~/.local/bin/afs
+#       ~/banyan-v0.1.146-bin ~/.local/bin/banyan
 set -uo pipefail
 
-AFS_OLD=${1:-$HOME/afs-v0.1.146-bin}
-AFS_NEW=${2:-$HOME/.local/bin/afs}
+AFS_OLD=${1:-$HOME/banyan-v0.1.146-bin}
+AFS_NEW=${2:-$HOME/.local/bin/banyan}
 command -v fusermount >/dev/null || { echo "fusermount required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
 [[ -x $AFS_OLD && -x $AFS_NEW ]] || { echo "need both binaries" >&2; exit 2; }
@@ -33,7 +33,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 RELAY="$HERE/ssh_delay_relay.py"
 [[ -f $RELAY ]] || { echo "missing relay: $RELAY" >&2; exit 2; }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-xver-e2e.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-xver-e2e.XXXXXX")
 declare -a mnt_pids=()
 cleanup() {
   for p in "${mnt_pids[@]:-}"; do kill -9 "$p" 2>/dev/null || true; done
@@ -102,17 +102,17 @@ stage_residue() { # <ctl-name> <target-dir>
   $staged
 }
 
-DISPATCH="$work/afs-xver-dispatch.sh"
-STUB999="$work/afs-v999-stub.sh"
+DISPATCH="$work/banyan-xver-dispatch.sh"
+STUB999="$work/banyan-v999-stub.sh"
 cat >"$STUB999" <<EOF
 #!/usr/bin/env bash
-# Emulates a member served by a FUTURE afs build: execs the real binary
-# everywhere except \`inspect\`, whose agentfs_build field is rewritten to
-# agentfs-v9.9.9 so the mount sees a strictly newer peer.
+# Emulates a member served by a FUTURE banyan build: execs the real binary
+# everywhere except \`inspect\`, whose banyan_build field is rewritten to
+# banyan-v9.9.9 so the mount sees a strictly newer peer.
 is_inspect=
 for arg in "\$@"; do [[ \$arg == inspect ]] && is_inspect=1; done
 if [[ -n \$is_inspect ]]; then
-  "$AFS_NEW" "\$@" | sed 's/"agentfs_build": "[^"]*"/"agentfs_build": "agentfs-v9.9.9"/'
+  "$AFS_NEW" "\$@" | sed 's/"banyan_build": "[^"]*"/"banyan_build": "banyan-v9.9.9"/'
 else
   exec "$AFS_NEW" "\$@"
 fi
@@ -131,7 +131,7 @@ exec "$AFS_NEW" "\$@"
 EOF
 chmod +x "$DISPATCH"
 
-export AGENTFS_TEST_SSH_PROXY_COMMAND="python3 $RELAY --ctl $work/ctl.%h --log $work/relay.log"
+export BANYAN_TEST_SSH_PROXY_COMMAND="python3 $RELAY --ctl $work/ctl.%h --log $work/relay.log"
 mkdir -p "$work/mnt" "$work/input"
 printf 'xv\n' >"$work/input/f1.txt"
 ctlclear
@@ -148,7 +148,7 @@ for r in "$repA" "$repB" "$repC"; do cp -a "$src" "$r"; done
 "$AFS_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountA.log" 2>&1 &
+  --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountA.log" 2>&1 &
 mnt_pids+=($!)
 wait_mounted 90 || { cat "$work/mountA.log" >&2; fail "phase A mount did not come up"; }
 printf 'warm\n' >"$work/mnt/warm.txt"; sync
@@ -175,7 +175,7 @@ for r in "$repA" "$repB" "$repC"; do rm -rf "$r"; cp -a "$src" "$r"; done
 "$AFS_OLD" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountB.log" 2>&1 &
+  --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountB.log" 2>&1 &
 mnt_pids+=($!)
 wait_mounted 90 || { cat "$work/mountB.log" >&2; fail "phase B v146 mount did not come up"; }
 printf 'warm\n' >"$work/mnt/warm2.txt"; sync
@@ -207,7 +207,7 @@ sleep 3
 "$AFS_OLD" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repC" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountB2.log" 2>&1 &
+  --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountB2.log" 2>&1 &
 bmpid=$!
 for _ in $(seq 1 45); do mountpoint -q "$work/mnt" && break; kill -0 "$bmpid" 2>/dev/null || break; sleep 1; done
 if mountpoint -q "$work/mnt"; then
@@ -232,7 +232,7 @@ for mix in A B; do
   for r in $grpL; do cp -a "$src" "$work/$r"; args+=(--sync-ssh "localhost:$work/$r"); done
   for r in $grpR; do cp -a "$src" "$work/$r"; args+=(--sync-ssh "nolan@127.0.0.1:$work/$r"); done
   "$AFS_NEW" mount "$src" "$work/mnt" "${args[@]}" \
-    --sync-ssh-quorum 3 --sync-remote-afs "$DISPATCH" >"$work/mountC$mix.log" 2>&1 &
+    --sync-ssh-quorum 3 --sync-remote-banyan "$DISPATCH" >"$work/mountC$mix.log" 2>&1 &
   mnt_pids+=($!)
   wait_mounted 120 || { cat "$work/mountC$mix.log" >&2; fail "phase C$mix mount did not come up"; }
   printf 'c-warm\n' >"$work/mnt/cw.txt"; sync
@@ -259,7 +259,7 @@ for mix in A B; do
   fusermount -u "$work/mnt" 2>/dev/null; for p in "${mnt_pids[@]}"; do wait "$p" 2>/dev/null; done; mnt_pids=()
   sleep 3
   "$AFS_NEW" mount "$src" "$work/mnt" "${args[@]}" \
-    --sync-ssh-quorum 3 --sync-remote-afs "$DISPATCH" >>"$work/mountC$mix.log" 2>&1 &
+    --sync-ssh-quorum 3 --sync-remote-banyan "$DISPATCH" >>"$work/mountC$mix.log" 2>&1 &
   mnt_pids+=($!)
   wait_mounted 120 || { cat "$work/mountC$mix.log" >&2; fail "C$mix remount after quorum loss did not come up"; }
   printf 'post-outage\n' >"$work/mnt/po.txt"; sync
@@ -271,7 +271,7 @@ done
 
 # ---------- phase E: fail-fast adoption of newer-managed members ----------
 # rep999 is served by the dispatch shim's stub: while $work/upg999 exists
-# its inspect reports agentfs_build=agentfs-v9.9.9 — a strictly newer peer.
+# its inspect reports banyan_build=banyan-v9.9.9 — a strictly newer peer.
 say "phase E: newer-managed member refused fast (upgrade-order rule)"
 repE="$work/rep999e"; repA="$work/rep148m"; repB="$work/rep148n"
 for r in "$repE" "$repA" "$repB"; do rm -rf "$r"; cp -a "$src" "$r"; done
@@ -279,14 +279,14 @@ touch "$work/upg999"
 "$AFS_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repE" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountE1.log" 2>&1 &
+  --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountE1.log" 2>&1 &
 epid=$!; mnt_pids+=($epid)
 for _ in $(seq 1 45); do mountpoint -q "$work/mnt" && break; kill -0 "$epid" 2>/dev/null || break; sleep 1; done
 if mountpoint -q "$work/mnt"; then
-  fail "mount adopted a member served by a newer afs build at startup"
+  fail "mount adopted a member served by a newer banyan build at startup"
 else
-  grep -q 'agentfs-v9.9.9 (newer than local' "$work/mountE1.log" \
-    && grep -q 'upgrade the local afs' "$work/mountE1.log" \
+  grep -q 'banyan-v9.9.9 (newer than local' "$work/mountE1.log" \
+    && grep -q 'upgrade the local banyan' "$work/mountE1.log" \
     && ok "startup refused newer-managed member fast: $(grep 'newer than local' "$work/mountE1.log" | head -1 | head -c 150)" \
     || fail "startup refusal lacks version+upgrade-order message: $(tail -5 "$work/mountE1.log")"
 fi
@@ -297,7 +297,7 @@ rm -f "$work/upg999"
 "$AFS_NEW" mount "$src" "$work/mnt" \
   --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
   --sync-ssh "nolan@127.0.0.1:$repE" \
-  --sync-ssh-quorum 2 --sync-remote-afs "$DISPATCH" >"$work/mountE2.log" 2>&1 &
+  --sync-ssh-quorum 2 --sync-remote-banyan "$DISPATCH" >"$work/mountE2.log" 2>&1 &
 mnt_pids+=($!)
 wait_mounted 90 || { cat "$work/mountE2.log" >&2; fail "phase E mount did not come up"; }
 printf 'e-warm\n' >"$work/mnt/ew.txt"; sync
@@ -308,7 +308,7 @@ ptx=$(prepared "$repE")
 touch "$work/upg999"; ctl "clear" "127.0.0.1"
 saw_vrefusal=
 for _ in $(seq 1 130); do
-  grep -q 'agentfs-v9.9.9 (newer than local' "$work/mountE2.log" && { saw_vrefusal=1; break; }
+  grep -q 'banyan-v9.9.9 (newer than local' "$work/mountE2.log" && { saw_vrefusal=1; break; }
   sleep 1
 done
 [[ -n $saw_vrefusal ]] \

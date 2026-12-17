@@ -4,17 +4,17 @@
 # restore evidence. For a named deployment backup/target storage, use
 # scripts/qualification/restore_drill.py with a spec file.
 #
-# Optional: AGENTFS_SMOKE_EVIDENCE=PATH appends one JSON evidence line
+# Optional: BANYAN_SMOKE_EVIDENCE=PATH appends one JSON evidence line
 # per mode (internal-key, external-key) to PATH.
 set -euo pipefail
 
-AFS=${1:-./target/release/afs}
-if [[ ! -x "$AFS" ]]; then
-  echo "afs executable not found: $AFS" >&2
+BANYAN=${1:-./target/release/banyan}
+if [[ ! -x "$BANYAN" ]]; then
+  echo "banyan executable not found: $BANYAN" >&2
   exit 2
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-backup-restore.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-backup-restore.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 exercise() {
@@ -27,41 +27,41 @@ exercise() {
   local input="$work/$mode/input"
   local output="$work/$mode/output"
   mkdir -p "$work/$mode"
-  printf 'synthetic AgentFS backup/restore fixture (%s)\n' "$mode" >"$input"
+  printf 'synthetic Banyan backup/restore fixture (%s)\n' "$mode" >"$input"
 
-  local -a afs=("$AFS")
+  local -a banyan=("$BANYAN")
   if [[ "$mode" == external-key ]]; then
-    afs+=(--key-file "$key")
+    banyan+=(--key-file "$key")
   fi
 
-  "${afs[@]}" init "$volume"
-  "${afs[@]}" put "$volume" fixture.txt --file "$input"
-  "${afs[@]}" doctor "$volume" >/dev/null
-  "${afs[@]}" verify "$volume" >/dev/null
-  "${afs[@]}" backup "$volume" "$backup" >/dev/null
-  "${afs[@]}" doctor "$backup" >/dev/null
-  "${afs[@]}" verify "$backup" >/dev/null
+  "${banyan[@]}" init "$volume"
+  "${banyan[@]}" put "$volume" fixture.txt --file "$input"
+  "${banyan[@]}" doctor "$volume" >/dev/null
+  "${banyan[@]}" verify "$volume" >/dev/null
+  "${banyan[@]}" backup "$volume" "$backup" >/dev/null
+  "${banyan[@]}" doctor "$backup" >/dev/null
+  "${banyan[@]}" verify "$backup" >/dev/null
 
   # Restore into a sibling staging directory; publish only after validation.
   staging=$(mktemp -d "$work/$mode/restored.staging.XXXXXX")
   cp -a -- "$backup"/. "$staging"/
   sync -f "$staging"
-  "${afs[@]}" doctor "$staging" >/dev/null
-  "${afs[@]}" verify "$staging" >/dev/null
-  "${afs[@]}" get "$staging" fixture.txt >"$output"
+  "${banyan[@]}" doctor "$staging" >/dev/null
+  "${banyan[@]}" verify "$staging" >/dev/null
+  "${banyan[@]}" get "$staging" fixture.txt >"$output"
   cmp -- "$input" "$output"
   mv -T -- "$staging" "$restored"
   sync -f "$work/$mode"
-  "${afs[@]}" doctor "$restored" >/dev/null
-  "${afs[@]}" verify "$restored" >/dev/null
+  "${banyan[@]}" doctor "$restored" >/dev/null
+  "${banyan[@]}" verify "$restored" >/dev/null
 
   if [[ "$mode" == external-key ]]; then
     test ! -e "$backup/capability.key"
     test -f "$backup/key.meta"
   fi
   printf '%s backup/restore: PASS\n' "$mode"
-  if [[ -n ${AGENTFS_SMOKE_EVIDENCE:-} ]]; then
-    MODE="$mode" AFS_BIN="$AFS" python3 - "$AGENTFS_SMOKE_EVIDENCE" <<'PY'
+  if [[ -n ${BANYAN_SMOKE_EVIDENCE:-} ]]; then
+    MODE="$mode" AFS_BIN="$BANYAN" python3 - "$BANYAN_SMOKE_EVIDENCE" <<'PY'
 import hashlib, json, os, sys
 from datetime import datetime, timezone
 from pathlib import Path

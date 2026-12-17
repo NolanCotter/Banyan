@@ -1,4 +1,4 @@
-# Forkweave macOS companion
+# Banyan macOS companion
 
 This Swift package is a development prototype, not an installable Finder
 drive. The portable `WorldlineCore` backend has been tested on Linux against
@@ -8,10 +8,10 @@ lists their filenames.
 
 ## Verify the storage bridge
 
-From this directory, after building the matching `afs` and `worldlined` from source:
+From this directory, after building the matching `banyan` and `worldlined` from source:
 
 ```sh
-WORLDLINE_TEST_AFS="$PWD/../target/debug/afs" \
+WORLDLINE_TEST_AFS="$PWD/../target/debug/banyan" \
 WORLDLINE_TEST_WORLDLINED="$PWD/../target/debug/worldlined" \
 swift test -j 1
 ```
@@ -21,7 +21,7 @@ Without `WORLDLINE_TEST_AFS` the real-engine tests are skipped; without
 fresh temporary volumes and check isolation, metadata, a binary read larger
 than a pipe buffer, short reads at EOF, a partial overwrite, directory
 creation, rename, symlinks, hard links, truncation, xattr encoding, and deletion.
-The process backend uses `afs write-range VOLUME PATH --offset N --worldline NAME`
+The process backend uses `banyan write-range VOLUME PATH --offset N --worldline NAME`
 with binary stdin. Each invocation accepts up to 16 MiB and applies one
 engine transaction. The older v0.1.161 binary lacks this command.
 
@@ -45,9 +45,9 @@ sandbox exceptions required for that socket still must be validated in a
 signed Xcode build.
 
 At mount time pass `broker=/path/to/engine.sock` explicitly. If the resource
-is a Forkweave `volume` child and the parent `engine.sock` exists, the
+is a Banyan `volume` child and the parent `engine.sock` exists, the
 extension selects that broker automatically; otherwise it falls back to
-`afs=/path/to/afs` and `ProcessWorldlineBackend`.
+`banyan=/path/to/banyan` and `ProcessWorldlineBackend`.
 
 The property lists under `Resources` are templates, not a signed extension
 bundle. Before distribution, build the extension and containing app with
@@ -58,11 +58,11 @@ alone is not proof that the drive remounts.
 
 The projection now wires directory creation, rename, hard links, symlinks,
 truncation, mode/uid/gid metadata, and extended attributes through atomic
-AgentFS namespace/metadata verbs. Flat macOS xattr names are stored in the
+Banyan namespace/metadata verbs. Flat macOS xattr names are stored in the
 same Linux-compatible user namespace (`note` becomes
-`agentfs.xattr.user.note`, with lowercase hex bytes); POSIX ownership and
-mode metadata use the same `agentfs.posix.*` keys. Explicit
-directory-marker objects use `agentfs.posix.type=dir`, so empty directories
+`banyan.xattr.user.note`, with lowercase hex bytes); POSIX ownership and
+mode metadata use the same `banyan.posix.*` keys. Explicit
+directory-marker objects use `banyan.posix.type=dir`, so empty directories
 survive round-trips.
 
 FSKit projects FIFO, socket, character and block markers. These are namespace
@@ -75,7 +75,7 @@ Resource operations have a separate serial queue. Capacity queries return
 the last sample or host figures while occupancy refreshes asynchronously.
 
 Archive times use signed decimal Unix seconds with nine fractional digits
-under `agentfs.posix.*`. The projection reads atime, mtime, ctime, btime,
+under `banyan.posix.*`. The projection reads atime, mtime, ctime, btime,
 backup and added times and accepts explicit updates except to ctime.
 These are stored metadata values, not a clock derived from transaction IDs.
 The first xattr write or metadata update on a non-root implicit directory
@@ -83,7 +83,7 @@ creates a directory marker without moving its children.
 
 Before vnode content/metadata operations and
 directory-context operations the projection validates that the current path
-still carries the same AgentFS object ID, retargets to a surviving hard-link path when one exists, and
+still carries the same Banyan object ID, retargets to a surviving hard-link path when one exists, and
 otherwise fails `ENOENT` instead of writing a replacement object at the old
 path. That validation is best-effort rather than atomic: a cross-client
 unlink/recreate that lands between validation and the path-keyed backend
@@ -91,12 +91,12 @@ mutation can still race. Closing that final window requires object-qualified
 backend operations, which remain deferred.
 
 Real objects have persistent engine IDs. The backend can resolve an ID to
-all its visible paths. The read-only `org.agentfs.document-id` xattr
+all its visible paths. The read-only `org.banyan.document-id` xattr
 combines the resource-path UUID, worldline and object ID. It survives file
 renames and hard links, but moving the backing resource changes the UUID.
 An implicit directory has a mount-local ID until materialized. The native
 persistent-ID and document-revision flags remain off because the entire
-namespace cannot satisfy those contracts. The AgentFS xattr is independent
+namespace cannot satisfy those contracts. The Banyan xattr is independent
 of macOS document revisions.
 
 Directory enumeration takes one backend `list` snapshot per enumeration

@@ -1,3 +1,3 @@
-# Worldline is now Forkweave
+# Worldline is now Banyan
 
-See [Forkweave workspaces and MCP](FORKWEAVE.md) and the [upgrade guide](INSTALL.md#upgrading-from-worldline).
+See [Banyan workspaces and MCP](BANYAN.md) and the [upgrade guide](INSTALL.md#upgrading-from-worldline).

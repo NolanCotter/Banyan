@@ -6,7 +6,7 @@ import Foundation
     import Glibc
 #endif
 
-/// Raw capacity numbers for the host filesystem that holds the AgentFS
+/// Raw capacity numbers for the host filesystem that holds the Banyan
 /// volume directory. All fields are zero when the host could not be
 /// stat'ed; `CapacityPolicy` defines the fallback for that case.
 public struct HostFileSystemStatistics: Equatable, Sendable {
@@ -69,7 +69,7 @@ public struct VolumeStatistics: Equatable, Sendable {
     public var freeFiles: UInt64
     public var blockSize: UInt64
     public var ioSize: UInt64
-    /// Sum of file sizes in the worldline. AgentFS de-duplicates chunks
+    /// Sum of file sizes in the worldline. Banyan de-duplicates chunks
     /// across worldlines, so this can exceed what the host actually
     /// stores for this worldline; it is shown nowhere in Finder.
     public var logicalBytes: UInt64

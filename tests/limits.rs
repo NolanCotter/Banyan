@@ -1,4 +1,4 @@
-use agentfs::{BranchLimits, MergePreference, Volume, WriteFile};
+use banyan::{BranchLimits, MergePreference, Volume, WriteFile};
 
 #[test]
 fn policies_can_be_replaced_without_charging_other_branches() {
