@@ -24,15 +24,15 @@ def measure(path, count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("afs", type=Path)
-    parser.add_argument("--compare", type=Path, help="candidate afs binary")
+    parser.add_argument("banyan", type=Path)
+    parser.add_argument("--compare", type=Path, help="candidate banyan binary")
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--json", type=Path, help="new file for raw paired measurements")
     parser.add_argument("--files", type=int, default=1000)
     args = parser.parse_args()
     if args.files < 1 or args.rounds < 2 or args.rounds % 2:
         parser.error("expected positive file count and an even number of rounds >= 2")
-    binaries = {"baseline": args.afs}
+    binaries = {"baseline": args.banyan}
     if args.compare:
         binaries["candidate"] = args.compare
     hashes = {name: hashlib.sha256(binary.read_bytes()).hexdigest()

@@ -1,7 +1,7 @@
 # Persistent format v1 contract
 
-**Status: v1 is a supported persistent format.** Every future AgentFS release
-must be able to open and read volumes marked `agentfs-volume-v1`. This promise
+**Status: v1 is a supported persistent format.** Every future Banyan release
+must be able to open and read volumes marked `banyan-volume-v1`. This promise
 covers committed file contents, namespace/history needed by the API, and the
 key-custody metadata needed to read those contents. A frozen v1 volume fixture
 under `tests/fixtures/volume-v1` is the compatibility gate; every release must
@@ -32,10 +32,10 @@ Both journal suffixes share one segment id space.
 
 | Object | Current bytes / role | Authority |
 | --- | --- | --- |
-| `VOLUME` | Exact UTF-8 bytes `agentfs-volume-v1\n`. | Format marker. |
-| `volume.id` | `agentfs-volume-id-v1:` + 64 lowercase hex characters + newline. Generated once from 32 random bytes; legacy volumes may lack it until adopted. | Persistent lineage identity. |
+| `VOLUME` | Exact UTF-8 bytes `banyan-volume-v1\n`. | Format marker. |
+| `volume.id` | `banyan-volume-id-v1:` + 64 lowercase hex characters + newline. Generated once from 32 random bytes; legacy volumes may lack it until adopted. | Persistent lineage identity. |
 | `capability.key` | 32 random key bytes followed by little-endian CRC32 of those bytes (36 bytes total). Readers also accept the legacy bare 32-byte form. | Secret key custody; never regenerate after loss. |
-| `key.meta` | UTF-8 text with `agentfs-key-binding-v1`, custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. | Key-binding and rotation state. |
+| `key.meta` | UTF-8 text with `banyan-key-binding-v1`, custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. | Key-binding and rotation state. |
 | `writer.lock`, `snapshot.lock` | Advisory lock files. | Coordination only; not committed data. |
 | `indexes/trigram.bin` | Rebuildable trigram index, magic `AFSTRI\0\0`, version 3, bincode value, CRC32 trailer. A legacy plain-bincode form is also read. | Derived; journal replay is authoritative. |
 | `prune.watermark` | Decimal pruned-through transaction plus a CRC32 line; rewritten atomically before covered journal segments are removed. | Durable history-pruning watermark; historical opens below it fail loudly instead of mis-replaying. |
@@ -153,7 +153,7 @@ of committed namespace state.
 
 ## v1 compatibility requirements
 
-- The root marker is stable and remains exactly `agentfs-volume-v1\n` for
+- The root marker is stable and remains exactly `banyan-volume-v1\n` for
   volumes using this format.
 - Journal frame layout, event variant order, field order, bincode 1.3.3
   encoding, integer byte order, CRC behavior, and accepted length bounds are

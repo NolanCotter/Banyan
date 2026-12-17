@@ -5,7 +5,7 @@ import Foundation
     import Darwin
 #endif
 
-/// Lowercase hex codec used by the worldlined broker protocol. AgentFS xattrs
+/// Lowercase hex codec used by the worldlined broker protocol. Banyan xattrs
 /// use the same representation as the Linux FUSE projection.
 enum HexCodec {
     static func encode(_ data: Data) -> String {

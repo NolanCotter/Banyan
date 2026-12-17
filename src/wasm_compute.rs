@@ -66,7 +66,7 @@ struct HostState {
     limits: StoreLimits,
 }
 
-/// Capability context for guest-initiated file reads (`agentfs.read_file`).
+/// Capability context for guest-initiated file reads (`banyan.read_file`).
 ///
 /// The reader is a trampoline over an opaque caller-supplied context
 /// pointer. The context value must outlive the synchronous
@@ -155,7 +155,7 @@ fn install_effects(context: EffectsContext) -> EffectsGuard {
     EffectsGuard(previous)
 }
 
-/// Host implementation of `agentfs.write_file(path_ptr, path_len, data_ptr,
+/// Host implementation of `banyan.write_file(path_ptr, path_len, data_ptr,
 /// data_len) -> 0 | -1 (denied) | -2 (exceeds cumulative write budget)`.
 fn write_file_host(
     caller: Caller<'_, HostState>,
@@ -216,7 +216,7 @@ fn write_file_host(
     })
 }
 
-/// Host implementation of `agentfs.read_file(path_ptr, path_len, out_ptr,
+/// Host implementation of `banyan.read_file(path_ptr, path_len, out_ptr,
 /// out_cap) -> bytes_written | -1 (denied/not found) | -2 (too large for
 /// the caller's buffer or the configured per-file cap)`.
 fn read_file_host(
@@ -271,7 +271,7 @@ fn read_file_host(
     })
 }
 
-/// Host implementation of `agentfs.tx() -> i64`: the journal transaction
+/// Host implementation of `banyan.tx() -> i64`: the journal transaction
 /// id captured by the caller when the execution was set up. Only supplied
 /// when the caller opted in via `EffectsContext::with_tx`.
 fn tx_host() -> i64 {
@@ -295,7 +295,7 @@ fn tx_host() -> i64 {
 ///
 /// Without `effects`, no imports are supplied, so guest code cannot perform
 /// I/O, read clocks, or access host randomness. With `effects`, the single
-/// import `agentfs.read_file` is supplied (path-allowlisted, size- and
+/// import `banyan.read_file` is supplied (path-allowlisted, size- and
 /// count-bounded reads through the caller's logical view). Execution is
 /// metered by fuel and memory growth is limited either way.
 pub(crate) fn execute_wasm_transform(
@@ -350,7 +350,7 @@ pub(crate) fn execute_wasm_transform(
     let mut linker = Linker::new(engine);
     if has_effects {
         linker
-            .func_wrap("agentfs", "read_file", read_file_host)
+            .func_wrap("banyan", "read_file", read_file_host)
             .map_err(|error| Error::Compute(format!("cannot register host effects: {error}")))?;
         let has_writer = ACTIVE_EFFECTS.with(|cell| {
             cell.borrow()
@@ -359,7 +359,7 @@ pub(crate) fn execute_wasm_transform(
         });
         if has_writer {
             linker
-                .func_wrap("agentfs", "write_file", write_file_host)
+                .func_wrap("banyan", "write_file", write_file_host)
                 .map_err(|error| {
                     Error::Compute(format!("cannot register host effects: {error}"))
                 })?;
@@ -371,7 +371,7 @@ pub(crate) fn execute_wasm_transform(
         });
         if has_tx {
             linker
-                .func_wrap("agentfs", "tx", tx_host)
+                .func_wrap("banyan", "tx", tx_host)
                 .map_err(|error| {
                     Error::Compute(format!("cannot register host effects: {error}"))
                 })?;

@@ -2,7 +2,7 @@
 //! (rename/truncate/delete/attrs), concurrent writers, and near-capacity
 //! occupancy, all under DataAndJournal durability.
 //!
-//! `cargo run --release --example qualify_mixed_workload -- /tmp/afs-mixed \
+//! `cargo run --release --example qualify_mixed_workload -- /tmp/banyan-mixed \
 //!    --small-files 4000 --churn-ops 1500 --writers 4 --writer-ops 250 \
 //!    --fill-mib 256 --occupancy-rounds 400`
 //!
@@ -10,7 +10,7 @@
 //! Ends with verify + doctor + stats and a threshold gate like
 //! qualify_durable_load.
 
-use agentfs::{Durability, Volume, WriteFile, WriteOptions};
+use banyan::{Durability, Volume, WriteFile, WriteOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use std::time::Instant;
 
 fn durable() -> WriteOptions {
     WriteOptions {
-        durability: if std::env::var_os("AGENTFS_BENCH_RELAXED").is_some() {
+        durability: if std::env::var_os("BANYAN_BENCH_RELAXED").is_some() {
             Durability::Relaxed
         } else {
             Durability::DataAndJournal
@@ -73,7 +73,7 @@ fn report_phase(name: &str, ops: usize, elapsed: std::time::Duration, latencies:
     );
 }
 
-fn timed(latencies: &mut Vec<u64>, op: impl FnOnce() -> agentfs::Result<u64>) {
+fn timed(latencies: &mut Vec<u64>, op: impl FnOnce() -> banyan::Result<u64>) {
     let start = Instant::now();
     op().expect("workload op failed");
     latencies.push(start.elapsed().as_nanos() as u64);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage local Forkweave development drives."""
+"""Manage local Banyan development drives."""
 import argparse
 import fcntl
 import json
@@ -17,10 +17,10 @@ import time
 
 
 # Preserve the shared registry and old launchers during in-place upgrades.
-for key in ("HOME", "BIN_DIR", "AFS", "BACKUP_CONFIG", "REMOTE_CACHE", "REMOTE_SSH"):
-    if os.environ.get("FORKWEAVE_" + key):
-        os.environ["WORLDLINE_" + key] = os.environ["FORKWEAVE_" + key]
-PROGRAM = "worldline" if Path(sys.argv[0]).name == "worldline" else "forkweave"
+for key in ("HOME", "BIN_DIR", "BANYAN", "BACKUP_CONFIG", "REMOTE_CACHE", "REMOTE_SSH"):
+    if os.environ.get("BANYAN_" + key):
+        os.environ["WORLDLINE_" + key] = os.environ["BANYAN_" + key]
+PROGRAM = "worldline" if Path(sys.argv[0]).name == "worldline" else "banyan"
 MOUNT_DIR = PROGRAM.capitalize()
 HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline")).resolve()
 
@@ -257,7 +257,7 @@ def recover_reference(label):
                 except BlockingIOError:
                     raise RuntimeError(f"run {PROGRAM} stop {root.name} before recovery") from None
                 rows = json.loads(subprocess.check_output(
-                    [binary("afs"), "worldlines", root / "volume", "--json"]))
+                    [binary("banyan"), "worldlines", root / "volume", "--json"]))
                 names = {row["worldline"] for row in rows}
                 if "main" not in names:
                     raise RuntimeError("cannot verify volume")
@@ -301,7 +301,7 @@ def dispatch(args):
                 if root.exists():
                     raise RuntimeError("drive directory already exists; inspect it before recovery")
                 staging = Path(tempfile.mkdtemp(dir=root.parent, prefix=".init-"))
-                subprocess.run([binary("afs"), "init", staging / "volume"], check=True, stdout=sys.stderr)
+                subprocess.run([binary("banyan"), "init", staging / "volume"], check=True, stdout=sys.stderr)
                 if args.size:
                     (staging / "policies").mkdir()
                     with (staging / "policies/main.json").open("x") as policy:
@@ -461,7 +461,7 @@ def main():
     commands = parser.add_subparsers(dest="op", required=True)
     commands.add_parser("session", help="fork and mount workspaces over JSON lines on stdin")
     for op in ("install", "uninstall", "doctor", "version", "backup", "dashboard"):
-        commands.add_parser(op, help=f"{op} Forkweave")
+        commands.add_parser(op, help=f"{op} Banyan")
     init = commands.add_parser("init", help="import a clean Git HEAD into a new drive")
     init.add_argument("path", nargs="?", default=".")
     for op in ("race", "compare", "inspect", "accept", "reject", "commit"):

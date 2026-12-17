@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify an AgentFS/Forkweave release manifest and the artifacts it attests.
+# Verify an Banyan/Banyan release manifest and the artifacts it attests.
 #
 # Signed mode (default; required for anything obtained from a release):
 #   verify_release.sh MANIFEST --allowed-signers FILE --identity PRINCIPAL
@@ -8,7 +8,7 @@
 #   mode is `unsigned-local`, re-hashes --binary against `binary_sha256`,
 #   and with --bundle re-hashes the whole bundle (tarball SHA-256 against
 #   `artifact.sha256`, then every entry against `bundle.contents`,
-#   including required Forkweave commands, alias symlinks and the internal
+#   including required Banyan commands, alias symlinks and the internal
 #   BUNDLE-MANIFEST.json). Legacy manifests without a `mode`/`bundle` are
 #   accepted for --binary checks only; --bundle requires a bundle manifest.
 #
@@ -55,7 +55,7 @@ else
     echo "missing manifest, manifest.sig, or allowed-signers file" >&2
     exit 2
   }
-  ssh-keygen -Y verify -f "$signers" -I "$identity" -n agentfs-release \
+  ssh-keygen -Y verify -f "$signers" -I "$identity" -n banyan-release \
     -s "$manifest.sig" <"$manifest" >/dev/null
   echo "signature: VALID ($identity)"
 fi
@@ -211,18 +211,18 @@ def compute_contents(root):
 
 
 REQUIRED_FILES = (
-    "afs", "worldlined", "forkweave", "forkweave-mcp", "forkweave-remote",
+    "banyan", "worldlined", "banyan", "banyan-mcp", "banyan-remote",
     ".worldline-bundle", "BUNDLE-MANIFEST.json", "dashboard/index.html",
     "wl_install.py", "wl_project.py", "wl_race.py", "wl_sandbox.py",
     "wl_dashboard.py", "wl_backup.py", "wl_recovery.py",
 )
 REQUIRED_LINKS = {
-    "worldline": "forkweave",
-    "worldline-mcp": "forkweave-mcp",
-    "worldline-remote": "forkweave-remote",
+    "worldline": "banyan",
+    "worldline-mcp": "banyan-mcp",
+    "worldline-remote": "banyan-remote",
 }
-REQUIRED_EXECUTABLES = ("afs", "worldlined", "forkweave", "forkweave-mcp",
-                       "forkweave-remote")
+REQUIRED_EXECUTABLES = ("banyan", "worldlined", "banyan", "banyan-mcp",
+                       "banyan-remote")
 
 
 def canonical_tar_name(raw_name):
@@ -352,7 +352,7 @@ if bundle_path:
         if actual_tar != artifact["sha256"]:
             fail(f"bundle: tarball sha256 MISMATCH actual={actual_tar} "
                  f"manifest={artifact['sha256']}")
-        tmpdir = tempfile.mkdtemp(prefix="forkweave-verify-bundle-")
+        tmpdir = tempfile.mkdtemp(prefix="banyan-verify-bundle-")
         atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
         try:
             with tarfile.open(bundle_file, "r:gz") as archive:
@@ -389,15 +389,15 @@ if bundle_path:
     # The signed release manifest duplicates some fields for compatibility.
     # Those fields are attestations too: do not let them disagree with the
     # bundle contents merely because publish/fetch normally uses --bundle.
-    afs_entry = expected_contents.get("afs") or {}
+    afs_entry = expected_contents.get("banyan") or {}
     worldlined_entry = expected_contents.get("worldlined") or {}
     if manifest.get("binary_sha256") != afs_entry.get("sha256"):
-        fail("bundle: manifest binary_sha256 disagrees with bundle contents[afs]")
+        fail("bundle: manifest binary_sha256 disagrees with bundle contents[banyan]")
     binaries = manifest.get("binaries")
     if not isinstance(binaries, dict):
         fail("bundle: manifest is missing the binaries cross-check block")
-    if binaries.get("afs") != afs_entry.get("sha256"):
-        fail("bundle: manifest binaries.afs disagrees with bundle contents[afs]")
+    if binaries.get("banyan") != afs_entry.get("sha256"):
+        fail("bundle: manifest binaries.banyan disagrees with bundle contents[banyan]")
     if binaries.get("worldlined") != worldlined_entry.get("sha256"):
         fail("bundle: manifest binaries.worldlined disagrees with bundle contents[worldlined]")
 

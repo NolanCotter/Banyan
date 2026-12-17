@@ -1,10 +1,10 @@
 //! Synthetic single-writer/four-reader durable-load qualification.
 //!
 //! Run against a fresh volume path, for example:
-//! `cargo run --release --example qualify_durable_load -- /tmp/agentfs-load --files 10000 --readers 4`
+//! `cargo run --release --example qualify_durable_load -- /tmp/banyan-load --files 10000 --readers 4`
 //!
 //! Sustained-soak mode with pass/fail thresholds:
-//! `qualify_durable_load /tmp/afs-soak --seconds 1800 --readers 4 --window 2000 \
+//! `qualify_durable_load /tmp/banyan-soak --seconds 1800 --readers 4 --window 2000 \
 //!    --min-writes-per-s 20 --max-write-p99-ms 500 --max-read-p99-ms 250 \
 //!    --max-rss-mib 4096 --max-degradation 2.0`
 //!
@@ -18,7 +18,7 @@
 //! verify the volume reopens cleanly, and resume the same load — the
 //! load-under-fault soak pattern.
 
-use agentfs::{Durability, Volume, WriteFile, WriteOptions};
+use banyan::{Durability, Volume, WriteFile, WriteOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

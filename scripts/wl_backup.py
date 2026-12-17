@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Forkweave offsite backup: incremental SSH replication, retry, status, restore.
+"""Banyan offsite backup: incremental SSH replication, retry, status, restore.
 
-Called by ``forkweave backup ...``; ``main(argv)`` receives the arguments
+Called by ``banyan backup ...``; ``main(argv)`` receives the arguments
 after ``backup`` and returns a process exit code. Every command prints one
 JSON object to stdout; errors go to stderr. All replication, verification
-and restore work is done by the existing ``afs`` engine commands
+and restore work is done by the existing ``banyan`` engine commands
 (``replicate-ssh``, ``status-ssh``, ``restore-ssh``) which publish immutable,
 verified remote generations and coordinate with a live writer through the
 volume snapshot lock. This wrapper never opens a volume writable and never
@@ -29,7 +29,7 @@ import time
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 CONFIG_KEYS = {
-    "afs", "remote", "remote_afs", "key_file", "remote_key_file", "ssh_port",
+    "banyan", "remote", "remote_afs", "key_file", "remote_key_file", "ssh_port",
     "identity_file", "keep_generations", "retries", "retry_delay",
     "retry_max_delay", "timeout", "watch", "require_quiesced",
     "adopt_unidentified_replica", "state_dir",
@@ -57,10 +57,10 @@ def afs_binary(explicit=None):
     env = os.environ.get("WORLDLINE_AFS")
     if env:
         return env
-    sibling = Path(__file__).resolve().with_name("afs")
+    sibling = Path(__file__).resolve().with_name("banyan")
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
-    return shutil.which("afs") or "afs"
+    return shutil.which("banyan") or "banyan"
 
 
 def validate_name(text):
@@ -83,7 +83,7 @@ def resolve_volume(drive, volume_override=None):
         volume = home() / "drives" / drive / "volume"
     if not (volume / "VOLUME").is_file():
         raise BackupError(
-            f"no AgentFS volume at {volume} (drive {drive!r}); "
+            f"no Banyan volume at {volume} (drive {drive!r}); "
             "check the drive name or pass --volume")
     return volume
 
@@ -149,9 +149,9 @@ def pid_alive(pid):
     return b"wl_backup" in cmdline or b"_worker" in cmdline
 
 
-def run_afs(afs, args, timeout=0, key_file=None):
+def run_afs(banyan, args, timeout=0, key_file=None):
     """Run one read-only engine command; return (exit_code, report, stderr)."""
-    argv = [afs]
+    argv = [banyan]
     if key_file:
         argv += ["--key-file", key_file]
     argv += args
@@ -167,7 +167,7 @@ def run_afs(afs, args, timeout=0, key_file=None):
             "the engine may have left an unpublished remote generation; "
             "the next round publishes a fresh one") from exc
     except OSError as exc:
-        raise BackupError(f"cannot execute afs binary {afs!r}: {exc}") from exc
+        raise BackupError(f"cannot execute banyan binary {banyan!r}: {exc}") from exc
     report = None
     if proc.stdout.strip():
         try:
@@ -175,15 +175,15 @@ def run_afs(afs, args, timeout=0, key_file=None):
         except ValueError:
             if proc.returncode == 0:
                 raise BackupError(
-                    f"afs returned non-JSON output for {args[0] if args else ''}: "
+                    f"banyan returned non-JSON output for {args[0] if args else ''}: "
                     f"{proc.stdout.strip()[:200]!r}")
     return proc.returncode, report, proc.stderr.strip()
 
 
-def inspect_volume(afs, volume, key_file=None):
+def inspect_volume(banyan, volume, key_file=None):
     """Best-effort read-only inspect; None when the engine cannot report."""
     try:
-        code, report, _ = run_afs(afs, ["inspect", str(volume)], key_file=key_file)
+        code, report, _ = run_afs(banyan, ["inspect", str(volume)], key_file=key_file)
     except BackupError:
         return None
     return report if code == 0 and isinstance(report, dict) else None
@@ -192,7 +192,7 @@ def inspect_volume(afs, volume, key_file=None):
 def ssh_args(settings):
     args = []
     if settings.get("remote_afs"):
-        args += ["--remote-afs", settings["remote_afs"]]
+        args += ["--remote-banyan", settings["remote_afs"]]
     if settings.get("remote_key_file"):
         args += ["--remote-key-file", settings["remote_key_file"]]
     if settings.get("ssh_port"):
@@ -280,7 +280,7 @@ def merge_settings(config, args):
     settings.update({k: v for k, v in config.items() if v is not None})
     for key in ("remote", "remote_afs", "key_file", "remote_key_file",
                 "ssh_port", "identity_file", "keep_generations", "state_dir",
-                "afs"):
+                "banyan"):
         value = getattr(args, key, None)
         if value is not None:
             settings[key] = value
@@ -294,7 +294,7 @@ def merge_settings(config, args):
         settings["require_quiesced"] = True
     if getattr(args, "adopt_unidentified_replica", False):
         settings["adopt_unidentified_replica"] = True
-    settings["afs"] = afs_binary(settings.get("afs"))
+    settings["banyan"] = afs_binary(settings.get("banyan"))
     return settings
 
 
@@ -318,7 +318,7 @@ def validate_settings(settings, need_remote=True, need_volume_check=True):
         raise BackupError("--watch must be at least 0")
     if need_volume_check and settings.get("volume"):
         if not (Path(settings["volume"]) / "VOLUME").is_file():
-            raise BackupError(f"no AgentFS volume at {settings['volume']}")
+            raise BackupError(f"no Banyan volume at {settings['volume']}")
 
 
 def replicate_once(settings, volume):
@@ -328,7 +328,7 @@ def replicate_once(settings, volume):
         args += ["--keep-generations", str(settings["keep_generations"])]
     if settings.get("adopt_unidentified_replica"):
         args.append("--adopt-unidentified-replica")
-    code, report, stderr = run_afs(settings["afs"], args,
+    code, report, stderr = run_afs(settings["banyan"], args,
                                    timeout=settings.get("timeout", 0),
                                    key_file=settings.get("key_file"))
     if code != 0:
@@ -356,7 +356,7 @@ def run_with_retries(settings, volume, state):
         record = {"n": attempt, "started_at": started}
         try:
             writer_locked = None
-            info = inspect_volume(settings["afs"], volume, settings.get("key_file"))
+            info = inspect_volume(settings["banyan"], volume, settings.get("key_file"))
             if info is not None:
                 writer_locked = info.get("writer_locked")
                 record["writer_locked"] = writer_locked
@@ -364,7 +364,7 @@ def run_with_retries(settings, volume, state):
             if settings.get("require_quiesced") and writer_locked is not False:
                 raise BackupError(
                     "source writer is live (writer.lock held); --require-quiesced "
-                    "refuses to replicate. Stop the drive with `forkweave stop` "
+                    "refuses to replicate. Stop the drive with `banyan stop` "
                     "or omit --require-quiesced (the engine coordinates live "
                     "writers through snapshot.lock).")
             ok, report, error = replicate_once(settings, volume)
@@ -413,7 +413,7 @@ def start_background(settings, drive, volume, lock_fd):
             and pid_alive(existing.get("pid")):
         raise BackupError(
             f"a backup job for drive {drive!r} is already running "
-            f"(pid {existing.get('pid')}); check `forkweave backup status {drive}`")
+            f"(pid {existing.get('pid')}); check `banyan backup status {drive}`")
     sdir.mkdir(parents=True, exist_ok=True)
     spec_state_dir = str(sdir)
     spec = dict(settings)
@@ -503,17 +503,17 @@ def do_status(args):
         "local_state": local,
         "replica": None,
     }
-    info = inspect_volume(settings["afs"], volume, settings.get("key_file"))
+    info = inspect_volume(settings["banyan"], volume, settings.get("key_file"))
     result["source"] = info
     if args.no_live:
         if local is None:
             raise BackupError(f"no recorded backup job for drive {drive!r} "
-                              f"under {sdir}; run `forkweave backup run {drive}` first")
+                              f"under {sdir}; run `banyan backup run {drive}` first")
         result["healthy"] = local.get("status") == "succeeded"
         print(json.dumps(result, indent=2))
         return 0 if result["healthy"] else 1
     code, report, stderr = run_afs(
-        settings["afs"],
+        settings["banyan"],
         ["status-ssh", str(volume), settings["remote"]] + ssh_args(settings),
         timeout=settings.get("timeout", 0), key_file=settings.get("key_file"))
     result["replica"] = report
@@ -568,7 +568,7 @@ def do_restore(args):
                 "inspect it before retrying (nothing was overwritten)")
         try:
             code, report, stderr = run_afs(
-                settings["afs"],
+                settings["banyan"],
                 ["restore-ssh", settings["remote"], str(fresh)] + ssh_args(settings),
                 timeout=settings.get("timeout", 0),
                 key_file=settings.get("key_file"))
@@ -602,13 +602,13 @@ def paths_overlap(fresh, volume):
 
 
 def finish_restore(settings, drive, volume, fresh, report):
-    afs = settings["afs"]
+    banyan = settings["banyan"]
     key = settings.get("key_file")
     checks = {}
     ok = True
     for name in ("doctor", "verify"):
         try:
-            code, _, stderr = run_afs(afs, [name, str(fresh)], key_file=key)
+            code, _, stderr = run_afs(banyan, [name, str(fresh)], key_file=key)
             checks[name] = code == 0
             if code != 0:
                 ok = False
@@ -617,7 +617,7 @@ def finish_restore(settings, drive, volume, fresh, report):
             checks[name] = False
             checks[name + "_error"] = str(exc)
             ok = False
-    info = inspect_volume(afs, fresh, key)
+    info = inspect_volume(banyan, fresh, key)
     checks["inspect"] = info
     if info is None:
         ok = False
@@ -633,7 +633,7 @@ def finish_restore(settings, drive, volume, fresh, report):
                 f"restored state_digest {info.get('state_digest')} != "
                 f"restore report {report.get('state_digest')}")
     if volume:
-        source_info = inspect_volume(afs, volume, key)
+        source_info = inspect_volume(banyan, volume, key)
         if source_info and report.get("volume_identity") \
                 and source_info.get("volume_identity") \
                 != report.get("volume_identity"):
@@ -666,7 +666,7 @@ def finish_restore(settings, drive, volume, fresh, report):
 def run_worker(spec_path):
     spec = read_json(Path(spec_path))
     if not isinstance(spec, dict):
-        print("forkweave backup worker: invalid job spec", file=sys.stderr)
+        print("banyan backup worker: invalid job spec", file=sys.stderr)
         return 2
     drive = spec.get("drive")
     volume = Path(spec.get("volume") or "")
@@ -677,7 +677,7 @@ def run_worker(spec_path):
     except Exception as exc:  # worker must always leave a terminal state
         state.data["last_error"] = f"{type(exc).__name__}: {exc}"
         state.save("failed")
-        print(f"forkweave backup worker: {exc}", file=sys.stderr)
+        print(f"banyan backup worker: {exc}", file=sys.stderr)
         return 1
     return code
 
@@ -725,7 +725,7 @@ def do_promote_plan(args):
     settings["volume"] = str(volume)
     validate_settings(settings)
     code, report, stderr = run_afs(
-        settings["afs"],
+        settings["banyan"],
         ["status-ssh", str(volume), settings["remote"]] + ssh_args(settings),
         timeout=settings.get("timeout", 0), key_file=settings.get("key_file"))
     report_ok = code == 0 and isinstance(report, dict)
@@ -742,7 +742,7 @@ def do_promote_plan(args):
                            "lag_transactions / last_tx below as the data-loss "
                            "bound you are accepting (async replica)."},
         {"n": 3, "action": "Restore the published generation to a fresh path",
-         "command": f"forkweave backup restore {drive} <fresh-path> "
+         "command": f"banyan backup restore {drive} <fresh-path> "
                     f"--remote {settings.get('remote')}"},
         {"n": 4, "action": "Verify the restored copy (doctor/verify/inspect "
                            "run by restore) and run application-level checks "
@@ -782,12 +782,12 @@ def render_systemd_units(drive, settings, on_calendar):
             "--no-config"]
     if settings.get("remote"):
         argv += ["--remote", str(settings["remote"])]
-    if settings.get("afs"):
-        argv += ["--afs", str(settings["afs"])]
+    if settings.get("banyan"):
+        argv += ["--banyan", str(settings["banyan"])]
     if settings.get("volume"):
         argv += ["--volume", str(settings["volume"])]
     if settings.get("remote_afs"):
-        argv += ["--remote-afs", str(settings["remote_afs"])]
+        argv += ["--remote-banyan", str(settings["remote_afs"])]
     if settings.get("key_file"):
         argv += ["--key-file", str(settings["key_file"])]
     if settings.get("remote_key_file"):
@@ -817,7 +817,7 @@ def render_systemd_units(drive, settings, on_calendar):
     exec_start = shlex.join(argv).replace("%", "%%")
     service = (
         "[Unit]\n"
-        f"Description=Forkweave offsite backup replication for drive {drive}\n"
+        f"Description=Banyan offsite backup replication for drive {drive}\n"
         "After=network-online.target\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
@@ -825,23 +825,23 @@ def render_systemd_units(drive, settings, on_calendar):
         # Empty fault variables are inert because injection compares exact
         # non-empty point names. Pin the SSH helper rather than inheriting a
         # test shim from the user-manager environment.
-        "Environment=AGENTFS_VOLUME_FAULT=\n"
-        "Environment=AGENTFS_VOLUME_FAULT_N=\n"
-        "Environment=AGENTFS_ERASURE_FAULT=\n"
-        "Environment=AGENTFS_ERASURE_FAULT_SLEEP_MS=\n"
-        "Environment=AGENTFS_ERASURE_SCAN_FAULT=\n"
-        "Environment=AGENTFS_SYNC_FAULT=\n"
-        "Environment=AGENTFS_SYNC_FAULT_N=\n"
-        "Environment=AGENTFS_SSH_BINARY=ssh\n"
+        "Environment=BANYAN_VOLUME_FAULT=\n"
+        "Environment=BANYAN_VOLUME_FAULT_N=\n"
+        "Environment=BANYAN_ERASURE_FAULT=\n"
+        "Environment=BANYAN_ERASURE_FAULT_SLEEP_MS=\n"
+        "Environment=BANYAN_ERASURE_SCAN_FAULT=\n"
+        "Environment=BANYAN_SYNC_FAULT=\n"
+        "Environment=BANYAN_SYNC_FAULT_N=\n"
+        "Environment=BANYAN_SSH_BINARY=ssh\n"
         f"ExecStart={exec_start}\n"
     )
     timer = (
         "[Unit]\n"
-        f"Description=Periodic Forkweave backup for drive {drive}\n\n"
+        f"Description=Periodic Banyan backup for drive {drive}\n\n"
         "[Timer]\n"
         f"OnCalendar={on_calendar}\n"
         "Persistent=true\n"
-        f"Unit=forkweave-backup-{drive}.service\n\n"
+        f"Unit=banyan-backup-{drive}.service\n\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
     )
@@ -854,7 +854,7 @@ def do_timer_plan(args):
     settings = merge_settings(config, args)
     # A unit runs later under systemd's environment, not necessarily the
     # operator's shell. Resolve and pin the concrete volume and state dir now;
-    # otherwise FORKWEAVE_HOME differences could silently back up (or record)
+    # otherwise BANYAN_HOME differences could silently back up (or record)
     # a different drive. resolve_volume also fails early for a mistyped path.
     volume = resolve_volume(args.drive, getattr(args, "volume", None))
     settings["volume"] = str(volume)
@@ -865,16 +865,16 @@ def do_timer_plan(args):
     result = {
         "drive": args.drive,
         "on_calendar": on_calendar,
-        "service_name": f"forkweave-backup-{args.drive}.service",
-        "timer_name": f"forkweave-backup-{args.drive}.timer",
+        "service_name": f"banyan-backup-{args.drive}.service",
+        "timer_name": f"banyan-backup-{args.drive}.timer",
         "service": service,
         "timer": timer,
         "written": [],
         "install_instructions": [
-            "systemctl --user link <output-dir>/forkweave-backup-" + args.drive + ".service <output-dir>/forkweave-backup-" + args.drive + ".timer  # or copy into ~/.config/systemd/user/",
+            "systemctl --user link <output-dir>/banyan-backup-" + args.drive + ".service <output-dir>/banyan-backup-" + args.drive + ".timer  # or copy into ~/.config/systemd/user/",
             "systemctl --user daemon-reload",
-            "systemctl --user enable --now forkweave-backup-" + args.drive + ".timer",
-            "systemctl --user list-timers forkweave-backup-" + args.drive + ".timer",
+            "systemctl --user enable --now banyan-backup-" + args.drive + ".timer",
+            "systemctl --user list-timers banyan-backup-" + args.drive + ".timer",
         ],
     }
     output_dir = getattr(args, "output_dir", None)
@@ -896,9 +896,9 @@ def add_common(parser):
     parser.add_argument("--remote", "--to", dest="remote",
                         help="[user@]host:/absolute/replica/path")
     parser.add_argument("--config", help="JSON backup config file")
-    parser.add_argument("--afs", help="local afs binary (default: sibling, $FORKWEAVE_AFS, PATH)")
+    parser.add_argument("--banyan", help="local banyan binary (default: sibling, $BANYAN_AFS, PATH)")
     parser.add_argument("--volume", help="volume path override (default: drives/<drive>/volume)")
-    parser.add_argument("--remote-afs", help="afs path/command on the remote host")
+    parser.add_argument("--remote-banyan", help="banyan path/command on the remote host")
     parser.add_argument("--key-file", help="local external volume key file")
     parser.add_argument("--remote-key-file", help="external volume key file on the remote host")
     parser.add_argument("--ssh-port", type=int, help="SSH port")
@@ -914,7 +914,7 @@ def add_common(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog=Path(sys.argv[0]).name+" backup",
-        description="Incremental offsite replication of a Forkweave drive "
+        description="Incremental offsite replication of a Banyan drive "
                     "over SSH (see docs/BACKUP.md).")
     sub = parser.add_subparsers(dest="op")
 
@@ -975,7 +975,7 @@ def main(argv=None):
             print("usage: wl_backup.py _worker SPEC", file=sys.stderr)
             return 2
         return run_worker(argv[1])
-    # Bare form: `forkweave backup <drive> --remote ...` means `run`.
+    # Bare form: `banyan backup <drive> --remote ...` means `run`.
     if argv and argv[0] not in ("run", "replicate", "status", "restore",
                                 "promote-plan", "timer-plan", "-h", "--help"):
         argv = ["run"] + argv

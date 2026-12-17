@@ -36,7 +36,7 @@
     ///
     /// Storage behavior of the current backend:
     /// - Directory creation, rename, symlinks, hard links, and xattrs use
-    ///   the atomic namespace/metadata verbs exposed by the paired `afs`
+    ///   the atomic namespace/metadata verbs exposed by the paired `banyan`
     ///   binary. Special nodes store metadata only, never host device handles.
     /// - Writes use one engine range transaction per callback.
     /// - Directory enumeration serves pages from one cached snapshot per
@@ -48,8 +48,8 @@
         let worldline: String
         let backend: any WorldlineBackend
         private let identityNamespace: UUID
-        private let operations = DispatchQueue(label: "org.agentfs.worldline.operations")
-        /// Host directory holding the AgentFS volume (capacity source).
+        private let operations = DispatchQueue(label: "org.banyan.worldline.operations")
+        /// Host directory holding the Banyan volume (capacity source).
         let volumeDirectory: String
 
         private let statsCacheLock = NSLock()
@@ -132,7 +132,7 @@
 
         func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
             operations.async(execute: DispatchWorkItem {
-                // Every CLI backend mutation is a durable AgentFS commit
+                // Every CLI backend mutation is a durable Banyan commit
                 // before it returns, so there is nothing to flush.
                 reply(nil)
             })
@@ -446,7 +446,7 @@
                             return
                         }
                     }
-                    // AgentFS performs the namespace rewrite as one journal
+                    // Banyan performs the namespace rewrite as one journal
                     // transaction. For a directory this is an atomic prefix
                     // rename; file bytes are never copied. An exact existing
                     // target is replaced in that transaction, while nonempty
@@ -653,7 +653,7 @@
                     reply(nil, POSIXError(.EINVAL))
                     return
                 }
-                // AgentFS range writes preserve the tail, so O_TRUNC-style
+                // Banyan range writes preserve the tail, so O_TRUNC-style
                 // resizing must be its own atomic engine transaction. POSIX
                 // mode/uid/gid are stored in the same attrs namespace used by
                 // the Linux FUSE projection.
@@ -680,7 +680,7 @@
 
         /// Applies the POSIX metadata this projection can persist and
         /// returns the FSKit bits that were actually consumed. Each backend
-        /// attribute update is atomic at the AgentFS journal layer; mode,
+        /// attribute update is atomic at the Banyan journal layer; mode,
         /// uid, gid, and size are separate transactions because the CLI
         /// compatibility backend exposes single-key metadata updates.
         private func ensureMarker(for item: WorldlineItem) throws {
@@ -762,7 +762,7 @@
             func store(_ attribute: FSItem.Attribute, _ key: String, _ time: @autoclosure () -> timespec) throws {
                 guard request.isValid(attribute) else { return }
                 try backend.setAttribute(worldline: worldline, path: validatedBackingPath(for: item),
-                                         key: "agentfs.posix." + key, value: ArchiveMetadata.encode(time()))
+                                         key: "banyan.posix." + key, value: ArchiveMetadata.encode(time()))
                 consumed.insert(attribute)
             }
             try store(.accessTime, "atime", request.accessTime)
@@ -1235,7 +1235,7 @@
         // MARK: - Resolution helpers
 
         /// POSIX collision classification for a would-be created path.
-        /// AgentFS directories can be explicit marker objects or implicit
+        /// Banyan directories can be explicit marker objects or implicit
         /// path prefixes; both forms must reject file creation with EISDIR.
         private func collisionError(for path: String) throws -> POSIXError? {
             let entries = try backend.list(worldline: worldline, prefix: path)
@@ -1249,7 +1249,7 @@
         }
 
         /// Best-effort validation that a namespace path still denotes the
-        /// stable object backing this kernel item. AgentFS has no
+        /// stable object backing this kernel item. Banyan has no
         /// object-addressed read/write verb, so this cannot close the tiny
         /// race where another client replaces the path after validation but
         /// before the subsequent backend mutation. It does prevent the much
@@ -1309,7 +1309,7 @@
 
         /// Records a verified live namespace path for a stable item. Cache
         /// keys are FSKit object numbers, while `item.objectID` is the raw
-        /// AgentFS object number; keep that distinction explicit here.
+        /// Banyan object number; keep that distinction explicit here.
         private func noteLiveBackingPath(_ path: String, for item: WorldlineItem) {
             itemCacheLock.lock()
             let objectID = item.fskitObjectID
@@ -1337,7 +1337,7 @@
 
         /// Returns the stable FSItem instance for an object number, adding
         /// the newly observed path to that object's hard-link path set. If
-        /// two hard links resolve to the same AgentFS object, both lookups
+        /// two hard links resolve to the same Banyan object, both lookups
         /// intentionally return the same kernel item; namespace operations
         /// still use the parent-plus-name path supplied by FSKit.
         private func internedItem(_ item: WorldlineItem) -> WorldlineItem {
@@ -1480,7 +1480,7 @@
             do {
                 let attrs = try backend.stat(worldline: worldline, path: path)
                 // Explicit directory markers (created by either POSIX
-                // projection) are real AgentFS objects of size 0. Without this
+                // projection) are real Banyan objects of size 0. Without this
                 // check they resolve as empty files: Finder cannot open
                 // them as folders and enumeration treats them as files.
                 if attrs.isDirectoryMarker {
@@ -1527,7 +1527,7 @@
                 objectCounts[entry.objectID, default: 0] += 1
             }
             // Classify exact files/markers and every path prefix with
-            // descendants before deriving directory link counts. AgentFS's
+            // descendants before deriving directory link counts. Banyan's
             // flat keys permit a file and children at the same prefix; the
             // projection resolves that collision as a file, so such a
             // component must not be counted as a subdirectory.
@@ -1612,7 +1612,7 @@
                         cachedLinkCount: linkCount)
                 }
             }
-            // AgentFS flat keys can hold both `a` (a file) and `a/b`
+            // Banyan flat keys can hold both `a` (a file) and `a/b`
             // (making `a` an implicit directory). `resolve` prefers the
             // file, so enumeration must not emit the name twice.
             for path in files.keys {
@@ -1739,7 +1739,7 @@
 
         /// POSIX link count matching the Linux FUSE projection: directories
         /// are `2 + immediate subdirectory count`, symlinks are 1, and files
-        /// sharing one AgentFS object ID are hard links. Uses the count
+        /// sharing one Banyan object ID are hard links. Uses the count
         /// captured during listing when present; otherwise computes it
         /// with one backend call, throwing on backend failure.
         private func linkCountValue(for item: WorldlineItem) throws -> UInt32 {

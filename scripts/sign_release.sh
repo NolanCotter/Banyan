@@ -3,14 +3,14 @@
 # it to a specific bundle tarball.
 #
 # Produces MANIFEST.sig (an OpenSSH detached signature in the
-# `agentfs-release` namespace) next to the manifest. The manifest already
+# `banyan-release` namespace) next to the manifest. The manifest already
 # binds the release binary, the complete bundle contents (per-file
 # SHA-256s), the bundle tarball SHA-256, source tree, lockfile, build ID,
 # and toolchain hashes, so signing it attests the whole artifact set.
 #
 # Key handling: generate a dedicated ed25519 key once
-#   ssh-keygen -t ed25519 -f agentfs-release-key -C agentfs-release
-# keep the private key offline, and distribute `agentfs-release-key.pub`
+#   ssh-keygen -t ed25519 -f banyan-release-key -C banyan-release
+# keep the private key offline, and distribute `banyan-release-key.pub`
 # inside an allowed_signers file alongside released artifacts.
 #
 # usage: sign_release.sh KEY MANIFEST [--bundle BUNDLE.tar.gz] [--force-unsigned-local]
@@ -62,7 +62,7 @@ mode = manifest.get("mode")
 if mode == "unsigned-local" and force_unsigned != "1":
     print("error: refusing to sign a mode=unsigned-local manifest. "
           "Regenerate the bundle/manifest in signed-release mode "
-          "(release_gate.sh with AGENTFS_RELEASE_MODE=signed-release), or "
+          "(release_gate.sh with BANYAN_RELEASE_MODE=signed-release), or "
           "pass --force-unsigned-local for a deliberate local test signature.",
           file=sys.stderr)
     sys.exit(2)
@@ -90,9 +90,9 @@ if bundle_path:
     print(f"bundle: sha256 matches manifest artifact ({artifact.get('name', bundle_path)})")
 PY
 
-# Namespace pins signatures to AgentFS releases; a signature minted for any
+# Namespace pins signatures to Banyan releases; a signature minted for any
 # other purpose cannot be replayed here.
-ssh-keygen -Y sign -f "$key" -n agentfs-release -O hashalg=sha512 "$manifest"
+ssh-keygen -Y sign -f "$key" -n banyan-release -O hashalg=sha512 "$manifest"
 
 fingerprint=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
 printf 'signed %s (key fingerprint %s) -> %s.sig\n' \

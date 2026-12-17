@@ -4,36 +4,36 @@ import XCTest
 
 final class WorldlineVolumeNameTests: XCTestCase {
     func testPlainWorldline() {
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "main"), "Forkweave-main")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "experiment-2"), "Forkweave-experiment-2")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "main"), "Banyan-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "experiment-2"), "Banyan-experiment-2")
     }
 
     func testSanitizesFinderUnsafeCharacters() {
         XCTAssertEqual(
             WorldlineVolumeName.name(forWorldline: "feat: ui/refresh"),
-            "Forkweave-feat--ui-refresh")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "café"), "Forkweave-caf")
+            "Banyan-feat--ui-refresh")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "café"), "Banyan-caf")
     }
 
     func testEmptyFallsBackToMain() {
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: ""), "Forkweave-main")
-        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "///"), "Forkweave-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: ""), "Banyan-main")
+        XCTAssertEqual(WorldlineVolumeName.name(forWorldline: "///"), "Banyan-main")
     }
 
     func testLengthCap() {
         let long = String(repeating: "a", count: 200)
         let name = WorldlineVolumeName.name(forWorldline: long)
         XCTAssertLessThanOrEqual(name.utf8.count, WorldlineVolumeName.maximumByteLength)
-        XCTAssertTrue(name.hasPrefix("Forkweave-"))
+        XCTAssertTrue(name.hasPrefix("Banyan-"))
         XCTAssertFalse(name.hasSuffix("-") || name.hasSuffix("."))
     }
 
     func testRoundTrip() {
         XCTAssertEqual(
-            WorldlineVolumeName.worldline(fromVolumeName: "Forkweave-trial"), "trial")
+            WorldlineVolumeName.worldline(fromVolumeName: "Banyan-trial"), "trial")
         XCTAssertEqual(WorldlineVolumeName.worldline(fromVolumeName: "Worldline-trial"), "trial")
         XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Documents"))
-        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Forkweave-"))
+        XCTAssertNil(WorldlineVolumeName.worldline(fromVolumeName: "Banyan-"))
     }
 }
 
@@ -63,8 +63,8 @@ final class WorldlinePathTests: XCTestCase {
     }
 
     func testInternalOrphanPrefix() {
-        XCTAssertTrue(WorldlinePath.isInternal("\u{1}agentfs/orphan/object"))
-        XCTAssertFalse(WorldlinePath.isInternal("agentfs/orphan/object"))
+        XCTAssertTrue(WorldlinePath.isInternal("\u{1}banyan/orphan/object"))
+        XCTAssertFalse(WorldlinePath.isInternal("banyan/orphan/object"))
     }
 }
 
@@ -156,7 +156,7 @@ final class SpotlightPolicyTests: XCTestCase {
             .skip(.hiddenOrSystemPath))
         XCTAssertEqual(
             SpotlightPolicy.evaluate(
-                normalizedPath: "\u{1}agentfs/orphan/x", sizeBytes: 10, isDirectory: false, sample: nil),
+                normalizedPath: "\u{1}banyan/orphan/x", sizeBytes: 10, isDirectory: false, sample: nil),
             .skip(.internalObject))
         XCTAssertEqual(
             SpotlightPolicy.evaluate(
@@ -225,17 +225,17 @@ final class PosixDirectoryMarkerTests: XCTestCase {
     func testMarkerClassificationMatchesFUSEValues() {
         // Wire values mirror POSIX_DIR_ATTR handling in src/fuse.rs:
         // exact, case-sensitive match on "dir" only.
-        XCTAssertTrue(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "dir"]))
-        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "symlink"]))
-        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "fifo"]))
-        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["agentfs.posix.type": "DIR"]))
+        XCTAssertTrue(PosixObjectMarker.isDirectory(attrs: ["banyan.posix.type": "dir"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["banyan.posix.type": "symlink"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["banyan.posix.type": "fifo"]))
+        XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: ["banyan.posix.type": "DIR"]))
         XCTAssertFalse(PosixObjectMarker.isDirectory(attrs: [:]))
     }
 
     func testEntryAndAttributesExposeMarker() {
         let marker = WorldlineEntry(
             path: "notes", objectID: 9, size: 0, modifiedTx: 2,
-            attrs: ["agentfs.posix.type": "dir"])
+            attrs: ["banyan.posix.type": "dir"])
         XCTAssertTrue(marker.isDirectoryMarker)
 
         // Default attrs keeps pre-existing entry constructions valid and
@@ -246,18 +246,18 @@ final class PosixDirectoryMarkerTests: XCTestCase {
 
         let attrs = WorldlineAttributes(
             path: "notes", objectID: 9, size: 0, createdTx: 1, modifiedTx: 2,
-            attrs: ["agentfs.posix.type": "dir"])
+            attrs: ["banyan.posix.type": "dir"])
         XCTAssertTrue(attrs.isDirectoryMarker)
     }
 
     func testDecodeListCarriesMarkerAttrs() throws {
-        // `ls --json` emits every AgentFS object, including the empty
+        // `ls --json` emits every Banyan object, including the empty
         // directory-marker objects the Linux FUSE mount creates; the
         // projection must not drop their attrs (that is what made empty
         // directories surface as files in Finder).
         let json = """
         [{"path":"notes","object":9,"size":0,"chunk_count":0,
-          "attrs":{"agentfs.posix.type":"dir"},"provenance":[],"created_tx":1,"modified_tx":2},
+          "attrs":{"banyan.posix.type":"dir"},"provenance":[],"created_tx":1,"modified_tx":2},
          {"path":"notes/readme.txt","object":10,"size":5,"chunk_count":1,
           "attrs":{},"provenance":[],"created_tx":1,"modified_tx":2}]
         """
@@ -289,13 +289,13 @@ final class PosixXattrTests: XCTestCase {
     }
 
     func testStorageKeysUseLinuxFusEPrefix() {
-        XCTAssertEqual(PosixXattr.storageKey(forName: "note"), "agentfs.xattr.user.note")
-        XCTAssertEqual(PosixXattr.name(forStorageKey: "agentfs.xattr.user.note"), "note")
-        XCTAssertEqual(PosixXattr.storageKey(forName: "com.apple.test"), "agentfs.xattr.user.com.apple.test")
+        XCTAssertEqual(PosixXattr.storageKey(forName: "note"), "banyan.xattr.user.note")
+        XCTAssertEqual(PosixXattr.name(forStorageKey: "banyan.xattr.user.note"), "note")
+        XCTAssertEqual(PosixXattr.storageKey(forName: "com.apple.test"), "banyan.xattr.user.com.apple.test")
         XCTAssertNil(PosixXattr.storageKey(forName: ""))
-        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.xattr."))
-        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.xattr.trusted.note"))
-        XCTAssertNil(PosixXattr.name(forStorageKey: "agentfs.posix.type"))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "banyan.xattr."))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "banyan.xattr.trusted.note"))
+        XCTAssertNil(PosixXattr.name(forStorageKey: "banyan.posix.type"))
     }
 }
 
@@ -345,7 +345,7 @@ final class AfsCLICommandTests: XCTestCase {
     }
 
     func testDecodeListMatchesFileInfoJSON() throws {
-        // Field names mirror `FileInfo` in agentfs/src/types.rs.
+        // Field names mirror `FileInfo` in banyan/src/types.rs.
         let json = """
         [{"path":"notes/a.txt","object":7,"size":42,"chunk_count":1,
           "attrs":{},"provenance":[],"created_tx":1,"modified_tx":3}]
@@ -410,7 +410,7 @@ final class DirectoryEnumerationTests: XCTestCase {
             [entry("renamed.txt", objectID: 7, size: 3, modifiedTx: 2)], // renamed
             [entry("a.txt", objectID: 7, size: 4, modifiedTx: 2)], // resized
             [entry("a.txt", objectID: 7, size: 3, modifiedTx: 3)], // rewritten same size
-            [entry("a.txt", objectID: 7, size: 3, modifiedTx: 2, attrs: ["agentfs.posix.mode": "600"])],
+            [entry("a.txt", objectID: 7, size: 3, modifiedTx: 2, attrs: ["banyan.posix.mode": "600"])],
             [entry("a.txt", objectID: 11, size: 3, modifiedTx: 2)], // replaced object
         ]
         for variant in variants {

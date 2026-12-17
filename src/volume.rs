@@ -17,11 +17,11 @@ pub use limits::BranchLimits;
 const PRUNE_WATERMARK_FILE: &str = "prune.watermark";
 
 /// Journal segments rotate after exceeding this size (override for tests
-/// via AGENTFS_JOURNAL_SEGMENT_BYTES).
+/// via BANYAN_JOURNAL_SEGMENT_BYTES).
 const DEFAULT_JOURNAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 fn journal_segment_max_bytes() -> u64 {
-    std::env::var("AGENTFS_JOURNAL_SEGMENT_BYTES")
+    std::env::var("BANYAN_JOURNAL_SEGMENT_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value >= 1024)
@@ -33,25 +33,25 @@ fn journal_segment_max_bytes() -> u64 {
 /// (each entry is at most `WAL_MAX_INLINE` stored bytes).
 const WAL_BACKFILL_HIGH_WATER: usize = 256;
 
-/// Crash-point injection (env-gated, test-only): when `AGENTFS_VOLUME_FAULT`
+/// Crash-point injection (env-gated, test-only): when `BANYAN_VOLUME_FAULT`
 /// equals `point` the process exits 137 as if kill -9 landed at that exact
 /// durable boundary, leaving whatever partial on-disk state a real crash
 /// would leave. Off by default and unreachable in normal operation — the
 /// variable must be set explicitly, and only tests set it.
 fn volume_fault(point: &str) {
-    if std::env::var("AGENTFS_VOLUME_FAULT").ok().as_deref() == Some(point) {
+    if std::env::var("BANYAN_VOLUME_FAULT").ok().as_deref() == Some(point) {
         std::process::exit(137);
     }
 }
 
 /// Counted variant for loops: dies on the `count`-th invocation when armed,
 /// so a crash can land at an exact position inside a replay scan.
-/// `AGENTFS_VOLUME_FAULT_N` selects the invocation; default never fires.
+/// `BANYAN_VOLUME_FAULT_N` selects the invocation; default never fires.
 fn volume_fault_after(point: &str, count: u64) {
-    if std::env::var("AGENTFS_VOLUME_FAULT").ok().as_deref() != Some(point) {
+    if std::env::var("BANYAN_VOLUME_FAULT").ok().as_deref() != Some(point) {
         return;
     }
-    let target = std::env::var("AGENTFS_VOLUME_FAULT_N")
+    let target = std::env::var("BANYAN_VOLUME_FAULT_N")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(u64::MAX);
@@ -61,16 +61,16 @@ fn volume_fault_after(point: &str, count: u64) {
 }
 
 /// Non-fatal fsync injection (env-gated, test-only): when
-/// `AGENTFS_SYNC_FAULT` equals `kind` ("slab" or "journal"), the
-/// `AGENTFS_SYNC_FAULT_N`-th matching fdatasync (default 1) returns an
+/// `BANYAN_SYNC_FAULT` equals `kind` ("slab" or "journal"), the
+/// `BANYAN_SYNC_FAULT_N`-th matching fdatasync (default 1) returns an
 /// injected I/O error instead of reaching the kernel. Unlike
 /// `volume_fault` the process survives, so tests can exercise the
 /// error-and-continue paths a real fsync failure produces.
 fn injected_sync_fault(kind: &str, count: &std::sync::atomic::AtomicU64) -> Option<std::io::Error> {
-    if std::env::var("AGENTFS_SYNC_FAULT").ok().as_deref() != Some(kind) {
+    if std::env::var("BANYAN_SYNC_FAULT").ok().as_deref() != Some(kind) {
         return None;
     }
-    let target = std::env::var("AGENTFS_SYNC_FAULT_N")
+    let target = std::env::var("BANYAN_SYNC_FAULT_N")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(1)
@@ -130,16 +130,16 @@ use std::time::Instant;
 
 const VOLUME_FILE: &str = "VOLUME";
 /// Failover fence marker written into a superseded primary's directory by
-/// `afs failover-ssh` after the replica set has been epoch-fenced. A
+/// `banyan failover-ssh` after the replica set has been epoch-fenced. A
 /// writable open refuses while it exists, so the zombie copy cannot keep
 /// accepting local writes under the illusion that it still owns the set;
 /// read-only opens (inspect/recovery) remain available. Removing it is an
 /// explicit operator decision that the copy may serve again.
 pub const REPLICATION_FENCED_FILE: &str = "replication.fenced";
 pub const VOLUME_ID_FILE: &str = "volume.id";
-const VOLUME_ID_PREFIX: &str = "agentfs-volume-id-v1:";
+const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
-const VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
+const VOLUME_MAGIC: &[u8] = b"banyan-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 2;
 
@@ -780,7 +780,7 @@ fn digest_file_map(hasher: &mut blake3::Hasher, files: &OrdMap<String, FileMeta>
 /// exact replicated state even when head file bytes happen to be equal.
 fn canonical_state_digest(state: &State) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"agentfs-state-digest-v1\0");
+    hasher.update(b"banyan-state-digest-v1\0");
     digest_u64(&mut hasher, state.last_tx);
     digest_u64(&mut hasher, state.next_object);
     digest_u64(&mut hasher, state.worldlines.len() as u64);
@@ -1998,7 +1998,7 @@ impl Volume {
 
     /// Create a hard link by sharing one object identity across two paths.
     ///
-    /// AgentFS file bytes remain immutable and copy-on-write. Subsequent writes,
+    /// Banyan file bytes remain immutable and copy-on-write. Subsequent writes,
     /// truncations, and metadata updates through any link are propagated to every
     /// link in the same worldline in the same atomic commit, preserving POSIX
     /// shared-inode behavior without mutable chunks.
@@ -2045,7 +2045,7 @@ impl Volume {
 
     /// Atomically rename one object key and every descendant key beneath it.
     ///
-    /// AgentFS namespaces are flat, so POSIX directory rename is represented as one
+    /// Banyan namespaces are flat, so POSIX directory rename is represented as one
     /// atomic prefix rewrite. Immutable chunks are shared by the old and new metadata
     /// in the same transaction; no file bytes are copied.
     pub fn rename_prefix(&self, worldline: &str, from: &str, to: &str) -> Result<u64> {
@@ -2839,7 +2839,7 @@ impl Volume {
                     for file in prepared {
                         let directory = file
                             .attrs
-                            .get("agentfs.posix.type")
+                            .get("banyan.posix.type")
                             .is_some_and(|v| v == "dir");
                         let prefix = format!("{}/", file.path);
                         if world.files.contains_key(&file.path)
@@ -3069,7 +3069,7 @@ impl Volume {
         state.next_object = next_object;
         if timing {
             eprintln!(
-                "afs timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} record={record_elapsed:?} apply={apply_elapsed:?}"
+                "banyan timing: prepare={prepare_elapsed:?} append={append_elapsed:?} metadata={metadata_elapsed:?} journal={journal_elapsed:?} record={record_elapsed:?} apply={apply_elapsed:?}"
             );
         }
         Ok((tx, sync))
@@ -3485,7 +3485,7 @@ impl Volume {
                     })
                     .collect();
                 meta.provenance.push(crate::types::Provenance {
-                    kind: "agentfs.merge".into(),
+                    kind: "banyan.merge".into(),
                     reference: format!("{source}->{target}"),
                 });
                 meta.modified_tx = tx;
@@ -5111,7 +5111,7 @@ impl Volume {
             }
             (None, Some(destination)) => {
                 return Err(Error::InvalidInput(format!(
-                    "backup destination `{dest_display}` has lineage identity {destination}, but the source volume has no identity; run `afs adopt-volume-id` on the source after reconciling lineage before backing up"
+                    "backup destination `{dest_display}` has lineage identity {destination}, but the source volume has no identity; run `banyan adopt-volume-id` on the source after reconciling lineage before backing up"
                 )));
             }
             _ => {}
@@ -5463,7 +5463,7 @@ impl Volume {
     /// detection is size-based, so same-size replica corruption (which the
     /// size check cannot see) is repaired during the backup phase by a
     /// verification-guided heal (see `heal_destination`). The
-    /// destination is a fully openable AgentFS volume (including its
+    /// destination is a fully openable Banyan volume (including its
     /// `capability.key`, which must be protected like the source) that can
     /// serve reads immediately and be promoted by opening it writable
     /// after the source is quiesced.
@@ -5559,7 +5559,7 @@ impl Volume {
                 }
                 (None, Some(replica_id)) => {
                     return Err(Error::InvalidInput(format!(
-                        "replica `{}` has lineage identity {replica_id}, but the source volume has no identity; reconcile legacy lineage with `afs adopt-volume-id` before promotion",
+                        "replica `{}` has lineage identity {replica_id}, but the source volume has no identity; reconcile legacy lineage with `banyan adopt-volume-id` before promotion",
                         replica.display()
                     )));
                 }
@@ -7247,7 +7247,7 @@ impl Volume {
                 std::time::Duration::from_nanos(after.saturating_sub(before))
             };
             eprintln!(
-                "afs encode detail: calls={} probe={:?} full_compress={:?} random={:?} crypt={:?} setup={:?} total={:?}",
+                "banyan encode detail: calls={} probe={:?} full_compress={:?} random={:?} crypt={:?} setup={:?} total={:?}",
                 encode_after.6.saturating_sub(encode_before.6),
                 nanos(encode_after.0, encode_before.0),
                 nanos(encode_after.1, encode_before.1),
@@ -9219,7 +9219,7 @@ fn encrypted_chunks_present(
 }
 
 fn derive_encryption_key(capability_key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("agentfs volume chunk encryption v1", capability_key)
+    blake3::derive_key("banyan volume chunk encryption v1", capability_key)
 }
 
 fn load_encryption_keys(root: &Path, strict_sidecars: bool) -> Result<Vec<[u8; 32]>> {
@@ -9759,9 +9759,9 @@ mod tests {
 
     #[test]
     fn parallel_slab_body_without_magic_recovers_as_tail() {
-        if std::env::var_os("AGENTFS_PARALLEL_FAULT_CHILD").is_some() {
+        if std::env::var_os("BANYAN_PARALLEL_FAULT_CHILD").is_some() {
             let root = PathBuf::from(
-                std::env::var("AGENTFS_PARALLEL_FAULT_ROOT").expect("parallel fault root"),
+                std::env::var("BANYAN_PARALLEL_FAULT_ROOT").expect("parallel fault root"),
             );
             let volume = Volume::open(&root).expect("child open");
             let writes: Vec<WriteFile> = (0..8)
@@ -9799,9 +9799,9 @@ mod tests {
                 "--exact",
                 "--nocapture",
             ])
-            .env("AGENTFS_PARALLEL_FAULT_CHILD", "1")
-            .env("AGENTFS_PARALLEL_FAULT_ROOT", &root)
-            .env("AGENTFS_VOLUME_FAULT", "commit-parallel-slab-body-written")
+            .env("BANYAN_PARALLEL_FAULT_CHILD", "1")
+            .env("BANYAN_PARALLEL_FAULT_ROOT", &root)
+            .env("BANYAN_VOLUME_FAULT", "commit-parallel-slab-body-written")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()

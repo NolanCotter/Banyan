@@ -1,4 +1,4 @@
-use agentfs::{
+use banyan::{
     volume_identity_at, Capability, DiffKind, Durability, Error, MergePreference, QueryFilter,
     ReplicationCoordinator, Volume, WriteFile, WriteOptions, VOLUME_ID_FILE,
 };
@@ -57,7 +57,7 @@ fn copy_dir_recursive(source: &Path, destination: &Path) {
 
 #[test]
 fn immutable_v1_volume_fixture_remains_readable() {
-    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    const PAYLOAD: &[u8] = b"Banyan format v1 compatibility fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v1");
@@ -72,7 +72,7 @@ fn immutable_v1_volume_fixture_remains_readable() {
 
     assert_eq!(
         std::fs::read(root.join("VOLUME")).unwrap(),
-        b"agentfs-volume-v1\n"
+        b"banyan-volume-v1\n"
     );
     let volume = Volume::open(&root).expect("open v1 compatibility fixture");
     assert_eq!(volume.head_tx(), 1);
@@ -98,7 +98,7 @@ fn immutable_v1_volume_fixture_remains_readable() {
 
 #[test]
 fn immutable_v2_wal_fixture_remains_readable() {
-    const PAYLOAD: &[u8] = b"AgentFS N8 WAL format v2 fixture.\n";
+    const PAYLOAD: &[u8] = b"Banyan N8 WAL format v2 fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v2-wal");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume-v2-wal");
@@ -180,7 +180,7 @@ fn malformed_volume_identity_fails_closed() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");
     drop(volume);
-    std::fs::write(root.join(VOLUME_ID_FILE), b"agentfs-volume-id-v1:nothex\n").unwrap();
+    std::fs::write(root.join(VOLUME_ID_FILE), b"banyan-volume-id-v1:nothex\n").unwrap();
     assert!(Volume::open_read_only(&root).is_err());
     assert!(volume_identity_at(&root).is_err());
     std::fs::remove_file(root.join(VOLUME_ID_FILE)).unwrap();
@@ -285,7 +285,7 @@ fn promotion_refuses_cross_lineage_replica() {
     drop(other);
     std::fs::write(
         replica.join(VOLUME_ID_FILE),
-        format!("agentfs-volume-id-v1:{other_identity}\n"),
+        format!("banyan-volume-id-v1:{other_identity}\n"),
     )
     .unwrap();
     assert!(Volume::promote_replica(temp.path().join("volume"), &replica).is_err());
@@ -704,17 +704,17 @@ fn mixed_commit_rejects_conflicting_paths_before_writing() {
 fn dag_stages_overlay_and_flushes_one_atomic_batch() {
     let (_temp, volume) = new_volume();
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "hello".into(),
             text: Some("hello ".into()),
             hex: None,
         },
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "world".into(),
             text: Some("world".into()),
             hex: None,
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-a".into(),
             path: "scratch/a.txt".into(),
             worldline: None,
@@ -725,7 +725,7 @@ fn dag_stages_overlay_and_flushes_one_atomic_batch() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-b".into(),
             path: "scratch/b.txt".into(),
             worldline: None,
@@ -736,24 +736,24 @@ fn dag_stages_overlay_and_flushes_one_atomic_batch() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Read {
+        banyan::DagOp::Read {
             id: "read-a".into(),
             path: "scratch/a.txt".into(),
             worldline: None,
             depends_on: vec!["write-a".into()],
         },
-        agentfs::DagOp::Read {
+        banyan::DagOp::Read {
             id: "read-b".into(),
             path: "scratch/b.txt".into(),
             worldline: None,
             depends_on: vec!["write-b".into()],
         },
-        agentfs::DagOp::Concat {
+        banyan::DagOp::Concat {
             id: "combined".into(),
             inputs: vec!["read-a".into(), "read-b".into()],
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-output".into(),
             path: "out.txt".into(),
             worldline: None,
@@ -764,7 +764,7 @@ fn dag_stages_overlay_and_flushes_one_atomic_batch() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Delete {
+        banyan::DagOp::Delete {
             id: "delete-b".into(),
             path: "scratch/b.txt".into(),
             worldline: None,
@@ -773,7 +773,7 @@ fn dag_stages_overlay_and_flushes_one_atomic_batch() {
     ];
 
     let report =
-        agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+        banyan::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
     assert_eq!(report.transactions.len(), 1);
     assert_eq!(report.transactions[0].0, "main");
     assert_eq!(volume.get("main", "out.txt").expect("out"), b"hello world");
@@ -785,12 +785,12 @@ fn dag_stages_overlay_and_flushes_one_atomic_batch() {
 fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
     let (_temp, volume) = new_volume();
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "seed".into(),
             text: Some("seed".into()),
             hex: None,
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-seed".into(),
             path: "seed.txt".into(),
             worldline: None,
@@ -801,18 +801,18 @@ fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Fork {
+        banyan::DagOp::Fork {
             id: "fork-exp".into(),
             source: "main".into(),
             target: "exp".into(),
             depends_on: vec!["write-seed".into()],
         },
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "branch-data".into(),
             text: Some("branch".into()),
             hex: None,
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-branch".into(),
             path: "branch.txt".into(),
             worldline: Some("exp".into()),
@@ -823,7 +823,7 @@ fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
             provenance: Vec::new(),
             depends_on: vec!["fork-exp".into()],
         },
-        agentfs::DagOp::Merge {
+        banyan::DagOp::Merge {
             id: "merge-exp".into(),
             source: "exp".into(),
             target: "main".into(),
@@ -833,7 +833,7 @@ fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
     ];
 
     let report =
-        agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+        banyan::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
     assert!(report
         .transactions
         .iter()
@@ -849,7 +849,7 @@ fn dag_fork_is_a_write_barrier_and_merge_integrates_worldlines() {
 #[test]
 fn dag_rejects_unordered_writes_to_same_path() {
     let (_temp, volume) = new_volume();
-    let write = |id: &str| agentfs::DagOp::Write {
+    let write = |id: &str| banyan::DagOp::Write {
         id: id.into(),
         path: "same.txt".into(),
         worldline: None,
@@ -861,7 +861,7 @@ fn dag_rejects_unordered_writes_to_same_path() {
         depends_on: Vec::new(),
     };
     let operations = vec![write("one"), write("two")];
-    let error = agentfs::execute_dag(&volume, &operations, Default::default())
+    let error = banyan::execute_dag(&volume, &operations, Default::default())
         .expect_err("unordered write conflict");
     assert!(error.to_string().contains("without a dependency ordering"));
     assert!(volume.get("main", "same.txt").is_err());
@@ -874,13 +874,13 @@ fn dag_rejects_unordered_read_write_same_path() {
         .put("main", "same.txt", b"before".to_vec())
         .expect("put");
     let operations = vec![
-        agentfs::DagOp::Read {
+        banyan::DagOp::Read {
             id: "read".into(),
             path: "same.txt".into(),
             worldline: None,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write".into(),
             path: "same.txt".into(),
             worldline: None,
@@ -892,7 +892,7 @@ fn dag_rejects_unordered_read_write_same_path() {
             depends_on: Vec::new(),
         },
     ];
-    let error = agentfs::execute_dag(&volume, &operations, Default::default())
+    let error = banyan::execute_dag(&volume, &operations, Default::default())
         .expect_err("unordered read/write conflict");
     assert!(error.to_string().contains("without a dependency ordering"));
     assert_eq!(
@@ -912,7 +912,7 @@ fn commit_group_is_atomic_across_worldlines_and_replays() {
 
     assert!(volume
         .commit_group(vec![
-            agentfs::WorldlineBatch::new(
+            banyan::WorldlineBatch::new(
                 "main",
                 vec![WriteFile::new(
                     "main-write.txt",
@@ -920,19 +920,19 @@ fn commit_group_is_atomic_across_worldlines_and_replays() {
                 )],
                 Vec::new(),
             ),
-            agentfs::WorldlineBatch::new("branch", Vec::new(), vec!["missing.txt".into()],),
+            banyan::WorldlineBatch::new("branch", Vec::new(), vec!["missing.txt".into()],),
         ])
         .is_err());
     assert!(volume.get("main", "main-write.txt").is_err());
 
     let tx = volume
         .commit_group(vec![
-            agentfs::WorldlineBatch::new(
+            banyan::WorldlineBatch::new(
                 "main",
                 vec![WriteFile::new("main-write.txt", b"main".to_vec())],
                 Vec::new(),
             ),
-            agentfs::WorldlineBatch::new(
+            banyan::WorldlineBatch::new(
                 "branch",
                 vec![WriteFile::new("branch-write.txt", b"branch".to_vec())],
                 vec!["seed.txt".into()],
@@ -972,7 +972,7 @@ fn dag_multi_worldline_flush_uses_one_group_transaction() {
         .expect("seed");
     volume.fork("main", "branch").expect("fork");
     let operations = vec![
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-main".into(),
             path: "main.txt".into(),
             worldline: Some("main".into()),
@@ -983,7 +983,7 @@ fn dag_multi_worldline_flush_uses_one_group_transaction() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-branch".into(),
             path: "branch.txt".into(),
             worldline: Some("branch".into()),
@@ -995,7 +995,7 @@ fn dag_multi_worldline_flush_uses_one_group_transaction() {
             depends_on: Vec::new(),
         },
     ];
-    let report = agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    let report = banyan::execute_dag(&volume, &operations, Default::default()).expect("dag");
     assert_eq!(report.transactions.len(), 2);
     assert_eq!(report.transactions[0].1, report.transactions[1].1);
     assert_eq!(volume.get("main", "main.txt").expect("main"), b"main");
@@ -1013,7 +1013,7 @@ fn dag_query_sees_logical_overlay_state() {
         .expect("old");
 
     let operations = vec![
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-new".into(),
             path: "new.txt".into(),
             worldline: None,
@@ -1024,13 +1024,13 @@ fn dag_query_sees_logical_overlay_state() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Delete {
+        banyan::DagOp::Delete {
             id: "delete-old".into(),
             path: "old.txt".into(),
             worldline: None,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Query {
+        banyan::DagOp::Query {
             id: "query-overlay".into(),
             worldline: None,
             path_contains: Some(".txt".into()),
@@ -1041,7 +1041,7 @@ fn dag_query_sees_logical_overlay_state() {
             limit: None,
             depends_on: vec!["write-new".into(), "delete-old".into()],
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-query-result".into(),
             path: "query-result.txt".into(),
             worldline: None,
@@ -1054,7 +1054,7 @@ fn dag_query_sees_logical_overlay_state() {
         },
     ];
 
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("dag");
     assert_eq!(
         volume
             .get("main", "query-result.txt")
@@ -1072,39 +1072,39 @@ fn dag_query_sees_logical_overlay_state() {
 fn dag_computation_operators_are_deterministic() {
     let (_temp, volume) = new_volume();
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "input".into(),
             text: Some("abc".into()),
             hex: None,
         },
-        agentfs::DagOp::Replace {
+        banyan::DagOp::Replace {
             id: "replaced".into(),
             input: "input".into(),
             needle: "b".into(),
             replacement: "X".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Reverse {
+        banyan::DagOp::Reverse {
             id: "reversed".into(),
             input: "replaced".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::HexEncode {
+        banyan::DagOp::HexEncode {
             id: "encoded".into(),
             input: "input".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::HexDecode {
+        banyan::DagOp::HexDecode {
             id: "roundtrip".into(),
             input: "encoded".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Hash {
+        banyan::DagOp::Hash {
             id: "digest".into(),
             input: "input".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-reversed".into(),
             path: "reversed.bin".into(),
             worldline: None,
@@ -1115,7 +1115,7 @@ fn dag_computation_operators_are_deterministic() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-roundtrip".into(),
             path: "roundtrip.bin".into(),
             worldline: None,
@@ -1126,7 +1126,7 @@ fn dag_computation_operators_are_deterministic() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-digest".into(),
             path: "digest.bin".into(),
             worldline: None,
@@ -1138,7 +1138,7 @@ fn dag_computation_operators_are_deterministic() {
             depends_on: Vec::new(),
         },
     ];
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("dag");
     assert_eq!(
         volume.get("main", "reversed.bin").expect("reversed"),
         b"cXa"
@@ -1172,7 +1172,7 @@ fn garbage_collection_reclaims_dead_chunks_and_preserves_live_data() {
     assert_eq!(volume.stats("main").expect("stats").unique_chunks, 2);
 
     let report = volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             reclaim_history: true,
             ..Default::default()
         })
@@ -1246,7 +1246,7 @@ fn gc_repacks_victim_chunks_in_logical_file_order() {
     write_revision(2);
 
     let report = volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             reclaim_history: true,
             ..Default::default()
         })
@@ -1278,7 +1278,7 @@ fn scoped_volume_enforces_worldline_capabilities() {
         .expect("put");
 
     let read_only = volume
-        .scope(agentfs::Capability::read_only("main"))
+        .scope(banyan::Capability::read_only("main"))
         .expect("read scope");
     assert_eq!(
         read_only.get("file.txt").expect("scoped read"),
@@ -1294,7 +1294,7 @@ fn scoped_volume_enforces_worldline_capabilities() {
     assert!(volume.get("main", "denied.txt").is_err());
 
     let write_only = volume
-        .scope(agentfs::Capability::none("main").with_write())
+        .scope(banyan::Capability::none("main").with_write())
         .expect("write scope");
     assert!(write_only.get("file.txt").is_err());
     write_only
@@ -1308,7 +1308,7 @@ fn scoped_volume_enforces_worldline_capabilities() {
         volume.get("main", "allowed.txt").expect("written"),
         b"allowed"
     );
-    assert!(volume.scope(agentfs::Capability::full("missing")).is_err());
+    assert!(volume.scope(banyan::Capability::full("missing")).is_err());
 }
 
 #[test]
@@ -1318,7 +1318,7 @@ fn scoped_fork_does_not_grant_target_worldline() {
         .put("main", "seed.txt", b"seed".to_vec())
         .expect("put");
     let scoped = volume
-        .scope(agentfs::Capability::full("main"))
+        .scope(banyan::Capability::full("main"))
         .expect("scope");
     scoped.fork("child").expect("scoped fork");
     assert!(volume.worldlines().contains(&"child".to_string()));
@@ -1333,15 +1333,15 @@ fn scoped_dag_defaults_to_capability_worldline_and_denies_escape() {
     let (_temp, volume) = new_volume();
     volume.fork("main", "agent").expect("fork");
     let scoped = volume
-        .scope(agentfs::Capability::full("agent"))
+        .scope(banyan::Capability::full("agent"))
         .expect("scope");
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "data".into(),
             text: Some("scoped".into()),
             hex: None,
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write".into(),
             path: "result.txt".into(),
             worldline: None,
@@ -1362,7 +1362,7 @@ fn scoped_dag_defaults_to_capability_worldline_and_denies_escape() {
     );
     assert!(volume.get("main", "result.txt").is_err());
 
-    let escape = vec![agentfs::DagOp::Write {
+    let escape = vec![banyan::DagOp::Write {
         id: "escape".into(),
         path: "escape.txt".into(),
         worldline: Some("main".into()),
@@ -1388,15 +1388,15 @@ fn scoped_read_capability_cannot_write_through_dag_wasm_effects() {
         )
         .unwrap();
     let scoped = volume
-        .scope(agentfs::Capability::read_only("main"))
+        .scope(banyan::Capability::read_only("main"))
         .expect("read-only scope");
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "input".into(),
             text: Some("go".into()),
             hex: None,
         },
-        agentfs::DagOp::Wasm {
+        banyan::DagOp::Wasm {
             id: "transform".into(),
             input: "input".into(),
             module: "modules/writer.wat".into(),
@@ -1460,12 +1460,12 @@ fn trigram_index_is_persistent_and_correct_across_reopen() {
 fn dag_writes_record_operation_provenance() {
     let (_temp, volume) = new_volume();
     let operations = vec![
-        agentfs::DagOp::Const {
+        banyan::DagOp::Const {
             id: "source".into(),
             text: Some("tracked".into()),
             hex: None,
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-output".into(),
             path: "tracked.txt".into(),
             worldline: None,
@@ -1477,16 +1477,16 @@ fn dag_writes_record_operation_provenance() {
             depends_on: Vec::new(),
         },
     ];
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("dag");
     let info = volume.stat("main", "tracked.txt").expect("stat");
     assert!(info
         .provenance
         .iter()
-        .any(|entry| { entry.kind == "agentfs.operation" && entry.reference == "write-output" }));
+        .any(|entry| { entry.kind == "banyan.operation" && entry.reference == "write-output" }));
     assert!(info
         .provenance
         .iter()
-        .any(|entry| { entry.kind == "agentfs.derived_from" && entry.reference == "source" }));
+        .any(|entry| { entry.kind == "banyan.derived_from" && entry.reference == "source" }));
 }
 
 #[test]
@@ -1532,8 +1532,8 @@ fn capability_tokens_roundtrip_and_reject_tampering_or_expiry() {
     assert_eq!(scoped.get("secret").expect("token read"), b"classified");
     assert!(matches!(
         scoped.put_batch_with_options(
-            vec![agentfs::WriteFile::new("x", b"x".to_vec())],
-            agentfs::WriteOptions::default(),
+            vec![banyan::WriteFile::new("x", b"x".to_vec())],
+            banyan::WriteOptions::default(),
         ),
         Err(Error::CapabilityDenied(_))
     ));
@@ -1568,21 +1568,21 @@ fn dag_execution_is_journaled_as_intent_metadata() {
     let (temp, volume) = new_volume();
     let root = temp.path().join("volume");
     volume.put("main", "input.txt", b"abc".to_vec()).unwrap();
-    let report = agentfs::execute_dag(
+    let report = banyan::execute_dag(
         &volume,
         &[
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "read".into(),
                 path: "input.txt".into(),
                 worldline: None,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Reverse {
+            banyan::DagOp::Reverse {
                 id: "reverse".into(),
                 input: "read".into(),
                 depends_on: vec![],
             },
-            agentfs::DagOp::Write {
+            banyan::DagOp::Write {
                 id: "write".into(),
                 path: "output.txt".into(),
                 input: Some("reverse".into()),
@@ -1594,7 +1594,7 @@ fn dag_execution_is_journaled_as_intent_metadata() {
                 depends_on: vec![],
             },
         ],
-        agentfs::WriteOptions::default(),
+        banyan::WriteOptions::default(),
     )
     .expect("execute dag");
 
@@ -1646,16 +1646,16 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
         .unwrap();
     volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
 
-    agentfs::execute_dag(
+    banyan::execute_dag(
         &volume,
         &[
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "input".into(),
                 path: "input.bin".into(),
                 worldline: None,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Wasm {
+            banyan::DagOp::Wasm {
                 id: "transform".into(),
                 input: "input".into(),
                 module: "modules/xor.wat".into(),
@@ -1670,7 +1670,7 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
                 tx: false,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Write {
+            banyan::DagOp::Write {
                 id: "write".into(),
                 path: "output.bin".into(),
                 worldline: None,
@@ -1682,7 +1682,7 @@ fn wasm_transform_executes_metered_sandboxed_compute() {
                 depends_on: vec![],
             },
         ],
-        agentfs::WriteOptions::default(),
+        banyan::WriteOptions::default(),
     )
     .expect("wasm dag");
 
@@ -1707,16 +1707,16 @@ fn wasm_transform_is_importless_and_fuel_limited() {
         .put("main", "modules/loop.wat", looping.as_bytes().to_vec())
         .unwrap();
     volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
-    let error = agentfs::execute_dag(
+    let error = banyan::execute_dag(
         &volume,
         &[
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "input".into(),
                 path: "input.bin".into(),
                 worldline: None,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Wasm {
+            banyan::DagOp::Wasm {
                 id: "transform".into(),
                 input: "input".into(),
                 module: "modules/loop.wat".into(),
@@ -1732,7 +1732,7 @@ fn wasm_transform_is_importless_and_fuel_limited() {
                 depends_on: vec![],
             },
         ],
-        agentfs::WriteOptions::default(),
+        banyan::WriteOptions::default(),
     )
     .expect_err("infinite loop must exhaust fuel");
     assert!(error.to_string().contains("sandboxed computation"));
@@ -1747,15 +1747,15 @@ fn streaming_batch_commits_multiple_readers_and_deletes_atomically() {
     let mut first_reader = std::io::Cursor::new(first.clone());
     let mut second_reader = std::io::Cursor::new(second.clone());
     let writes = vec![
-        agentfs::StreamingWrite::new("first.bin", &mut first_reader),
-        agentfs::StreamingWrite::new("second.bin", &mut second_reader),
+        banyan::StreamingWrite::new("first.bin", &mut first_reader),
+        banyan::StreamingWrite::new("second.bin", &mut second_reader),
     ];
     let tx = volume
         .commit_streaming_batch_with_options(
             "main",
             writes,
             vec!["delete-me".into()],
-            agentfs::WriteOptions::default(),
+            banyan::WriteOptions::default(),
         )
         .expect("streaming batch");
     assert_eq!(
@@ -1802,13 +1802,13 @@ fn wasm_compute_memo_is_persistent_and_derived() {
     volume.put("main", "input.bin", b"abc".to_vec()).unwrap();
     let ops = || {
         vec![
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "input".into(),
                 path: "input.bin".into(),
                 worldline: None,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Wasm {
+            banyan::DagOp::Wasm {
                 id: "transform".into(),
                 input: "input".into(),
                 module: "modules/xor.wat".into(),
@@ -1825,7 +1825,7 @@ fn wasm_compute_memo_is_persistent_and_derived() {
             },
         ]
     };
-    let first = agentfs::execute_dag(&volume, &ops(), agentfs::WriteOptions::default())
+    let first = banyan::execute_dag(&volume, &ops(), banyan::WriteOptions::default())
         .expect("first wasm execution");
     assert!(first
         .operations
@@ -1837,7 +1837,7 @@ fn wasm_compute_memo_is_persistent_and_derived() {
     drop(volume);
 
     let reopened = Volume::open(&root).expect("reopen");
-    let second = agentfs::execute_dag(&reopened, &ops(), agentfs::WriteOptions::default())
+    let second = banyan::execute_dag(&reopened, &ops(), banyan::WriteOptions::default())
         .expect("second wasm execution");
     assert!(second
         .operations
@@ -1877,7 +1877,7 @@ fn text_merge_combines_non_overlapping_line_edits() {
         .provenance;
     assert!(provenance
         .iter()
-        .any(|entry| entry.kind == "agentfs.merge" && entry.reference == "branch->main"));
+        .any(|entry| entry.kind == "banyan.merge" && entry.reference == "branch->main"));
 }
 
 #[test]
@@ -2081,7 +2081,7 @@ fn identifier_index_is_persistent_and_exact() {
     volume
         .put("main", "src/other.rs", b"fn beta() -> u64 { 1 }\n".to_vec())
         .unwrap();
-    let filter = agentfs::QueryFilter {
+    let filter = banyan::QueryFilter {
         identifier: Some("compute_alpha".into()),
         ..Default::default()
     };
@@ -2243,7 +2243,7 @@ fn garbage_collection_replaces_dead_only_active_slab_and_remains_writable() {
     volume.put("main", "dead.txt", b"dead".to_vec()).unwrap();
     volume.delete_batch("main", &["dead.txt".into()]).unwrap();
     let report = volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             reclaim_history: true,
             ..Default::default()
         })
@@ -2292,7 +2292,7 @@ fn write_range_fresh_creates_and_truncates_in_one_commit() {
 
     // Truncate-to-zero base: prior content beyond the write is gone,
     // object identity and unrelated attrs survive the fresh write.
-    let mut seeded = agentfs::WriteFile::new("seeded.bin", b"hello world".to_vec());
+    let mut seeded = banyan::WriteFile::new("seeded.bin", b"hello world".to_vec());
     seeded.attrs.insert("keep".to_string(), "yes".to_string());
     let seed_tx = volume.put_batch("main", vec![seeded]).unwrap();
     let seeded_before = volume.stat("main", "seeded.bin").unwrap();
@@ -2431,10 +2431,10 @@ fn rename_preserves_replaced_target_at_orphan_atomically() {
         )
         .unwrap();
     volume
-        .rename_prefix_with_target_orphan("main", "source", "target", Some("\u{1}agentfs/orphan/1"))
+        .rename_prefix_with_target_orphan("main", "source", "target", Some("\u{1}banyan/orphan/1"))
         .unwrap();
     assert_eq!(volume.get("main", "target").unwrap(), b"new");
-    assert_eq!(volume.get("main", "\u{1}agentfs/orphan/1").unwrap(), b"old");
+    assert_eq!(volume.get("main", "\u{1}banyan/orphan/1").unwrap(), b"old");
     assert!(matches!(
         volume.get("main", "source"),
         Err(Error::FileNotFound(_, _))
@@ -2578,7 +2578,7 @@ fn update_file_attrs_commits_without_rewriting_content() {
     let (_temp, volume) = new_volume();
     volume.put("main", "file", b"content".to_vec()).unwrap();
     let mut changes = std::collections::BTreeMap::new();
-    changes.insert("agentfs.posix.mode".to_string(), Some("600".to_string()));
+    changes.insert("banyan.posix.mode".to_string(), Some("600".to_string()));
     changes.insert("user.note".to_string(), Some("6869".to_string()));
     volume.update_file_attrs("main", "file", changes).unwrap();
     let info = volume
@@ -2587,7 +2587,7 @@ fn update_file_attrs_commits_without_rewriting_content() {
         .into_iter()
         .find(|file| file.path == "file")
         .unwrap();
-    assert_eq!(info.attrs.get("agentfs.posix.mode").unwrap(), "600");
+    assert_eq!(info.attrs.get("banyan.posix.mode").unwrap(), "600");
     assert_eq!(volume.get("main", "file").unwrap(), b"content");
 }
 
@@ -2608,7 +2608,7 @@ fn hard_links_share_copy_on_write_object_updates_atomically() {
     assert_eq!(volume.get("main", "linked").unwrap(), b"AFT");
 
     let mut changes = std::collections::BTreeMap::new();
-    changes.insert("agentfs.posix.mode".to_string(), Some("600".to_string()));
+    changes.insert("banyan.posix.mode".to_string(), Some("600".to_string()));
     volume.update_file_attrs("main", "linked", changes).unwrap();
     for path in ["original", "linked"] {
         let info = volume
@@ -2617,7 +2617,7 @@ fn hard_links_share_copy_on_write_object_updates_atomically() {
             .into_iter()
             .find(|file| file.path == path)
             .unwrap();
-        assert_eq!(info.attrs.get("agentfs.posix.mode").unwrap(), "600");
+        assert_eq!(info.attrs.get("banyan.posix.mode").unwrap(), "600");
     }
 
     drop(volume);
@@ -2647,7 +2647,7 @@ fn exchange_files_swaps_objects_atomically_and_replays() {
 
     assert!(matches!(
         volume.exchange_files("main", "a", "missing"),
-        Err(agentfs::Error::FileNotFound(_, _))
+        Err(banyan::Error::FileNotFound(_, _))
     ));
 
     drop(volume);
@@ -2695,7 +2695,7 @@ fn parse_soak_generation(payload: &[u8]) -> u64 {
 /// exactly one complete generation — never a torn or split batch.
 #[test]
 fn sigkill_during_atomic_batches_always_reopens_consistent() {
-    if let Some(child_root) = std::env::var_os("AGENTFS_SOAK_VOLUME") {
+    if let Some(child_root) = std::env::var_os("BANYAN_SOAK_VOLUME") {
         let volume = Volume::open(child_root).expect("child open");
         let mut announced = false;
         for generation in 1..100_000u64 {
@@ -2712,7 +2712,7 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
             }
             if !announced {
                 announced = true;
-                if let Ok(ready) = std::env::var("AGENTFS_SOAK_READY") {
+                if let Ok(ready) = std::env::var("BANYAN_SOAK_READY") {
                     let _ = std::fs::write(ready, b"ready");
                 }
             }
@@ -2748,9 +2748,9 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
                 "--exact",
                 "--nocapture",
             ])
-            .env("AGENTFS_SOAK_VOLUME", &root)
-            .env("AGENTFS_SOAK_CHILD", "1")
-            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
+            .env("BANYAN_SOAK_VOLUME", &root)
+            .env("BANYAN_SOAK_CHILD", "1")
+            .env("BANYAN_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2798,7 +2798,7 @@ fn sigkill_during_atomic_batches_always_reopens_consistent() {
     );
 }
 
-// ---- named durable-boundary crash matrix (AGENTFS_VOLUME_FAULT) ----
+// ---- named durable-boundary crash matrix (BANYAN_VOLUME_FAULT) ----
 //
 // A plain SIGKILL only models the power-cut outcome where every buffered
 // write survives (the page cache lives on). This matrix adds the missing
@@ -3855,14 +3855,14 @@ fn crash_apply_transform(root: &Path, case: &CrashCase, pre: &BTreeMap<PathBuf, 
 }
 
 fn volume_fault_child_body() -> ! {
-    let root = PathBuf::from(std::env::var("AGENTFS_FAULT_ROOT").expect("fault root"));
-    let op = std::env::var("AGENTFS_FAULT_OP").expect("fault op");
+    let root = PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").expect("fault root"));
+    let op = std::env::var("BANYAN_FAULT_OP").expect("fault op");
     let volume = Volume::open(&root).expect("child open");
     match op.as_str() {
         "commit" => {
             // `inflight.bin` carries the verdict; the extra files only
             // inflate the journal frame so rotation cases cross the small
-            // AGENTFS_JOURNAL_SEGMENT_BYTES floor.
+            // BANYAN_JOURNAL_SEGMENT_BYTES floor.
             let mut writes = vec![WriteFile::new("inflight.bin", crash_inflight_payload())];
             for index in 0..40 {
                 writes.push(WriteFile::new(
@@ -3874,10 +3874,10 @@ fn volume_fault_child_body() -> ! {
         }
         "commit-stream" => {
             let mut payload = std::io::Cursor::new(crash_inflight_payload());
-            let writes = vec![agentfs::StreamingWrite::new("inflight.bin", &mut payload)];
+            let writes = vec![banyan::StreamingWrite::new("inflight.bin", &mut payload)];
             volume
                 .commit_streaming_group_with_options(
-                    vec![agentfs::StreamingWorldlineBatch::new(
+                    vec![banyan::StreamingWorldlineBatch::new(
                         "main",
                         writes,
                         Vec::new(),
@@ -3908,10 +3908,10 @@ fn volume_fault_child_body() -> ! {
                 .put("main", "garbage.bin", b"gc-live-v2-payload".to_vec())
                 .expect("gc v2 put");
             volume
-                .collect_garbage_with_options(agentfs::GcOptions {
+                .collect_garbage_with_options(banyan::GcOptions {
                     force: true,
                     reclaim_history: true,
-                    ..agentfs::GcOptions::default()
+                    ..banyan::GcOptions::default()
                 })
                 .expect("child gc");
         }
@@ -4012,17 +4012,17 @@ fn run_crash_case(case: &CrashCase) {
         let mut command = std::process::Command::new(std::env::current_exe().expect("current exe"));
         command
             .args(["volume_crash_boundary_matrix", "--exact", "--nocapture"])
-            .env("AGENTFS_FAULT_CHILD", "1")
-            .env("AGENTFS_FAULT_ROOT", &root)
-            .env("AGENTFS_FAULT_OP", case.op)
-            .env("AGENTFS_VOLUME_FAULT", case.point)
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", &root)
+            .env("BANYAN_FAULT_OP", case.op)
+            .env("BANYAN_VOLUME_FAULT", case.point)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         if case.rotate_journal {
-            command.env("AGENTFS_JOURNAL_SEGMENT_BYTES", "1024");
+            command.env("BANYAN_JOURNAL_SEGMENT_BYTES", "1024");
         }
         if case.fault_n > 0 {
-            command.env("AGENTFS_VOLUME_FAULT_N", case.fault_n.to_string());
+            command.env("BANYAN_VOLUME_FAULT_N", case.fault_n.to_string());
         }
         let output = command.output().expect("spawn faulted child");
         assert_eq!(
@@ -4208,7 +4208,7 @@ fn run_crash_case(case: &CrashCase) {
 
 #[test]
 fn volume_crash_boundary_matrix() {
-    if std::env::var_os("AGENTFS_FAULT_CHILD").is_some() {
+    if std::env::var_os("BANYAN_FAULT_CHILD").is_some() {
         volume_fault_child_body();
     }
     for case in CRASH_CASES {
@@ -4260,14 +4260,14 @@ fn streaming_group_commit_is_atomic_across_worldlines() {
     let tx = volume
         .commit_streaming_group_with_options(
             vec![
-                agentfs::StreamingWorldlineBatch::new(
+                banyan::StreamingWorldlineBatch::new(
                     "main",
-                    vec![agentfs::StreamingWrite::new("streamed", &mut a)],
+                    vec![banyan::StreamingWrite::new("streamed", &mut a)],
                     vec![],
                 ),
-                agentfs::StreamingWorldlineBatch::new(
+                banyan::StreamingWorldlineBatch::new(
                     "side",
-                    vec![agentfs::StreamingWrite::new("streamed", &mut b)],
+                    vec![banyan::StreamingWrite::new("streamed", &mut b)],
                     vec!["keep".to_string()],
                 ),
             ],
@@ -4284,12 +4284,12 @@ fn streaming_group_commit_is_atomic_across_worldlines() {
     let mut c = std::io::Cursor::new(b"must-not-land".to_vec());
     let result = volume.commit_streaming_group_with_options(
         vec![
-            agentfs::StreamingWorldlineBatch::new(
+            banyan::StreamingWorldlineBatch::new(
                 "main",
-                vec![agentfs::StreamingWrite::new("streamed", &mut c)],
+                vec![banyan::StreamingWrite::new("streamed", &mut c)],
                 vec![],
             ),
-            agentfs::StreamingWorldlineBatch::new(
+            banyan::StreamingWorldlineBatch::new(
                 "side",
                 vec![],
                 vec!["does-not-exist".to_string()],
@@ -4314,30 +4314,30 @@ fn dag_large_values_spool_and_stream_to_writes() {
     volume.put("main", "big", big.clone()).unwrap();
 
     let operations = vec![
-        agentfs::DagOp::Read {
+        banyan::DagOp::Read {
             id: "read-big".into(),
             path: "big".into(),
             worldline: None,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Slice {
+        banyan::DagOp::Slice {
             id: "slice".into(),
             input: "read-big".into(),
             offset: 1000,
             len: 500_000,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Concat {
+        banyan::DagOp::Concat {
             id: "doubled".into(),
             inputs: vec!["slice".into(), "slice".into()],
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Hash {
+        banyan::DagOp::Hash {
             id: "hash".into(),
             input: "doubled".into(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-doubled".into(),
             path: "doubled".into(),
             worldline: None,
@@ -4348,7 +4348,7 @@ fn dag_large_values_spool_and_stream_to_writes() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Write {
+        banyan::DagOp::Write {
             id: "write-copy".into(),
             path: "copy".into(),
             worldline: None,
@@ -4360,7 +4360,7 @@ fn dag_large_values_spool_and_stream_to_writes() {
             depends_on: Vec::new(),
         },
     ];
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
 
     let mut expected = big[1000..501_000].to_vec();
     expected.extend_from_slice(&big[1000..501_000]);
@@ -4376,7 +4376,7 @@ fn dag_streaming_replace_hex_and_reverse_on_large_values() {
         .put("main", "text", text.as_bytes().to_vec())
         .unwrap();
 
-    let write = |id: &str, path: &str, input: &str| agentfs::DagOp::Write {
+    let write = |id: &str, path: &str, input: &str| banyan::DagOp::Write {
         id: id.into(),
         path: path.into(),
         worldline: None,
@@ -4388,13 +4388,13 @@ fn dag_streaming_replace_hex_and_reverse_on_large_values() {
         depends_on: Vec::new(),
     };
     let operations = vec![
-        agentfs::DagOp::Read {
+        banyan::DagOp::Read {
             id: "read-text".into(),
             path: "text".into(),
             worldline: None,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::Replace {
+        banyan::DagOp::Replace {
             id: "replaced".into(),
             input: "read-text".into(),
             needle: "abcd".into(),
@@ -4402,33 +4402,33 @@ fn dag_streaming_replace_hex_and_reverse_on_large_values() {
             depends_on: Vec::new(),
         },
         write("write-replaced", "replaced", "replaced"),
-        agentfs::DagOp::Slice {
+        banyan::DagOp::Slice {
             id: "slice".into(),
             input: "read-text".into(),
             offset: 3,
             len: 100_003,
             depends_on: Vec::new(),
         },
-        agentfs::DagOp::HexEncode {
+        banyan::DagOp::HexEncode {
             id: "hex".into(),
             input: "slice".into(),
             depends_on: Vec::new(),
         },
         write("write-hex", "hex", "hex"),
-        agentfs::DagOp::Reverse {
+        banyan::DagOp::Reverse {
             id: "reversed".into(),
             input: "slice".into(),
             depends_on: Vec::new(),
         },
         write("write-reversed", "reversed", "reversed"),
-        agentfs::DagOp::HexDecode {
+        banyan::DagOp::HexDecode {
             id: "roundtrip".into(),
             input: "hex".into(),
             depends_on: Vec::new(),
         },
         write("write-roundtrip", "roundtrip", "roundtrip"),
     ];
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("execute dag");
 
     let replaced = volume.get("main", "replaced").unwrap();
     let expected_replaced = "xy".repeat(512 * 1024).into_bytes();
@@ -4470,7 +4470,7 @@ fn gc_defers_mostly_live_slabs_until_forced() {
 
     // The single slab is ~90% live: default grading defers it.
     let report = volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             reclaim_history: true,
             ..Default::default()
         })
@@ -4486,7 +4486,7 @@ fn gc_defers_mostly_live_slabs_until_forced() {
 
     // Forced collection reclaims regardless of grading.
     let report = volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             force: true,
             reclaim_history: true,
             ..Default::default()
@@ -4576,7 +4576,7 @@ fn chunks_compress_at_rest_and_roundtrip() {
     // GC copies compressed chunks forward correctly.
     volume.delete_batch("main", &["rand".to_string()]).unwrap();
     volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             force: true,
             reclaim_history: true,
             ..Default::default()
@@ -4705,12 +4705,12 @@ fn corrupt_manifest_falls_back_to_journal_replay() {
 /// transaction head, and accept new DAG work.
 #[test]
 fn sigkill_during_dag_execution_keeps_history_consistent() {
-    if let Some(child_root) = std::env::var_os("AGENTFS_SOAK_DAG_VOLUME") {
+    if let Some(child_root) = std::env::var_os("BANYAN_SOAK_DAG_VOLUME") {
         let volume = Volume::open(child_root).expect("child open");
         for generation in 1..100_000u64 {
             let payload = String::from_utf8(soak_payload(generation)).unwrap();
             let operations = vec![
-                agentfs::DagOp::Write {
+                banyan::DagOp::Write {
                     id: "wa".into(),
                     path: "gen-a".into(),
                     worldline: None,
@@ -4721,7 +4721,7 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
                     provenance: Vec::new(),
                     depends_on: Vec::new(),
                 },
-                agentfs::DagOp::Write {
+                banyan::DagOp::Write {
                     id: "wb".into(),
                     path: "gen-b".into(),
                     worldline: None,
@@ -4733,11 +4733,11 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
                     depends_on: Vec::new(),
                 },
             ];
-            if agentfs::execute_dag(&volume, &operations, Default::default()).is_err() {
+            if banyan::execute_dag(&volume, &operations, Default::default()).is_err() {
                 std::process::exit(3);
             }
             if generation == 1 {
-                if let Ok(ready) = std::env::var("AGENTFS_SOAK_READY") {
+                if let Ok(ready) = std::env::var("BANYAN_SOAK_READY") {
                     let _ = std::fs::write(ready, b"ready");
                 }
             }
@@ -4771,9 +4771,9 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
                 "--exact",
                 "--nocapture",
             ])
-            .env("AGENTFS_SOAK_DAG_VOLUME", &root)
-            .env("AGENTFS_SOAK_CHILD", "1")
-            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
+            .env("BANYAN_SOAK_DAG_VOLUME", &root)
+            .env("BANYAN_SOAK_CHILD", "1")
+            .env("BANYAN_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -4807,7 +4807,7 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
 
         // The recovered volume accepts new DAG work.
         let payload = String::from_utf8(soak_payload(999)).unwrap();
-        let operations = vec![agentfs::DagOp::Write {
+        let operations = vec![banyan::DagOp::Write {
             id: "after".into(),
             path: "gen-a".into(),
             worldline: None,
@@ -4818,7 +4818,7 @@ fn sigkill_during_dag_execution_keeps_history_consistent() {
             provenance: Vec::new(),
             depends_on: Vec::new(),
         }];
-        agentfs::execute_dag(&volume, &operations, Default::default()).expect("dag after kill");
+        banyan::execute_dag(&volume, &operations, Default::default()).expect("dag after kill");
         round += 1;
     }
     assert!(
@@ -4844,12 +4844,12 @@ fn long_soak_survives_repeated_sigkill_rounds() {
         let (test_name, env_key) = if use_dag {
             (
                 "sigkill_during_dag_execution_keeps_history_consistent",
-                "AGENTFS_SOAK_DAG_VOLUME",
+                "BANYAN_SOAK_DAG_VOLUME",
             )
         } else {
             (
                 "sigkill_during_atomic_batches_always_reopens_consistent",
-                "AGENTFS_SOAK_VOLUME",
+                "BANYAN_SOAK_VOLUME",
             )
         };
         let temp = tempfile::tempdir().expect("tempdir");
@@ -4870,8 +4870,8 @@ fn long_soak_survives_repeated_sigkill_rounds() {
         let mut child = std::process::Command::new(&exe)
             .args([test_name, "--exact", "--nocapture"])
             .env(env_key, &root)
-            .env("AGENTFS_SOAK_CHILD", "1")
-            .env("AGENTFS_SOAK_READY", temp.path().join("ready"))
+            .env("BANYAN_SOAK_CHILD", "1")
+            .env("BANYAN_SOAK_READY", temp.path().join("ready"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -4991,7 +4991,7 @@ fn merge_uses_dag_common_ancestor_across_interleaved_merges() {
 
 const READ_FILE_WAT: &str = r#"
 (module
-  (import "agentfs" "read_file" (func $read_file (param i32 i32 i32 i32) (result i32)))
+  (import "banyan" "read_file" (func $read_file (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 2048) "secret.txt")
   (func (export "alloc") (param i32) (result i32) (i32.const 1024))
@@ -5021,13 +5021,13 @@ fn wasm_effects_read_only_allowlisted_files() {
 
     let ops = |effects: Vec<String>| {
         vec![
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "input".into(),
                 path: "input.bin".into(),
                 worldline: None,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Wasm {
+            banyan::DagOp::Wasm {
                 id: "transform".into(),
                 input: "input".into(),
                 module: "modules/reader.wat".into(),
@@ -5042,7 +5042,7 @@ fn wasm_effects_read_only_allowlisted_files() {
                 tx: false,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Write {
+            banyan::DagOp::Write {
                 id: "write".into(),
                 path: "output.bin".into(),
                 worldline: None,
@@ -5057,7 +5057,7 @@ fn wasm_effects_read_only_allowlisted_files() {
     };
 
     // Allowlisted read succeeds and sees committed logical state.
-    agentfs::execute_dag(&volume, &ops(vec!["secret.txt".into()]), Default::default())
+    banyan::execute_dag(&volume, &ops(vec!["secret.txt".into()]), Default::default())
         .expect("effectful dag");
     assert_eq!(
         volume.get("main", "output.bin").unwrap(),
@@ -5065,17 +5065,17 @@ fn wasm_effects_read_only_allowlisted_files() {
     );
 
     // Without the effect declaration the import cannot be satisfied.
-    assert!(agentfs::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
+    assert!(banyan::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
 
     // A different allowlist entry does not cover secret.txt.
     assert!(
-        agentfs::execute_dag(&volume, &ops(vec!["input.bin".into()]), Default::default()).is_err()
+        banyan::execute_dag(&volume, &ops(vec!["input.bin".into()]), Default::default()).is_err()
     );
 }
 
 const WRITE_FILE_WAT: &str = r#"
 (module
-  (import "agentfs" "write_file" (func $write_file (param i32 i32 i32 i32) (result i32)))
+  (import "banyan" "write_file" (func $write_file (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 2048) "written-by-guest.txt")
   (data (i32.const 4096) "guest-payload-123")
@@ -5102,12 +5102,12 @@ fn wasm_write_effects_stage_into_overlay() {
 
     let ops = |write_effects: Vec<String>| {
         vec![
-            agentfs::DagOp::Const {
+            banyan::DagOp::Const {
                 id: "input".into(),
                 text: Some("go".into()),
                 hex: None,
             },
-            agentfs::DagOp::Wasm {
+            banyan::DagOp::Wasm {
                 id: "transform".into(),
                 input: "input".into(),
                 module: "modules/writer.wat".into(),
@@ -5122,13 +5122,13 @@ fn wasm_write_effects_stage_into_overlay() {
                 tx: false,
                 depends_on: vec![],
             },
-            agentfs::DagOp::Read {
+            banyan::DagOp::Read {
                 id: "read-back".into(),
                 path: "written-by-guest.txt".into(),
                 worldline: None,
                 depends_on: vec!["transform".into()],
             },
-            agentfs::DagOp::Write {
+            banyan::DagOp::Write {
                 id: "write".into(),
                 path: "output.txt".into(),
                 worldline: None,
@@ -5143,9 +5143,9 @@ fn wasm_write_effects_stage_into_overlay() {
     };
 
     // Undeclared write effect: the import cannot be satisfied.
-    assert!(agentfs::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
+    assert!(banyan::execute_dag(&volume, &ops(vec![]), Default::default()).is_err());
     // Wrong allowlist entry: guest write is denied at runtime.
-    assert!(agentfs::execute_dag(
+    assert!(banyan::execute_dag(
         &volume,
         &ops(vec!["somewhere-else.txt".into()]),
         Default::default()
@@ -5155,7 +5155,7 @@ fn wasm_write_effects_stage_into_overlay() {
 
     // Declared write effect: guest write stages into the overlay, is
     // visible to the dependent read, and commits with the graph flush.
-    agentfs::execute_dag(
+    banyan::execute_dag(
         &volume,
         &ops(vec!["written-by-guest.txt".into()]),
         Default::default(),
@@ -5174,7 +5174,7 @@ fn wasm_write_effects_stage_into_overlay() {
         .unwrap()
         .provenance;
     assert!(provenance.iter().any(
-        |entry| entry.kind == "agentfs.wasm_write" && entry.reference == "written-by-guest.txt"
+        |entry| entry.kind == "banyan.wasm_write" && entry.reference == "written-by-guest.txt"
     ));
 }
 
@@ -5190,7 +5190,7 @@ fn backup_prunes_obsolete_destination_slabs_after_verified_sync() {
     // GC on the source rewrites the slab, obsoleting the destination copy.
     volume.delete_batch("main", &["dead".to_string()]).unwrap();
     volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             force: true,
             reclaim_history: true,
             ..Default::default()
@@ -5374,9 +5374,9 @@ fn prune_journal_before_discards_covered_segments_safely() {
 
 #[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
-    std::env::set_var("AGENTFS_JOURNAL_SEGMENT_BYTES", "4096");
+    std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();
-    std::env::remove_var("AGENTFS_JOURNAL_SEGMENT_BYTES");
+    std::env::remove_var("BANYAN_JOURNAL_SEGMENT_BYTES");
     result.unwrap();
 }
 
@@ -5421,9 +5421,9 @@ fn journal_gap_inner() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn journal_rotates_at_segment_size_threshold() {
-    std::env::set_var("AGENTFS_JOURNAL_SEGMENT_BYTES", "4096");
+    std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_rotation_inner();
-    std::env::remove_var("AGENTFS_JOURNAL_SEGMENT_BYTES");
+    std::env::remove_var("BANYAN_JOURNAL_SEGMENT_BYTES");
     result.unwrap();
 }
 
@@ -5525,7 +5525,7 @@ fn streaming_query_matches_across_read_block_boundaries() {
     let hits = volume
         .query(
             "main",
-            agentfs::QueryFilter {
+            banyan::QueryFilter {
                 contains: Some(b"NEEDLEMARK".to_vec()),
                 ..Default::default()
             },
@@ -5549,7 +5549,7 @@ fn streaming_query_matches_across_read_block_boundaries() {
     let hits = volume
         .query(
             "main",
-            agentfs::QueryFilter {
+            banyan::QueryFilter {
                 contains: Some(b"aa".to_vec()),
                 ..Default::default()
             },
@@ -5564,7 +5564,7 @@ fn streaming_query_matches_across_read_block_boundaries() {
     let hits = volume
         .query(
             "main",
-            agentfs::QueryFilter {
+            banyan::QueryFilter {
                 identifier: Some("boundary_token_xyz".to_string()),
                 ..Default::default()
             },
@@ -5576,7 +5576,7 @@ fn streaming_query_matches_across_read_block_boundaries() {
     let hits = volume
         .query(
             "main",
-            agentfs::QueryFilter {
+            banyan::QueryFilter {
                 identifier: Some("boundary_token".to_string()),
                 ..Default::default()
             },
@@ -5587,7 +5587,7 @@ fn streaming_query_matches_across_read_block_boundaries() {
     let hits = volume
         .query(
             "main",
-            agentfs::QueryFilter {
+            banyan::QueryFilter {
                 identifier: Some("x".to_string()),
                 ..Default::default()
             },
@@ -5766,7 +5766,7 @@ fn gc_reclaim_history_frees_slabs_but_wal_history_survives_until_pruned() {
         .unwrap();
 
     volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             force: true,
             reclaim_history: true,
             ..Default::default()
@@ -5941,8 +5941,8 @@ fn import_export_round_trips_symlinks() {
             .args(args)
             .current_dir(temp.path())
             .status()
-            .expect("run afs");
-        assert!(status.success(), "afs {args:?} failed");
+            .expect("run banyan");
+        assert!(status.success(), "banyan {args:?} failed");
     };
     run(&["init", volume.to_str().unwrap()]);
     run(&[
@@ -6057,10 +6057,10 @@ fn cli_worldlines_and_export_overwrite_guard() {
             .args(args)
             .current_dir(temp.path())
             .output()
-            .expect("run afs");
+            .expect("run banyan");
         assert!(
             result.status.success(),
-            "afs {args:?} failed: {}",
+            "banyan {args:?} failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
         String::from_utf8_lossy(&result.stdout).into_owned()
@@ -6102,7 +6102,7 @@ fn cli_worldlines_and_export_overwrite_guard() {
         ])
         .current_dir(temp.path())
         .output()
-        .expect("run afs export again");
+        .expect("run banyan export again");
     assert!(
         !again.status.success(),
         "export must refuse to overwrite without --force"
@@ -6213,12 +6213,12 @@ fn dag_slice_out_of_range_errors_without_panicking() {
     let (_temp, volume) = new_volume();
     for (offset, len) in [(2u64, u64::MAX), (3, 1), (u64::MAX, 1)] {
         let operations = vec![
-            agentfs::DagOp::Const {
+            banyan::DagOp::Const {
                 id: "src".into(),
                 text: Some("abc".into()),
                 hex: None,
             },
-            agentfs::DagOp::Slice {
+            banyan::DagOp::Slice {
                 id: "bad".into(),
                 input: "src".into(),
                 offset,
@@ -6227,7 +6227,7 @@ fn dag_slice_out_of_range_errors_without_panicking() {
             },
         ];
         assert!(
-            agentfs::execute_dag(&volume, &operations, Default::default()).is_err(),
+            banyan::execute_dag(&volume, &operations, Default::default()).is_err(),
             "slice [{offset}, +{len}) on a 3-byte value must error, not panic"
         );
     }
@@ -6237,46 +6237,46 @@ fn dag_slice_out_of_range_errors_without_panicking() {
 fn dag_hex_literal_rejects_multibyte_without_panicking() {
     let (_temp, volume) = new_volume();
     for hex in ["€a", "éé", "zz", "abc"] {
-        let operations = vec![agentfs::DagOp::Const {
+        let operations = vec![banyan::DagOp::Const {
             id: "bad-hex".into(),
             text: None,
             hex: Some(hex.into()),
         }];
         assert!(
-            agentfs::execute_dag(&volume, &operations, Default::default()).is_err(),
+            banyan::execute_dag(&volume, &operations, Default::default()).is_err(),
             "hex literal {hex:?} must error, not panic"
         );
     }
 
-    let operations = vec![agentfs::DagOp::Const {
+    let operations = vec![banyan::DagOp::Const {
         id: "good-hex".into(),
         text: None,
         hex: Some("00ff41".into()),
     }];
-    agentfs::execute_dag(&volume, &operations, Default::default()).expect("valid hex executes");
+    banyan::execute_dag(&volume, &operations, Default::default()).expect("valid hex executes");
 }
 
 #[test]
 fn dag_rejects_oversized_graphs_before_execution() {
     let (_temp, volume) = new_volume();
 
-    let many: Vec<agentfs::DagOp> = (0..=100_000)
-        .map(|i| agentfs::DagOp::Const {
+    let many: Vec<banyan::DagOp> = (0..=100_000)
+        .map(|i| banyan::DagOp::Const {
             id: format!("op-{i}"),
             text: Some("x".into()),
             hex: None,
         })
         .collect();
-    let error = agentfs::execute_dag(&volume, &many, Default::default())
+    let error = banyan::execute_dag(&volume, &many, Default::default())
         .expect_err("over-limit operation count must be rejected");
     assert!(error.to_string().contains("limit"), "{error}");
 
-    let huge = vec![agentfs::DagOp::Const {
+    let huge = vec![banyan::DagOp::Const {
         id: "huge".into(),
         text: Some("x".repeat(64 * 1024 * 1024 + 1)),
         hex: None,
     }];
-    let error = agentfs::execute_dag(&volume, &huge, Default::default())
+    let error = banyan::execute_dag(&volume, &huge, Default::default())
         .expect_err("over-limit graph size must be rejected");
     assert!(error.to_string().contains("limit"), "{error}");
 }
@@ -6286,7 +6286,7 @@ fn wasm_tx_effect_reads_current_transaction() {
     let (_temp, volume) = new_volume();
     volume.put("main", "seed", b"s".to_vec()).unwrap(); // tx 1
     let module = br#"(module
-      (import "agentfs" "tx" (func $tx (result i64)))
+      (import "banyan" "tx" (func $tx (result i64)))
       (memory (export "memory") 1)
       (func (export "alloc") (param i32) (result i32) (i32.const 16))
       (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
@@ -6297,15 +6297,15 @@ fn wasm_tx_effect_reads_current_transaction() {
     volume.put("main", "txmod.wat", module.to_vec()).unwrap(); // tx 2
 
     let run = |tx_enabled: bool| {
-        agentfs::execute_dag(
+        banyan::execute_dag(
             &volume,
             &[
-                agentfs::DagOp::Const {
+                banyan::DagOp::Const {
                     id: "in".into(),
                     text: Some(String::new()),
                     hex: None,
                 },
-                agentfs::DagOp::Wasm {
+                banyan::DagOp::Wasm {
                     id: "stamp".into(),
                     input: "in".into(),
                     module: "txmod.wat".into(),
@@ -6320,7 +6320,7 @@ fn wasm_tx_effect_reads_current_transaction() {
                     tx: tx_enabled,
                     depends_on: vec![],
                 },
-                agentfs::DagOp::Write {
+                banyan::DagOp::Write {
                     id: "write".into(),
                     path: "txout".into(),
                     worldline: None,
@@ -6332,7 +6332,7 @@ fn wasm_tx_effect_reads_current_transaction() {
                     depends_on: vec![],
                 },
             ],
-            agentfs::WriteOptions::default(),
+            banyan::WriteOptions::default(),
         )
     };
 
@@ -6364,7 +6364,7 @@ fn doctor_reports_history_refs_after_reclaim_gc() {
     assert!(clean.healthy);
 
     volume
-        .collect_garbage_with_options(agentfs::GcOptions {
+        .collect_garbage_with_options(banyan::GcOptions {
             force: true,
             reclaim_history: true,
             ..Default::default()
@@ -6479,7 +6479,7 @@ fn repair_removes_corrupt_derived_index_and_rebuilds() {
     assert!(!volume.doctor().unwrap().derived_indexes_ok);
 
     let report = volume
-        .repair_derived_state(agentfs::RepairOptions::default())
+        .repair_derived_state(banyan::RepairOptions::default())
         .unwrap();
     assert_eq!(report.removed_index_files, vec!["indexes/trigram.bin"]);
     assert!(volume.doctor().unwrap().derived_indexes_ok);
@@ -6487,7 +6487,7 @@ fn repair_removes_corrupt_derived_index_and_rebuilds() {
         volume
             .query(
                 "main",
-                agentfs::QueryFilter {
+                banyan::QueryFilter {
                     contains: Some(b"indexed content".to_vec()),
                     ..Default::default()
                 },
@@ -6516,7 +6516,7 @@ fn repair_replaces_corrupt_manifest_with_fresh_checkpoint() {
     assert!(volume.doctor().unwrap().corrupt_manifests >= 1);
 
     let report = volume
-        .repair_derived_state(agentfs::RepairOptions::default())
+        .repair_derived_state(banyan::RepairOptions::default())
         .unwrap();
     // The fresh checkpoint replaces the corrupt head manifest in place
     // (same transaction filename), so nothing is left to remove.
@@ -6534,7 +6534,7 @@ fn repair_replaces_corrupt_manifest_with_fresh_checkpoint() {
     .unwrap();
     assert!(volume.doctor().unwrap().corrupt_manifests >= 1);
     let report = volume
-        .repair_derived_state(agentfs::RepairOptions::default())
+        .repair_derived_state(banyan::RepairOptions::default())
         .unwrap();
     assert!(report.removed_manifests >= 1);
     assert_eq!(volume.doctor().unwrap().corrupt_manifests, 0);
@@ -6555,13 +6555,13 @@ fn repair_reclaims_unreferenced_slabs_only_with_flag() {
     std::fs::copy(&source, root.join("slabs").join("00000000deadbeef.slab")).unwrap();
 
     let report = volume
-        .repair_derived_state(agentfs::RepairOptions::default())
+        .repair_derived_state(banyan::RepairOptions::default())
         .unwrap();
     assert_eq!(report.removed_slabs, 0);
     assert!(root.join("slabs/00000000deadbeef.slab").exists());
 
     let report = volume
-        .repair_derived_state(agentfs::RepairOptions {
+        .repair_derived_state(banyan::RepairOptions {
             reclaim_slabs: true,
         })
         .unwrap();
@@ -6676,7 +6676,7 @@ fn clone_file_content_shares_chunks_without_aliasing_future_writes() {
             "main",
             "source",
             "copy",
-            agentfs::Durability::DataAndJournal,
+            banyan::Durability::DataAndJournal,
         )
         .unwrap();
     assert_eq!(volume.stats("main").unwrap().unique_chunks, before);
@@ -6989,11 +6989,11 @@ struct LocalReplicaCoordinator {
 }
 
 impl ReplicationCoordinator for LocalReplicaCoordinator {
-    fn prepare(&self, frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+    fn prepare(&self, frame: &banyan::ReplicationFrame) -> banyan::Result<()> {
         self.replica.prepare_replication_frame(frame).map(|_| ())
     }
 
-    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+    fn commit(&self, _tx: u64) -> banyan::Result<()> {
         self.replica.commit_prepared_replication_frame().map(|_| ())
     }
 }
@@ -7038,11 +7038,11 @@ fn synchronous_coordinator_replicates_commit_before_returning() {
 struct FailingPrepareCoordinator;
 
 impl ReplicationCoordinator for FailingPrepareCoordinator {
-    fn prepare(&self, _frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+    fn prepare(&self, _frame: &banyan::ReplicationFrame) -> banyan::Result<()> {
         Err(Error::InvalidInput("injected prepare failure".into()))
     }
 
-    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+    fn commit(&self, _tx: u64) -> banyan::Result<()> {
         panic!("commit must not run when prepare fails")
     }
 }
@@ -7070,11 +7070,11 @@ fn synchronous_prepare_failure_precedes_local_journal_commit() {
 struct FailingCommitCoordinator;
 
 impl ReplicationCoordinator for FailingCommitCoordinator {
-    fn prepare(&self, _frame: &agentfs::ReplicationFrame) -> agentfs::Result<()> {
+    fn prepare(&self, _frame: &banyan::ReplicationFrame) -> banyan::Result<()> {
         Ok(())
     }
 
-    fn commit(&self, _tx: u64) -> agentfs::Result<()> {
+    fn commit(&self, _tx: u64) -> banyan::Result<()> {
         Err(Error::InvalidInput("injected commit failure".into()))
     }
 }
@@ -7312,8 +7312,8 @@ fn rotate_encryption_key_accepts_immediate_post_rotation_writes() {
     assert_eq!(volume.verify().unwrap().bad_chunks, 0);
 }
 
-fn external_options(path: &Path) -> agentfs::VolumeOpenOptions {
-    agentfs::VolumeOpenOptions::external_key_file(path.to_path_buf())
+fn external_options(path: &Path) -> banyan::VolumeOpenOptions {
+    banyan::VolumeOpenOptions::external_key_file(path.to_path_buf())
 }
 
 #[test]
@@ -7507,7 +7507,7 @@ fn external_key_rotation_preserves_history_and_activates_new_key() {
 }
 
 fn test_key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("agentfs external key fingerprint v1", key)
+    blake3::derive_key("banyan external key fingerprint v1", key)
 }
 
 fn hex32(bytes: &[u8; 32]) -> String {
@@ -7516,7 +7516,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 
 fn write_test_key_meta(root: &Path, current: [u8; 32], previous: Option<[u8; 32]>) {
     let mut body = format!(
-        "agentfs-key-binding-v1\nmode=external\ncurrent={}\n",
+        "banyan-key-binding-v1\nmode=external\ncurrent={}\n",
         hex32(&current)
     );
     if let Some(previous) = previous {
@@ -7964,7 +7964,7 @@ fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("volume");
 
-    if std::env::var_os("AGENTFS_SYNC_FAULT_CHILD").is_none() {
+    if std::env::var_os("BANYAN_SYNC_FAULT_CHILD").is_none() {
         {
             let volume = Volume::create(&root).expect("create volume");
             volume
@@ -7978,10 +7978,10 @@ fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
         }
         let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
             .args([test_name, "--exact", "--nocapture"])
-            .env("AGENTFS_SYNC_FAULT_CHILD", "1")
-            .env("AGENTFS_SYNC_FAULT", kind)
-            .env("AGENTFS_SYNC_FAULT_N", "1")
-            .env("AGENTFS_SYNC_FAULT_ROOT", &root)
+            .env("BANYAN_SYNC_FAULT_CHILD", "1")
+            .env("BANYAN_SYNC_FAULT", kind)
+            .env("BANYAN_SYNC_FAULT_N", "1")
+            .env("BANYAN_SYNC_FAULT_ROOT", &root)
             .output()
             .expect("spawn sync-fault child");
         assert_eq!(
@@ -8006,7 +8006,7 @@ fn sync_group_fsync_failure_case(test_name: &'static str, kind: &'static str) {
         return;
     }
 
-    let root = PathBuf::from(std::env::var("AGENTFS_SYNC_FAULT_ROOT").expect("fault root"));
+    let root = PathBuf::from(std::env::var("BANYAN_SYNC_FAULT_ROOT").expect("fault root"));
     let volume = Volume::open(&root).expect("child open");
     // Slab syncs only happen for entries above WAL_MAX_INLINE; small payloads
     // ride the journal and are covered by the journal2 sync instead.
@@ -8159,7 +8159,7 @@ fn wal_replays_across_reopen_and_old_binary_anchor_refuses() {
 /// and post-upgrade data read back after a reopen.
 #[test]
 fn wal_upgrades_pure_v1_volume_in_place() {
-    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    const PAYLOAD: &[u8] = b"Banyan format v1 compatibility fixture.\n";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("upgraded");
@@ -8282,10 +8282,10 @@ fn cli_posix_namespace_operations() {
             .args(args)
             .current_dir(temp.path())
             .output()
-            .expect("run afs");
+            .expect("run banyan");
         assert!(
             result.status.success(),
-            "afs {args:?} failed: {}",
+            "banyan {args:?} failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
         String::from_utf8_lossy(&result.stdout).into_owned()
@@ -8323,17 +8323,17 @@ fn cli_posix_namespace_operations() {
 
     let dir = volume.stat("main", "dir2").unwrap();
     assert_eq!(
-        dir.attrs.get("agentfs.posix.type").map(String::as_str),
+        dir.attrs.get("banyan.posix.type").map(String::as_str),
         Some("dir")
     );
     assert_eq!(
-        dir.attrs.get("agentfs.posix.mode").map(String::as_str),
+        dir.attrs.get("banyan.posix.mode").map(String::as_str),
         Some("750")
     );
     assert!(volume.stat("main", "dir").is_err());
     let link = volume.stat("main", "dir2/link").unwrap();
     assert_eq!(
-        link.attrs.get("agentfs.posix.type").map(String::as_str),
+        link.attrs.get("banyan.posix.type").map(String::as_str),
         Some("symlink")
     );
     assert_eq!(volume.get("main", "dir2/link").unwrap(), b"../moved.txt");
@@ -8353,7 +8353,7 @@ fn cli_posix_namespace_operations() {
 /// This test pins the resolution/validation rules and, when this host
 /// permits user namespaces, proves the probe really lands in a different
 /// network/IPC namespace with working loopback. Skipped gracefully (like
-/// the bind-mount dedup probe in afs.rs) when namespaces or python3 are
+/// the bind-mount dedup probe in banyan.rs) when namespaces or python3 are
 /// unavailable; the policy assertions always run when python3 exists.
 #[test]
 fn race_isolation_policy_and_namespace_probe() {
@@ -8374,7 +8374,7 @@ fn race_isolation_policy_and_namespace_probe() {
         return;
     }
     let scripts = manifest.join("scripts");
-    let home = std::env::temp_dir().join("agentfs-race-isolation-home");
+    let home = std::env::temp_dir().join("banyan-race-isolation-home");
     let policy_code = r#"
 import wl_race as w
 cases = [
@@ -8995,7 +8995,7 @@ fn physical_ceiling_group_delete_and_shrink_boundaries() {
     volume.set_physical_limit(Some(at_ceiling)).unwrap();
 
     volume
-        .commit_group(vec![agentfs::WorldlineBatch::new(
+        .commit_group(vec![banyan::WorldlineBatch::new(
             "main",
             Vec::new(),
             vec!["victim".to_string()],
@@ -9004,7 +9004,7 @@ fn physical_ceiling_group_delete_and_shrink_boundaries() {
     assert!(volume.get("main", "victim").is_err());
 
     let mixed_error = volume
-        .commit_group(vec![agentfs::WorldlineBatch::new(
+        .commit_group(vec![banyan::WorldlineBatch::new(
             "main",
             vec![WriteFile::new("replacement", b"new".to_vec())],
             vec!["shrink".to_string()],
@@ -9046,11 +9046,11 @@ fn create_entry_serializes_competing_creators_and_preserves_children() {
     let mut marker = WriteFile::new("dir", Vec::new());
     marker
         .attrs
-        .insert("agentfs.posix.type".into(), "fifo".into());
+        .insert("banyan.posix.type".into(), "fifo".into());
     assert!(volume.create_entry("main", marker.clone()).is_err());
     marker
         .attrs
-        .insert("agentfs.posix.type".into(), "dir".into());
+        .insert("banyan.posix.type".into(), "dir".into());
     volume.create_entry("main", marker.clone()).unwrap();
     assert!(volume.create_entry("main", marker).is_err());
     let after = volume.list("main", "dir/child").unwrap().remove(0);

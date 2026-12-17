@@ -14,12 +14,12 @@
 # an existing mount or remounts the same volume set and keeps appending.
 #
 # Requires: fusermount, python3, with_test_sshd.sh wrapping the call.
-# Env: AFS (primary binary), HOLD_SECONDS (default 10800),
+# Env: BANYAN (primary binary), HOLD_SECONDS (default 10800),
 #      SAMPLE_SECONDS (60), WRITE_EVERY (60), CUT_AT (1800),
 #      CUT_SECONDS (300), RESUME (<workdir>).
 set -uo pipefail
 
-AFS="${AFS:-$HOME/.local/bin/afs}"
+BANYAN="${BANYAN:-$HOME/.local/bin/banyan}"
 HOLD_SECONDS="${HOLD_SECONDS:-10800}"
 SAMPLE_SECONDS="${SAMPLE_SECONDS:-60}"
 WRITE_EVERY="${WRITE_EVERY:-60}"
@@ -31,7 +31,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 say() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
 jexp() { # jexp <path> -> "<expiry_ms-now_ms> <tx> <epoch>" or "? ? ?"
-  "$AFS" inspect "$1" 2>/dev/null | python3 -c '
+  "$BANYAN" inspect "$1" 2>/dev/null | python3 -c '
 import json, sys, time
 try:
     d = json.load(sys.stdin)
@@ -50,18 +50,18 @@ if [[ -n "$RESUME" ]]; then
   # shellcheck disable=SC1090
   . "$work/state.env"
 else
-  work=$(mktemp -d /tmp/afs-renewal-hold.XXXX)
+  work=$(mktemp -d /tmp/banyan-renewal-hold.XXXX)
 fi
 mnt="$work/mnt"; src="$work/src"
 repA="$work/repA"; repB="$work/repB"; repC="$work/repC"
-export AGENTFS_TEST_SSH_PROXY_COMMAND="python3 $HERE/ssh_delay_relay.py --ctl $work/ctl.%h --log $work/relay.log"
+export BANYAN_TEST_SSH_PROXY_COMMAND="python3 $HERE/ssh_delay_relay.py --ctl $work/ctl.%h --log $work/relay.log"
 log="$work/renewal.log"
 
 mount_set() {
-  "$AFS" mount "$src" "$mnt" \
+  "$BANYAN" mount "$src" "$mnt" \
     --sync-ssh "localhost:$repA" --sync-ssh "localhost:$repB" \
     --sync-ssh "$USER@127.0.0.1:$repC" \
-    --sync-ssh-quorum 2 --sync-remote-afs "$AFS" \
+    --sync-ssh-quorum 2 --sync-remote-banyan "$BANYAN" \
     >>"$work/mount.log" 2>&1 &
   mpid=$!
   for _ in $(seq 90); do mountpoint -q "$mnt" && return 0; sleep 1; done
@@ -70,10 +70,10 @@ mount_set() {
 
 if [[ ! -f "$work/state.env" ]]; then
   say "init work=$work"
-  "$AFS" init "$src" >/dev/null
+  "$BANYAN" init "$src" >/dev/null
   mkdir -p "$mnt"
   printf 'seed\n' > "$work/seed.bin"
-  "$AFS" put "$src" seed0 --file "$work/seed.bin" >/dev/null
+  "$BANYAN" put "$src" seed0 --file "$work/seed.bin" >/dev/null
   cp -a "$src" "$repA"; cp -a "$src" "$repB"; cp -a "$src" "$repC"
   mount_set || { cat "$work/mount.log" >&2; exit 1; }
   cat > "$work/state.env" <<EOF
@@ -109,7 +109,7 @@ while :; do
   read -r eA tA _ <<<"$(jexp "$repA")"
   read -r eB tB _ <<<"$(jexp "$repB")"
   read -r eC tC _ <<<"$(jexp "$repC")"
-  stx=$("$AFS" inspect "$src" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("last_tx","?"))' 2>/dev/null || echo "?")
+  stx=$("$BANYAN" inspect "$src" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("last_tx","?"))' 2>/dev/null || echo "?")
   printf '%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$elapsed" "$stx" "$eA" "$eB" "$eC" "$tA" "$tB" "$tC" >> "$log"
   for e in "$eA" "$eB"; do
@@ -119,10 +119,10 @@ while :; do
 done
 
 say "hold complete ${HOLD_SECONDS}s — final inspection"
-s=$("$AFS" inspect "$src" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
-a=$("$AFS" inspect "$repA" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
-b=$("$AFS" inspect "$repB" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
-c=$("$AFS" inspect "$repC" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
+s=$("$BANYAN" inspect "$src" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
+a=$("$BANYAN" inspect "$repA" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
+b=$("$BANYAN" inspect "$repB" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
+c=$("$BANYAN" inspect "$repC" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["last_tx"],d["state_digest"][:16])')
 echo "FINAL src=$s repA=$a repB=$b repC=$c" | tee -a "$log"
 fusermount -u "$mnt" 2>/dev/null; wait ${mpid:-0} 2>/dev/null
 echo "WORKDIR=$work"

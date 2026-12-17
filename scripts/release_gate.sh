@@ -8,9 +8,9 @@ if [[ ! -x "$FORGE" ]]; then
 fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-log_root=${AGENTFS_GATE_LOG_DIR:-"${TMPDIR:-/tmp}/agentfs-release-gate-$(date -u +%Y%m%dT%H%M%SZ)"}
-build_id=${AGENTFS_BUILD_ID:-unreleased}
-source_rev=${AGENTFS_SOURCE_REV:-$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null || printf 'unknown')}
+log_root=${BANYAN_GATE_LOG_DIR:-"${TMPDIR:-/tmp}/banyan-release-gate-$(date -u +%Y%m%dT%H%M%SZ)"}
+build_id=${BANYAN_BUILD_ID:-unreleased}
+source_rev=${BANYAN_SOURCE_REV:-$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null || printf 'unknown')}
 mkdir -p -- "$log_root"
 cd -- "$repo"
 
@@ -20,10 +20,10 @@ cd -- "$repo"
 # identity up front, before any build work starts. When the mode is unset
 # it is inferred for compatibility: any signing variable (or a GitHub
 # publish request) implies signed-release, otherwise unsigned-local.
-release_mode=${AGENTFS_RELEASE_MODE:-}
+release_mode=${BANYAN_RELEASE_MODE:-}
 if [[ -z $release_mode ]]; then
-  if [[ -n ${AGENTFS_RELEASE_KEY:-} || -n ${AGENTFS_RELEASE_ALLOWED_SIGNERS:-} \
-     || -n ${AGENTFS_RELEASE_IDENTITY:-} || ${AGENTFS_RELEASE_PUBLISH:-} == github ]]; then
+  if [[ -n ${BANYAN_RELEASE_KEY:-} || -n ${BANYAN_RELEASE_ALLOWED_SIGNERS:-} \
+     || -n ${BANYAN_RELEASE_IDENTITY:-} || ${BANYAN_RELEASE_PUBLISH:-} == github ]]; then
     release_mode=signed-release
   else
     release_mode=unsigned-local
@@ -31,43 +31,43 @@ if [[ -z $release_mode ]]; then
 fi
 case $release_mode in
   unsigned-local|signed-release) ;;
-  *) echo "error: AGENTFS_RELEASE_MODE must be unsigned-local or signed-release (got '$release_mode')" >&2; exit 2 ;;
+  *) echo "error: BANYAN_RELEASE_MODE must be unsigned-local or signed-release (got '$release_mode')" >&2; exit 2 ;;
 esac
-case ${AGENTFS_RELEASE_PUBLISH:-} in
+case ${BANYAN_RELEASE_PUBLISH:-} in
   ""|github) ;;
-  *) echo "error: AGENTFS_RELEASE_PUBLISH must be unset or 'github' (got '${AGENTFS_RELEASE_PUBLISH}')" >&2; exit 2 ;;
+  *) echo "error: BANYAN_RELEASE_PUBLISH must be unset or 'github' (got '${BANYAN_RELEASE_PUBLISH}')" >&2; exit 2 ;;
 esac
 if [[ $release_mode == signed-release ]]; then
   missing=()
-  [[ -n ${AGENTFS_RELEASE_KEY:-} ]] || missing+=("AGENTFS_RELEASE_KEY")
-  [[ -n ${AGENTFS_RELEASE_ALLOWED_SIGNERS:-} ]] || missing+=("AGENTFS_RELEASE_ALLOWED_SIGNERS")
-  [[ -n ${AGENTFS_RELEASE_IDENTITY:-} ]] || missing+=("AGENTFS_RELEASE_IDENTITY")
+  [[ -n ${BANYAN_RELEASE_KEY:-} ]] || missing+=("BANYAN_RELEASE_KEY")
+  [[ -n ${BANYAN_RELEASE_ALLOWED_SIGNERS:-} ]] || missing+=("BANYAN_RELEASE_ALLOWED_SIGNERS")
+  [[ -n ${BANYAN_RELEASE_IDENTITY:-} ]] || missing+=("BANYAN_RELEASE_IDENTITY")
   if (( ${#missing[@]} )); then
     echo "error: signed-release mode requires signing configuration; missing: ${missing[*]}" >&2
     exit 2
   fi
-  [[ -f $AGENTFS_RELEASE_KEY ]] || { echo "error: AGENTFS_RELEASE_KEY is not a file: $AGENTFS_RELEASE_KEY" >&2; exit 2; }
-  [[ -f $AGENTFS_RELEASE_ALLOWED_SIGNERS ]] || { echo "error: AGENTFS_RELEASE_ALLOWED_SIGNERS is not a file: $AGENTFS_RELEASE_ALLOWED_SIGNERS" >&2; exit 2; }
+  [[ -f $BANYAN_RELEASE_KEY ]] || { echo "error: BANYAN_RELEASE_KEY is not a file: $BANYAN_RELEASE_KEY" >&2; exit 2; }
+  [[ -f $BANYAN_RELEASE_ALLOWED_SIGNERS ]] || { echo "error: BANYAN_RELEASE_ALLOWED_SIGNERS is not a file: $BANYAN_RELEASE_ALLOWED_SIGNERS" >&2; exit 2; }
 else
-  if [[ -n ${AGENTFS_RELEASE_KEY:-} || -n ${AGENTFS_RELEASE_ALLOWED_SIGNERS:-} \
-     || -n ${AGENTFS_RELEASE_IDENTITY:-} ]]; then
-    echo "error: signing variables are set but AGENTFS_RELEASE_MODE=unsigned-local;" >&2
-    echo "       set AGENTFS_RELEASE_MODE=signed-release or unset the signing variables" >&2
+  if [[ -n ${BANYAN_RELEASE_KEY:-} || -n ${BANYAN_RELEASE_ALLOWED_SIGNERS:-} \
+     || -n ${BANYAN_RELEASE_IDENTITY:-} ]]; then
+    echo "error: signing variables are set but BANYAN_RELEASE_MODE=unsigned-local;" >&2
+    echo "       set BANYAN_RELEASE_MODE=signed-release or unset the signing variables" >&2
     exit 2
   fi
 fi
-if [[ ${AGENTFS_RELEASE_PUBLISH:-} == github && $release_mode != signed-release ]]; then
-  echo "error: AGENTFS_RELEASE_PUBLISH=github requires AGENTFS_RELEASE_MODE=signed-release" >&2
+if [[ ${BANYAN_RELEASE_PUBLISH:-} == github && $release_mode != signed-release ]]; then
+  echo "error: BANYAN_RELEASE_PUBLISH=github requires BANYAN_RELEASE_MODE=signed-release" >&2
   exit 2
 fi
-case ${AGENTFS_NOTARIZE:-} in
+case ${BANYAN_NOTARIZE:-} in
   1|true|yes)
-    [[ -n ${AGENTFS_MACOS_APP:-} ]] || {
-      echo "error: AGENTFS_NOTARIZE=1 requires AGENTFS_MACOS_APP (the .app payload to notarize)" >&2
+    [[ -n ${BANYAN_MACOS_APP:-} ]] || {
+      echo "error: BANYAN_NOTARIZE=1 requires BANYAN_MACOS_APP (the .app payload to notarize)" >&2
       exit 2
     }
-    [[ -n ${AGENTFS_NOTARY_PROFILE:-} ]] || {
-      echo "error: AGENTFS_NOTARIZE=1 requires AGENTFS_NOTARY_PROFILE (keychain-stored notarytool credentials)" >&2
+    [[ -n ${BANYAN_NOTARY_PROFILE:-} ]] || {
+      echo "error: BANYAN_NOTARIZE=1 requires BANYAN_NOTARY_PROFILE (keychain-stored notarytool credentials)" >&2
       echo "       Raw Apple app passwords are not accepted in process argv." >&2
       exit 2
     }
@@ -75,11 +75,11 @@ case ${AGENTFS_NOTARIZE:-} in
   ''|0|false|no)
     ;;
   *)
-    echo "error: AGENTFS_NOTARIZE must be 1/true/yes or unset (got '${AGENTFS_NOTARIZE}')" >&2
+    echo "error: BANYAN_NOTARIZE must be 1/true/yes or unset (got '${BANYAN_NOTARIZE}')" >&2
     exit 2
     ;;
 esac
-export AGENTFS_RELEASE_MODE="$release_mode"
+export BANYAN_RELEASE_MODE="$release_mode"
 echo "Release mode: $release_mode"
 
 source_tree_sha256=$(python3 - "$repo" <<'PY'
@@ -111,16 +111,16 @@ PY
 )
 
 if [[ "$build_id" != unreleased && "$source_rev" == unknown ]]; then
-  echo "AGENTFS_SOURCE_REV is required for a named release build" >&2
+  echo "BANYAN_SOURCE_REV is required for a named release build" >&2
   exit 2
 fi
 
-export AGENTFS_BUILD_ID="$build_id"
-export AGENTFS_SOURCE_REV="$source_rev"
-export AGENTFS_SOURCE_TREE_SHA256="$source_tree_sha256"
-echo "Build ID: $AGENTFS_BUILD_ID"
-echo "Source revision: $AGENTFS_SOURCE_REV"
-echo "Source tree SHA-256: $AGENTFS_SOURCE_TREE_SHA256"
+export BANYAN_BUILD_ID="$build_id"
+export BANYAN_SOURCE_REV="$source_rev"
+export BANYAN_SOURCE_TREE_SHA256="$source_tree_sha256"
+echo "Build ID: $BANYAN_BUILD_ID"
+echo "Source revision: $BANYAN_SOURCE_REV"
+echo "Source tree SHA-256: $BANYAN_SOURCE_TREE_SHA256"
 
 run_step() {
   local name=$1
@@ -132,29 +132,29 @@ run_step() {
 run_step fmt "$FORGE" fmt -- --check
 run_step clippy "$FORGE" clippy --all-targets -- -D warnings
 run_step backup-alias-regression "$FORGE" test --test core backup_rejects_symlink_aliases_of_source_volume
-run_step version-provenance-regression "$FORGE" test --bin afs version_reports_build_and_source_provenance
+run_step version-provenance-regression "$FORGE" test --bin banyan version_reports_build_and_source_provenance
 # The SSH fault tests open many loopback sessions in parallel. Give them an
 # isolated ephemeral sshd rather than competing with the shared host sshd,
 # and keep separate harness cases from perturbing one another.
 run_step test "$repo/scripts/with_test_sshd.sh" "$FORGE" test -- --test-threads=1
 run_step release-build "$FORGE" build --release
-run_step binary-version ./target/release/afs --version
-run_step binary-sha256 sha256sum ./target/release/afs
+run_step binary-version ./target/release/banyan --version
+run_step binary-sha256 sha256sum ./target/release/banyan
 
 # Compose the complete bundle (engine + daemon + CLI/MCP/remote + modules +
 # dashboard), not the engine binary alone. In signed-release mode a supplied
-# macOS .app payload must pass codesign/notarization here; package-forkweave
+# macOS .app payload must pass codesign/notarization here; package-banyan
 # fails closed (and writes no archive) when credentials or tools are absent.
-bundle="$log_root/forkweave-linux.tar.gz"
+bundle="$log_root/banyan-linux.tar.gz"
 rm -f -- "$bundle"
-package_args=("$repo/scripts/package-forkweave" "$bundle")
-if [[ -n ${AGENTFS_MACOS_APP:-} ]]; then
-  package_args+=(--macos-app "$AGENTFS_MACOS_APP")
+package_args=("$repo/scripts/package-banyan" "$bundle")
+if [[ -n ${BANYAN_MACOS_APP:-} ]]; then
+  package_args+=(--macos-app "$BANYAN_MACOS_APP")
 fi
 run_step package-bundle "${package_args[@]}"
 run_step bundle-sha256 sha256sum "$bundle"
 
-python3 - "$log_root/agentfs-build-manifest.json" "$repo" "$build_id" "$source_rev" "$source_tree_sha256" "$release_mode" "$bundle" <<'PY'
+python3 - "$log_root/banyan-build-manifest.json" "$repo" "$build_id" "$source_rev" "$source_tree_sha256" "$release_mode" "$bundle" <<'PY'
 import hashlib
 import json
 import sys
@@ -166,7 +166,7 @@ from pathlib import Path
 
 output, root_arg, build_id, source_rev, source_tree_sha256, release_mode, bundle_arg = sys.argv[1:]
 root = Path(root_arg)
-binary = root / "target/release/afs"
+binary = root / "target/release/banyan"
 bundle = Path(bundle_arg)
 with tarfile.open(bundle, "r:gz") as archive:
     internal_member = next(
@@ -199,7 +199,7 @@ manifest = {
     "mode": release_mode,
     "artifact": {
         "name": bundle.name,
-        "kind": "forkweave-bundle-tarball",
+        "kind": "banyan-bundle-tarball",
         "root": internal["root"],
         "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
     },
@@ -210,11 +210,11 @@ manifest = {
         "contents": internal["contents"],
     },
     "binaries": {
-        "afs": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "banyan": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "worldlined": hashlib.sha256((root / "target/release/worldlined").read_bytes()).hexdigest(),
     },
     "macos": internal.get("macos"),
-    "signature_file": "agentfs-build-manifest.json.sig" if release_mode == "signed-release" else None,
+    "signature_file": "banyan-build-manifest.json.sig" if release_mode == "signed-release" else None,
 }
 Path(output).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 PY
@@ -226,33 +226,33 @@ PY
 # against the unsigned manifest without any signature claim.
 if [[ $release_mode == signed-release ]]; then
   run_step sign-manifest "$repo/scripts/sign_release.sh" \
-    "$AGENTFS_RELEASE_KEY" "$log_root/agentfs-build-manifest.json" \
+    "$BANYAN_RELEASE_KEY" "$log_root/banyan-build-manifest.json" \
     --bundle "$bundle"
   run_step verify-manifest "$repo/scripts/verify_release.sh" \
-    "$log_root/agentfs-build-manifest.json" \
-    --allowed-signers "$AGENTFS_RELEASE_ALLOWED_SIGNERS" \
-    --identity "$AGENTFS_RELEASE_IDENTITY" \
-    --binary "$repo/target/release/afs" \
+    "$log_root/banyan-build-manifest.json" \
+    --allowed-signers "$BANYAN_RELEASE_ALLOWED_SIGNERS" \
+    --identity "$BANYAN_RELEASE_IDENTITY" \
+    --binary "$repo/target/release/banyan" \
     --bundle "$bundle"
 else
   run_step verify-bundle-unsigned "$repo/scripts/verify_release.sh" \
-    "$log_root/agentfs-build-manifest.json" \
+    "$log_root/banyan-build-manifest.json" \
     --unsigned-local \
     --bundle "$bundle"
 fi
 
-# Optional GitHub Releases distribution: set AGENTFS_RELEASE_PUBLISH=github
+# Optional GitHub Releases distribution: set BANYAN_RELEASE_PUBLISH=github
 # (signed-release only, enforced above) to push the complete signed bundle
 # tarball + manifest + signature + allowed_signers to a release named after
-# AGENTFS_RELEASE_TAG (default: build_id). publish_release.sh re-verifies
+# BANYAN_RELEASE_TAG (default: build_id). publish_release.sh re-verifies
 # the bundle before uploading. Needs gh authenticated with repo scope.
-if [[ ${AGENTFS_RELEASE_PUBLISH:-} == github ]]; then
-  release_tag=${AGENTFS_RELEASE_TAG:-$build_id}
+if [[ ${BANYAN_RELEASE_PUBLISH:-} == github ]]; then
+  release_tag=${BANYAN_RELEASE_TAG:-$build_id}
   run_step publish-release "$repo/scripts/publish_release.sh" \
-    "$log_root/agentfs-build-manifest.json" \
+    "$log_root/banyan-build-manifest.json" \
     "$bundle" \
     "$release_tag" \
-    "${AGENTFS_RELEASE_REPO:-NolanCotter/agentfs}"
+    "${BANYAN_RELEASE_REPO:-NolanCotter/banyan}"
 fi
 
-echo "Release gate passed (mode=$release_mode). Bundle: $bundle Manifest: $log_root/agentfs-build-manifest.json"
+echo "Release gate passed (mode=$release_mode). Bundle: $bundle Manifest: $log_root/banyan-build-manifest.json"

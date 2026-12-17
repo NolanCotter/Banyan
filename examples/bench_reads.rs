@@ -1,5 +1,5 @@
 //! Compare verified reads with setup, replay and file creation outside timing.
-use agentfs::Volume;
+use banyan::Volume;
 use std::hint::black_box;
 use std::time::Instant;
 

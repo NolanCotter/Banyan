@@ -19,17 +19,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_millis(250);
 const ROOT_INO: u64 = 1;
-const POSIX_DIR_ATTR: &str = "agentfs.posix.type";
-const POSIX_MODE_ATTR: &str = "agentfs.posix.mode";
-const POSIX_UID_ATTR: &str = "agentfs.posix.uid";
-const POSIX_GID_ATTR: &str = "agentfs.posix.gid";
-const POSIX_ATIME_ATTR: &str = "agentfs.posix.atime";
-const POSIX_MTIME_ATTR: &str = "agentfs.posix.mtime";
-const POSIX_CTIME_ATTR: &str = "agentfs.posix.ctime";
-const POSIX_BTIME_ATTR: &str = "agentfs.posix.btime";
-const POSIX_RDEV_ATTR: &str = "agentfs.posix.rdev";
-const XATTR_ATTR_PREFIX: &str = "agentfs.xattr.";
-const ORPHAN_PREFIX: &str = "\u{1}agentfs/orphan";
+const POSIX_DIR_ATTR: &str = "banyan.posix.type";
+const POSIX_MODE_ATTR: &str = "banyan.posix.mode";
+const POSIX_UID_ATTR: &str = "banyan.posix.uid";
+const POSIX_GID_ATTR: &str = "banyan.posix.gid";
+const POSIX_ATIME_ATTR: &str = "banyan.posix.atime";
+const POSIX_MTIME_ATTR: &str = "banyan.posix.mtime";
+const POSIX_CTIME_ATTR: &str = "banyan.posix.ctime";
+const POSIX_BTIME_ATTR: &str = "banyan.posix.btime";
+const POSIX_RDEV_ATTR: &str = "banyan.posix.rdev";
+const XATTR_ATTR_PREFIX: &str = "banyan.xattr.";
+const ORPHAN_PREFIX: &str = "\u{1}banyan/orphan";
 const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +227,7 @@ struct OpenHandle {
 
 /// POSIX projection of one worldline.
 ///
-/// AgentFS object paths are flat keys. This adapter projects slash-separated keys
+/// Banyan object paths are flat keys. This adapter projects slash-separated keys
 /// into a POSIX directory tree. Keys that cannot coexist in POSIX (for example
 /// both `a` as a file and `a/b` as a descendant) are deterministically omitted
 /// rather than silently aliased.
@@ -664,7 +664,7 @@ impl AgentFuse {
             mountpoint,
             &[
                 MountOption::DefaultPermissions,
-                MountOption::FSName("agentfs".to_string()),
+                MountOption::FSName("banyan".to_string()),
             ],
         )?;
         Ok(())
@@ -961,7 +961,7 @@ impl AgentFuse {
     }
 
     /// True when `child_key` (a proper ancestor of the orphan prefix,
-    /// e.g. the `\u{1}agentfs` component) has only orphan entries
+    /// e.g. the `\u{1}banyan` component) has only orphan entries
     /// below it, so it must not be projected as a directory. Mixed
     /// subtrees stay visible. Only called for the rare ancestor case.
     fn subtree_is_all_orphans(&self, child_key: &str) -> bool {
@@ -1984,7 +1984,7 @@ impl AgentFuse {
     /// Swap handle keys between two prefixes through a temporary marker
     /// prefix, so handles follow their objects across an exchange.
     fn swap_handle_prefixes(&mut self, first: &str, second: &str) {
-        const MARKER: &str = "\u{1}agentfs/exchange-pending";
+        const MARKER: &str = "\u{1}banyan/exchange-pending";
         let remap = |key: &str, from: &str, to: &str| -> String {
             if key == from {
                 to.to_string()
@@ -3163,7 +3163,7 @@ impl Filesystem for AgentFuse {
         if self.orphan_cleanup_pending {
             if let Err(error) = self.cleanup_orphans_pending() {
                 eprintln!(
-                    "agentfs: orphan cleanup at init failed ({error:#}); retrying at first access"
+                    "banyan: orphan cleanup at init failed ({error:#}); retrying at first access"
                 );
             }
         }
@@ -3250,7 +3250,7 @@ impl Filesystem for AgentFuse {
         for key in keys {
             if let Err(error) = self.flush_dirty(&key) {
                 eprintln!(
-                    "agentfs: ERROR: unmount could not commit dirty writes for {key} ({error:#}); they are discarded"
+                    "banyan: ERROR: unmount could not commit dirty writes for {key} ({error:#}); they are discarded"
                 );
             }
         }
@@ -5606,7 +5606,7 @@ pub fn mount_readonly(
         &[
             MountOption::RO,
             MountOption::DefaultPermissions,
-            MountOption::FSName("agentfs".to_string()),
+            MountOption::FSName("banyan".to_string()),
             // No AutoUnmount: it implicitly requests allow_other in
             // fuser, which stock Linux fuse.conf refuses for non-root
             // users. Keep mounts usable on stock Linux.
@@ -5638,7 +5638,7 @@ pub fn mount_writable(
         mountpoint,
         &[
             MountOption::DefaultPermissions,
-            MountOption::FSName("agentfs".to_string()),
+            MountOption::FSName("banyan".to_string()),
             // No AutoUnmount: it implicitly requests allow_other in
             // fuser, which stock Linux fuse.conf refuses for non-root
             // users. Keep mounts usable on stock Linux.
@@ -6304,7 +6304,7 @@ mod tests {
             .put("main", "crash-victim", b"orphan".to_vec())
             .unwrap();
         volume
-            .rename_file("main", "crash-victim", "\u{1}agentfs/orphan/7")
+            .rename_file("main", "crash-victim", "\u{1}banyan/orphan/7")
             .unwrap();
         assert_eq!(volume.list("main", super::ORPHAN_PREFIX).unwrap().len(), 1);
 

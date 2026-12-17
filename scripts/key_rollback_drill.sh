@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Clean-environment key and rollback drill.
 #
-# Simulates an operator box: every afs invocation runs under `env -i` with a
-# minimal PATH, a scratch HOME, and no inherited AgentFS state. Asserts the
+# Simulates an operator box: every banyan invocation runs under `env -i` with a
+# minimal PATH, a scratch HOME, and no inherited Banyan state. Asserts the
 # loud-failure contract for missing/wrong/rotated keys in both custody modes
 # and the documented rollback sequence (pre-upgrade backup restored to a new
 # path and opened with the retained old binary).
 #
 # usage: key_rollback_drill.sh NEW_AFS OLD_AFS
-#   NEW_AFS  current-tree afs release binary
-#   OLD_AFS  retained previous-release afs binary (e.g. built from
-#            tag agentfs-v0.1.138 per OPERATIONS.md step 1)
+#   NEW_AFS  current-tree banyan release binary
+#   OLD_AFS  retained previous-release banyan binary (e.g. built from
+#            tag banyan-v0.1.138 per OPERATIONS.md step 1)
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -20,15 +20,15 @@ fi
 NEW_AFS=$(realpath "$1")
 OLD_AFS=$(realpath "$2")
 for bin in "$NEW_AFS" "$OLD_AFS"; do
-  [[ -x $bin ]] || { echo "afs executable not found: $bin" >&2; exit 2; }
+  [[ -x $bin ]] || { echo "banyan executable not found: $bin" >&2; exit 2; }
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/agentfs-key-rollback.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/banyan-key-rollback.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/home" "$work/tmp"
 
-# Every afs call runs in a scrubbed environment: no inherited HOME contents,
-# no AgentFS variables, minimal PATH.
+# Every banyan call runs in a scrubbed environment: no inherited HOME contents,
+# no Banyan variables, minimal PATH.
 afs_new() { env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "$NEW_AFS" "$@"; }
 afs_old() { env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "$OLD_AFS" "$@"; }
 
