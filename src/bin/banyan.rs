@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use banyan::{
     execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
     QueryFilter, ReplicationApplyReport, ReplicationCoordinator, ReplicationFrame, StreamingWrite,
-    Volume, VolumeOpenOptions, WriteFile, WriteOptions,
+    Volume, VolumeOpenOptions, WriteFile, WriteOptions, VOLUME_ID_FILE_LEN,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -5202,7 +5202,7 @@ fn ssh_publish_script(
            if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
            if [ -e \"$identity_path\" ]; then \
              if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
-             if [ $(wc -c < \"$identity_path\") -ne 86 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+             if [ $(wc -c < \"$identity_path\") -ne {identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
              remote_identity=$(cat -- \"$identity_path\"); \
            fi; \
            if [ -n \"$expected_identity\" ]; then \
@@ -5226,6 +5226,7 @@ fn ssh_publish_script(
         parent = shell_quote(parent),
         expected_identity = shell_quote(expected_identity.unwrap_or("")),
         allow_missing_identity = if allow_missing_identity { 1 } else { 0 },
+        identity_len = VOLUME_ID_FILE_LEN,
     )
 }
 
@@ -5401,12 +5402,13 @@ fn ssh_remote_identity_script(generation: &str) -> String {
          if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
          if [ -e \"$identity_path\" ]; then \
            if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
-           if [ $(wc -c < \"$identity_path\") -ne 86 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+           if [ $(wc -c < \"$identity_path\") -ne {identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
            printf 'AFSID:'; cat -- \"$identity_path\"; \
          else \
            printf 'AFSID-MISSING\\n'; \
          fi",
         generation = generation,
+        identity_len = VOLUME_ID_FILE_LEN,
     )
 }
 
