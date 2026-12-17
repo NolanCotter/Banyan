@@ -32,6 +32,8 @@ pub(crate) struct PreparedFile {
 }
 
 pub(crate) fn prepare_files(writes: Vec<WriteFile>) -> Vec<PreparedFile> {
+    let file_count = writes.len();
+    let parallelize_chunks = file_count < rayon::current_num_threads();
     writes
         .into_par_iter()
         .map(|write| {
@@ -44,7 +46,7 @@ pub(crate) fn prepare_files(writes: Vec<WriteFile>) -> Vec<PreparedFile> {
             let size = data.len() as u64;
             let data = Arc::new(data);
             let ranges = chunk_ranges(&data);
-            let chunks: Vec<PreparedChunk> = if ranges.len() <= 1 {
+            let chunks: Vec<PreparedChunk> = if ranges.len() <= 1 || !parallelize_chunks {
                 ranges
                     .iter()
                     .map(|(start, len)| prepare_chunk(&data, *start, *len))
@@ -92,6 +94,71 @@ fn chunk_ranges(data: &[u8]) -> Vec<(usize, u32)> {
 /// The rolling hash only chooses boundaries; identity still comes from BLAKE3,
 /// so collisions in the rolling hash cannot corrupt or incorrectly deduplicate data.
 fn content_defined_ranges(data: &[u8]) -> Vec<(usize, u32)> {
+    const PARALLEL_CDC_MIN_BYTES: usize = 4 * 1024 * 1024;
+    const PARALLEL_CDC_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+
+    if data.len() < PARALLEL_CDC_MIN_BYTES || rayon::current_num_threads() <= 1 {
+        return content_defined_ranges_serial(data);
+    }
+
+    let workers = rayon::current_num_threads()
+        .min(8)
+        .min(data.len() / PARALLEL_CDC_SEGMENT_BYTES)
+        .max(1);
+    if workers <= 1 {
+        return content_defined_ranges_serial(data);
+    }
+    let segment_len = data.len().div_ceil(workers);
+    let hit_segments: Vec<Vec<usize>> = (0..workers)
+        .into_par_iter()
+        .map(|index| {
+            let start = index * segment_len;
+            let end = (start + segment_len).min(data.len());
+            rolling_hits(data, start, end)
+        })
+        .collect();
+
+    let mut ranges = Vec::with_capacity(data.len() / CHUNK_SIZE + 2);
+    let mut start = 0usize;
+    for hits in hit_segments {
+        for hit in hits {
+            let end = hit + 1;
+            while end - start > MAX_CHUNK_SIZE {
+                ranges.push((start, MAX_CHUNK_SIZE as u32));
+                start += MAX_CHUNK_SIZE;
+            }
+            if end - start >= MIN_CHUNK_SIZE {
+                ranges.push((start, (end - start) as u32));
+                start = end;
+            }
+        }
+    }
+    while data.len() - start > MAX_CHUNK_SIZE {
+        ranges.push((start, MAX_CHUNK_SIZE as u32));
+        start += MAX_CHUNK_SIZE;
+    }
+    if start < data.len() {
+        ranges.push((start, (data.len() - start) as u32));
+    }
+    ranges
+}
+
+fn rolling_hits(data: &[u8], start: usize, end: usize) -> Vec<usize> {
+    let mut rolling = RollingWindow::new();
+    for byte in &data[start.saturating_sub(CDC_WINDOW)..start] {
+        rolling.push(*byte);
+    }
+    let mut hits = Vec::new();
+    for (index, byte) in data[start..end].iter().enumerate() {
+        rolling.push(*byte);
+        if rolling.hash & CDC_MASK == CDC_MASK {
+            hits.push(start + index);
+        }
+    }
+    hits
+}
+
+fn content_defined_ranges_serial(data: &[u8]) -> Vec<(usize, u32)> {
     let mut ranges = Vec::with_capacity(data.len() / CHUNK_SIZE + 2);
     let mut rolling = RollingWindow::new();
     let mut start = 0usize;
@@ -225,5 +292,21 @@ mod tests {
         assert!(ranges
             .iter()
             .all(|(_, len)| *len as usize <= MAX_CHUNK_SIZE));
+    }
+
+    #[test]
+    fn parallel_content_defined_ranges_match_serial_boundaries() {
+        let mut data = vec![0u8; 5 * 1024 * 1024 + 733];
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for byte in &mut data {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        assert_eq!(
+            super::content_defined_ranges(&data),
+            super::content_defined_ranges_serial(&data)
+        );
     }
 }

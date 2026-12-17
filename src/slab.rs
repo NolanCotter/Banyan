@@ -513,6 +513,127 @@ fn xchacha20_encrypt_openssl(
     Ok(output)
 }
 
+fn xchacha20_decrypt_tagged_body_into(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+    output: &mut Vec<u8>,
+    corrupt: &dyn Fn(String) -> Error,
+) -> Result<bool> {
+    if ciphertext.len() < PAYLOAD_PREFIX_LEN + 16 {
+        return Err(corrupt(
+            "encrypted tagged payload shorter than prefix".into(),
+        ));
+    }
+    let (subkey, iv) = xchacha20_openssl_parts(key, nonce);
+    let body_len = ciphertext.len() - PAYLOAD_PREFIX_LEN - 16;
+    let cipher = openssl::cipher::Cipher::chacha20_poly1305();
+    let mut header = [0u8; PAYLOAD_PREFIX_LEN];
+    let mut body = Vec::new();
+
+    XCHACHA_DECRYPT_CTX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let mut ctx = openssl::cipher_ctx::CipherCtx::new()
+                .map_err(|_| openssl_chunk_error("chunk decryption unavailable"))?;
+            ctx.decrypt_init(Some(cipher), None, None)
+                .map_err(|_| openssl_chunk_error("chunk decryption key rejected"))?;
+            *slot = Some(ctx);
+        }
+        let ctx = slot.as_mut().expect("initialized decryption context");
+        if ctx
+            .decrypt_init(None, Some(&subkey), Some(&iv))
+            .and_then(|_| ctx.cipher_update(b"", None))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let header_written = match evp_decrypt_update_raw(
+            ctx,
+            &ciphertext[..PAYLOAD_PREFIX_LEN],
+            header.as_mut_ptr(),
+        ) {
+            Ok(written) => written,
+            Err(_) => return Ok(false),
+        };
+        if header_written != PAYLOAD_PREFIX_LEN {
+            return Ok(false);
+        }
+
+        let direct_raw = header[0] == TAG_RAW;
+        let body_ptr = if direct_raw {
+            let capacity = body_len
+                .checked_add(cipher.block_size())
+                .ok_or_else(|| corrupt("chunk plaintext length overflow".into()))?;
+            output.reserve(capacity);
+            // SAFETY: reserve provides capacity for body_len plus finalization
+            // slack; the Vec length is advanced only after AEAD finalization.
+            unsafe { output.as_mut_ptr().add(output.len()) }
+        } else {
+            let capacity = body_len
+                .checked_add(cipher.block_size())
+                .ok_or_else(|| corrupt("chunk plaintext length overflow".into()))?;
+            body.reserve(capacity);
+            body.as_mut_ptr()
+        };
+        let body_written = match evp_decrypt_update_raw(
+            ctx,
+            &ciphertext[PAYLOAD_PREFIX_LEN..PAYLOAD_PREFIX_LEN + body_len],
+            body_ptr,
+        ) {
+            Ok(written) => written,
+            Err(_) => return Ok(false),
+        };
+        if ctx
+            .set_tag(&ciphertext[PAYLOAD_PREFIX_LEN + body_len..])
+            .is_err()
+        {
+            return Ok(false);
+        }
+        // SAFETY: the selected destination has one cipher block of
+        // finalization slack after the bytes written by update.
+        let finalized = match evp_decrypt_final_raw(ctx, unsafe { body_ptr.add(body_written) }) {
+            Ok(written) => written,
+            Err(_) => return Ok(false),
+        };
+        if finalized > cipher.block_size() {
+            return Err(corrupt("chunk decryption finalization overflow".into()));
+        }
+        let plaintext_len = body_written + finalized;
+        if direct_raw {
+            let logical_len =
+                u32::from_le_bytes(header[1..PAYLOAD_PREFIX_LEN].try_into().expect("slice len"))
+                    as usize;
+            if logical_len > MAX_CHUNK_SIZE {
+                return Err(corrupt(format!(
+                    "logical chunk length {logical_len} exceeds maximum {MAX_CHUNK_SIZE}"
+                )));
+            }
+            if plaintext_len != logical_len {
+                return Err(corrupt(format!(
+                    "raw payload length {plaintext_len} != logical length {logical_len}"
+                )));
+            }
+            // SAFETY: AEAD finalization succeeded and OpenSSL initialized
+            // exactly plaintext_len bytes at the previous output length.
+            unsafe { output.set_len(output.len() + plaintext_len) };
+            return Ok(true);
+        }
+        // SAFETY: authentication succeeded and OpenSSL initialized exactly
+        // plaintext_len contiguous body bytes from the temporary Vec start.
+        unsafe { body.set_len(plaintext_len) };
+        decode_tagged_body_parts_into(
+            header[0],
+            u32::from_le_bytes(header[1..PAYLOAD_PREFIX_LEN].try_into().expect("slice len"))
+                as usize,
+            &body,
+            output,
+            corrupt,
+        )?;
+        Ok(true)
+    })
+}
+
 fn xchacha20_decrypt_openssl(
     key: &[u8; 32],
     nonce: &[u8; 24],
@@ -776,6 +897,124 @@ pub(crate) fn decode_chunk_payload(
     decode_tagged_body(stored, slab_id, offset)
 }
 
+pub(crate) fn decode_chunk_payload_into(
+    stored: &[u8],
+    slab_id: u64,
+    offset: u64,
+    enc_keys: &[[u8; 32]],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    // Defense in depth: no failed decode (auth, structural, or codec) may
+    // leave partial bytes in the caller's buffer, regardless of which
+    // per-key attempt appended them.
+    let start_len = output.len();
+    let result = decode_chunk_payload_into_inner(stored, slab_id, offset, enc_keys, output);
+    if result.is_err() {
+        output.truncate(start_len);
+    }
+    result
+}
+
+fn decode_chunk_payload_into_inner(
+    stored: &[u8],
+    slab_id: u64,
+    offset: u64,
+    enc_keys: &[[u8; 32]],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let corrupt = |reason: String| Error::CorruptSlab {
+        slab_id,
+        offset,
+        reason,
+    };
+    if stored.len() < PAYLOAD_PREFIX_LEN {
+        return Err(corrupt("tagged payload shorter than prefix".into()));
+    }
+    if stored[0] == TAG_ENCRYPTED {
+        if enc_keys.is_empty() {
+            return Err(corrupt(
+                "encrypted chunk but volume key is unavailable".into(),
+            ));
+        }
+        if stored.len() < ENCRYPTED_PREFIX_LEN {
+            return Err(corrupt("encrypted payload shorter than nonce".into()));
+        }
+        let nonce: [u8; 24] = stored[5..ENCRYPTED_PREFIX_LEN]
+            .try_into()
+            .expect("slice len");
+        for key in enc_keys {
+            match xchacha20_decrypt_tagged_body_into(
+                key,
+                &nonce,
+                &stored[ENCRYPTED_PREFIX_LEN..],
+                output,
+                &corrupt,
+            )? {
+                true => return Ok(()),
+                false => continue,
+            }
+        }
+        return Err(corrupt("chunk authentication failed".into()));
+    }
+    decode_tagged_body_into(stored, output, &corrupt)
+}
+
+fn decode_tagged_body_into(
+    stored: &[u8],
+    output: &mut Vec<u8>,
+    corrupt: &dyn Fn(String) -> Error,
+) -> Result<()> {
+    if stored.len() < PAYLOAD_PREFIX_LEN {
+        return Err(corrupt("tagged payload shorter than prefix".into()));
+    }
+    decode_tagged_body_parts_into(
+        stored[0],
+        u32::from_le_bytes(stored[1..PAYLOAD_PREFIX_LEN].try_into().expect("slice len")) as usize,
+        &stored[PAYLOAD_PREFIX_LEN..],
+        output,
+        corrupt,
+    )
+}
+
+fn decode_tagged_body_parts_into(
+    codec: u8,
+    logical_len: usize,
+    body: &[u8],
+    output: &mut Vec<u8>,
+    corrupt: &dyn Fn(String) -> Error,
+) -> Result<()> {
+    if logical_len > MAX_CHUNK_SIZE {
+        return Err(corrupt(format!(
+            "logical chunk length {logical_len} exceeds maximum {MAX_CHUNK_SIZE}"
+        )));
+    }
+    match codec {
+        TAG_RAW => {
+            if body.len() != logical_len {
+                return Err(corrupt(format!(
+                    "raw payload length {} != logical length {logical_len}",
+                    body.len()
+                )));
+            }
+            output.extend_from_slice(body);
+            Ok(())
+        }
+        TAG_LZ4 => {
+            let decoded = lz4_flex::block::decompress(body, logical_len)
+                .map_err(|err| corrupt(format!("lz4 decompress failed: {err}")))?;
+            if decoded.len() != logical_len {
+                return Err(corrupt(format!(
+                    "lz4 output length {} != logical length {logical_len}",
+                    decoded.len()
+                )));
+            }
+            output.extend_from_slice(&decoded);
+            Ok(())
+        }
+        tag => Err(corrupt(format!("unknown chunk codec tag {tag}"))),
+    }
+}
+
 fn decode_tagged_body(stored: &[u8], slab_id: u64, offset: u64) -> Result<Vec<u8>> {
     let corrupt = |reason: String| Error::CorruptSlab {
         slab_id,
@@ -1009,6 +1248,54 @@ mod tests {
             plaintext_b,
             "decryption context must reinitialize cleanly after an authentication failure"
         );
+    }
+
+    #[test]
+    fn decode_chunk_payload_into_matches_and_protects_output() {
+        let key = [19u8; 32];
+        let mut compressible = Vec::new();
+        while compressible.len() < 8192 {
+            compressible.extend_from_slice(
+                b"banyan direct decode coverage
+",
+            );
+        }
+        compressible.truncate(8192);
+        let mut random = Vec::with_capacity(8192);
+        let mut state = 0x9e3779b97f4a7c15u64;
+        while random.len() < 8192 {
+            state = state
+                .wrapping_add(0x9e3779b97f4a7c15)
+                .rotate_left(17)
+                .wrapping_mul(0xbf58476d1ce4e5b9);
+            random.extend_from_slice(&state.to_le_bytes());
+        }
+        random.truncate(8192);
+
+        for data in [compressible, random] {
+            let payload = encode_chunk_payload(&data, Some(&key)).unwrap();
+            let mut out = vec![0xaau8; 17];
+            super::decode_chunk_payload_into(&payload, 1, 0, &[key], &mut out).unwrap();
+            assert_eq!(&out[..17], &[0xaau8; 17]);
+            assert_eq!(&out[17..], data.as_slice());
+
+            let mut corrupted = payload.clone();
+            let last = corrupted.len() - 1;
+            corrupted[last] ^= 1;
+            let mut failed = vec![0x55u8; 23];
+            assert!(
+                super::decode_chunk_payload_into(&corrupted, 1, 0, &[key], &mut failed).is_err()
+            );
+            assert_eq!(failed, vec![0x55u8; 23]);
+
+            // Key rotation: a wrong key must leave the prefix byte-identical
+            // before the correct key appends the plaintext.
+            let mut rotated = vec![0x33u8; 11];
+            super::decode_chunk_payload_into(&payload, 1, 0, &[[99u8; 32], key], &mut rotated)
+                .unwrap();
+            assert_eq!(&rotated[..11], &[0x33u8; 11]);
+            assert_eq!(&rotated[11..], data.as_slice());
+        }
     }
 
     #[test]
