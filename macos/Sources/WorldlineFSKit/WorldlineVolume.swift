@@ -95,6 +95,14 @@
         var truncatesLongNames: Bool { false }
         var enableOpenUnlinkEmulation = true
 
+        // PathConfOperations requires at least one of each size pair.
+        // Xattr values are strings in the backend attrs namespace, bounded
+        // by the same 64 KiB ceiling Linux uses (XATTR_SIZE_MAX). File size
+        // is bounded by signed off_t rather than the object store, whose
+        // range writes are effectively unbounded at this scale.
+        var maximumXattrSize: Int { 65536 }
+        var maximumFileSize: UInt64 { UInt64(Int64.max) }
+
         // MARK: - Common operations
 
         func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
