@@ -157,6 +157,12 @@ disabled, the agent is refused with an error naming the requested mode —
 it is never silently run on the host network. To run unisolated, say so
 explicitly with `--network host` (and `--ipc host`) or remove the keys.
 
+Ubuntu 24.04 and later restrict unprivileged user namespaces system-wide
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so `off`/`loopback`/
+`proxy` probes fail there with `/proc/self/setgroups: Permission denied`
+until an administrator sets the sysctl to `0` — the probe error is the
+host policy speaking, not a bug in the race tooling.
+
 Allowlist entries are hostnames or literal IPs, lowercased, optionally
 with a `:port` suffix. A leading dot matches the host and its subdomains:
 `".openai.com"` covers both `openai.com` and `api.openai.com`. Bare
