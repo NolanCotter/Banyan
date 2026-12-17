@@ -1,26 +1,87 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- TEMPLATE ONLY — do not ship as-is.
-     Apple's passthrough sample (documentation fetched 2026-12-14)
-     describes this file as: an FSModule dictionary describing the
-     module for, among other things, `mount -t <type>` CLI access,
-     where one key provides the file-system type name. The exact key
-     names were not recoverable from the fetched documentation, so
-     they are intentionally NOT filled in here. On a Mac, create the
-     FSKit extension target in Xcode (File > New > Target > File
-     System Extension), which generates the correct skeleton, then
-     copy its FSModule keys into this template / the target.
-     Values below marked __VERIFY_ON_MAC__ must be confirmed there. -->
+<!--
+  FSKit module manifest for the Banyan worldline extension.
+
+  Key structure verified against:
+  - Apple's own msdos FSKit module manifest (apple-oss-distributions/msdosfs)
+  - Apple's passthrough sample documentation ("the FSShortName key provides
+    the name that serves as a file system type when using the mount command")
+  - the Xcode File System Extension target template (via KhaosT/FSKitSample)
+  - FSStatFSResult documentation: fileSystemTypeName must match FSShortName,
+    fileSystemSubType must match the personality's FSSubType.
+
+  The volume reports fileSystemTypeName "worldline" and never sets
+  fileSystemSubType (default 0), matching FSShortName/FSSubType below.
+  "worldline" collides with no kext-backed Apple file system, so mount -t
+  selects this module without needing mount -F.
+
+  This file is still the TEMPLATE for the real extension target: SwiftPM
+  does not build app extensions, so the Xcode target created from it must
+  copy these keys. What remains inherently runtime-unverifiable from Linux
+  is marked RUNTIME below.
+-->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Banyan</string>
-	<key>FSModule</key>
+	<key>EXAppExtensionAttributes</key>
 	<dict>
-		<key>__VERIFY_ON_MAC__FSTypeName</key>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.fskit.fsmodule</string>
+		<!-- Type name for mount -t / fsck_fskit -t; matches the volume's
+		     fileSystemTypeName. -->
+		<key>FSShortName</key>
 		<string>worldline</string>
-		<key>__VERIFY_ON_MAC__BundleDisplayName</key>
-		<string>Banyan</string>
+		<!-- The module accepts FSPathURLResource (a volume directory),
+		     never block devices or generic/server URLs. -->
+		<key>FSSupportsPathURLs</key>
+		<true/>
+		<key>FSSupportsBlockResources</key>
+		<false/>
+		<key>FSSupportsGenericURLResources</key>
+		<false/>
+		<key>FSSupportsServerURLs</key>
+		<false/>
+		<!-- loadResource calls startAccessingSecurityScopedResource and
+		     balances it in unloadResource; the sandboxed extension relies
+		     on the security scope for access to the volume directory.
+		     RUNTIME: the brokered backend's engine.sock lookup currently
+		     resolves in the volume's PARENT directory, outside that scope;
+		     either co-locate the socket inside the volume or drop sandbox
+		     for the development backend. -->
+		<key>FSRequiresSecurityScopedPathURLResources</key>
+		<true/>
+		<!-- All I/O goes through the backend in user space; no kernel
+		     offloaded I/O. -->
+		<key>FSSupportsKernelOffloadedIO</key>
+		<false/>
+		<!-- Required for probing to work at all. Only -o is declared:
+		     every module option (worldline=, banyan=, broker=) arrives as
+		     comma-separated -o words. Mount also passes FSKit-internal flags (e.g. its rdonly
+		     flag); the module ignores what it does not know. -->
+		<key>FSActivateOptionSyntax</key>
+		<dict>
+			<key>shortOptions</key>
+			<string>o:</string>
+		</dict>
+		<!-- No FSCheckOptionSyntax/FSFormatOptionSyntax: a path-based
+		     projection is never formatted or checked, and the module does
+		     not implement FSManageableResourceMaintenanceOperations. -->
+		<key>FSPersonalities</key>
+		<dict>
+			<key>Worldline</key>
+			<dict>
+				<key>FSName</key>
+				<string>Banyan Worldline</string>
+				<!-- Must equal the volume's fileSystemSubType (default 0). -->
+				<key>FSSubType</key>
+				<integer>0</integer>
+				<!-- The volume declares caseFormat .sensitive. -->
+				<key>FSfileObjectsAreCaseSensitive</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 </dict>
 </plist>
