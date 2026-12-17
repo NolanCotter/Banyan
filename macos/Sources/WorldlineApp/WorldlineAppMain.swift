@@ -9,10 +9,11 @@ import WorldlineCore
 ///
 /// Subcommands:
 /// - `login status|on|off` — report or change launch-at-login.
-/// - `mount --volume <dir> [--worldline <name>] [--afs <path>]
-///        [--bundle-id <id>]` — mount one worldline as a Finder drive
-///   via `FSClient.mountSingleVolume` (macOS only; signature verified
-///   against Apple documentation 2026-12-14, not type-checked here).
+/// - `mount --volume <dir> [--mountpoint <dir>] [--worldline <name>]
+///        [--afs <path>]` — mount one worldline as a Finder drive by
+///   invoking the system `mount` tool for the registered `worldline`
+///   file-system type (macOS only). FSKit offers no programmatic mount
+///   API; `mount -t` is the documented mechanism.
 ///
 /// With no arguments it prints login status and usage. On non-macOS
 /// platforms only the login-policy reporting path runs (status is
@@ -43,7 +44,7 @@ struct WorldlineAppMain {
         print("Launch at login: \(LoginItemPolicy.label(for: status)) (\(status.rawValue))")
         print("Usage:")
         print("  WorldlineApp login on|off|status")
-        print("  WorldlineApp mount --volume <dir> [--worldline <name>] [--afs <path>] [--bundle-id <id>]")
+        print("  WorldlineApp mount --volume <dir> [--mountpoint <dir>] [--worldline <name>] [--afs <path>]")
     }
 
     static func runLogin(args: [String]) {
@@ -74,9 +75,9 @@ struct WorldlineAppMain {
 
     static func runMount(args: [String]) {
         var volume: String?
+        var mountPointOverride: String?
         var worldline = "main"
         var afsPath: String?
-        var bundleID = "com.agentfs.Worldline.FSKit"
         var index = 0
         while index < args.count {
             let arg = args[index]
@@ -86,9 +87,9 @@ struct WorldlineAppMain {
             }
             switch arg {
             case "--volume": volume = value()
+            case "--mountpoint": mountPointOverride = value()
             case "--worldline": worldline = value()
             case "--afs": afsPath = value()
-            case "--bundle-id": bundleID = value()
             default:
                 FileHandle.standardError.write(Data("unknown mount option: \(arg)\n".utf8))
                 exit(2)
@@ -99,26 +100,42 @@ struct WorldlineAppMain {
             FileHandle.standardError.write(Data("mount requires --volume <dir>\n".utf8))
             exit(2)
         }
+        let mountPoint = mountPointOverride ?? "/Volumes/\(WorldlineVolumeName.name(forWorldline: worldline))"
 
         #if canImport(FSKit)
+            // FSKit exposes no programmatic mount API: FSClient only
+            // enumerates installed extensions. Volumes are mounted by the
+            // system `mount` tool, which routes the request to the
+            // installed extension registered for the file-system type
+            // (`mount -t <type>`, per Apple's FSKit documentation).
             var options = ["worldline=\(worldline)"]
             if let afsPath {
                 options.append("afs=\(afsPath)")
             }
-            let resource = FSPathURLResource(url: URL(fileURLWithPath: volume), writable: true)
-            let semaphore = DispatchSemaphore(value: 0)
-            Task {
-                do {
-                    let mountPoint = try await FSClient.shared.mountSingleVolume(
-                        resource: resource, bundleID: bundleID, options: options)
-                    print("Mounted \(WorldlineVolumeName.name(forWorldline: worldline)) at \(mountPoint.path)")
-                } catch {
-                    FileHandle.standardError.write(Data("mount failed: \(error)\n".utf8))
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/sbin/mount")
+            process.arguments = [
+                "-t", "worldline",
+                "-o", options.joined(separator: ","),
+                volume,
+                mountPoint,
+            ]
+            let errorPipe = Pipe()
+            process.standardError = errorPipe
+            do {
+                try process.run()
+                process.waitUntilExit()
+                if process.terminationStatus == 0 {
+                    print("Mounted \(WorldlineVolumeName.name(forWorldline: worldline)) at \(mountPoint)")
+                } else {
+                    let message = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    FileHandle.standardError.write(Data("mount failed (status \(process.terminationStatus)): \(message)\n".utf8))
                     exit(1)
                 }
-                semaphore.signal()
+            } catch {
+                FileHandle.standardError.write(Data("mount failed: \(error)\n".utf8))
+                exit(1)
             }
-            semaphore.wait()
         #else
             FileHandle.standardError.write(Data(
                 "mount is unavailable on this platform (FSKit requires macOS 15+)\n".utf8))
