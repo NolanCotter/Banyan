@@ -1,9 +1,9 @@
+use anyhow::{anyhow, Context, Result};
 use banyan::{
     execute_dag, volume_identity_at, Capability, DagOp, Durability, MergePreference, Provenance,
     QueryFilter, ReplicationApplyReport, ReplicationCoordinator, ReplicationFrame, StreamingWrite,
     Volume, VolumeOpenOptions, WriteFile, WriteOptions,
 };
-use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -14302,7 +14302,8 @@ mod tests {
     #[test]
     fn replicate_ssh_keep_generations_flag_is_optional() {
         let without_retention =
-            Cli::try_parse_from(["banyan", "replicate-ssh", "/volume", "host:/srv/replica"]).unwrap();
+            Cli::try_parse_from(["banyan", "replicate-ssh", "/volume", "host:/srv/replica"])
+                .unwrap();
         let Commands::ReplicateSsh {
             keep_generations,
             watch,
@@ -14521,10 +14522,7 @@ mod tests {
             parse_banyan_build_version("banyan-v0.1.148"),
             Some((0, 1, 148))
         );
-        assert_eq!(
-            parse_banyan_build_version("banyan-v9.9.9"),
-            Some((9, 9, 9))
-        );
+        assert_eq!(parse_banyan_build_version("banyan-v9.9.9"), Some((9, 9, 9)));
         assert_eq!(
             parse_banyan_build_version("banyan-v1.2.3-rc4"),
             Some((1, 2, 3))
