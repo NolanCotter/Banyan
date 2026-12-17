@@ -30,9 +30,18 @@ class Rejected(RuntimeError):
 
 
 def binary(name):
-    sibling = Path(__file__).resolve().with_name(name)
-    if sibling.is_file():
+    """Resolve an engine binary. The Python wrapper and the Rust engine share
+    the user-facing program name, so a sibling match that is this script
+    itself is not the engine: in the repo layout the engine lives under
+    target/<profile>/, and everywhere else PATH decides."""
+    self_path = Path(__file__).resolve()
+    sibling = self_path.with_name(name)
+    if sibling.is_file() and sibling != self_path:
         return str(sibling)
+    for profile in ("release", "debug"):
+        candidate = self_path.parent.parent/"target"/profile/name
+        if candidate.is_file():
+            return str(candidate)
     return shutil.which(name) or name
 
 
