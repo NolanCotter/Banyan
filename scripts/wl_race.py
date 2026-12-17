@@ -921,7 +921,10 @@ def _is_publicly_routable(address):
     # set: CGNAT 100.64.0.0/10 is neither private nor loopback yet is very
     # much internal networking (Tailscale et al), and is_global is exactly
     # the "publicly routable" semantic the hostname-entry defense needs.
-    return ip.is_global
+    # is_global alone is not sufficient: Python reports multicast as global
+    # (even link-local 224.0.0.1), and a CONNECT tunnel to a multicast
+    # destination is never a legitimate unicast API endpoint.
+    return ip.is_global and not ip.is_multicast
 
 
 def provider(config, name):

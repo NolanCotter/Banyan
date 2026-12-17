@@ -64,6 +64,13 @@ assert not wl._is_publicly_routable("127.0.0.1")
 assert not wl._is_publicly_routable("10.0.0.9")
 assert not wl._is_publicly_routable("169.254.1.1")
 assert not wl._is_publicly_routable("::1")
+# Multicast is not a publicly routable UNICAST destination, yet Python's
+# is_global is true for it -- including link-local 224.0.0.1. A CONNECT
+# tunnel to a multicast group is never a legitimate API endpoint.
+assert not wl._is_publicly_routable("239.1.1.1")
+assert not wl._is_publicly_routable("224.0.0.1")
+assert not wl._is_publicly_routable("ff0e::1")
+assert not wl._is_publicly_routable("ff02::1")
 assert wl._is_publicly_routable("1.1.1.1")
 print("PASS allowlist parsing and matching")
 
