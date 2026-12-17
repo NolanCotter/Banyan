@@ -45,6 +45,21 @@ for bad in ([], "nope", ["*.example.com"], ["exa mple.com"], ["host:notaport"],
         pass
     else:
         raise AssertionError(f"allowlist accepted {bad!r}")
+# IPv6 entries: bare, bracketed, and bracketed+port forms all normalize to
+# the bare literal; incoming CONNECT authorities strip brackets.
+v6 = wl.parse_allowlist(["2001:db8::1", "[2001:db8::2]", "[2001:db8::3]:8443"])
+assert wl.allowlist_permits(v6, "2001:db8::1", 443)
+assert wl.allowlist_permits(v6, "2001:db8::2", 443)
+assert wl.allowlist_permits(v6, "2001:db8::3", 8443)
+assert not wl.allowlist_permits(v6, "2001:db8::3", 443)
+assert not wl.allowlist_permits(v6, "2001:db8::4", 443)
+for bad in ("[::1", "[::1]x", "[::1]:abc"):
+    try:
+        wl.parse_allowlist([bad])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"allowlist accepted {bad!r}")
 assert not wl._is_publicly_routable("127.0.0.1")
 assert not wl._is_publicly_routable("10.0.0.9")
 assert not wl._is_publicly_routable("169.254.1.1")

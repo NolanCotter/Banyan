@@ -197,7 +197,14 @@ def _egress_bridge_main(argv):
             line, _, rest = header.partition(b"\n")
             try:
                 verb, target, *_ = line.decode("ascii", "strict").strip().split()
-                host, port_text = target.rsplit(":", 1)
+                if target.startswith("["):
+                    closing = target.find("]")
+                    if closing < 0 or not target[closing + 1:].startswith(":"):
+                        raise ValueError("bad bracketed authority")
+                    host = target[1:closing]
+                    port_text = target[closing + 2:]
+                else:
+                    host, port_text = target.rsplit(":", 1)
                 port = int(port_text)
                 if verb != "CONNECT" or not 1 <= port <= 65535:
                     raise ValueError("bad request")
@@ -825,7 +832,21 @@ def parse_allowlist(entries):
         if not text or any(c in text for c in " \t/*@?"):
             raise ValueError(f"malformed allowlist entry {entry!r}")
         host, port = text, None
-        if text.count(":") == 1 and not text.startswith("."):
+        if text.startswith("["):
+            # Bracketed IPv6: [::1], [::1]:8443. The only unambiguous
+            # port-bearing form for a v6 literal.
+            closing = text.find("]")
+            if closing < 0:
+                raise ValueError(f"unclosed bracket in allowlist entry {entry!r}")
+            host = text[1:closing]
+            tail = text[closing + 1:]
+            if tail:
+                if not tail.startswith(":") or not tail[1:].isdigit():
+                    raise ValueError(f"malformed bracketed allowlist entry {entry!r}")
+                port = int(tail[1:])
+                if not 1 <= port <= 65535:
+                    raise ValueError(f"allowlist port out of range in {entry!r}")
+        elif text.count(":") == 1 and not text.startswith("."):
             maybe_host, maybe_port = text.rsplit(":", 1)
             if maybe_port.isdigit():
                 host, port = maybe_host, int(maybe_port)
