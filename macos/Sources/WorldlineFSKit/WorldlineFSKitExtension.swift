@@ -195,13 +195,20 @@
 
             static func parse(_ taskOptions: [String]) -> MountOptions {
                 var parsed = MountOptions()
-                for option in taskOptions {
-                    if option.hasPrefix("worldline=") {
-                        parsed.worldline = String(option.dropFirst("worldline=".count))
-                    } else if option.hasPrefix("banyan=") {
-                        parsed.afsPath = String(option.dropFirst("banyan=".count))
-                    } else if option.hasPrefix("broker=") {
-                        parsed.brokerSocket = String(option.dropFirst("broker=".count))
+                // FSKit does not document how mount(8) `-o a=x,b=y` words
+                // arrive in taskOptions — pre-split, comma-joined in one
+                // element, or behind a literal "-o" element. Tolerate all
+                // three shapes rather than silently dropping options.
+                for element in taskOptions {
+                    for option in element.split(separator: ",") {
+                        let word = String(option)
+                        if word.hasPrefix("worldline=") {
+                            parsed.worldline = String(word.dropFirst("worldline=".count))
+                        } else if word.hasPrefix("banyan=") {
+                            parsed.afsPath = String(word.dropFirst("banyan=".count))
+                        } else if word.hasPrefix("broker=") {
+                            parsed.brokerSocket = String(word.dropFirst("broker=".count))
+                        }
                     }
                 }
                 return parsed

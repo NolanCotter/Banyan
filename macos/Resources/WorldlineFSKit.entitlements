@@ -2,10 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Template for the FSKit extension target (create the real target in
      Xcode from this file; SwiftPM does not build app extensions).
-     The single key below is Apple's documented FSKit module entitlement
-     (com.apple.developer.fskit.fsmodule). Whether the extension also
-     needs sandbox exceptions to reach the volume directory and the banyan
-     binary must be decided on a Mac; see README.md "Integration notes". -->
+
+     Verified facts (Apple docs + Apple's own msdos module + DTS forum):
+     - com.apple.developer.fskit.fsmodule is the correct module entitlement
+       (the bare "com.apple.developer.fskit" key does not exist). It is
+       provisioned through the App ID's FSKit Module capability; Apple DTS
+       describes it as a managed capability of paid developer accounts,
+       and ad-hoc signed modules are rejected by fskitd.
+     - Apple's template and msdos module also enable the app sandbox
+       (com.apple.security.app-sandbox). It is deliberately absent here
+       pending a runtime decision: the extension's access to the volume
+       directory works through security-scoped URLs either way, but the
+       development backend SPAWNS the banyan binary as a subprocess, which
+       the sandbox forbids, and the brokered backend's engine.sock
+       currently lives in the volume's parent directory, outside the
+       security scope. See WorldlineFSKit-Info.plist for the companion
+       note. -->
 <plist version="1.0">
 <dict>
 	<key>com.apple.developer.fskit.fsmodule</key>
