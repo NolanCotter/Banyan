@@ -103,7 +103,10 @@ _EGRESS_MAX_HEADER = 8192
 
 
 def _pipe_bidirectional(left, right):
-    """Pump bytes both ways until both sides close; then close both."""
+    """Pump bytes both ways. A close on one side is a half-close: propagate
+    it with shutdown(write) on the peer and keep pumping the other
+    direction, or responses still in flight get truncated (the common
+    HTTP "FIN after request, response still flowing" pattern)."""
     import selectors
     sel = selectors.DefaultSelector()
     streams = {left: right, right: left}
@@ -119,12 +122,22 @@ def _pipe_bidirectional(left, right):
                     continue
                 except OSError:
                     data = b""
+                peer = streams[key.fileobj]
                 if not data:
-                    return
+                    sel.unregister(key.fileobj)
+                    try:
+                        peer.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        # Peer already closed both ways: nothing left to pump.
+                        try:
+                            sel.unregister(peer)
+                        except Exception:
+                            pass
+                    continue
                 try:
-                    streams[key.fileobj].sendall(data)
+                    peer.sendall(data)
                 except OSError:
-                    return
+                    sel.unregister(key.fileobj)
     finally:
         for stream in (left, right):
             try:
@@ -142,6 +155,14 @@ def _egress_bridge_main(argv):
     whole point of the process, so a malformed or unlisted request never
     reaches a socket."""
     sock_path, allow_json = argv[0], argv[1]
+    # Die with the coordinator: execute() terminates the bridge in its
+    # finally, but a SIGKILLed coordinator never runs it. The same
+    # parent-death contract the sandbox deathwatch provides for agents.
+    if sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+        if os.getppid() == 1:
+            os._exit(1)  # parent already gone before prctl landed
     parsed = parse_allowlist(json.loads(allow_json))
     try:
         os.unlink(sock_path)
@@ -886,7 +907,7 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
                 "in the provider/benchmark spec")
         parse_allowlist(entries)  # validated in provider(); recheck direct specs
         port = "18080" if label == "agent" else "18081"
-        sock = scratch/"egress.sock"
+        sock = Path(tempfile.gettempdir())/f"banyan-egress-{uuid.uuid4().hex}.sock"
         bridge = subprocess.Popen(
             [sys.executable, str(_ISOLATION_HELPER), "--egress-bridge",
              str(sock), json.dumps(entries)],
@@ -963,7 +984,7 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
                     except OSError:
                         pass
                 try:
-                    os.unlink(scratch/"egress.sock")
+                    os.unlink(sock)
                 except OSError:
                     pass
     return {"exit":child.returncode, "seconds":round(time.monotonic()-start, 4),
