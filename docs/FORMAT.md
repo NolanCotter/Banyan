@@ -64,6 +64,24 @@ tag-0 or tag-1 payload. The encrypted wrapper stores a 24-byte nonce before
 the ciphertext and authentication tag. New writes use version 2; legacy
 version 1 entries remain readable and are rewritten by garbage collection.
 
+### In-memory verified plaintext cache
+
+Reads are served through a process-wide cache of verified plaintext chunks
+(64 MiB). Entries are keyed by content hash, immutable, and inserted only
+after the whole chunk has satisfied its BLAKE3 content hash (or, for newly
+written chunks, the hash was computed directly from those bytes). The cache
+deliberately persists across close and reopen of any volume in the process:
+because content addressing makes verified entries valid forever, discarding
+them at close only forced the next open to re-read, re-decrypt and re-verify
+identical bytes. The confidentiality consequence is bounded and explicit:
+plaintext of recently accessed chunks remains in process memory after the
+volume handle is dropped, until eviction or process exit. It never extends
+beyond process exit, and it grants no new access — insertion requires the
+volume's own key material to have produced a valid decryption or hash match,
+so a reader cannot obtain plaintext from the cache that it could not have
+decrypted itself. Operators with strict post-unmount plaintext-erasure
+requirements should treat process exit as the erasure boundary.
+
 ## Journal
 
 Each journal segment is a concatenation of frames:

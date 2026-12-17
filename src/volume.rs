@@ -463,6 +463,21 @@ struct CacheBacking {
     members: Vec<Hash>,
 }
 
+/// Process-wide verified plaintext cache shared by every volume handle.
+/// See the `verified_chunks` field documentation for the security-lifetime
+/// rationale. The capacity is fixed at compile time rather than per volume
+/// because the cache now outlives any single handle.
+static GLOBAL_VERIFIED_CHUNKS: std::sync::OnceLock<Arc<Mutex<VerifiedChunkCache>>> =
+    std::sync::OnceLock::new();
+
+fn global_verified_chunks() -> Arc<Mutex<VerifiedChunkCache>> {
+    Arc::clone(GLOBAL_VERIFIED_CHUNKS.get_or_init(|| {
+        Arc::new(Mutex::new(VerifiedChunkCache::new(
+            VERIFIED_CHUNK_CACHE_BYTES,
+        )))
+    }))
+}
+
 /// Small plaintext cache for immutable chunks. A chunk's BLAKE3 identity is
 /// verified before insertion (or, for newly written whole-file chunks, the
 /// hash was computed directly from the inserted bytes); because content
@@ -984,7 +999,19 @@ pub struct Volume {
     /// Decoded, hash-verified chunks retained for repeated partial reads.
     /// This is a performance cache only: insertion happens only after the
     /// whole chunk has satisfied its content hash, and entries are immutable.
-    verified_chunks: Mutex<VerifiedChunkCache>,
+    ///
+    /// The cache is shared process-wide across every open and close of every
+    /// volume: content addressing makes entries immutable and valid forever,
+    /// so discarding verified plaintext at close only forced the next open to
+    /// re-read, re-decrypt and re-verify identical bytes. Persistence is a
+    /// confidentiality-lifetime trade, documented in docs/FORMAT.md: plaintext of
+    /// recently accessed chunks remains in process memory (bounded by
+    /// VERIFIED_CHUNK_CACHE_BYTES) after the volume handle is dropped. It
+    /// never extends beyond process exit, and it never reveals plaintext a
+    /// reader could not have decrypted anyway, because insertion requires
+    /// either successful AEAD authentication of the volume's own ciphertext
+    /// or a whole-chunk hash match.
+    verified_chunks: Arc<Mutex<VerifiedChunkCache>>,
     /// Highest `through_tx` of a durably synced Backfill marker this
     /// handle has observed. Journal2 segments at or below it are the
     /// only ones pruning may remove.
@@ -1887,7 +1914,7 @@ impl Volume {
             }),
             journal: Mutex::new(journal),
             pending_payloads: RwLock::new(pending),
-            verified_chunks: Mutex::new(VerifiedChunkCache::new(VERIFIED_CHUNK_CACHE_BYTES)),
+            verified_chunks: global_verified_chunks(),
             wal_backfill_frontier: std::sync::atomic::AtomicU64::new(wal_frontier_replayed),
             dirty_slabs: Mutex::new(BTreeSet::new()),
             sync_group: Mutex::new(SyncGroup::default()),
@@ -7873,6 +7900,25 @@ impl Volume {
             for (_, payload) in entries {
                 offsets.push(offset);
                 offset += ENTRY_HEADER_LEN + payload.len() as u64;
+            }
+            // Reserve the group's blocks up front: parallel positioned
+            // writes into an extending ext4 region otherwise serialize on
+            // block allocation inside the kernel (measured 6-8x slower than
+            // writes to preallocated extents on the benchmark host).
+            // KEEP_SIZE leaves the logical file length untouched, so the
+            // length-based recovery scan is unaffected; unsupported
+            // filesystems simply skip the optimization.
+            {
+                use std::os::unix::io::AsRawFd;
+                const FALLOC_FL_KEEP_SIZE: libc::c_int = 1;
+                unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        FALLOC_FL_KEEP_SIZE,
+                        start_offset as libc::off_t,
+                        total_entry_bytes as libc::off_t,
+                    );
+                }
             }
             let timing = crate::slab::encode_timing_enabled();
             let invalid_magic = [0u8; 4];
