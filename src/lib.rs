@@ -31,4 +31,5 @@ pub use types::{
 };
 pub use volume::{
     volume_identity_at, BranchLimits, Volume, REPLICATION_FENCED_FILE, VOLUME_ID_FILE,
+    VOLUME_ID_FILE_LEN,
 };
