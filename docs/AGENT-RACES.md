@@ -193,10 +193,10 @@ Residual limits, precisely:
   `proxy` (isolated, allowlisted) or `host` (unrestricted).
 - `proxy` egress is only as tight as its allowlist and the provider CLI's
   honor of `HTTPS_PROXY`: a CLI that ignores proxy variables simply has no
-  egress (fail-closed), but one that implements its own non-HTTP tunnel
-  will not work at all — the forwarder speaks CONNECT only. The proxy
-  authenticates nothing itself; the API credentials in the environment are
-  what authorize the calls.
+  egress (fail-closed). Tunnels are byte pipes to allowlisted destinations,
+  not application gateways: the proxy authenticates nothing and inspects
+  nothing, so an entry should name exactly the hosts the provider needs —
+  the API credentials in the environment are what authorize the calls.
 - The in-namespace forwarder necessarily runs outside the Landlock
   filesystem policy (it must reach the bridge socket). It is hardened
   non-dumpable so the agent cannot ptrace-inject into it, and both
