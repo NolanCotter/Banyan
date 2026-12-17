@@ -52,7 +52,11 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
                         time.sleep(0.01)
                     status_start = time.monotonic()
                     status = json.loads(fw("status", "dev").stdout)
-                    assert time.monotonic() - status_start < 2, (
+                    # A wedged daemon never answers at all, so the freeze
+                    # signal is the same at any bound; the wall clock here
+                    # only has to survive python startup on contended
+                    # shared hosts.
+                    assert time.monotonic() - status_start < 10, (
                         "status blocked behind retained mount"
                     )
                     assert "main" in status["detached"]

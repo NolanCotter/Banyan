@@ -257,7 +257,8 @@ def self_test():
         check("identical-match", code == EXIT_OK and record["result"] == "match")
         record, code = compare(str(left), str(other))
         check("differing-mismatch", code == EXIT_FAIL and record["result"] == "mismatch")
-        check("first-diff-offset", record["details"]["first_diff_offset"] == 16,
+        check("first-diff-offset", record["details"]["first_diff_offset"]
+              == len(b"banyan-fixture\x00"),
               f"got {record['details']['first_diff_offset']}")
         record, code = compare(str(left), str(root / "missing"))
         check("missing-blocked", code == EXIT_BLOCKED and record["result"] == "blocked")

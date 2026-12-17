@@ -454,14 +454,23 @@ def materialize(root, store, target, current, excludes):
         summary["written"].append(rel)
 
     # Directory modes/mtimes last, deepest first, so a read-only directory
-    # cannot block writing its own children.
+    # cannot block writing its own children. Both are applied only when the
+    # current value actually differs: the write itself is observable to
+    # backing stores (a FUSE volume commits the metadata transaction and
+    # the directory then diffs as modified against untouched branches),
+    # so an unconditional rewrite dirties every directory on every run.
     for rel in sorted((r for r, e in target_entries.items() if e["type"] == "dir"),
                       key=lambda r: (-depth(r), r)):
         entry = target_entries[rel]
         path = root / rel
         try:
-            os.chmod(path, entry["mode"])
-            os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
+            current = os.lstat(path)
+            if (current.st_mode & 0o7777) != entry["mode"]:
+                os.chmod(path, entry["mode"])
+            if current.st_mtime_ns != entry["mtime_ns"]:
+                # atime is not part of the transport contract (scans read
+                # only mtime), so a matching mtime means no write at all.
+                os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
         except OSError as exc:
             summary["warnings"].append(f"{rel}: {exc}")
     return summary
