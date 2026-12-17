@@ -315,6 +315,12 @@ const VOLUME_FILE: &str = "VOLUME";
 pub const REPLICATION_FENCED_FILE: &str = "replication.fenced";
 pub const VOLUME_ID_FILE: &str = "volume.id";
 const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
+/// Byte length of a well-formed `volume.id` file: prefix + 64 lowercase
+/// hex chars + newline, matching parse_volume_identity_bytes. The SSH
+/// publish scripts validate this length in shell, so it must track the
+/// prefix exactly — a rename that changes the prefix length silently
+/// breaks publication when the number is hardcoded.
+pub const VOLUME_ID_FILE_LEN: usize = VOLUME_ID_PREFIX.len() + 64 + 1;
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
 const VOLUME_MAGIC: &[u8] = b"banyan-volume-v1\n";
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
