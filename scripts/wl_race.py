@@ -646,9 +646,16 @@ def detect_provider(template, environ, search_path, user_home, prefixes):
     for entry in search_path.split(os.pathsep):
         raw = Path(entry or ".")
         dirs.append(raw if raw.is_absolute() else Path.cwd()/raw)
-    dirs += [Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"),
-             user_home/".local/bin", user_home/".npm-global/bin",
-             user_home/".nix-profile/bin"]
+    # Beyond PATH, real installs hide in standard system/user locations.
+    # WORLDLINE_PROVIDER_SCAN_DIRS replaces that fallback list wholesale
+    # (empty means PATH only) so detection can be made hermetic.
+    override = os.environ.get("WORLDLINE_PROVIDER_SCAN_DIRS")
+    if override is not None:
+        dirs += [Path(entry) for entry in override.split(os.pathsep) if entry]
+    else:
+        dirs += [Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"),
+                 user_home/".local/bin", user_home/".npm-global/bin",
+                 user_home/".nix-profile/bin"]
     candidates, seen, seen_resolved = [], set(), set()
     for folder in dirs:
         cand = folder/name
