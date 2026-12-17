@@ -127,9 +127,59 @@ r = connect_via(fport, f"127.0.0.1:{uport}")
 assert b"200 Connection established" in r and b"hello" in r, r[-160:]
 assert b"403 Forbidden" in connect_via(fport, "example.com:443")
 assert b"403 Forbidden" in connect_via(fport, "127.0.0.1:443")
+
+# Half-close: a client that FINs right after its request must still receive
+# the response in flight; closing both directions truncates it.
+slow = socket.socket()
+slow.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+slow.bind(("127.0.0.1", 0))
+slow.listen(2)
+sport = slow.getsockname()[1]
+def slow_serve():
+    while True:
+        try:
+            conn, _ = slow.accept()
+        except OSError:
+            return
+        def h(c):
+            try:
+                c.recv(4096)
+                time.sleep(0.8)
+                c.sendall(b"late-response")
+            except OSError:
+                pass
+            finally:
+                c.close()
+        threading.Thread(target=h, args=(conn,), daemon=True).start()
+threading.Thread(target=slow_serve, daemon=True).start()
+sock_hc = str(base / "hc.sock")
+bridge_hc = start_bridge(sock_hc, [f"127.0.0.1:{sport}"])
+fwd_hc = subprocess.Popen([sys.executable, str(WL), "--egress-forward", "18996", sock_hc],
+                          env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(0.4)
+hc = socket.create_connection(("127.0.0.1", 18996), timeout=5)
+hc.sendall(f"CONNECT 127.0.0.1:{sport} HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n".encode())
+time.sleep(0.2)
+hc.shutdown(socket.SHUT_WR)
+hc.settimeout(4)
+data = b""
+try:
+    while True:
+        d = hc.recv(4096)
+        if not d:
+            break
+        data += d
+except socket.timeout:
+    pass
+hc.close()
+fwd_hc.kill(); fwd_hc.wait()
+bridge_hc.kill(); bridge_hc.wait()
+assert b"late-response" in data, f"half-close truncated: {data[-120:]!r}"
+
 fwd.kill(); fwd.wait()
 bridge.kill(); bridge.wait()
-print("PASS protocol: tunnel allowlisted, deny unlisted and wrong-port")
+print("PASS protocol: tunnel allowlisted, deny unlisted and wrong-port, half-close safe")
 
 # --- namespace end-to-end: isolated client, proxy-only egress ----------------
 client = base / "agent_client.py"
