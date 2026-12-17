@@ -281,6 +281,15 @@ def _egress_forward_main(argv):
     if sys.platform == "linux":
         libc = ctypes.CDLL(None, use_errno=True)
         libc.prctl(4, 0)  # PR_SET_DUMPABLE, off
+        # Die with the chain leader: the forwarder is spawned by the
+        # isolation helper before it execs the provider chain (same pid
+        # throughout), so parent death means the agent is gone. execute()'s
+        # process-group kill covers the normal path, but nothing else
+        # stands between an orphaned forwarder and a permanent listener.
+        parent = os.getppid()
+        libc.prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+        if os.getppid() != parent:
+            os._exit(0)  # parent died before the signal was armed
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", port))
