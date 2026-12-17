@@ -100,50 +100,59 @@ _PROBE_LOCK = threading.Lock()
 
 _EGRESS_CONNECT_TIMEOUT = 15
 _EGRESS_MAX_HEADER = 8192
+_EGRESS_MAX_CONNECTIONS = 64
+
+
+class _ConnectionSlots:
+    """Bounded concurrent-connection guard: beyond the cap, connections are
+    dropped instead of pinning unbounded threads for the race duration."""
+
+    def __init__(self, limit):
+        self._semaphore = threading.BoundedSemaphore(limit)
+
+    def acquire(self):
+        return self._semaphore.acquire(blocking=False)
+
+    def release(self):
+        try:
+            self._semaphore.release()
+        except ValueError:
+            pass
 
 
 def _pipe_bidirectional(left, right):
-    """Pump bytes both ways. A close on one side is a half-close: propagate
-    it with shutdown(write) on the peer and keep pumping the other
-    direction, or responses still in flight get truncated (the common
-    HTTP "FIN after request, response still flowing" pattern)."""
-    import selectors
-    sel = selectors.DefaultSelector()
-    streams = {left: right, right: left}
-    for stream in (left, right):
-        stream.setblocking(False)
-        sel.register(stream, selectors.EVENT_READ)
-    try:
-        while sel.get_map():
-            for key, _ in sel.select(timeout=30):
-                try:
-                    data = key.fileobj.recv(65536)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                except OSError:
-                    data = b""
-                peer = streams[key.fileobj]
+    """Pump bytes both ways with blocking sockets and one pump thread per
+    direction. A read EOF is a half-close: propagate shutdown(write) to the
+    peer and let the reverse direction finish, or responses still in flight
+    get truncated. Blocking IO is deliberate: a non-blocking selector pump
+    must buffer partial writes by hand, and getting that wrong silently
+    corrupts the TLS stream under backpressure."""
+    def pump(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
                 if not data:
-                    sel.unregister(key.fileobj)
-                    try:
-                        peer.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        # Peer already closed both ways: nothing left to pump.
-                        try:
-                            sel.unregister(peer)
-                        except Exception:
-                            pass
-                    continue
-                try:
-                    peer.sendall(data)
-                except OSError:
-                    sel.unregister(key.fileobj)
-    finally:
-        for stream in (left, right):
+                    break
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
             try:
-                stream.close()
+                sink.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+
+    forward = threading.Thread(target=pump, args=(left, right), daemon=True)
+    reverse = threading.Thread(target=pump, args=(right, left), daemon=True)
+    forward.start()
+    reverse.start()
+    forward.join()
+    reverse.join()
+    for stream in (left, right):
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def _egress_bridge_main(argv):
@@ -173,6 +182,7 @@ def _egress_bridge_main(argv):
     os.chmod(sock_path, 0o600)
     server.listen(16)
     print("egress-bridge-ready", flush=True)
+    slots = _ConnectionSlots(_EGRESS_MAX_CONNECTIONS)
 
     def handle(conn):
         try:
@@ -195,7 +205,8 @@ def _egress_bridge_main(argv):
                 conn.sendall(b"DENIED\n")
                 conn.close()
                 return
-            if not allowlist_permits(parsed, host, port):
+            matched = allowlist_match(parsed, host, port)
+            if matched is None:
                 conn.sendall(b"DENIED\n")
                 conn.close()
                 return
@@ -205,7 +216,7 @@ def _egress_bridge_main(argv):
                 conn.sendall(b"DENIED\n")
                 conn.close()
                 return
-            literal = any(p[0] == host and p[2] for p in parsed)
+            literal = matched[2] and matched[0] == host.rstrip(".").lower()
             upstream = None
             for family, stype, proto, _canon, address in infos:
                 if not literal and not _is_publicly_routable(address[0]):
@@ -236,7 +247,15 @@ def _egress_bridge_main(argv):
 
     while True:
         conn, _ = server.accept()
-        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        if not slots.acquire():
+            conn.close()
+            continue
+        def guarded(conn=conn):
+            try:
+                handle(conn)
+            finally:
+                slots.release()
+        threading.Thread(target=guarded, daemon=True).start()
 
 
 def _egress_forward_main(argv):
@@ -247,6 +266,14 @@ def _egress_forward_main(argv):
     piped verbatim after the bridge confirms; validation lives exclusively
     on the host side."""
     port, sock_path = int(argv[0]), argv[1]
+    # The forwarder stays outside the Landlock sandbox (it must reach the
+    # bridge socket) but shares the agent's user namespace, where the agent
+    # is its parent after the helper execs the provider chain. Non-dumpable
+    # blocks same-uid ptrace injection absent CAP_SYS_PTRACE, which the
+    # exec'd agent no longer holds.
+    if sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(4, 0)  # PR_SET_DUMPABLE, off
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", port))
@@ -309,9 +336,18 @@ def _egress_forward_main(argv):
                 pass
 
     print("egress-forward-ready", flush=True)
+    slots = _ConnectionSlots(_EGRESS_MAX_CONNECTIONS)
     while True:
         conn, _ = server.accept()
-        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+        if not slots.acquire():
+            conn.close()
+            continue
+        def guarded(conn=conn):
+            try:
+                handle(conn)
+            finally:
+                slots.release()
+        threading.Thread(target=guarded, daemon=True).start()
 
 
 def _reject_isolation_key_lookalikes(mapping, layer):
@@ -775,9 +811,9 @@ def parse_allowlist(entries):
     """Validate one provider egress allowlist.
 
     Entries are hostnames or literal IPs, optionally with a :port suffix,
-    lowercased. A leading dot matches the host and its subdomains
-    (".anthropic.com" covers "api.anthropic.com" and "anthropic.com" is NOT
-    implied — write both if both are wanted). No other wildcards exist.
+    lowercased. A leading dot matches the apex host and its subdomains:
+    ".anthropic.com" covers both "anthropic.com" and "api.anthropic.com".
+    No other wildcards exist.
     Returns a list of (host_pattern, port_or_none, is_literal_ip)."""
     if not isinstance(entries, list) or not entries or \
             not all(isinstance(e, str) for e in entries):
@@ -813,20 +849,29 @@ def parse_allowlist(entries):
     return parsed
 
 
-def allowlist_permits(parsed, host, port):
-    """Host/port match against a parsed allowlist."""
+def allowlist_match(parsed, host, port):
+    """The allowlist entry matching host/port, or None.
+
+    Returning the entry rather than a boolean matters: the bridge exempts
+    resolved-address filtering for literal-IP entries, and that exemption
+    must belong to the entry that actually permitted this request."""
     host = host.rstrip(".").lower()
-    for pattern, allowed_port, _literal in parsed:
+    for entry in parsed:
+        pattern, allowed_port, _literal = entry
         if allowed_port is not None and allowed_port != port:
             continue
         if allowed_port is None and port != 443:
             continue  # bare host entries permit TLS only
         if pattern.startswith("."):
             if host == pattern[1:] or host.endswith(pattern):
-                return True
+                return entry
         elif host == pattern:
-            return True
-    return False
+            return entry
+    return None
+
+
+def allowlist_permits(parsed, host, port):
+    return allowlist_match(parsed, host, port) is not None
 
 
 def _is_publicly_routable(address):
@@ -835,8 +880,11 @@ def _is_publicly_routable(address):
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+    # Positive proof of global reachability, not absence of the negative
+    # set: CGNAT 100.64.0.0/10 is neither private nor loopback yet is very
+    # much internal networking (Tailscale et al), and is_global is exactly
+    # the "publicly routable" semantic the hostname-entry defense needs.
+    return ip.is_global
 
 
 def provider(config, name):
@@ -861,6 +909,27 @@ def provider(config, name):
     if spec.get("network") == "proxy" and "allowlist" not in spec:
         raise ValueError('network "proxy" requires a nonempty "allowlist" in the same spec')
     return spec
+
+
+def _stop_bridge(bridge, sock):
+    """Terminate one egress bridge and unlink its socket. Covers every exit
+    path of execute() — normal, timeout, cancel, log-open failure — because
+    the bridge outliving its race is a leaked unrestricted dialer."""
+    if bridge is None:
+        return
+    try:
+        bridge.terminate()
+        bridge.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            bridge.kill()
+        except OSError:
+            pass
+    if sock is not None:
+        try:
+            os.unlink(sock)
+        except OSError:
+            pass
 
 
 def execute(spec, task, point, folder, label, timeout, isolation=None):
@@ -928,7 +997,8 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
             except OSError:
                 break
         if ready_line.strip() != b"egress-bridge-ready":
-            bridge.kill()
+            _stop_bridge(bridge, sock)
+            bridge = None
             raise RuntimeError(
                 f"{label}: egress bridge did not start; refusing to run the "
                 "agent without controlled egress")
@@ -945,48 +1015,42 @@ def execute(spec, task, point, folder, label, timeout, isolation=None):
     # end is held exactly as long as this coordinator manages the agent.
     # Any coordinator death — SIGKILL included — closes it, and the
     # watchdog forked inside the sandbox kills the agent's process group.
-    death_r, death_w = os.pipe()
+    try:
+        death_r, death_w = os.pipe()
+    except OSError:
+        _stop_bridge(bridge, sock if bridge is not None else None)
+        raise
     env["WORLDLINE_DEATH_FD"] = str(death_r)
-    with (folder/(label+".log")).open("xb") as log:
-        try:
-            with subprocess.Popen(_sandbox_argv(argv, policy), env=env, cwd=point,
-                                  start_new_session=True, stdin=subprocess.PIPE,
-                                  stdout=log, stderr=subprocess.STDOUT,
-                                  pass_fds=(death_r,)) as child:
-                os.close(death_r)
-                try:
-                    deadline = start + timeout
-                    while True:
-                        if CANCEL.is_set() or (folder.parent/"cancel").exists():
-                            raise RuntimeError("race cancelled")
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise RuntimeError(f"{label} exceeded {timeout}s")
+    try:
+        with (folder/(label+".log")).open("xb") as log:
+            try:
+                with subprocess.Popen(_sandbox_argv(argv, policy), env=env, cwd=point,
+                                      start_new_session=True, stdin=subprocess.PIPE,
+                                      stdout=log, stderr=subprocess.STDOUT,
+                                      pass_fds=(death_r,)) as child:
+                    os.close(death_r)
+                    try:
+                        deadline = start + timeout
+                        while True:
+                            if CANCEL.is_set() or (folder.parent/"cancel").exists():
+                                raise RuntimeError("race cancelled")
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise RuntimeError(f"{label} exceeded {timeout}s")
+                            try:
+                                child.communicate(payload, timeout=min(1, remaining))
+                                break
+                            except subprocess.TimeoutExpired:
+                                payload = None
+                    finally:
                         try:
-                            child.communicate(payload, timeout=min(1, remaining))
-                            break
-                        except subprocess.TimeoutExpired:
-                            payload = None
-                finally:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-        finally:
-            os.close(death_w)
-            if bridge is not None:
-                try:
-                    bridge.terminate()
-                    bridge.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        bridge.kill()
-                    except OSError:
-                        pass
-                try:
-                    os.unlink(sock)
-                except OSError:
-                    pass
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+            finally:
+                os.close(death_w)
+    finally:
+        _stop_bridge(bridge, sock if bridge is not None else None)
     return {"exit":child.returncode, "seconds":round(time.monotonic()-start, 4),
             "isolation":{"network":policy["network"],
                          "network_source":policy["network_source"],

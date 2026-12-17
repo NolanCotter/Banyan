@@ -177,6 +177,56 @@ fwd_hc.kill(); fwd_hc.wait()
 bridge_hc.kill(); bridge_hc.wait()
 assert b"late-response" in data, f"half-close truncated: {data[-120:]!r}"
 
+# Bulk integrity: 8 MiB through the tunnel with a paced sender — the
+# backpressure path that corrupts naive selector pumps.
+bulk = socket.socket()
+bulk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+bulk.bind(("127.0.0.1", 0))
+bulk.listen(2)
+bport = bulk.getsockname()[1]
+blob = bytes((i * 7 + 13) % 256 for i in range(4096)) * 2048  # 8 MiB deterministic
+def bulk_serve():
+    while True:
+        try:
+            conn, _ = bulk.accept()
+        except OSError:
+            return
+        def h(c):
+            try:
+                c.recv(4096)
+                view = memoryview(blob)
+                while view:
+                    sent = c.send(view[:65536])
+                    view = view[sent:]
+            except OSError:
+                pass
+            finally:
+                c.close()
+        threading.Thread(target=h, args=(conn,), daemon=True).start()
+threading.Thread(target=bulk_serve, daemon=True).start()
+sock_bk = str(base / "bk.sock")
+bridge_bk = start_bridge(sock_bk, [f"127.0.0.1:{bport}"])
+fwd_bk = subprocess.Popen([sys.executable, str(WL), "--egress-forward", "18995", sock_bk],
+                          env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(0.4)
+bc = socket.create_connection(("127.0.0.1", 18995), timeout=5)
+bc.sendall(f"CONNECT 127.0.0.1:{bport} HTTP/1.1\r\n\r\nGO\r\n".encode())
+bc.settimeout(30)
+received = b""
+while len(received) < len(blob) + 512:
+    try:
+        d = bc.recv(262144)
+    except socket.timeout:
+        break
+    if not d:
+        break
+    received += d
+bc.close()
+fwd_bk.kill(); fwd_bk.wait()
+bridge_bk.kill(); bridge_bk.wait()
+assert blob in received, f"bulk transfer corrupted: got {len(received)} bytes, blob present: {blob[:64] in received}"
+
 fwd.kill(); fwd.wait()
 bridge.kill(); bridge.wait()
 print("PASS protocol: tunnel allowlisted, deny unlisted and wrong-port, half-close safe")
