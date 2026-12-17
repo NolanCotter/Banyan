@@ -150,9 +150,9 @@
         ) {
             // `FSItem.Identifier.init(_:)` takes a UInt64 raw value
             // (documented); UNVERIFIED-SDK assignment shape.
-            attributes.fileID = FSItem.Identifier(fskitObjectID)
+            attributes.fileID = FSItem.Identifier(rawValue: fskitObjectID)!
             if let parentID {
-                attributes.parentID = FSItem.Identifier(parentID)
+                attributes.parentID = FSItem.Identifier(rawValue: parentID)!
             }
             attributes.type = itemType
             if let time = posixAttrs["banyan.posix.atime"].flatMap(ArchiveMetadata.decode) {
