@@ -1,1 +1,1191 @@
-banyan-remote
+#!/usr/bin/env python3
+"""Run a command on a build host against a mirrored copy of a local mount.
+
+Usage:
+    banyan-remote /absolute/mount --host build-server -- forge build
+
+The local mount (typically a live Banyan FUSE worldline projection) is
+scanned into a content-addressed chunk manifest.  Only chunks missing from
+the remote chunk store are transferred, the remote tree is materialized,
+and the command runs there with its caches (CARGO_TARGET_DIR, CCACHE_DIR,
+TMPDIR, ...) redirected to native storage under the remote root.  When the
+command exits, the remote tree is scanned again and changed files are
+reconciled back into the local mount. Divergent edits abort reconciliation
+and save the remote tree outside the mount for manual recovery.
+
+See docs/REMOTE-WORKSPACE.md for the full contract.  This file also runs
+on the remote host as its own helper (the ``__`` subcommands); the client
+deploys a copy of itself into the remote root at the start of each run.
+
+Standard library only.  The local side needs ``ssh`` and ``python3``; the
+remote side needs ``python3``.
+"""
+
+import argparse
+import fcntl
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import uuid
+from pathlib import Path
+
+MANIFEST_VERSION = 1
+DEFAULT_CHUNK_SIZE = 256 * 1024  # matches Banyan CHUNK_SIZE (256 KiB)
+MIN_CHUNK_SIZE = 16
+MAX_CHUNK_SIZE = 16 * 1024 * 1024
+DEFAULT_EXCLUDES = (
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".worldline-remote",
+)
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$")
+REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class RaceError(Exception):
+    """A file changed while it was being scanned or applied."""
+
+
+class RemoteError(Exception):
+    """The remote side reported a failure or an inconsistent state."""
+
+
+PROGRAM = "worldline-remote" if Path(sys.argv[0]).name.startswith("worldline-remote") else "banyan-remote"
+
+
+def log(message):
+    print(f"{PROGRAM}: {message}", file=sys.stderr, flush=True)
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_excluded(parts, patterns):
+    """True when any path component (or the joined path) matches a pattern."""
+    rel = "/".join(parts)
+    for pattern in patterns:
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern + "/*"):
+            return True
+        if any(fnmatch.fnmatch(part, pattern) for part in parts):
+            return True
+    return False
+
+
+def stat_key(st):
+    return (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev)
+
+
+# --------------------------------------------------------------------------
+# Scanning
+# --------------------------------------------------------------------------
+
+def store_chunk(store, digest, data):
+    """Write one verified chunk into a content-addressed store (idempotent)."""
+    dest = store / digest
+    if dest.exists():
+        return
+    tmp = dest.with_name(f".tmp-{digest[:12]}-{os.getpid()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def list_store(store):
+    if not store.is_dir():
+        return set()
+    return {name for name in os.listdir(store) if HEX64.match(name)}
+
+
+def scan_file(path, chunk_size, store):
+    """Hash one file chunk by chunk, detecting concurrent modification.
+
+    The file is re-statted after reading; if size/mtime/inode changed (or
+    the file vanished or was replaced mid-read) the read is retried a few
+    times and then reported as a race instead of silently hashing a torn
+    mixture of two versions.
+    """
+    last_error = None
+    for _attempt in range(3):
+        try:
+            before = os.stat(path)
+            with open(path, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if stat_key(opened) != stat_key(before):
+                    last_error = f"{path} was replaced while opening"
+                    continue
+                chunks = []
+                total = 0
+                while True:
+                    data = handle.read(chunk_size)
+                    if not data:
+                        break
+                    total += len(data)
+                    digest = sha256_hex(data)
+                    chunks.append(digest)
+                    if store is not None:
+                        store_chunk(store, digest, data)
+                after = os.fstat(handle.fileno())
+            now = os.stat(path)
+        except FileNotFoundError as exc:
+            last_error = str(exc)
+            continue
+        if total != before.st_size or stat_key(after) != stat_key(before) \
+                or stat_key(now) != stat_key(before):
+            last_error = f"{path} changed while it was being scanned"
+            continue
+        return chunks, before
+    raise RaceError(last_error or f"{path} changed while it was being scanned")
+
+
+def scan_tree(root, chunk_size, excludes, store=None):
+    """Scan a tree into a manifest.  Retries the whole scan on races."""
+    root = Path(root)
+    last_error = None
+    for _attempt in range(3):
+        try:
+            return _scan_tree_once(root, chunk_size, excludes, store)
+        except RaceError as exc:
+            last_error = exc
+    raise RaceError(f"{last_error} (still changing after 3 scan attempts)")
+
+
+def _scan_tree_once(root, chunk_size, excludes, store):
+    entries = {}
+
+    def walk(directory, parts):
+        with os.scandir(directory) as it:
+            children = sorted(it, key=lambda entry: entry.name)
+        for entry in children:
+            child_parts = parts + [entry.name]
+            if is_excluded(child_parts, excludes):
+                continue
+            rel = "/".join(child_parts)
+            path = Path(entry.path)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                raise RaceError(f"{path} vanished during scan")
+            base = {
+                "mode": st.st_mode & 0o7777,
+                "mtime_ns": st.st_mtime_ns,
+                "ino": st.st_ino,
+                "dev": st.st_dev,
+            }
+            if entry.is_symlink():
+                target = os.readlink(path)
+                again = os.lstat(path)
+                if stat_key(again) != stat_key(st):
+                    raise RaceError(f"{path} changed while it was being scanned")
+                entries[rel] = {"type": "symlink", "size": st.st_size, "target": target, **base}
+            elif entry.is_dir(follow_symlinks=False):
+                entries[rel] = {"type": "dir", "size": st.st_size, **base}
+                walk(path, child_parts)
+            elif entry.is_file(follow_symlinks=False):
+                chunks, fst = scan_file(path, chunk_size, store)
+                entries[rel] = {
+                    "type": "file",
+                    "size": fst.st_size,
+                    "chunks": chunks,
+                    "mode": fst.st_mode & 0o7777,
+                    "mtime_ns": fst.st_mtime_ns,
+                    "ino": fst.st_ino,
+                    "dev": fst.st_dev,
+                }
+            else:
+                raise RemoteError(
+                    f"{path}: unsupported file type for {PROGRAM} "
+                    "(only regular files, directories and symlinks can be "
+                    "transferred; fifos/devices/sockets are refused)")
+
+    walk(root, [])
+    return {
+        "version": MANIFEST_VERSION,
+        "chunk_size": chunk_size,
+        "entries": entries,
+    }
+
+
+def stat_snapshot(root, excludes):
+    """Stat-only snapshot used to verify a tree still matches a manifest."""
+    root = Path(root)
+    snapshot = {}
+
+    def walk(directory, parts):
+        with os.scandir(directory) as it:
+            children = sorted(it, key=lambda entry: entry.name)
+        for entry in children:
+            child_parts = parts + [entry.name]
+            if is_excluded(child_parts, excludes):
+                continue
+            rel = "/".join(child_parts)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                raise RaceError(f"{entry.path} vanished during verification")
+            record = {
+                "mode": st.st_mode & 0o7777,
+                "mtime_ns": st.st_mtime_ns,
+                "ino": st.st_ino,
+                "dev": st.st_dev,
+                "size": st.st_size,
+            }
+            if entry.is_symlink():
+                record.update(type="symlink", target=os.readlink(entry.path))
+            elif entry.is_dir(follow_symlinks=False):
+                record["type"] = "dir"
+                snapshot[rel] = record
+                walk(Path(entry.path), child_parts)
+                continue
+            elif entry.is_file(follow_symlinks=False):
+                record["type"] = "file"
+            else:
+                record["type"] = "other"
+            snapshot[rel] = record
+
+    walk(root, [])
+    return snapshot
+
+
+def verify_current(root, manifest, excludes):
+    """Abort if the tree no longer matches the manifest's stat snapshot."""
+    if manifest is None:
+        return
+    current = stat_snapshot(root, excludes)
+    expected = manifest["entries"]
+    problems = []
+    for rel in sorted(set(current) | set(expected)):
+        cur = current.get(rel)
+        want = expected.get(rel)
+        if want is None:
+            problems.append(f"{rel} appeared")
+            continue
+        if cur is None:
+            problems.append(f"{rel} disappeared")
+            continue
+        if cur["type"] != want["type"] \
+                or (cur["type"], cur["size"], cur["mode"], cur["mtime_ns"],
+                    cur["ino"], cur["dev"]) != \
+                   (want["type"], want["size"], want["mode"], want["mtime_ns"],
+                    want["ino"], want["dev"]):
+            problems.append(f"{rel} changed")
+        elif cur["type"] == "symlink" and cur.get("target") != want.get("target"):
+            problems.append(f"{rel} changed")
+        if len(problems) >= 5:
+            break
+    if problems:
+        raise RaceError(
+            "tree changed since it was scanned (refusing to apply on a "
+            "moving target): " + ", ".join(problems))
+
+
+# --------------------------------------------------------------------------
+# Manifest comparison
+# --------------------------------------------------------------------------
+
+def entries_equal(a, b):
+    if a is None or b is None:
+        return a is b
+    if a["type"] != b["type"]:
+        return False
+    if a["type"] == "file":
+        return a["size"] == b["size"] and a["chunks"] == b["chunks"] \
+            and a["mode"] == b["mode"]
+    if a["type"] == "symlink":
+        return a["target"] == b["target"]
+    return a["mode"] == b["mode"]  # dir
+
+
+def diff_manifests(base, other):
+    """Content diff: rel -> 'added' | 'deleted' | 'modified'."""
+    base_entries = base["entries"] if base else {}
+    other_entries = other["entries"] if other else {}
+    changes = {}
+    for rel in sorted(set(base_entries) | set(other_entries)):
+        before, after = base_entries.get(rel), other_entries.get(rel)
+        if before is None:
+            changes[rel] = "added"
+        elif after is None:
+            changes[rel] = "deleted"
+        elif not entries_equal(before, after):
+            changes[rel] = "modified"
+    return changes
+
+
+def manifest_chunk_set(manifest):
+    chunks = set()
+    for entry in manifest["entries"].values():
+        if entry["type"] == "file":
+            chunks.update(entry["chunks"])
+    return chunks
+
+
+def chunk_len(manifest, entry, index):
+    chunk_size = manifest["chunk_size"]
+    return min(chunk_size, entry["size"] - index * chunk_size)
+
+
+# --------------------------------------------------------------------------
+# Materialization (used on both sides: allows a tree to be assembled from
+# a verified chunk store, and deletes/applies exactly the target delta)
+# --------------------------------------------------------------------------
+
+_tmp_counter = 0
+
+
+def _temp_path(directory):
+    global _tmp_counter
+    _tmp_counter += 1
+    return Path(directory) / f".wlr-tmp-{os.getpid()}-{_tmp_counter}"
+
+
+def read_verified_chunk(store, digest, expected_len):
+    data = (Path(store) / digest).read_bytes()
+    if len(data) != expected_len or sha256_hex(data) != digest:
+        raise RemoteError(f"chunk store entry {digest} is corrupt or truncated")
+    return data
+
+
+def materialize(root, store, target, current, excludes):
+    """Make `root` match `target`, writing only changed files from `store`.
+
+    `current` is the manifest the root was scanned as (or None to skip the
+    race verification); it is stat-verified before anything is touched.
+    """
+    root = Path(root)
+    store = Path(store)
+    verify_current(root, current, excludes)
+    current_entries = current["entries"] if current else {}
+    target_entries = target["entries"]
+    summary = {"written": [], "linked": [], "dirs": [], "deleted": [],
+               "skipped_dirs": [], "warnings": []}
+
+    def depth(rel):
+        return rel.count("/")
+
+    # Deletions first, deepest first: files/symlinks, then directories
+    # (a directory holding only excluded content stays; that is reported).
+    removed = [rel for rel in current_entries
+               if rel not in target_entries
+               or target_entries[rel]["type"] != current_entries[rel]["type"]]
+    removed_set = set(removed)
+    for rel in sorted(removed, key=lambda r: (-depth(r), r)):
+        entry = current_entries[rel]
+        path = root / rel
+        if entry["type"] == "dir":
+            continue
+        try:
+            path.unlink()
+            summary["deleted"].append(rel)
+        except FileNotFoundError:
+            pass
+    for rel in sorted((r for r in removed if current_entries[r]["type"] == "dir"),
+                      key=lambda r: (-depth(r), r)):
+        try:
+            (root / rel).rmdir()
+            summary["deleted"].append(rel)
+        except OSError:
+            summary["skipped_dirs"].append(rel)
+
+    # Directories exist before their children are written.
+    for rel in sorted((r for r, e in target_entries.items() if e["type"] == "dir"),
+                      key=lambda r: (depth(r), r)):
+        path = root / rel
+        if rel in removed_set or not path.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
+        if current_entries.get(rel) != target_entries[rel]:
+            summary["dirs"].append(rel)
+
+    # Files and symlinks, assembled only from hash-verified chunks.
+    for rel in sorted(target_entries):
+        entry = target_entries[rel]
+        if entry["type"] == "dir":
+            continue
+        if entries_equal(current_entries.get(rel), entry) \
+                and rel not in removed_set:
+            continue
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if entry["type"] == "symlink":
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            path.symlink_to(entry["target"])
+            os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]),
+                     follow_symlinks=False)
+            summary["linked"].append(rel)
+            continue
+        tmp = _temp_path(path.parent)
+        try:
+            with open(tmp, "wb") as out:
+                for index, digest in enumerate(entry["chunks"]):
+                    out.write(read_verified_chunk(
+                        store, digest, chunk_len(target, entry, index)))
+            os.chmod(tmp, entry["mode"])
+            os.replace(tmp, path)
+            os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        summary["written"].append(rel)
+
+    # Directory modes/mtimes last, deepest first, so a read-only directory
+    # cannot block writing its own children.
+    for rel in sorted((r for r, e in target_entries.items() if e["type"] == "dir"),
+                      key=lambda r: (-depth(r), r)):
+        entry = target_entries[rel]
+        path = root / rel
+        try:
+            os.chmod(path, entry["mode"])
+            os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
+        except OSError as exc:
+            summary["warnings"].append(f"{rel}: {exc}")
+    return summary
+
+
+# --------------------------------------------------------------------------
+# Remote helpers (this file, executed on the build host)
+# --------------------------------------------------------------------------
+
+def helper_main(argv):
+    command = argv[0]
+    if command == "__scan":
+        # __scan TREE STORE CHUNK_SIZE [EXCLUDE ...]
+        tree, store = argv[1], Path(argv[2])
+        chunk_size = int(argv[3])
+        # Index command-generated bytes locally on the host too. Otherwise
+        # the next push sends the output back to the machine that made it.
+        manifest = scan_tree(tree, chunk_size, argv[4:], store)
+        print(json.dumps({"manifest": manifest,
+                          "store": sorted(list_store(store))}))
+    elif command == "__store-put":
+        store = Path(argv[1])
+        store.mkdir(parents=True, exist_ok=True)
+        stored = existed = 0
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+            for member in archive:
+                if not HEX64.match(member.name):
+                    raise RemoteError(f"bad chunk name in transfer: {member.name!r}")
+                data = archive.extractfile(member).read()
+                if sha256_hex(data) != member.name:
+                    raise RemoteError(f"chunk {member.name} failed hash verification")
+                if (store / member.name).exists():
+                    existed += 1
+                else:
+                    store_chunk(store, member.name, data)
+                    stored += 1
+        print(json.dumps({"stored": stored, "existed": existed}))
+    elif command == "__pull":
+        # __pull TREE ; stdin JSON {chunk_size, files:{rel:{size,chunks}}, want:[hash]}
+        tree = Path(argv[1])
+        request = json.load(sys.stdin)
+        chunk_size = request["chunk_size"]
+        wanted = set(request["want"])
+        sent = set()
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+            for rel in sorted(request["files"]):
+                entry = request["files"][rel]
+                path = tree / rel
+                with open(path, "rb") as handle:
+                    for index, digest in enumerate(entry["chunks"]):
+                        if digest not in wanted or digest in sent:
+                            continue
+                        expected = min(chunk_size,
+                                       entry["size"] - index * chunk_size)
+                        handle.seek(index * chunk_size)
+                        data = handle.read(expected)
+                        if len(data) != expected or sha256_hex(data) != digest:
+                            raise RaceError(
+                                f"{rel} changed after it was scanned "
+                                f"(chunk {digest[:12]} no longer matches)")
+                        info = tarfile.TarInfo(digest)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        info.mtime = 0
+                        archive.addfile(info, io.BytesIO(data))
+                        sent.add(digest)
+    elif command == "__materialize":
+        # __materialize TREE STORE [EXCLUDE ...] ; stdin JSON {target, current}
+        tree, store = Path(argv[1]), Path(argv[2])
+        excludes = argv[3:]
+        request = json.load(sys.stdin)
+        summary = materialize(tree, store, request["target"],
+                              request["current"], excludes)
+        print(json.dumps(summary))
+    elif command == "__state":
+        # __state ROOT ; stdin JSON state or empty.  Prints stored state.
+        root = Path(argv[1])
+        state_path = root / "state.json"
+        incoming = sys.stdin.read().strip()
+        if not state_path.exists() and incoming:
+            tmp = root / f".state.tmp-{os.getpid()}"
+            tmp.write_text(incoming)
+            os.replace(tmp, state_path)
+        if state_path.exists():
+            print(state_path.read_text())
+        else:
+            print("null")
+    else:
+        raise RemoteError(f"unknown helper command {command!r}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Transports
+# --------------------------------------------------------------------------
+
+class Transport:
+    """Executes helper calls and commands either over ssh or locally."""
+
+    def __init__(self, remote_root):
+        self.remote_root = remote_root  # str for ssh, Path for local
+
+    def helper_path(self):
+        raise NotImplementedError
+
+    def helper_argv(self, args):
+        return ["python3", self.helper_path(), *args] \
+            if isinstance(self.remote_root, str) else \
+            [sys.executable, self.helper_path(), *args]
+
+    def exec(self, argv, input_bytes=None):
+        raise NotImplementedError
+
+    def popen(self, argv):
+        raise NotImplementedError
+
+    def deploy_helper(self, data):
+        raise NotImplementedError
+
+    def write_file(self, path, data):
+        raise NotImplementedError
+
+    def read_file(self, path):
+        raise NotImplementedError
+
+    def mkdirs(self, paths):
+        raise NotImplementedError
+
+    def remote_home(self):
+        raise NotImplementedError
+
+    def run_command(self, cwd, env, argv):
+        raise NotImplementedError
+
+    def helper_json(self, args, payload=None):
+        raw = None if payload is None else json.dumps(payload).encode()
+        result = self.exec(self.helper_argv(args), raw)
+        if result.returncode != 0:
+            detail = (result.stderr or b"").decode(errors="replace").strip()
+            raise RemoteError(
+                f"remote helper {' '.join(args[:1])} failed "
+                f"({result.returncode}): {detail or 'no output'}")
+        try:
+            return json.loads(result.stdout.decode())
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RemoteError(f"remote helper returned invalid output: {exc}")
+
+
+class SshTransport(Transport):
+    def __init__(self, host, remote_root, ssh_bin=None):
+        super().__init__(remote_root)
+        self.host = host
+        self.ssh_bin = ssh_bin or os.environ.get("BANYAN_REMOTE_SSH") or os.environ.get("WORLDLINE_REMOTE_SSH", "ssh")
+
+    def helper_path(self):
+        return f"{self.remote_root}/worldline-remote.py"
+
+    def _ssh_argv(self, remote_command):
+        return [self.ssh_bin, self.host, remote_command]
+
+    def exec(self, argv, input_bytes=None):
+        command = shlex.join(argv)
+        return subprocess.run(self._ssh_argv(command), input=input_bytes,
+                              capture_output=True)
+
+    def popen(self, argv):
+        return subprocess.Popen(self._ssh_argv(shlex.join(argv)),
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+
+    def deploy_helper(self, data):
+        tmp = f"{self.helper_path()}.tmp-{os.getpid()}"
+        result = self.exec(["sh", "-c",
+                            f"cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} "
+                            f"{shlex.quote(self.helper_path())}"], data)
+        if result.returncode != 0:
+            raise RemoteError("failed to deploy helper on remote host: " +
+                              result.stderr.decode(errors="replace").strip())
+
+    def write_file(self, path, data):
+        result = self.exec(["sh", "-c", f"cat > {shlex.quote(path)}"], data)
+        if result.returncode != 0:
+            raise RemoteError(f"failed writing remote file {path}")
+
+    def read_file(self, path):
+        result = self.exec(["cat", path])
+        if result.returncode != 0:
+            return None
+        return result.stdout.decode(errors="replace")
+
+    def mkdirs(self, paths):
+        result = self.exec(["mkdir", "-p", *paths])
+        if result.returncode != 0:
+            raise RemoteError("failed to create remote directories: " +
+                              result.stderr.decode(errors="replace").strip())
+
+    def remote_home(self):
+        result = self.exec(["sh", "-c", 'printf %s "$HOME"'])
+        home = result.stdout.decode().strip()
+        if result.returncode != 0 or not home.startswith("/"):
+            raise RemoteError("could not determine remote $HOME over ssh")
+        return home
+
+    def run_command(self, cwd, env, argv):
+        assignments = " ".join(
+            f"{key}={shlex.quote(value)}" for key, value in env.items())
+        shell = (f"cd {shlex.quote(cwd)} && exec env {assignments} "
+                 f"{shlex.join(argv)}")
+        return subprocess.run(self._ssh_argv(shell)).returncode
+
+
+class LocalTransport(Transport):
+    """No-ssh transport: the 'remote' is a local directory (tests/debug)."""
+
+    def __init__(self, remote_root):
+        super().__init__(Path(remote_root))
+        self.remote_root = Path(remote_root)
+
+    def helper_path(self):
+        return str(self.remote_root / "worldline-remote.py")
+
+    def exec(self, argv, input_bytes=None):
+        return subprocess.run(argv, input=input_bytes, capture_output=True)
+
+    def popen(self, argv):
+        return subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+
+    def deploy_helper(self, data):
+        tmp = self.remote_root / f".helper.tmp-{os.getpid()}"
+        tmp.write_bytes(data)
+        os.replace(tmp, self.remote_root / "worldline-remote.py")
+
+    def write_file(self, path, data):
+        Path(path).write_bytes(data)
+
+    def read_file(self, path):
+        try:
+            return Path(path).read_text()
+        except OSError:
+            return None
+
+    def mkdirs(self, paths):
+        for path in paths:
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+    def remote_home(self):
+        return str(Path.home())
+
+    def run_command(self, cwd, env, argv):
+        merged = dict(os.environ)
+        merged.update(env)
+        return subprocess.run(argv, cwd=cwd, env=merged).returncode
+
+
+# --------------------------------------------------------------------------
+# Chunk transfer (tar streams over the transport)
+# --------------------------------------------------------------------------
+
+def _writer_thread(stream, write_fn, errors):
+    try:
+        write_fn(stream)
+    except (BrokenPipeError, OSError) as exc:
+        errors.append(exc)
+    finally:
+        try:
+            stream.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+
+def push_chunks(transport, local_store, hashes):
+    """Send exactly `hashes` from the local store to the remote store."""
+    proc = transport.popen(transport.helper_argv(
+        ["__store-put", str(transport.remote_root / "chunks")
+         if not isinstance(transport.remote_root, str)
+         else f"{transport.remote_root}/chunks"]))
+    errors = []
+
+    def write(stream):
+        with tarfile.open(fileobj=stream, mode="w|") as archive:
+            for digest in hashes:
+                data = (local_store / digest).read_bytes()
+                info = tarfile.TarInfo(digest)
+                info.size = len(data)
+                info.mode = 0o644
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(data))
+
+    stream, proc.stdin = proc.stdin, None
+    thread = threading.Thread(target=_writer_thread, args=(stream, write, errors))
+    thread.start()
+    stdout, stderr = proc.communicate()
+    thread.join()
+    if proc.returncode != 0:
+        raise RemoteError("chunk transfer to remote store failed: " +
+                          stderr.decode(errors="replace").strip())
+    if errors:
+        raise RemoteError(f"chunk transfer writer failed: {errors[0]}")
+    try:
+        return json.loads(stdout.decode())
+    except ValueError as exc:
+        raise RemoteError(f"remote store-put returned invalid output: {exc}")
+
+
+def pull_chunks(transport, remote_tree, chunk_size, files, wanted, local_store):
+    """Fetch exactly `wanted` chunk hashes sliced from remote tree files."""
+    if not wanted:
+        return 0
+    request = {
+        "chunk_size": chunk_size,
+        "files": files,
+        "want": sorted(wanted),
+    }
+    store_arg = remote_tree
+    proc = transport.popen(transport.helper_argv(["__pull", store_arg]))
+    errors = []
+
+    def write(stream):
+        stream.write(json.dumps(request).encode())
+        stream.flush()
+
+    thread = threading.Thread(target=_writer_thread, args=(proc.stdin, write, errors))
+    thread.start()
+    received = set()
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if not HEX64.match(member.name):
+                    raise RemoteError(f"bad chunk name in pull transfer: {member.name!r}")
+                data = archive.extractfile(member).read()
+                if sha256_hex(data) != member.name:
+                    raise RemoteError(f"pulled chunk {member.name} failed verification")
+                store_chunk(local_store, member.name, data)
+                received.add(member.name)
+        # A tar reader can stop before the writer finishes record padding.
+        # Drain it before waiting so a small pipe cannot stall the sender.
+        while proc.stdout.read(65536):
+            pass
+    except (tarfile.TarError, EOFError) as exc:
+        thread.join()
+        proc.wait()
+        raise RemoteError(f"chunk pull transfer was truncated: {exc}")
+    thread.join()
+    proc.wait()
+    if proc.returncode != 0:
+        detail = proc.stderr.read().decode(errors="replace").strip()
+        raise RemoteError(f"remote pull helper failed ({proc.returncode}): {detail}")
+    missing = wanted - received
+    if missing:
+        raise RemoteError(
+            f"remote tree did not yield {len(missing)} expected chunk(s), "
+            f"first: {sorted(missing)[0][:12]}")
+    return len(received)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Run a command on a build host against a mirrored "
+                    "copy of a local mount, then reconcile changes back.")
+    parser.add_argument("mount", help="absolute path of the local mount/tree")
+    parser.add_argument("--host", metavar="SSH",
+                        help="ssh destination (alias or user@host), e.g. build-server")
+    parser.add_argument("--remote-dir", metavar="DIR",
+                        help="local directory to use as the remote root "
+                             "(no ssh; testing/debugging)")
+    parser.add_argument("--remote-root", metavar="DIR",
+                        help="absolute remote workspace root (default: "
+                             "~/.cache/worldline-remote/<mount-id> on the host)")
+    parser.add_argument("--workspace-key", help=argparse.SUPPRESS)
+    parser.add_argument("--cache-dir", metavar="DIR",
+                        help="local chunk-cache root (default: "
+                             "$BANYAN_REMOTE_CACHE or ~/.cache/worldline-remote)")
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
+                        help=f"fixed chunk size in bytes (default {DEFAULT_CHUNK_SIZE})")
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="additional exclusion pattern (repeatable)")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VAL",
+                        help="extra environment for the remote command (repeatable)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="scan both sides and report missing chunks; "
+                             "transfer nothing and run no command")
+    parser.add_argument("--no-reconcile", action="store_true",
+                        help="push and run, but do not pull remote changes back")
+    parser.add_argument("command", nargs=argparse.REMAINDER,
+                        help="remote command, after --")
+    args = parser.parse_args(argv)
+    if args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+    if bool(args.host) == bool(args.remote_dir):
+        parser.error("exactly one of --host or --remote-dir is required")
+    if args.remote_dir and args.remote_root:
+        parser.error("--remote-root cannot be combined with --remote-dir")
+    if not args.dry_run and not args.command:
+        parser.error("missing remote command after --")
+    if not os.path.isabs(args.mount):
+        parser.error("mount must be an absolute path")
+    if args.host and not HOST_RE.match(args.host):
+        parser.error(f"invalid --host {args.host!r}")
+    if not (MIN_CHUNK_SIZE <= args.chunk_size <= MAX_CHUNK_SIZE):
+        parser.error(f"--chunk-size must be within {MIN_CHUNK_SIZE}..{MAX_CHUNK_SIZE}")
+    if args.remote_root:
+        normalized = os.path.normpath(args.remote_root)
+        if not REMOTE_PATH_RE.match(normalized) or normalized in ("/", "/tmp") \
+                or ".." in normalized.split("/") or len(normalized.split("/")) < 3:
+            parser.error(f"invalid --remote-root {args.remote_root!r} "
+                         "(needs an absolute path with at least two components)")
+        args.remote_root = normalized
+    for item in args.env:
+        key, sep, _value = item.partition("=")
+        if not sep or not ENV_KEY_RE.match(key):
+            parser.error(f"invalid --env {item!r} (expected KEY=VAL)")
+    return args
+
+
+def mount_id(mount_resolved):
+    digest = hashlib.sha256(mount_resolved.encode()).hexdigest()[:16]
+    base = os.path.basename(mount_resolved.rstrip("/")) or "root"
+    base = re.sub(r"[^A-Za-z0-9_.-]", "_", base)
+    return f"{base}-{digest}"
+
+
+def check_state(existing, wanted, where):
+    if existing is None:
+        return
+    if existing.get("chunk_size") != wanted["chunk_size"]:
+        raise RemoteError(
+            f"{where} was created with chunk_size={existing.get('chunk_size')}, "
+            f"this run wants {wanted['chunk_size']}; chunk hashes depend on "
+            f"the chunk size -- delete that workspace/cache or match "
+            f"--chunk-size")
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    mount = Path(args.mount)
+    if not mount.is_dir() or mount.is_symlink():
+        print(f"{PROGRAM}: mount {args.mount} is not a directory",
+              file=sys.stderr)
+        return 2
+    mount_resolved = str(mount.resolve())
+    identity = args.workspace_key or mount_resolved
+    ident = mount_id(identity)
+    excludes = list(DEFAULT_EXCLUDES) + args.exclude
+
+    cache_root = Path(args.cache_dir).expanduser() if args.cache_dir else \
+        Path(os.environ.get("BANYAN_REMOTE_CACHE") or os.environ.get("WORLDLINE_REMOTE_CACHE",
+                            Path.home() / ".cache" / "worldline-remote"))
+    workspace_cache = cache_root / ident
+    workspace_cache.mkdir(parents=True, exist_ok=True)
+    local_store = workspace_cache / "chunks"
+    local_store.mkdir(parents=True, exist_ok=True)
+    local_state_path = workspace_cache / "state.json"
+    wanted_state = {"chunk_size": args.chunk_size, "mount": identity}
+
+    lock_handle = open(workspace_cache / "lock", "w")
+    try:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"{PROGRAM}: another {PROGRAM} run already holds "
+              f"the lock for mount {mount_resolved}", file=sys.stderr)
+        lock_handle.close()
+        return 1
+
+    remote_token = None
+    remote_root_str = None
+    try:
+        if local_state_path.exists():
+            check_state(json.loads(local_state_path.read_text()),
+                        wanted_state, f"local cache {workspace_cache}")
+        else:
+            local_state_path.write_text(json.dumps(wanted_state))
+
+        # 1. Local scan (populates the local chunk cache as a side effect).
+        log(f"scanning local mount {mount_resolved}")
+        local_before = scan_tree(mount, args.chunk_size, excludes, local_store)
+
+        # 2. Remote setup: root, helper, state, lock.
+        if args.remote_dir:
+            transport = LocalTransport(Path(args.remote_dir).expanduser())
+            remote_root_str = str(transport.remote_root)
+        else:
+            # Home is resolved after the host is known; root set below.
+            transport = SshTransport(args.host, "")
+            home = transport.remote_home()
+            root = args.remote_root or f"{home}/.cache/worldline-remote/{ident}"
+            if not REMOTE_PATH_RE.match(os.path.normpath(root)):
+                raise RemoteError(f"invalid remote root derived for host: {root!r}")
+            transport.remote_root = os.path.normpath(root)
+            remote_root_str = transport.remote_root
+        chunks_dir = f"{remote_root_str}/chunks"
+        tree_dir = f"{remote_root_str}/tree"
+        native_dir = f"{remote_root_str}/native"
+        log(f"preparing remote workspace {remote_root_str} on "
+            f"{args.host or 'local directory'}")
+        transport.mkdirs([remote_root_str, chunks_dir, tree_dir,
+                          f"{native_dir}/cargo-target", f"{native_dir}/ccache",
+                          f"{native_dir}/sccache", f"{native_dir}/tmp"])
+        remote_token = uuid.uuid4().hex
+        lock_dir = f"{remote_root_str}/.lock.d"
+        lock_result = transport.exec(["mkdir", lock_dir])
+        if lock_result.returncode != 0:
+            owner = transport.read_file(f"{lock_dir}/owner") or "unknown"
+            raise RemoteError(
+                f"remote workspace {remote_root_str} is busy "
+                f"(lock held by {owner.strip()}); if that run is dead, "
+                f"remove {lock_dir} on the remote host and retry")
+        transport.write_file(f"{lock_dir}/owner",
+                             f"{remote_token} pid={os.getpid()} "
+                             f"mount={mount_resolved}\n".encode())
+
+        transport.deploy_helper(Path(__file__).read_bytes())
+        existing_remote_state = transport.helper_json(
+            ["__state", remote_root_str], wanted_state)
+        check_state(existing_remote_state, wanted_state, f"remote workspace {remote_root_str}")
+        if existing_remote_state.get("mount") != identity:
+            raise RemoteError("remote directory belongs to a different workspace")
+
+        # 3. Remote scan and missing-chunk computation.
+        remote_scan = transport.helper_json(
+            ["__scan", tree_dir, chunks_dir, str(args.chunk_size), *excludes])
+        remote_before = remote_scan["manifest"]
+        remote_store = set(remote_scan["store"])
+        local_chunks = manifest_chunk_set(local_before)
+        missing = sorted(local_chunks - remote_store)
+        missing_bytes = sum((local_store / d).stat().st_size for d in missing)
+        log(f"push: {len(missing)} missing chunk(s), {missing_bytes} byte(s)")
+
+        result = {"pushed_chunks": 0, "pulled_chunks": 0, "conflicts": [],
+                  "command_rc": None}
+        if args.dry_run:
+            log("dry-run: nothing transferred, no command run")
+            print_summary(result, mount_resolved)
+            return 0
+
+        # 4. Transfer missing chunks, then materialize the remote tree.
+        if missing:
+            put_summary = push_chunks(transport, local_store, missing)
+            log(f"remote store: stored={put_summary['stored']} "
+                f"existed={put_summary['existed']}")
+        result["pushed_chunks"] = len(missing)
+        materialize_summary = transport.helper_json(
+            ["__materialize", tree_dir, chunks_dir, *excludes],
+            {"target": local_before, "current": remote_before})
+        expected_written = {
+            rel for rel, entry in local_before["entries"].items()
+            if entry["type"] == "file"
+            and not entries_equal(remote_before["entries"].get(rel), entry)}
+        expected_linked = {
+            rel for rel, entry in local_before["entries"].items()
+            if entry["type"] == "symlink"
+            and not entries_equal(remote_before["entries"].get(rel), entry)}
+        if set(materialize_summary["written"]) != expected_written \
+                or set(materialize_summary["linked"]) != expected_linked:
+            raise RemoteError(
+                "remote materialization did not match the expected delta "
+                f"(written={sorted(materialize_summary['written'])}, "
+                f"linked={sorted(materialize_summary['linked'])}); "
+                "refusing to run against an unverified tree")
+        log(f"materialized remote tree: {len(expected_written)} file(s), "
+            f"{len(expected_linked)} symlink(s), "
+            f"{len(materialize_summary['deleted'])} deleted")
+
+        # 5. Run the command natively on the build host.
+        env = {
+            "CARGO_TARGET_DIR": f"{native_dir}/cargo-target",
+            "CARGO_BUILD_BUILD_DIR": f"{native_dir}/cargo-target",
+            "npm_config_cache": f"{native_dir}/npm",
+            "UV_PROJECT_ENVIRONMENT": f"{native_dir}/.venv",
+            "PIP_CACHE_DIR": f"{native_dir}/pip",
+            "PYTHONPYCACHEPREFIX": f"{native_dir}/pycache",
+            "CCACHE_DIR": f"{native_dir}/ccache",
+            "SCCACHE_DIR": f"{native_dir}/sccache",
+            "TMPDIR": f"{native_dir}/tmp",
+            "WORLDLINE_REMOTE_ROOT": remote_root_str,
+            "WORLDLINE_REMOTE_TREE": tree_dir,
+        }
+        for item in args.env:
+            key, _sep, value = item.partition("=")
+            env[key] = value
+        log(f"running remotely: {shlex.join(args.command)}")
+        log(f"native caches under {native_dir} (CARGO_TARGET_DIR, "
+            "CCACHE_DIR, SCCACHE_DIR, TMPDIR)")
+        command_rc = transport.run_command(tree_dir, env, args.command)
+        result["command_rc"] = command_rc
+        log(f"remote command exited with {command_rc}")
+        if args.no_reconcile:
+            print_summary(result, mount_resolved)
+            return command_rc
+
+        # 6. Reconcile: rescan both sides, detect races/conflicts, pull
+        #    only chunks the local side lacks, then apply per file.
+        remote_after_scan = transport.helper_json(
+            ["__scan", tree_dir, chunks_dir, str(args.chunk_size), *excludes])
+        remote_after = remote_after_scan["manifest"]
+        local_after = scan_tree(mount, args.chunk_size, excludes, local_store)
+
+        remote_changes = diff_manifests(local_before, remote_after)
+        local_changes = diff_manifests(local_before, local_after)
+        conflicts = []
+        to_apply = {}      # rel -> remote entry (file/symlink/dir)
+        to_delete = []     # rels present locally, deleted remotely
+        for rel in sorted(set(remote_changes) | set(local_changes)):
+            remote_change = remote_changes.get(rel)
+            local_change = local_changes.get(rel)
+            remote_entry = remote_after["entries"].get(rel)
+            local_entry = local_after["entries"].get(rel)
+            if remote_change and local_change:
+                if remote_entry is None and local_entry is None:
+                    continue  # both deleted
+                if remote_entry is not None and local_entry is not None \
+                        and entries_equal(remote_entry, local_entry):
+                    continue  # both sides converged on the same content
+                conflicts.append(rel)
+                continue
+            if not remote_change:
+                continue  # local-only change: local version wins, kept
+            if remote_change == "deleted":
+                if local_entry is not None:
+                    to_delete.append(rel)
+            else:
+                to_apply[rel] = remote_entry
+        # A deleted or replaced directory cannot be reconciled separately
+        # from concurrent edits beneath it. Do not apply a partial subtree.
+        for changes, other, final in ((remote_changes, local_changes, remote_after),
+                                      (local_changes, remote_changes, local_after)):
+            for rel in other:
+                parent = rel.rpartition("/")[0]
+                while parent:
+                    if parent in changes and final["entries"].get(parent, {}).get("type") != "dir":
+                        if not entries_equal(remote_after["entries"].get(parent),
+                                             local_after["entries"].get(parent)):
+                            conflicts.append(parent)
+                    parent = parent.rpartition("/")[0]
+        conflicts = sorted(set(conflicts))
+        result["conflicts"] = conflicts
+
+        # On conflict, keep a complete remote snapshot outside the mount.
+        # Most of its bytes are already in the source-side chunk store.
+        incoming = remote_after["entries"] if conflicts else to_apply
+        pull_files = {
+            rel: {"size": entry["size"], "chunks": entry["chunks"]}
+            for rel, entry in incoming.items() if entry["type"] == "file"}
+        needed = set()
+        for entry in pull_files.values():
+            needed.update(entry["chunks"])
+        needed -= list_store(local_store)
+        if needed:
+            log(f"pull: {len(needed)} missing chunk(s) for "
+                f"{len(pull_files)} changed file(s)")
+            result["pulled_chunks"] = pull_chunks(
+                transport, tree_dir, args.chunk_size, pull_files,
+                needed, local_store)
+
+        if conflicts:
+            recovery = workspace_cache / "conflicts" / uuid.uuid4().hex
+            recovery.mkdir(mode=0o700, parents=True)
+            saved = recovery / "tree"
+            saved.mkdir()
+            materialize(saved, local_store, remote_after, None, excludes)
+            (recovery / "paths.json").write_text(json.dumps(conflicts))
+            for rel in conflicts:
+                log(f"CONFLICT {rel}")
+            log(f"local tree unchanged; remote snapshot: {saved}")
+            print_summary(result, mount_resolved)
+            return command_rc or 1
+
+        merged_entries = dict(local_after["entries"])
+        for rel in to_delete:
+            merged_entries.pop(rel, None)
+        for rel, entry in to_apply.items():
+            merged_entries[rel] = entry
+        merged = {"version": MANIFEST_VERSION,
+                  "chunk_size": args.chunk_size, "entries": merged_entries}
+        applied = materialize(mount, local_store, merged, local_after, excludes)
+        log(f"reconciled: {len(applied['written'])} file(s) written, "
+            f"{len(applied['linked'])} symlink(s), "
+            f"{len(applied['deleted'])} deleted, {len(conflicts)} conflict(s)")
+
+        print_summary(result, mount_resolved)
+        if command_rc != 0:
+            return command_rc
+        return 0
+    except (RaceError, RemoteError, OSError, ValueError) as exc:
+        print(f"{PROGRAM}: error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if remote_token is not None and remote_root_str is not None:
+            try:
+                owner = transport.read_file(f"{remote_root_str}/.lock.d/owner")
+                if owner and owner.startswith(remote_token):
+                    transport.exec(["unlink", f"{remote_root_str}/.lock.d/owner"])
+                    transport.exec(["rmdir", f"{remote_root_str}/.lock.d"])
+            except Exception:
+                pass
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            lock_handle.close()
+        except OSError:
+            pass
+
+
+def print_summary(result, mount):
+    log(f"done mount={mount} pushed_chunks={result['pushed_chunks']} "
+        f"pulled_chunks={result['pulled_chunks']} "
+        f"conflicts={len(result['conflicts'])} "
+        f"command_rc={result['command_rc']}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1].startswith("__"):
+        try:
+            sys.exit(helper_main(sys.argv[1:]))
+        except RaceError as exc:
+            print(f"{PROGRAM} helper: race: {exc}", file=sys.stderr)
+            sys.exit(4)
+        except (RemoteError, OSError, ValueError, tarfile.TarError) as exc:
+            print(f"{PROGRAM} helper: error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    sys.exit(main())

@@ -389,7 +389,7 @@ by default and run explicitly per release.
   OpenSSH sshd (`scripts/with_test_sshd.sh
   scripts/sync_ssh_e2e.sh <banyan>`), and (b) cross-host with replicas
   living on a second machine over real LAN ssh+rsync
-  (`AFS_E2E_DEST=user@host AFS_E2E_REMOTE_AFS=/path/to/banyan
+  (`BANYAN_E2E_DEST=user@host BANYAN_E2E_REMOTE_BANYAN=/path/to/banyan
   scripts/sync_ssh_e2e.sh <banyan>` — replica seeding, inspect, hide,
   and verify all ran through real ssh). The drill exercises the
   actual SSH+rsync paths and real FUSE mounts (no mocks):
@@ -410,7 +410,7 @@ by default and run explicitly per release.
   `replication_endpoint_byte_budget_bounds_queue_memory`
   (64 MiB/256-op caps refuse without leaking a byte reservation).
   Set size is proven to five on deployed v0.1.146
-  (`AFS_E2E_REPLICAS=5` → 14/14 loopback and cross-host:
+  (`BANYAN_E2E_REPLICAS=5` → 14/14 loopback and cross-host:
   quorum-3 degraded startup with two members unreachable, two-member
   journal catch-up, minority mid-run loss, five-member failover).
   Transport faults are proven on the ssh_delay_relay drill

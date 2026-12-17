@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 durability: Durability::Relaxed,
             },
         )?;
-        let afs_write_seconds = start.elapsed().as_secs_f64();
+        let banyan_write_seconds = start.elapsed().as_secs_f64();
 
         let start = Instant::now();
         let reads: Vec<banyan::Result<Vec<u8>>> = rel_paths
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for result in reads {
             read_bytes += result?.len();
         }
-        let afs_read_seconds = start.elapsed().as_secs_f64();
+        let banyan_read_seconds = start.elapsed().as_secs_f64();
         assert_eq!(read_bytes, data.iter().map(Vec::len).sum::<usize>());
         drop(volume);
 
@@ -143,7 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for result in reads {
             reopen_read_bytes += result?.len();
         }
-        let afs_reopen_read_seconds = start.elapsed().as_secs_f64();
+        let banyan_reopen_read_seconds = start.elapsed().as_secs_f64();
         assert_eq!(reopen_read_bytes, data.iter().map(Vec::len).sum::<usize>());
         drop(volume);
 
@@ -158,26 +158,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "round": round,
                 "files": files,
                 "bytes_per_file": size,
-                "afs_write_seconds": afs_write_seconds,
-                "afs_read_seconds": afs_read_seconds,
-                "afs_reopen_read_seconds": afs_reopen_read_seconds,
+                "banyan_write_seconds": banyan_write_seconds,
+                "banyan_read_seconds": banyan_read_seconds,
+                "banyan_reopen_read_seconds": banyan_reopen_read_seconds,
                 "host_serial_write_seconds": host_serial_write,
                 "host_serial_read_seconds": host_serial_read,
                 "host_parallel_write_seconds": host_parallel_write,
                 "host_parallel_read_seconds": host_parallel_read,
-                "afs_write_files_per_second": files as f64 / afs_write_seconds,
-                "afs_read_files_per_second": files as f64 / afs_read_seconds,
-                "afs_reopen_read_files_per_second": files as f64 / afs_reopen_read_seconds,
+                "banyan_write_files_per_second": files as f64 / banyan_write_seconds,
+                "banyan_read_files_per_second": files as f64 / banyan_read_seconds,
+                "banyan_reopen_read_files_per_second": files as f64 / banyan_reopen_read_seconds,
                 "host_serial_write_files_per_second": files as f64 / host_serial_write,
                 "host_serial_read_files_per_second": files as f64 / host_serial_read,
                 "host_parallel_write_files_per_second": files as f64 / host_parallel_write,
                 "host_parallel_read_files_per_second": files as f64 / host_parallel_read,
-                "serial_write_ratio": host_serial_write / afs_write_seconds,
-                "serial_read_ratio": host_serial_read / afs_read_seconds,
-                "parallel_write_ratio": host_parallel_write / afs_write_seconds,
-                "parallel_read_ratio": host_parallel_read / afs_read_seconds,
-                "serial_reopen_read_ratio": host_serial_read / afs_reopen_read_seconds,
-                "parallel_reopen_read_ratio": host_parallel_read / afs_reopen_read_seconds,
+                "serial_write_ratio": host_serial_write / banyan_write_seconds,
+                "serial_read_ratio": host_serial_read / banyan_read_seconds,
+                "parallel_write_ratio": host_parallel_write / banyan_write_seconds,
+                "parallel_read_ratio": host_parallel_read / banyan_read_seconds,
+                "serial_reopen_read_ratio": host_serial_read / banyan_reopen_read_seconds,
+                "parallel_reopen_read_ratio": host_parallel_read / banyan_reopen_read_seconds,
             })
         );
     }

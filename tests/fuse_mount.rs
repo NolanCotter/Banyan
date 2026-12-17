@@ -136,7 +136,7 @@ impl Drop for MountGuard {
 }
 
 fn mount(volume: &Path, mountpoint: &Path) -> Option<MountGuard> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_afs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_banyan"))
         .arg("mount")
         .arg(volume)
         .arg(mountpoint)
@@ -510,7 +510,7 @@ fn doctor_reports_health_and_detects_corruption() {
         volume.backfill_journal().unwrap();
     }
     let run_doctor = |path: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_afs"))
+        Command::new(env!("CARGO_BIN_EXE_banyan"))
             .arg("doctor")
             .arg(path)
             .output()

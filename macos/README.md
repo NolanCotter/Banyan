@@ -11,12 +11,12 @@ lists their filenames.
 From this directory, after building the matching `banyan` and `worldlined` from source:
 
 ```sh
-WORLDLINE_TEST_AFS="$PWD/../target/debug/banyan" \
+WORLDLINE_TEST_BANYAN="$PWD/../target/debug/banyan" \
 WORLDLINE_TEST_WORLDLINED="$PWD/../target/debug/worldlined" \
 swift test -j 1
 ```
 
-Without `WORLDLINE_TEST_AFS` the real-engine tests are skipped; without
+Without `WORLDLINE_TEST_BANYAN` the real-engine tests are skipped; without
 `WORLDLINE_TEST_WORLDLINED` the brokered-daemon test is skipped. They use
 fresh temporary volumes and check isolation, metadata, a binary read larger
 than a pipe buffer, short reads at EOF, a partial overwrite, directory

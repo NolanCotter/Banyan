@@ -141,7 +141,7 @@ def validate_spec(spec, path_exists=None):
     return items
 
 
-def afs_argv(spec, command_and_args):
+def banyan_argv(spec, command_and_args):
     argv = [str(spec["banyan"])]
     if spec.get("key_custody") == "external" and spec.get("key_file"):
         argv += ["--key-file", str(spec["key_file"])]
@@ -184,7 +184,7 @@ def execute_live(spec):
         else:
             staging.mkdir(parents=True)
             staging.rmdir()  # engine restore-ssh wants a fresh path
-            argv = afs_argv(spec, ["restore-ssh", spec["remote"], str(staging)])
+            argv = banyan_argv(spec, ["restore-ssh", spec["remote"], str(staging)])
             if spec.get("remote_key_file"):
                 argv += ["--remote-key-file", str(spec["remote_key_file"])]
             code, out, err = run_checked(spec, argv,
@@ -193,12 +193,12 @@ def execute_live(spec):
             if code != 0:
                 return False, {**details, "stage": "restore-ssh", "exit": code}
         for name in ("doctor", "verify"):
-            code, out, err = run_checked(spec, afs_argv(spec, [name, str(staging)]))
+            code, out, err = run_checked(spec, banyan_argv(spec, [name, str(staging)]))
             details[f"{name}_exit"] = code
             details[f"{name}_tail"] = tail(out + err, 1000)
             if code != 0:
                 return False, {**details, "stage": name}
-        code, out, err = run_checked(spec, afs_argv(spec, ["inspect", str(staging)]))
+        code, out, err = run_checked(spec, banyan_argv(spec, ["inspect", str(staging)]))
         details["inspect_exit"] = code
         info = None
         if code == 0:
@@ -300,8 +300,8 @@ def main(argv=None):
         return EXIT_BLOCKED
 
     _, version, _ = file_probe_version(spec["banyan"])
-    record["details"]["afs_version"] = version
-    record["details"]["afs_sha256"] = sha256_file(spec["banyan"])
+    record["details"]["banyan_version"] = version
+    record["details"]["banyan_sha256"] = sha256_file(spec["banyan"])
     try:
         ok, details = execute_live(spec)
     except OSError as exc:

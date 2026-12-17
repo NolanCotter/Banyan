@@ -49,7 +49,7 @@ banyan-drive run "$work/project.img" doctor
 native `CARGO_TARGET_DIR`. The cache is retained at the reported path.
 Close background jobs before exiting. For editor access without a shell,
 use `banyan-drive mount IMAGE DIRECTORY trial` and unmount as above.
-`AFS_BIN` selects an explicit binary. `banyan-drive run` accepts a subset of
+`BANYAN_BIN` selects an explicit binary. `banyan-drive run` accepts a subset of
 volume-first CLI commands, e.g. `banyan-drive run IMAGE merge trial main`.
 
 The sparse ext4 container limits all branches together, including journal,

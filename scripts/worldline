@@ -1,1 +1,549 @@
-banyan
+#!/usr/bin/env python3
+"""Manage local Banyan development drives."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+# Preserve the shared registry and old launchers during in-place upgrades.
+for key in ("HOME", "BIN_DIR", "BANYAN", "BACKUP_CONFIG", "REMOTE_CACHE", "REMOTE_SSH"):
+    if os.environ.get("BANYAN_" + key):
+        os.environ["WORLDLINE_" + key] = os.environ["BANYAN_" + key]
+PROGRAM = "worldline" if Path(sys.argv[0]).name == "worldline" else "banyan"
+MOUNT_DIR = PROGRAM.capitalize()
+HOME = Path(os.environ.get("WORLDLINE_HOME", Path.home() / ".local/share/worldline")).resolve()
+
+
+class Rejected(RuntimeError):
+    """A complete error reply, not an ambiguous disconnect."""
+
+
+def binary(name):
+    sibling = Path(__file__).resolve().with_name(name)
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which(name) or name
+
+
+def name(text):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", text):
+        raise argparse.ArgumentTypeError("expected a simple name, up to 64 characters")
+    return text
+
+
+def quantity(text, units):
+    match = re.fullmatch(r"([1-9][0-9]*)([A-Za-z]*)", text)
+    if not match or match[2] not in units:
+        raise argparse.ArgumentTypeError("expected a positive number with units: " + ", ".join(units))
+    value = int(match[1]) * units[match[2]]
+    if value >= 2**63:
+        raise argparse.ArgumentTypeError("quantity too large")
+    return value
+
+
+def size(text):
+    return quantity(text, {"": 1, "B": 1, "KB": 1000, "MB": 10**6, "GB": 10**9, "TB": 10**12})
+
+
+def connect(root):
+    endpoint = str(root / "engine.sock")
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.connect(endpoint)
+    except (FileNotFoundError, ConnectionRefusedError):
+        with (root / "startup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                sock.connect(endpoint)
+                return sock
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            with (root / "daemon.log").open("ab") as log:
+                process = subprocess.Popen([binary("worldlined"), root], stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=log, start_new_session=True)
+            while process.poll() is None:
+                try:
+                    sock.connect(endpoint)
+                    return sock
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.02)
+            raise RuntimeError(f"daemon exited; inspect {root / 'daemon.log'}")
+    return sock
+
+
+def stop(root):
+    # Serialize restart with the writer's exit, not just its checkpoint reply.
+    with (root / "startup.lock").open("a") as lock, socket.socket(socket.AF_UNIX) as sock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            sock.connect(str(root / "engine.sock"))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return {"stopped": False}
+        pid = int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4], sys.byteorder)
+        handle = os.pidfd_open(pid)
+        try:
+            sock.sendall(b'{"op":"stop"}\n')
+            with sock.makefile("rb") as stream:
+                reply = json.loads(stream.readline())
+            if "error" in reply:
+                raise Rejected(reply["error"])
+            select.select([handle], [], [])
+            return reply["result"]
+        finally:
+            os.close(handle)
+
+
+def rpc(root, op, **fields):
+    with connect(root) as sock:
+        # Do not retry after sending: the transaction may already be durable.
+        sock.sendall(json.dumps(dict(op=op, **fields)).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            line = stream.readline()
+        if not line.endswith(b"\n"):
+            raise RuntimeError("daemon disconnected; inspect state before retrying")
+        result = json.loads(line)
+        if "error" in result:
+            raise Rejected(result["error"])
+        if op == "mount":
+            from wl_recovery import remember
+            remember(root, fields["branch"], result["result"]["mount"])
+        return result["result"]
+
+
+def sync_dir(path):
+    # Directory entries are persisted with fsync: fdatasync has no
+    # contractual meaning for a directory's entries.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def data_sync(fd):
+    # fdatasync(2) flushes the file data plus the metadata needed to later
+    # read that data back (notably the size); it may omit only
+    # timestamp-class metadata. Every file synced this way (ref tempfiles
+    # here, JSON receipts/state via wl_project.atomic) is consumed purely
+    # by content -- no reader consults atime/mtime/ctime -- so this keeps
+    # the crash-recovery semantics at lower cost than fsync.
+    getattr(os, "fdatasync", os.fsync)(fd)
+
+
+class _Reservation:
+    """Publish a populated, locked ref inode without serialising its syncs.
+
+    The crash-atomic ordering is unchanged and stays inside one publisher
+    thread: write -> data-sync -> link -> directory-sync. The calling
+    thread populates and exclusively locks the temp inode, then the
+    publisher performs that sequence. __enter__ waits only for the link
+    step, so the body (and any daemon RPC, as before) still starts only
+    after the ref names a complete inode -- readers via resolve() block
+    on the shared flock until the temp fd closes at the end of the with
+    block, exactly as before, and a process death mid-body leaves the
+    same recoverable ref it left before. The directory sync (the costly
+    second sync) runs concurrently with the body; __exit__ joins the
+    publisher and closes the temp fd before the caller returns, so no
+    command returns before both the body and the full sync sequence
+    have completed. A pre-link publisher failure is raised from
+    __enter__ before the body runs (no ref published, no RPC sent). A
+    directory-sync failure after a successful body raises from __exit__
+    (the command fails); if the body itself failed, its error wins.
+    """
+
+    def __init__(self, ref, drive, snapshot=False):
+        self._ref = ref
+        self._payload = (("@" if snapshot else "") + drive).encode()
+        self._tmp = None
+        self._thread = None
+        self._started = False
+        self._linked = threading.Event()
+        self._link_error = None
+        self._sync_error = None
+
+    def _publish(self):
+        try:
+            data_sync(self._tmp.fileno())
+            os.link(self._tmp.name, self._ref)
+        except BaseException as exc:
+            self._link_error = exc
+        finally:
+            self._linked.set()
+        if self._link_error is not None:
+            return
+        try:
+            sync_dir(self._ref.parent)
+        except BaseException as exc:
+            self._sync_error = exc
+
+    def __enter__(self):
+        self._tmp = tempfile.NamedTemporaryFile(dir=self._ref.parent, prefix=".ref-")
+        try:
+            fcntl.flock(self._tmp, fcntl.LOCK_EX)
+            self._tmp.write(self._payload)
+            self._tmp.flush()
+            self._thread = threading.Thread(target=self._publish, name="ref-publish", daemon=True)
+            self._thread.start()
+            self._started = True
+            self._linked.wait()
+            if self._link_error is not None:
+                raise self._link_error
+        except BaseException:
+            if self._started:
+                self._thread.join()
+            self._tmp.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, _exc, _tb):
+        self._thread.join()
+        self._tmp.close()
+        if exc_type is None and self._sync_error is not None:
+            raise self._sync_error
+        return False
+
+
+def reserve(ref, drive, snapshot=False):
+    return _Reservation(ref, drive, snapshot)
+
+
+def reference(label, file):
+    ref = HOME / "refs" / label
+    if not ref.exists() or not os.path.samestat(os.fstat(file.fileno()), ref.stat()):
+        raise RuntimeError("workspace creation failed; retry")
+    raw = file.read().strip()
+    drive = name(raw.removeprefix("@"))
+    root = HOME / "drives" / drive
+    branch = "main" if label == drive else label
+    if raw.startswith("@") or (root / "snapshots" / label).exists():
+        branch = "@" + label
+    return root, branch
+
+
+def resolve(label):
+    ref = HOME / "refs" / label
+    if not ref.exists():
+        raise RuntimeError(f"unknown workspace: {label}")
+    with ref.open() as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+        return reference(label, file)
+
+
+def recover_reference(label):
+    ref = HOME / "refs" / label
+    with ref.open() as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root, branch = reference(label, file)
+        if root.exists():
+            # No in-flight RPC may commit after we check the journal.
+            with (root / "startup.lock").open("a") as lock, \
+                    (root / "volume/writer.lock").open("r+") as writer:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                # A stale socket can outlive its writer, and a daemon started
+                # directly can own the volume before publishing its socket.
+                try:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError(f"run {PROGRAM} stop {root.name} before recovery") from None
+                rows = json.loads(subprocess.check_output(
+                    [binary("banyan"), "worldlines", root / "volume", "--json"]))
+                names = {row["worldline"] for row in rows}
+                if "main" not in names:
+                    raise RuntimeError("cannot verify volume")
+                if branch in names:
+                    return {"workspace": label, "state": "committed"}
+                return archive_reference(ref)
+        if branch != "main":
+            raise RuntimeError("backing drive missing; reference preserved")
+        return archive_reference(ref)
+
+
+def archive_reference(ref):
+    backup = Path(tempfile.mkdtemp(dir=ref.parent, prefix=".recovered-"))
+    ref.rename(backup / ref.name)
+    sync_dir(backup)
+    sync_dir(ref.parent)
+    return {"workspace": ref.name, "state": "unreserved", "backup": str(backup / ref.name)}
+
+
+def cleanup_owned(root, branch, code):
+    try:
+        rpc(root, "unmount", branch=branch)
+    except (RuntimeError, OSError, ValueError) as exc:
+        if code == 0:
+            raise
+        print(f"{PROGRAM}: unmount {branch}: {exc}", file=sys.stderr)
+
+
+def dispatch(args):
+    inherited_mask = os.umask(0o077)
+    refs = HOME / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    if args.op == "recover":
+        return recover_reference(args.workspace)
+    if args.op == "create":
+        root = HOME / "drives" / args.workspace
+        ref = refs / args.workspace
+        with reserve(ref, args.workspace):
+            try:
+                root.parent.mkdir(parents=True, exist_ok=True)
+                if root.exists():
+                    raise RuntimeError("drive directory already exists; inspect it before recovery")
+                staging = Path(tempfile.mkdtemp(dir=root.parent, prefix=".init-"))
+                subprocess.run([binary("banyan"), "init", staging / "volume"], check=True, stdout=sys.stderr)
+                if args.size:
+                    (staging / "policies").mkdir()
+                    with (staging / "policies/main.json").open("x") as policy:
+                        json.dump({"storage": args.size}, policy)
+                        policy.flush()
+                        os.fsync(policy.fileno())
+                    sync_dir(staging / "policies")
+                sync_dir(staging)
+                staging.rename(root)
+            except Exception:
+                ref.unlink()
+                sync_dir(refs)
+                raise
+            sync_dir(root.parent)
+        return rpc(root, "status")
+    root, branch = resolve(args.workspace)
+    if args.op in ("mount", "dev", "run", "recover-mount"):
+        from wl_recovery import reconcile
+        recovery = reconcile(root, branch)
+        if args.op == "recover-mount":
+            return {"workspace": args.workspace, "state": recovery}
+    if args.op == "run":
+        helper = binary(PROGRAM + "-remote")
+        if not shutil.which(helper):
+            raise RuntimeError(f"{PROGRAM}-remote is not installed")
+        if not args.command:
+            raise RuntimeError("provide a command after --")
+    if args.op in ("dev", "run"):
+        status = rpc(root, "status")
+        if branch in status.get("detached", []):
+            raise RuntimeError("workspace still active in another mount namespace")
+    if args.op == "stop":
+        if branch != "main":
+            raise RuntimeError("stop requires the drive name")
+        return stop(root)
+    if args.op in ("fork", "snapshot", "restore"):
+        if (args.op == "restore") != branch.startswith("@"):
+            raise RuntimeError("restore requires a snapshot; fork and snapshot require a live workspace")
+        if args.target == "main":
+            raise RuntimeError("main is reserved")
+        ref = refs / args.target
+        with reserve(ref, root.name, args.op == "snapshot"):
+            fields = {}
+            if args.op in ("fork", "restore"):
+                fields["limits"] = {"storage": args.storage, "files": args.files,
+                                    "commits_per_second": args.rate, "protected": args.protect,
+                                    "expires_at": int(time.time()) + args.expires if args.expires else None}
+            try:
+                return rpc(root, args.op, source=branch.removeprefix("@"), target=args.target, **fields)
+            except Rejected:
+                # Reconcile a definite refusal before releasing the reservation.
+                # A disconnect may instead mean the commit succeeded.
+                expected = ("@" if args.op == "snapshot" else "") + args.target
+                if expected not in rpc(root, "status")["branches"]:
+                    ref.unlink()
+                    sync_dir(refs)
+                raise
+    if args.op in ("merge", "diff"):
+        source, target = (branch, "main") if args.op == "merge" else ("main", branch)
+        return rpc(root, args.op, source=source, target=target)
+    if args.op == "status":
+        return rpc(root, "status")
+    if args.op == "dev":
+        point = status["mounts"].get(branch)
+        owned = point is None
+        if owned:
+            path = Path.home() / MOUNT_DIR / args.workspace
+            path.mkdir(parents=True, exist_ok=True)
+            point = rpc(root, "mount", branch=branch, path=str(path.resolve()),
+                        native_caches=True)["mount"]
+        code = None
+        try:
+            if not os.path.ismount(point):
+                raise RuntimeError("workspace is not mounted")
+            cache = root / "build-cache" / branch
+            cache.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(cache / "target"),
+                       CARGO_BUILD_BUILD_DIR=str(cache / "target"),
+                       npm_config_cache=str(cache / "npm"),
+                       UV_PROJECT_ENVIRONMENT=str(cache / ".venv"),
+                       PIP_CACHE_DIR=str(cache / "pip"),
+                       PYTHONPYCACHEPREFIX=str(cache / "pycache"))
+            command = args.command or [env.get("SHELL") or "/bin/sh"]
+            code = subprocess.call(command, cwd=point, env=env, umask=inherited_mask)
+        finally:
+            if owned:
+                cleanup_owned(root, branch, code)
+        raise SystemExit(code if code >= 0 else 128 - code)
+    if args.op == "run":
+        # The transfer helper keys its mirror by canonical mount path. A
+        # user-selected mountpoint can be reused by unrelated branches.
+        point = HOME / "remote-mounts" / root.name / branch
+        path = status["mounts"].get(branch)
+        owned = path is None
+        if owned:
+            point.mkdir(parents=True, exist_ok=True)
+            path = rpc(root, "mount", branch=branch, path=str(point.resolve()))["mount"]
+        returncode = None
+        try:
+            if not os.path.ismount(path):
+                raise RuntimeError("workspace is not mounted")
+            returncode = subprocess.call([helper, "--host", args.host, "--workspace-key",
+                                          str(point), path, "--", *args.command])
+        finally:
+            if owned:
+                cleanup_owned(root, branch, returncode)
+        raise SystemExit(returncode if returncode >= 0 else 128 - returncode)
+    if args.op == "destroy" and not args.confirm:
+        raise RuntimeError("pass --confirm to retire this branch; history is retained")
+    if args.op == "mount":
+        path = args.path or Path.home() / MOUNT_DIR / args.workspace
+        path.mkdir(parents=True, exist_ok=True)
+        # Older daemons reject unknown fields, even when set to false.
+        options = {"native_caches": True} if args.native_caches else {}
+        return rpc(root, "mount", branch=branch, path=str(path.resolve()), **options)
+    return rpc(root, args.op, branch=branch)
+
+
+def session(parser):
+    """One request per line. Keep normal reservation and recovery semantics."""
+    print(json.dumps({"ready": 1}), flush=True)
+    errors = (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError,
+              subprocess.CalledProcessError, KeyError, TypeError)
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            if isinstance(request, dict) and set(request) == {"mount", "path"}:
+                target, path = request["mount"], request["path"]
+                if not isinstance(target, str) or not isinstance(path, str) or not path or "\0" in path:
+                    raise ValueError("expected workspace name and mount path")
+                args = parser.parse_args(["mount", name(target), str(Path(path).absolute())])
+                print(json.dumps({"result": dispatch(args)}), flush=True)
+                continue
+            if not isinstance(request, list) or len(request) != 3:
+                raise ValueError("expected [source, target, mount_path]")
+            source, target, path = request
+            if not all(isinstance(x, str) and x and "\0" not in x for x in request):
+                raise ValueError("expected nonempty strings")
+            name(source)
+            name(target)
+            point = str(Path(path).absolute())
+            fork = dispatch(parser.parse_args(["fork", source, target]))
+            try:
+                mounted = dispatch(parser.parse_args(["mount", target, point]))
+            except errors as exc:
+                print(json.dumps({"error": f"created {target}, mount failed: {exc}",
+                                  "created": target, "tx": fork["tx"]}), flush=True)
+                continue
+            response = {"result": {**fork, **mounted}}
+        except errors as exc:
+            response = {"error": str(exc)}
+        print(json.dumps(response), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="op", required=True)
+    commands.add_parser("session", help="fork and mount workspaces over JSON lines on stdin")
+    for op in ("install", "uninstall", "doctor", "version", "backup", "dashboard"):
+        commands.add_parser(op, help=f"{op} Banyan")
+    init = commands.add_parser("init", help="import a clean Git HEAD into a new drive")
+    init.add_argument("path", nargs="?", default=".")
+    for op in ("race", "compare", "inspect", "accept", "reject", "commit"):
+        commands.add_parser(op, help=f"{op} project experiments")
+    recover = commands.add_parser("recover", help="check an interrupted workspace reservation offline")
+    recover.add_argument("workspace", type=name)
+    dev = commands.add_parser("dev", help="open a shell or run WORKSPACE -- COMMAND with native build caches")
+    dev.add_argument("workspace", type=name)
+    remote = commands.add_parser("run", help="run WORKSPACE --host HOST -- COMMAND ...")
+    remote.add_argument("workspace", type=name)
+    remote.add_argument("--host", required=True)
+    for op in ("recover-mount", "create", "fork", "snapshot", "restore", "mount", "unmount", "diff", "merge", "status", "stop", "usage", "destroy"):
+        command = commands.add_parser(op)
+        if op == "status":
+            command.add_argument("workspace", type=name, nargs="?")
+        else:
+            command.add_argument("workspace", type=name)
+        if op == "destroy":
+            command.add_argument("--confirm", action="store_true")
+        if op == "create":
+            command.add_argument("--size", type=size, help="logical byte limit for main, e.g. 100GB")
+        if op in ("fork", "restore"):
+            command.add_argument("--files", type=lambda s: quantity(s, {"": 1}))
+            command.add_argument("--storage", type=size)
+            command.add_argument("--rate", type=lambda s: quantity(s, {"": 1}), help="commits per second")
+            command.add_argument("--protect", action="append", default=[])
+            command.add_argument("--expires", type=lambda s: quantity(s, {"s": 1, "m": 60, "h": 3600, "d": 86400}))
+        if op in ("fork", "snapshot", "restore"):
+            command.add_argument("target", type=name)
+        if op == "mount":
+            command.add_argument("path", type=Path, nargs="?")
+            command.add_argument("--native-caches", action="store_true",
+                                 help="shadow target, node_modules and .venv with native branch caches")
+    try:
+        argv = sys.argv[1:]
+        if argv and argv[0] in ("install", "uninstall", "doctor", "version", "--version"):
+            import wl_install
+            return wl_install.main(["version"] if argv[0] == "--version" else argv)
+        if argv[:1] == ["dashboard"]:
+            import wl_dashboard
+            return wl_dashboard.serve(argv[1:])
+        if argv[:1] == ["backup"]:
+            import wl_backup
+            return wl_backup.main(argv[1:])
+        if argv and argv[0] in ("race", "compare", "inspect", "accept", "reject", "commit"):
+            import wl_race
+            import wl_project
+            # A race already owns a Python process. Reuse the validated CLI
+            # dispatch path across workers instead of spawning one per RPC.
+            os.umask(0o077)
+            import threading
+            parse_lock = threading.Lock()
+
+            def local_command(args):
+                with parse_lock:
+                    try:
+                        parsed = parser.parse_args(args)
+                    except SystemExit as exc:
+                        raise ValueError("invalid workspace arguments") from exc
+                return dispatch(parsed)
+
+            wl_project.local_dispatch = local_command
+            return wl_race.main(argv)
+        if argv == ["status"]:
+            import wl_project
+            argv.append(wl_project.load()[2]["drive"])
+        command = []
+        if argv[:1] in (["run"], ["dev"]) and "--" in argv:
+            split = argv.index("--")
+            argv, command = argv[:split], argv[split + 1:]
+        args = parser.parse_args(argv)
+        if args.op == "session":
+            return session(parser)
+        if args.op == "init":
+            import wl_project
+            print(json.dumps(wl_project.init(args.path), indent=2))
+            return
+        args.command = command
+        print(json.dumps(dispatch(args), indent=2))
+    except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"{PROGRAM}: {exc}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

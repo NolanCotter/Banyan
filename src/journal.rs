@@ -431,7 +431,7 @@ impl JournalWriter {
         batches: &[CommitBatchData],
         payloads: &[(crate::types::Hash, Vec<u8>)],
     ) -> Result<()> {
-        let timing = std::env::var_os("AFS_TIMING").is_some();
+        let timing = std::env::var_os("BANYAN_TIMING").is_some();
         let detail_start = std::time::Instant::now();
         let prefix = serialize_commit_group_v2_prefix(tx, batches, payloads.len());
         let payload_len = prefix.len()

@@ -160,8 +160,8 @@ def delegated_argv(args):
     argv = [str(REPO / "scripts" / "powercut_smartplug_drill.sh"),
             "--dut", args.dut, "--plug-ctl", ctl,
             "--rounds", str(args.rounds), "--work-root", args.work_root]
-    if args.dut_afs:
-        argv += ["--dut-banyan", args.dut_afs]
+    if args.dut_banyan:
+        argv += ["--dut-banyan", args.dut_banyan]
     if args.dut_workdir:
         argv += ["--dut-workdir", args.dut_workdir]
     return argv
@@ -498,9 +498,9 @@ def main(argv=None):
     # Live execution.
     if args.mode == "dm-flakey":
         _, version, _ = file_probe_version(args.banyan)
-        record["details"]["afs_version"] = version
+        record["details"]["banyan_version"] = version
         try:
-            record["details"]["afs_sha256"] = sha256_file(args.banyan)
+            record["details"]["banyan_sha256"] = sha256_file(args.banyan)
         except OSError as exc:
             record["blocked_reasons"] = [
                 f"cannot hash banyan artifact before live drill: {exc}"]

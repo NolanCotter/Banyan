@@ -5937,7 +5937,7 @@ fn import_export_round_trips_symlinks() {
     let volume = temp.path().join("volume");
     let output = temp.path().join("out");
     let run = |args: &[&str]| {
-        let status = Command::new(env!("CARGO_BIN_EXE_afs"))
+        let status = Command::new(env!("CARGO_BIN_EXE_banyan"))
             .args(args)
             .current_dir(temp.path())
             .status()
@@ -6053,7 +6053,7 @@ fn cli_worldlines_and_export_overwrite_guard() {
     let volume = temp.path().join("volume");
     let output = temp.path().join("out");
     let run = |args: &[&str]| {
-        let result = Command::new(env!("CARGO_BIN_EXE_afs"))
+        let result = Command::new(env!("CARGO_BIN_EXE_banyan"))
             .args(args)
             .current_dir(temp.path())
             .output()
@@ -6092,7 +6092,7 @@ fn cli_worldlines_and_export_overwrite_guard() {
         "--prefix",
         "imp",
     ]);
-    let again = Command::new(env!("CARGO_BIN_EXE_afs"))
+    let again = Command::new(env!("CARGO_BIN_EXE_banyan"))
         .args([
             "export",
             volume.to_str().unwrap(),
@@ -8273,7 +8273,7 @@ fn cli_posix_namespace_operations() {
     std::fs::write(&host_payload, b"payload").unwrap();
     let volume_arg = volume_path.to_str().unwrap();
     let run = |args: &[&str]| {
-        let result = Command::new(env!("CARGO_BIN_EXE_afs"))
+        let result = Command::new(env!("CARGO_BIN_EXE_banyan"))
             .args(args)
             .current_dir(temp.path())
             .output()
@@ -8333,7 +8333,7 @@ fn cli_posix_namespace_operations() {
     );
     assert_eq!(volume.get("main", "dir2/link").unwrap(), b"../moved.txt");
 
-    let occupied = Command::new(env!("CARGO_BIN_EXE_afs"))
+    let occupied = Command::new(env!("CARGO_BIN_EXE_banyan"))
         .args(["mkdir", volume_arg, "dir2"])
         .output()
         .expect("run duplicate mkdir");

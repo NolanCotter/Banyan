@@ -114,7 +114,7 @@ with tarfile.open(bundle, "r:gz") as archive:
     internal_name = next(n for n in members if n.endswith("/BUNDLE-MANIFEST.json"))
     internal = json.loads(archive.extractfile(members[internal_name]).read())
     root = internal["root"]
-    afs_sha = sha(archive.extractfile(members[f"{root}/banyan"]).read())
+    banyan_sha = sha(archive.extractfile(members[f"{root}/banyan"]).read())
     worldlined_sha = sha(archive.extractfile(members[f"{root}/worldlined"]).read())
 
 manifest = {
@@ -123,7 +123,7 @@ manifest = {
     "source_tree_sha256": "0" * 64,
     "cargo_package_version": "0.0.0-test",
     "cargo_lock_sha256": "0" * 64,
-    "binary_sha256": afs_sha,
+    "binary_sha256": banyan_sha,
     "binary_version": "banyan 0.0.0-test",
     "rustc_version": "test",
     "built_at_utc": "2026-01-01T00:00:00+00:00",
@@ -140,7 +140,7 @@ manifest = {
         "root": root,
         "contents": internal["contents"],
     },
-    "binaries": {"banyan": afs_sha, "worldlined": worldlined_sha},
+    "binaries": {"banyan": banyan_sha, "worldlined": worldlined_sha},
     "macos": internal.get("macos"),
     "signature_file": "banyan-build-manifest.json.sig" if mode == "signed-release" else None,
 }
