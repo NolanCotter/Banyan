@@ -27,12 +27,21 @@ def bundle(dest, binaries):
     dest.mkdir(exist_ok=True)
     for name in BINARIES:
         source=binaries/name
-        if not os.access(source,os.X_OK):
-            raise RuntimeError(f"missing executable {source}")
         # The engine shares its name with the Python CLI since the Banyan
         # rename; a flat copy would let the CLI overwrite the engine (the
         # pre-rename engine was `afs` and could not collide). Colliding
-        # engines land under a -engine suffix that binary() probes.
+        # engines land under a -engine suffix that binary() probes. An
+        # extracted bundle lays the engine out as <name>-engine next to
+        # the CLI, so prefer that sibling when it is executable;
+        # otherwise (a source build's target/release) the plain name is
+        # the engine. Without the preference, installing from an
+        # extracted bundle would copy the CLI over banyan-engine.
+        if name in PRIMARY:
+            engine=binaries/(name+"-engine")
+            if os.access(engine,os.X_OK):
+                source=engine
+        if not os.access(source,os.X_OK):
+            raise RuntimeError(f"missing executable {source}")
         target = name+"-engine" if name in PRIMARY else name
         shutil.copy2(source,dest/target)
     for name in (*PRIMARY,*(m+".py" for m in MODULES)):

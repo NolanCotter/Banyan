@@ -75,8 +75,11 @@ the incident section of [OPERATIONS.md](OPERATIONS.md#incident-triage).
 ## Options
 
 Shared: `--remote`/`--to` `[user@]host:/absolute/path` (required unless
-supplied by config), `--config PATH`, `--banyan PATH` (default: sibling
-`banyan`, then `$WORLDLINE_BANYAN`, then `PATH`), `--volume PATH` (override the
+supplied by config), `--config PATH`, `--banyan PATH` (engine path;
+default: `$BANYAN_BANYAN`/`$WORLDLINE_BANYAN`, sibling `banyan-engine`,
+repo `target/release|debug/banyan`, then `banyan-engine` on `PATH` —
+sibling `banyan` in a complete bundle is the Python CLI, not the
+engine), `--volume PATH` (override the
 resolved `drives/<drive>/volume`), `--remote-banyan PATH` (engine default
 `$HOME/.local/bin/banyan`), `--key-file` / `--remote-key-file` (both or
 neither, exactly as the engine requires), `--ssh-port`, `--identity-file`,
@@ -117,7 +120,8 @@ the render-time settings explicitly.
 ```
 
 Environment: `BANYAN_HOME` (same meaning as the `banyan` CLI),
-`WORLDLINE_BANYAN`, `WORLDLINE_BACKUP_CONFIG`. The child `banyan` inherits the
+`BANYAN_BANYAN` (preferred) / `WORLDLINE_BANYAN` (engine override),
+`WORLDLINE_BACKUP_CONFIG`. The child `banyan` inherits the
 caller's environment — service units must **not** export the test-only
 fault variables (`BANYAN_VOLUME_FAULT`, `BANYAN_ERASURE_FAULT`,
 `BANYAN_ERASURE_SCAN_FAULT`, `BANYAN_SYNC_FAULT`, `BANYAN_SSH_BINARY`)

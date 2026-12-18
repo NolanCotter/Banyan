@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify an Banyan/Banyan release manifest and the artifacts it attests.
+# Verify a Banyan release manifest and the artifacts it attests.
 #
 # Signed mode (default; required for anything obtained from a release):
 #   verify_release.sh MANIFEST --allowed-signers FILE --identity PRINCIPAL
@@ -211,7 +211,7 @@ def compute_contents(root):
 
 
 REQUIRED_FILES = (
-    "banyan", "worldlined", "banyan", "banyan-mcp", "banyan-remote",
+    "banyan", "banyan-engine", "worldlined", "banyan-mcp", "banyan-remote",
     ".worldline-bundle", "BUNDLE-MANIFEST.json", "dashboard/index.html",
     "wl_install.py", "wl_project.py", "wl_race.py", "wl_sandbox.py",
     "wl_dashboard.py", "wl_backup.py", "wl_recovery.py",
@@ -221,7 +221,7 @@ REQUIRED_LINKS = {
     "worldline-mcp": "banyan-mcp",
     "worldline-remote": "banyan-remote",
 }
-REQUIRED_EXECUTABLES = ("banyan", "worldlined", "banyan", "banyan-mcp",
+REQUIRED_EXECUTABLES = ("banyan", "banyan-engine", "worldlined", "banyan-mcp",
                        "banyan-remote")
 
 
@@ -389,15 +389,15 @@ if bundle_path:
     # The signed release manifest duplicates some fields for compatibility.
     # Those fields are attestations too: do not let them disagree with the
     # bundle contents merely because publish/fetch normally uses --bundle.
-    banyan_entry = expected_contents.get("banyan") or {}
+    engine_entry = expected_contents.get("banyan-engine") or {}
     worldlined_entry = expected_contents.get("worldlined") or {}
-    if manifest.get("binary_sha256") != banyan_entry.get("sha256"):
-        fail("bundle: manifest binary_sha256 disagrees with bundle contents[banyan]")
+    if manifest.get("binary_sha256") != engine_entry.get("sha256"):
+        fail("bundle: manifest binary_sha256 disagrees with bundle contents[banyan-engine]")
     binaries = manifest.get("binaries")
     if not isinstance(binaries, dict):
         fail("bundle: manifest is missing the binaries cross-check block")
-    if binaries.get("banyan") != banyan_entry.get("sha256"):
-        fail("bundle: manifest binaries.banyan disagrees with bundle contents[banyan]")
+    if binaries.get("banyan") != engine_entry.get("sha256"):
+        fail("bundle: manifest binaries.banyan disagrees with bundle contents[banyan-engine]")
     if binaries.get("worldlined") != worldlined_entry.get("sha256"):
         fail("bundle: manifest binaries.worldlined disagrees with bundle contents[worldlined]")
 

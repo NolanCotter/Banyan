@@ -4,7 +4,7 @@ import Foundation
 ///
 /// A mounted worldline appears in the Finder sidebar and under `/Volumes`
 /// as `Banyan-<worldline>`, the same name in both places, so the drive a
-/// user sees is identifiable as an Banyan worldline without opening it.
+/// user sees is identifiable as a Banyan worldline without opening it.
 public enum WorldlineVolumeName {
     public static let prefix = "Banyan-"
 
