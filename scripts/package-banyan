@@ -3,7 +3,8 @@
 
 The archive is more than the Rust engine: it contains `banyan` and `worldlined`
 plus the Banyan CLI, MCP and remote helpers, their Python modules, the
-dashboard, Worldline alias symlinks and INSTALL.md. An optional prebuilt
+dashboard, Worldline alias symlinks, INSTALL.md and the LICENSE-MIT and
+LICENSE-APACHE license texts. An optional prebuilt
 macOS `Banyan.app` payload can be included when supplied with
 `--macos-app` (see the signing notes below); this script never builds the
 Swift app itself.
@@ -224,6 +225,13 @@ def main():
         install_doc = repo / "docs" / "INSTALL.md"
         if install_doc.is_file():
             shutil.copy2(install_doc, root / "INSTALL.md")
+
+        for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            license_doc = repo / license_name
+            if not license_doc.is_file():
+                fail(f"missing license file {license_doc}; refusing to "
+                     "package a bundle without its license texts")
+            shutil.copy2(license_doc, root / license_name)
 
         remove_pycache(root)
 
