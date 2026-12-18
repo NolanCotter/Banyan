@@ -52,15 +52,29 @@ def home():
 
 
 def banyan_binary(explicit=None):
+    """Resolve the engine binary (never the Python CLI of the same name).
+
+    Order: explicit --banyan/config value, $BANYAN_BANYAN (preferred) or
+    $WORLDLINE_BANYAN, a sibling ``banyan-engine`` (complete-bundle and
+    installed layouts, where sibling ``banyan`` is the Python CLI), the
+    repository's ``target/{release,debug}/banyan`` relative to this
+    script (source layouts, where the plain name is the engine), then
+    ``banyan-engine`` on PATH.
+    """
     if explicit:
         return explicit
-    env = os.environ.get("WORLDLINE_BANYAN")
+    env = os.environ.get("BANYAN_BANYAN") or os.environ.get("WORLDLINE_BANYAN")
     if env:
         return env
-    sibling = Path(__file__).resolve().with_name("banyan")
+    here = Path(__file__).resolve().parent
+    sibling = here / "banyan-engine"
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
-    return shutil.which("banyan") or "banyan"
+    for profile in ("release", "debug"):
+        candidate = here.parent / "target" / profile / "banyan"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("banyan-engine") or "banyan-engine"
 
 
 def validate_name(text):
@@ -896,7 +910,7 @@ def add_common(parser):
     parser.add_argument("--remote", "--to", dest="remote",
                         help="[user@]host:/absolute/replica/path")
     parser.add_argument("--config", help="JSON backup config file")
-    parser.add_argument("--banyan", help="local banyan binary (default: sibling, $BANYAN_BANYAN, PATH)")
+    parser.add_argument("--banyan", help="local banyan engine binary (default: $BANYAN_BANYAN/$WORLDLINE_BANYAN, sibling banyan-engine, repo target/release|debug/banyan, PATH banyan-engine)")
     parser.add_argument("--volume", help="volume path override (default: drives/<drive>/volume)")
     parser.add_argument("--remote-banyan", help="banyan path/command on the remote host")
     parser.add_argument("--key-file", help="local external volume key file")
