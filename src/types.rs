@@ -320,6 +320,24 @@ pub struct DagExecutionRecord {
     pub transactions: Vec<(String, u64)>,
 }
 
+/// What `Volume::prune_journal_before_report` changed. Journal-segment
+/// removal and manifest removal are reported separately because either one
+/// can unpin chunks that garbage collection must rescan even when the other
+/// count is zero.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PruneReport {
+    pub journal_segments_removed: usize,
+    pub manifests_removed: usize,
+    /// Effective durable watermark after the call (`max(requested, prior)`).
+    pub watermark: u64,
+}
+
+impl PruneReport {
+    pub fn changed(&self) -> bool {
+        self.journal_segments_removed != 0 || self.manifests_removed != 0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GcReport {
     /// Chunk-index entries after this pass finished pruning, measured

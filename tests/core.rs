@@ -5501,7 +5501,16 @@ fn prune_bounds_manifests_below_watermark_keeping_best_base() {
     // M@2. Only the newest of them (M@2) may survive as a time-travel
     // base; M@1 is strictly useless and must be dropped so checkpoint
     // cadence cannot accumulate unbounded pinning manifests.
-    volume.prune_journal_before(3).unwrap();
+    let report = volume.prune_journal_before_report(3).unwrap();
+    assert!(
+        report.journal_segments_removed >= 1,
+        "expected covered journal segments to be removed: {report:?}"
+    );
+    assert_eq!(
+        report.manifests_removed, 1,
+        "M@1 removal must be reported so maintenance can invalidate GC state: {report:?}"
+    );
+    assert!(report.changed());
     assert_eq!(
         manifest_count(&root),
         3,
@@ -5572,6 +5581,35 @@ fn retention_watermark_lands_on_checkpoint_and_window_replays() {
         Volume::open_at(&root, 3),
         Err(Error::InvalidInput(_))
     ));
+}
+
+#[test]
+fn retention_checkpoint_selection_skips_unusable_manifests() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=4 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        if generation == 2 || generation == 4 {
+            volume.checkpoint().unwrap(); // manifests at tx 2 and 4
+        }
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+    let manifest4 = root.join("manifests/0000000000000004.manifest");
+    assert!(manifest4.is_file());
+    std::fs::write(&manifest4, b"not a usable manifest").unwrap();
+
+    // The retention watermark chooser must use replay usability, not the
+    // filename alone: tx 4 is corrupt, so the newest usable checkpoint is
+    // tx 2 and pruning to the corrupt tx 4 boundary is refused fail-closed.
+    assert_eq!(volume.newest_checkpoint_at_or_before(5).unwrap(), Some(2));
+    assert_eq!(volume.newest_checkpoint_at_or_before(4).unwrap(), Some(2));
+    assert!(matches!(
+        volume.prune_journal_before(4),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(volume.prune_journal_before(2).is_ok());
 }
 
 #[test]
