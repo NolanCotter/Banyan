@@ -338,19 +338,32 @@ impl Engine {
                     }
                 };
                 if let Some(eligible) = eligible {
-                    if eligible > watermark {
-                        match self.volume.prune_journal_before(eligible) {
-                            Ok(removed) => {
-                                pruned_segments = removed;
-                                if removed > 0 {
-                                    eprintln!(
-                                        "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
-                                    );
-                                }
+                    // No eligible > watermark guard: the watermark leads
+                    // deletion by design (durable-first), so segments can
+                    // strand underneath it after a crash or a backfill-
+                    // pending .journal2 — the primitive now finishes such
+                    // deletion even when the watermark cannot advance,
+                    // and costs only a journal scan when fully pruned.
+                    //
+                    // Covered .journal2 segments only delete once their
+                    // payloads are backfilled to slabs, so drain the WAL
+                    // first and deletion can complete in this pass; a
+                    // backfill failure degrades to a partial prune and
+                    // the next interval retries.
+                    if let Err(error) = self.volume.backfill_journal() {
+                        eprintln!("memory maintenance: WAL backfill before prune failed: {error}");
+                    }
+                    match self.volume.prune_journal_before(eligible) {
+                        Ok(removed) => {
+                            pruned_segments = removed;
+                            if removed > 0 {
+                                eprintln!(
+                                    "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
+                                );
                             }
-                            Err(error) => {
-                                eprintln!("memory maintenance: journal prune refused: {error}")
-                            }
+                        }
+                        Err(error) => {
+                            eprintln!("memory maintenance: journal prune refused: {error}")
                         }
                     }
                 }
