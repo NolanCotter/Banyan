@@ -315,6 +315,10 @@ const VOLUME_FILE: &str = "VOLUME";
 pub const REPLICATION_FENCED_FILE: &str = "replication.fenced";
 pub const VOLUME_ID_FILE: &str = "volume.id";
 const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
+/// Pre-rename identity prefix. AgentFS v0.1.x wrote volume.id under this
+/// prefix; the identity content is the same hex random in either form, and
+/// the file is never rewritten after creation, so parsing accepts both.
+const LEGACY_VOLUME_ID_PREFIX: &str = "agentfs-volume-id-v1:";
 /// Byte length of a well-formed `volume.id` file: prefix + 64 lowercase
 /// hex chars + newline, matching parse_volume_identity_bytes. The SSH
 /// publish scripts validate this length in shell, so it must track the
@@ -323,6 +327,19 @@ const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
 pub const VOLUME_ID_FILE_LEN: usize = VOLUME_ID_PREFIX.len() + 64 + 1;
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
 const VOLUME_MAGIC: &[u8] = b"banyan-volume-v1\n";
+/// Volume marker written by AgentFS releases (v0.1.x) before the Banyan
+/// rename. The bytes are the product identifier only — the format version
+/// is identical v1 — so both markers denote the same v1 volume format and
+/// every v1 volume in the field carries the legacy magic. The v1 read
+/// guarantee covers those volumes: opens accept either marker. New volumes
+/// are created with the current marker; existing markers are never
+/// rewritten, since older releases strict-match the legacy marker and a
+/// rewrite would needlessly cut their access to unmodified volumes.
+const LEGACY_VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
+
+fn volume_marker_matches(bytes: &[u8]) -> bool {
+    bytes == VOLUME_MAGIC || bytes == LEGACY_VOLUME_MAGIC
+}
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 2;
 
@@ -947,7 +964,9 @@ pub fn volume_identity_at(root: impl AsRef<Path>) -> Result<Option<String>> {
 
 fn parse_volume_identity_bytes(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
-    let hex = text.strip_prefix(VOLUME_ID_PREFIX)?;
+    let hex = text
+        .strip_prefix(VOLUME_ID_PREFIX)
+        .or_else(|| text.strip_prefix(LEGACY_VOLUME_ID_PREFIX))?;
     if hex.len() == 64
         && hex
             .bytes()
@@ -1224,7 +1243,13 @@ fn digest_file_map(hasher: &mut blake3::Hasher, files: &OrdMap<String, FileMeta>
 /// exact replicated state even when head file bytes happen to be equal.
 fn canonical_state_digest(state: &State) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"banyan-state-digest-v1\0");
+    // The derivation domain intentionally keeps the pre-rename product
+    // name: the digest is live-computed on both sides of every comparison
+    // (replication frames, failover health inspection), so the string is
+    // never user-visible, and rolling upgrades replicate mixed
+    // AgentFS/Banyan release pairs whose digests must agree on identical
+    // state. Same argument as the chunk encryption derivation below.
+    hasher.update(b"agentfs-state-digest-v1\0");
     digest_u64(&mut hasher, state.last_tx);
     digest_u64(&mut hasher, state.next_object);
     digest_u64(&mut hasher, state.worldlines.len() as u64);
@@ -1391,7 +1416,7 @@ impl Volume {
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let volume_file = root.join(VOLUME_FILE);
-        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+        if !volume_file.exists() || !volume_marker_matches(&std::fs::read(&volume_file)?) {
             return Err(Error::NotVolume(root.display().to_string()));
         }
 
@@ -1490,7 +1515,12 @@ impl Volume {
                 }
             };
             let key = crate::capability::read_capability_key_file(&key_path)?;
-            let fingerprint = crate::capability::key_fingerprint(&key);
+            let presented_is_current =
+                crate::capability::key_fingerprint_matches(&key, &binding.current);
+            let presented_is_previous = binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&key, &previous))
+                .unwrap_or(false);
             let mut accepted = vec![binding.current];
             if let Some(previous) = binding.previous {
                 if !accepted.contains(&previous) {
@@ -1503,14 +1533,14 @@ impl Volume {
             // the `.prev` sidecar still contains the binding's current key.
             // This prevents pointing `--key-file` directly at `.next` and
             // silently making staged material the primary encryption domain.
-            let stale_post_activation = binding.previous == Some(fingerprint)
-                && fingerprint != binding.current
+            let stale_post_activation = presented_is_previous
+                && !presented_is_current
                 && crate::capability::read_capability_key_file(&suffixed_path(&key_path, ".prev"))
                     .map(|previous_key| {
-                        crate::capability::key_fingerprint(&previous_key) == binding.current
+                        crate::capability::key_fingerprint_matches(&previous_key, &binding.current)
                     })
                     .unwrap_or(false);
-            if fingerprint != binding.current && !stale_post_activation {
+            if !presented_is_current && !stale_post_activation {
                 return Err(Error::InvalidInput(format!(
                     "external capability key `{}` does not match the current key binding for volume `{}`",
                     key_path.display(),
@@ -1536,8 +1566,11 @@ impl Volume {
                     Err(error) if !read_only => return Err(error),
                     Err(_) => continue,
                 };
-                let sidecar_fp = crate::capability::key_fingerprint(&sidecar_key);
-                if accepted.contains(&sidecar_fp) && !master_keys.contains(&sidecar_key) {
+                if accepted
+                    .iter()
+                    .any(|stored| crate::capability::key_fingerprint_matches(&sidecar_key, stored))
+                    && !master_keys.contains(&sidecar_key)
+                {
                     master_keys.push(sidecar_key);
                 }
             }
@@ -1592,7 +1625,7 @@ impl Volume {
                 Ok(key) => {
                     if let Some(binding) = key_binding.as_ref().filter(|binding| !binding.external)
                     {
-                        if crate::capability::key_fingerprint(&key) != binding.current {
+                        if !crate::capability::key_fingerprint_matches(&key, &binding.current) {
                             return Err(Error::InvalidInput(format!(
                                 "capability key `{}` does not match the volume key binding",
                                 key_path.display()
@@ -5324,14 +5357,20 @@ impl Volume {
                     let mode_ok = std::fs::metadata(&key_path)
                         .map(|meta| meta.mode() & 0o077 == 0)
                         .unwrap_or(false);
-                    let fingerprint = crate::capability::key_fingerprint(&key);
                     let bound = crate::capability::read_key_binding(&self.root)
                         .ok()
                         .flatten()
                         .map(|binding| {
                             binding.external
-                                && (binding.current == fingerprint
-                                    || binding.previous == Some(fingerprint))
+                                && (crate::capability::key_fingerprint_matches(
+                                    &key,
+                                    &binding.current,
+                                ) || binding
+                                    .previous
+                                    .map(|previous| {
+                                        crate::capability::key_fingerprint_matches(&key, &previous)
+                                    })
+                                    .unwrap_or(false))
                         })
                         .unwrap_or(false);
                     mode_ok && bound
@@ -5838,7 +5877,7 @@ impl Volume {
     ) -> Result<BackupReport> {
         let source = source.as_ref();
         let volume_file = source.join(VOLUME_FILE);
-        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+        if !volume_file.exists() || !volume_marker_matches(&std::fs::read(&volume_file)?) {
             return Err(Error::NotVolume(source.display().to_string()));
         }
         let lock_file = OpenOptions::new()
@@ -6941,7 +6980,9 @@ impl Volume {
         // Remove that artifact instead of bricking a later retry. Once the
         // binding names a staged key, the file is load-bearing and mismatch
         // remains fail-closed.
-        if path_present(&next_path)? && binding.current == main_fp && binding.previous.is_none() {
+        let main_is_bound_current =
+            crate::capability::key_fingerprint_matches(&main_key, &binding.current);
+        if path_present(&next_path)? && main_is_bound_current && binding.previous.is_none() {
             std::fs::remove_file(&next_path)?;
             sync_key_parent(&key_path)?;
         }
@@ -6967,22 +7008,29 @@ impl Volume {
         // (`.prev` without `.next`) resumes with the already active main key.
         let (next_bytes, preactivation) = if next_exists {
             let staged = crate::capability::read_capability_key_file(&next_path)?;
-            let staged_fp = crate::capability::key_fingerprint(&staged);
-            if binding.current != main_fp || binding.previous != Some(staged_fp) {
+            let staged_matches_bound_previous = binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&staged, &previous))
+                .unwrap_or(false);
+            if !main_is_bound_current || !staged_matches_bound_previous {
                 return Err(Error::InvalidInput(
                     "interrupted external-key rotation has inconsistent key metadata; restore the key sidecars or key.meta before retrying".into(),
                 ));
             }
             (staged, true)
         } else if prev_exists {
-            let old_fp = if binding.current == main_fp {
+            let old_fp = if main_is_bound_current {
                 binding.previous.ok_or_else(|| {
                     Error::InvalidInput(
                         "interrupted external-key rotation is missing its previous-key fingerprint"
                             .into(),
                     )
                 })?
-            } else if binding.previous == Some(main_fp) {
+            } else if binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&main_key, &previous))
+                .unwrap_or(false)
+            {
                 // Crash after activating the new main key but before updating
                 // key.meta: the old current fingerprint names the previous key.
                 binding.current
@@ -7001,7 +7049,7 @@ impl Volume {
             )?;
             (main_key, false)
         } else {
-            if binding.current != main_fp {
+            if !main_is_bound_current {
                 return Err(Error::InvalidInput(
                     "external key file does not match the volume key binding".into(),
                 ));

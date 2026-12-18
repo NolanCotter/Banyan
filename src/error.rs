@@ -14,7 +14,7 @@ pub enum Error {
     InvalidName(String),
     #[error("volume already exists at `{0}`")]
     VolumeExists(String),
-    #[error("not an banyan volume at `{0}`")]
+    #[error("not a banyan volume at `{0}`")]
     NotVolume(String),
     #[error("volume root `{0}` is not empty")]
     RootNotEmpty(String),

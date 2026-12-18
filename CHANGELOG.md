@@ -6,6 +6,61 @@ Git tags and asset names use `banyan-vX.Y.Z`. Release titles use the shorter
 version number. Each download includes a build manifest, its SSH signature
 and a signer list. Verify the signer against an independently trusted key.
 
+## v0.1.162 — First complete Banyan release
+
+Banyan is the new name for the developer platform formerly known as Worldline
+and Forkweave. This is the first release line whose pipeline produces a
+complete signed bundle containing the storage engine, daemon, CLI, MCP server,
+remote helpers, project modules and dashboard rather than an engine-only
+binary.
+
+The rename preserves every persistent format guarantee: volumes created by
+any AgentFS v0.1.x release open read-write under the v1 contract. The legacy
+`agentfs-volume-v1` marker, `agentfs-volume-id-v1:` identity prefix,
+`agentfs-key-binding-v1` binding header, agentfs-derived key fingerprints,
+`agentfs.posix.*` projection metadata and `agentfs.xattr.*` user extended
+attributes are all accepted on read exactly as written in the field. Volume
+markers and lineage identities are never rewritten merely because they use
+the pre-rename product name. Command names, install paths and the
+daemon/socket layout move to `banyan`; see
+[the upgrade notes](docs/INSTALL.md#upgrading-from-worldline) before
+scripting against old paths.
+
+Highlights:
+
+- Parallel copy-on-write workspaces with writable Linux FUSE mounts, strict
+  branch review, snapshots, expiration, quotas and protected paths.
+- `banyan race` for evaluating multiple coding agents from the same snapshot,
+  reviewing frozen results and exporting the accepted branch to Git.
+- Network and IPC isolation controls for races, including network-namespace
+  modes and an allowlisted CONNECT egress proxy that fails closed when the
+  requested isolation cannot be enforced.
+- Write pipeline: slab-group writes overlap encode production, verified
+  plaintext survives reopen in memory, and slab files preallocate extents.
+  Small-file and reopen reads measure multiple times faster than v0.1.161;
+  large writes improve modestly and remain below raw host memcpy by design.
+- Replication and erasure hardening: multiplexed SSH transports, lease
+  renewal anchored to the published deadline, bounded claim retries.
+- Release packaging and verification hardening: bundle contents are hashed,
+  the build manifest is signed, and publishing an engine-only artifact is
+  refused unless explicitly overridden for legacy compatibility.
+- Qualification harnesses, explicit containment documentation, physical
+  storage accounting, session ceilings and additional crash/fault-injection
+  evidence.
+- macOS projection through the real FSKit volume API, with a Linux
+  cross-typecheck harness keeping the module honest. It is still a
+  development prototype, not a shippable Finder drive.
+- Legacy Worldline command aliases and upgrade documentation remain
+  available while the new `banyan` commands are the primary interface.
+
+> [!WARNING]
+> Banyan remains experimental. Keep an independent backup of valuable data.
+> Opening a v1 volume for writing upgrades its journal to `.journal2`;
+> binaries from v0.1.160 and earlier refuse upgraded volumes. Before
+> upgrading, verify a backup and keep the old binary needed for rollback.
+
+[Compare with v0.1.161](https://github.com/NolanCotter/banyan/compare/agentfs-v0.1.161...banyan-v0.1.162)
+
 ## v0.1.161 — Write-ahead logging for small commits
 
 Small writes can now store their payload directly in the transaction journal.

@@ -1,8 +1,10 @@
 # Persistent format v1 contract
 
 **Status: v1 is a supported persistent format.** Every future Banyan release
-must be able to open and read volumes marked `banyan-volume-v1`. This promise
-covers committed file contents, namespace/history needed by the API, and the
+must be able to open and read volumes marked `banyan-volume-v1` or the
+legacy pre-rename marker `agentfs-volume-v1` (identical v1 format; the bytes
+are the product identifier only). This promise covers committed file
+contents, namespace/history needed by the API, and the
 key-custody metadata needed to read those contents. A frozen v1 volume fixture
 under `tests/fixtures/volume-v1` is the compatibility gate; every release must
 pass its read and verification test. Operators must not edit volume files
@@ -32,10 +34,10 @@ Both journal suffixes share one segment id space.
 
 | Object | Current bytes / role | Authority |
 | --- | --- | --- |
-| `VOLUME` | Exact UTF-8 bytes `banyan-volume-v1\n`. | Format marker. |
-| `volume.id` | `banyan-volume-id-v1:` + 64 lowercase hex characters + newline. Generated once from 32 random bytes; legacy volumes may lack it until adopted. | Persistent lineage identity. |
+| `VOLUME` | Exact UTF-8 bytes `banyan-volume-v1\n` on volumes created by Banyan releases; `agentfs-volume-v1\n` on volumes created by AgentFS v0.1.x releases. Both denote the identical v1 format and readers accept either; existing markers are never rewritten. | Format marker. |
+| `volume.id` | `banyan-volume-id-v1:` + 64 lowercase hex characters + newline; volumes written by AgentFS v0.1.x carry the identical content under the pre-rename prefix `agentfs-volume-id-v1:` and readers accept either. Generated once from 32 random bytes; legacy volumes may lack it until adopted. | Persistent lineage identity. |
 | `capability.key` | 32 random key bytes followed by little-endian CRC32 of those bytes (36 bytes total). Readers also accept the legacy bare 32-byte form. | Secret key custody; never regenerate after loss. |
-| `key.meta` | UTF-8 text with `banyan-key-binding-v1`, custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. | Key-binding and rotation state. |
+| `key.meta` | UTF-8 text with `banyan-key-binding-v1` (pre-rename volumes carry the identical layout under the `agentfs-key-binding-v1` header; readers accept either), custody mode, current key fingerprint, optional previous fingerprint, and CRC32 line. Fingerprints are BLAKE3 derivations under the domain `banyan external key fingerprint v1`; bindings written by AgentFS v0.1.x store derivations under the pre-rename domain `agentfs external key fingerprint v1`, and verification of a presented key against a stored fingerprint accepts either domain (a wrong key matches neither). | Key-binding and rotation state. |
 | `writer.lock`, `snapshot.lock` | Advisory lock files. | Coordination only; not committed data. |
 | `indexes/trigram.bin` | Rebuildable trigram index, magic `AFSTRI\0\0`, version 3, bincode value, CRC32 trailer. A legacy plain-bincode form is also read. | Derived; journal replay is authoritative. |
 | `prune.watermark` | Decimal pruned-through transaction plus a CRC32 line; rewritten atomically before covered journal segments are removed. | Durable history-pruning watermark; historical opens below it fail loudly instead of mis-replaying. |
@@ -169,10 +171,30 @@ The manifest is a bincode/Serde structure, not an independently specified
 schema. It must remain rebuildable and must never be treated as the only copy
 of committed namespace state.
 
+## POSIX projection attribute namespace
+
+POSIX projection metadata lives in per-file attribute keys under the
+`banyan.posix.*` namespace (`type`, `mode`, `uid`, `gid`, `atime`, `mtime`,
+`ctime`, `btime`, `rdev`, `backup`, `added`). Files written by AgentFS v0.1.x
+releases carry the same attributes under the pre-rename `agentfs.posix.*`
+namespace. Namespace entries are never rewritten in place, so projections
+(FUSE, FSKit, export) read either namespace — falling back to the legacy key
+when the current key is absent — and writes always use the current
+`banyan.posix.*` keys.
+
+User extended attributes are stored in the same committed attribute map as
+lowercase-hex values under `banyan.xattr.user.*` (Linux) or the equivalent
+portable projection (macOS). User xattrs written by AgentFS v0.1.x releases
+use `agentfs.xattr.user.*`; they are committed user data, so readers project
+either namespace and a current key wins if both exist. Writes use the current
+namespace, and deletion removes both forms so a legacy value cannot
+unexpectedly reappear.
+
 ## v1 compatibility requirements
 
-- The root marker is stable and remains exactly `banyan-volume-v1\n` for
-  volumes using this format.
+- New volumes are created with the `banyan-volume-v1\n` root marker.
+  Volumes carrying the legacy `agentfs-volume-v1\n` marker remain exactly as
+  written and stay readable under the v1 promise for volumes using this format.
 - Journal frame layout, event variant order, field order, bincode 1.3.3
   encoding, integer byte order, CRC behavior, and accepted length bounds are
   part of v1. The v1 `Event` variant order is `CommitBatch`, `CommitGroup`,

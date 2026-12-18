@@ -73,9 +73,18 @@ fn immutable_v1_volume_fixture_remains_readable() {
     )
     .expect("chmod fixture capability.key");
 
+    // The fixture carries the pre-rename marker exactly as v0.1.x releases
+    // wrote it: field volumes are never rewritten, so the compatibility
+    // regression must exercise the legacy bytes, not the current marker.
     assert_eq!(
         std::fs::read(root.join("VOLUME")).unwrap(),
-        b"banyan-volume-v1\n"
+        b"agentfs-volume-v1\n"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("volume.id"))
+            .unwrap()
+            .starts_with("agentfs-volume-id-v1:"),
+        "fixture must exercise the pre-rename lineage identity prefix"
     );
     let volume = Volume::open(&root).expect("open v1 compatibility fixture");
     assert_eq!(volume.head_tx(), 1);
@@ -84,6 +93,11 @@ fn immutable_v1_volume_fixture_remains_readable() {
     assert_eq!(report.files_checked, 1);
     assert_eq!(report.bytes_checked, PAYLOAD.len() as u64);
     assert_eq!(report.bad_chunks, 0);
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "writable open and verify must not rewrite the legacy volume marker"
+    );
 
     // The frozen journal itself must replay too: without manifests the
     // open cannot shortcut through the checkpoint and must deserialize
@@ -96,6 +110,11 @@ fn immutable_v1_volume_fixture_remains_readable() {
     assert_eq!(
         replayed.get("main", "compatibility/v1.txt").unwrap(),
         PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(journal_only.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "read-only journal replay must not rewrite the legacy volume marker"
     );
 }
 
@@ -7226,6 +7245,48 @@ fn live_backup_coordinates_with_open_writer_and_concurrent_commits() {
 }
 
 #[test]
+fn legacy_marker_live_backup_and_replication_preserve_marker() {
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source = temp.path().join("legacy-source");
+    copy_dir_recursive(&fixture, &source);
+    std::fs::set_permissions(
+        source.join("capability.key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod fixture capability.key");
+    let source_volume = Volume::open(&source).expect("open legacy source");
+    assert_eq!(source_volume.head_tx(), 1);
+
+    let backup = temp.path().join("legacy-backup");
+    Volume::backup_live_to(&source, &backup).expect("live backup legacy source");
+    let backup_volume = Volume::open_read_only(&backup).expect("open legacy backup");
+    assert_eq!(
+        backup_volume.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(backup.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "live backup must copy the legacy marker verbatim"
+    );
+
+    let replica = temp.path().join("legacy-replica");
+    Volume::replicate_live_to(&source, &replica).expect("live replication legacy source");
+    let replica_volume = Volume::open_read_only(&replica).expect("open legacy replica");
+    assert_eq!(
+        replica_volume.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(replica.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "live replication must copy the legacy marker verbatim"
+    );
+}
+
+#[test]
 fn live_replication_uses_open_writer_snapshot_lock() {
     let (_temp, volume) = new_volume();
     volume
@@ -8173,6 +8234,10 @@ fn wal_upgrades_pure_v1_volume_in_place() {
         0,
         "fixture must start as a pure v1 volume"
     );
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n"
+    );
 
     let volume = Volume::open(&root).expect("writable open upgrades");
     assert!(
@@ -8196,6 +8261,11 @@ fn wal_upgrades_pure_v1_volume_in_place() {
         b"post-upgrade"
     );
     assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "WAL upgrade, write, and reopen must not rewrite the legacy volume marker"
+    );
 }
 
 /// GC pin: a `.journal2` segment holding not-yet-backfilled payloads is not

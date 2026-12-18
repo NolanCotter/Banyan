@@ -297,6 +297,17 @@ final class PosixXattrTests: XCTestCase {
         XCTAssertNil(PosixXattr.name(forStorageKey: "banyan.xattr.trusted.note"))
         XCTAssertNil(PosixXattr.name(forStorageKey: "banyan.posix.type"))
     }
+
+    func testLegacyAgentXattrStorageProjectsWithCurrentValueWinning() {
+        XCTAssertEqual(PosixXattr.name(forStorageKey: "agentfs.xattr.user.note"), "note")
+        let attrs = [
+            "agentfs.xattr.user.legacy": "6c6567616379",
+            "agentfs.xattr.user.duplicate": "6f6c64",
+            "banyan.xattr.user.duplicate": "6e6577",
+        ]
+        XCTAssertEqual(PosixXattr.storedValue(forName: "legacy", in: attrs), "6c6567616379")
+        XCTAssertEqual(PosixXattr.storedValue(forName: "duplicate", in: attrs), "6e6577")
+    }
 }
 
 final class BanyanCLICommandTests: XCTestCase {
