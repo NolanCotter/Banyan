@@ -26,9 +26,10 @@ marked releases, preserving workspaces and unmarked legacy builds.
 Maintainers can build the two binaries with
 `forge build --locked --release --bin banyan --bin worldlined` and run
 `scripts/package-banyan banyan-linux.tar.gz`. The archive includes the
-engine (`banyan`, `worldlined`), daemon, CLI, MCP and remote helpers, project
-modules, dashboard, Worldline alias symlinks, this install guide and a
-`BUNDLE-MANIFEST.json` listing the SHA-256 of every payload file.
+engine (`banyan-engine`), daemon (`worldlined`), Python CLI (`banyan`), MCP
+and remote helpers, project modules, dashboard, Worldline alias symlinks,
+this install guide, the `LICENSE-MIT` and `LICENSE-APACHE` license texts
+and a `BUNDLE-MANIFEST.json` listing the SHA-256 of every payload file.
 `BANYAN_BIN_DIR` selects prebuilt binaries for a private installation
 test.
 
@@ -43,11 +44,19 @@ Packaging has exactly two modes, selected with `--mode` /
 | Verification | `verify_release.sh --unsigned-local --bundle …` (hash checks only, no signature claim) | `verify_release.sh … --bundle …` with an independently trusted `allowed_signers` |
 | Publishing | Refused by `publish_release.sh` | Required; `publish_release.sh` re-verifies before uploading |
 
-The canonical signed pipeline is `scripts/release_gate.sh`. With
-`BANYAN_RELEASE_MODE=signed-release` plus `BANYAN_RELEASE_KEY`,
-`BANYAN_RELEASE_ALLOWED_SIGNERS` and `BANYAN_RELEASE_IDENTITY` set, the
-gate builds, composes the bundle with `package-banyan --mode
-signed-release`, writes `banyan-build-manifest.json` (legacy `banyan` hash
+The canonical signed pipeline is `scripts/release_gate.sh`. A signed
+release run needs an explicit build id/tag — without one the gate
+defaults to `unreleased`:
+
+```sh
+BANYAN_BUILD_ID=banyan-v0.1.162 BANYAN_RELEASE_TAG=banyan-v0.1.162 BANYAN_RELEASE_MODE=signed-release scripts/release_gate.sh
+```
+
+Run it with `BANYAN_RELEASE_KEY`, `BANYAN_RELEASE_ALLOWED_SIGNERS` and
+`BANYAN_RELEASE_IDENTITY` also set (all three are required in
+`signed-release` mode), and add `BANYAN_RELEASE_PUBLISH=github` when
+publishing. The gate builds, composes the bundle with `package-banyan --mode
+signed-release`, writes `banyan-build-manifest.json` (legacy engine hash
 plus `artifact.sha256`, `bundle.contents`, `binaries` and `macos` fields),
 signs it, verifies the bundle against it, and only then — with
 `BANYAN_RELEASE_PUBLISH=github` — publishes the complete bundle tarball.
@@ -115,8 +124,10 @@ unset. Both names use the same installation lock, daemon and data.
 
 The new CLI mounts under `~/Banyan` by default. The legacy CLI keeps
 `~/Worldline`. Git exports retain `refs/heads/worldline/` so existing
-automation continues to work. The engine commands remain `banyan` and
-`worldlined`. Older RC2 archives contain only the Worldline launchers.
+automation continues to work. In the complete bundle the engine
+artifact is `banyan-engine` (invoked through the `banyan` CLI) and the
+daemon is `worldlined`. Older RC2 archives contain only the Worldline
+launchers.
 
 Empty `BANYAN_*` overrides fall back to the corresponding legacy settings.
 Before installing an older Worldline bundle, stop all drives and uninstall

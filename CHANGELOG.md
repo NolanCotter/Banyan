@@ -35,21 +35,27 @@ Highlights:
 - Network and IPC isolation controls for races, including network-namespace
   modes and an allowlisted CONNECT egress proxy that fails closed when the
   requested isolation cannot be enforced.
-- Write pipeline: slab-group writes overlap encode production, verified
-  plaintext survives reopen in memory, and slab files preallocate extents.
-  Small-file and reopen reads measure multiple times faster than v0.1.161;
-  large writes improve modestly and remain below raw host memcpy by design.
+- Much faster offline Git import and workspace session operations, plus
+  write-pipeline, lazy-materialization, metadata, commit and slab-storage
+  performance improvements. Slab-group writes overlap encode production,
+  verified plaintext survives reopen in memory, and slab files preallocate
+  extents.
 - Replication and erasure hardening: multiplexed SSH transports, lease
   renewal anchored to the published deadline, bounded claim retries.
+- Backend mutation hardening: object-qualified writes, stale-object
+  propagation and copy-source validation reduce race-driven filesystem
+  corruption classes.
+- Daemon memory maintenance: garbage collection, heap trimming and explicit
+  history-retention pruning now run through the maintenance loop.
 - Release packaging and verification hardening: bundle contents are hashed,
   the build manifest is signed, and publishing an engine-only artifact is
   refused unless explicitly overridden for legacy compatibility.
 - Qualification harnesses, explicit containment documentation, physical
   storage accounting, session ceilings and additional crash/fault-injection
   evidence.
-- macOS projection through the real FSKit volume API, with a Linux
-  cross-typecheck harness keeping the module honest. It is still a
-  development prototype, not a shippable Finder drive.
+- Expanded macOS FSKit companion prototype, with a Linux cross-typecheck
+  harness keeping the module honest. It is still a development prototype,
+  not a shippable Finder drive.
 - Legacy Worldline command aliases and upgrade documentation remain
   available while the new `banyan` commands are the primary interface.
 

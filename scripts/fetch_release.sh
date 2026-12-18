@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch + verify an Banyan/Banyan release from GitHub Releases.
+# Fetch + verify a Banyan release from GitHub Releases.
 # usage: fetch_release.sh TAG [REPO] [DESTDIR]
 #
 # Current releases: downloads the complete signed bundle tarball, manifest,
