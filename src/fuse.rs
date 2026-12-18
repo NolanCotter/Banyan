@@ -2467,21 +2467,7 @@ impl AgentFuse {
         if has_marker {
             return Ok(());
         }
-        let mut attrs = BTreeMap::new();
-        attrs.insert(POSIX_DIR_ATTR.to_string(), "dir".to_string());
-        for key in [
-            POSIX_MODE_ATTR,
-            POSIX_UID_ATTR,
-            POSIX_GID_ATTR,
-            POSIX_ATIME_ATTR,
-            POSIX_MTIME_ATTR,
-            POSIX_CTIME_ATTR,
-            POSIX_BTIME_ATTR,
-        ] {
-            if let Some(value) = posix_attr_get(&node.attrs, key) {
-                attrs.insert(key.to_string(), value.to_string());
-            }
-        }
+        let attrs = Self::preserved_dir_attrs(node);
         let mut write = WriteFile::new(key.clone(), Vec::new());
         write.attrs = attrs;
         self.volume
