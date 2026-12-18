@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -192,6 +192,8 @@ struct Engine {
     volume: Arc<Volume>,
     mounts: Mutex<HashMap<String, Projection>>,
     root: PathBuf,
+    last_gc_unixtime: AtomicU64,
+    last_gc_tx: AtomicU64,
 }
 
 impl Engine {
@@ -210,7 +212,57 @@ impl Engine {
         }
         if changed {
             self.volume.collect_garbage()?;
+            // The branch-retirement collection already did this cycle's
+            // memory maintenance work; stamp the state so the interval
+            // gate below does not immediately run a second pass.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            self.last_gc_unixtime.store(now, Ordering::Release);
+            self.last_gc_tx
+                .store(self.volume.head_tx(), Ordering::Release);
+            trim_heap();
         }
+        self.maintain_memory()?;
+        Ok(())
+    }
+
+    /// Periodic memory maintenance. Dead chunk-index entries are pruned
+    /// only inside garbage collection, and the glibc allocator never
+    /// returns fragmented heap to the kernel without an explicit trim,
+    /// so write/delete churn otherwise accumulates in RSS for the whole
+    /// daemon lifetime. Graded collection copies only slabs fragmented
+    /// past the live-ratio threshold, and with no commits since the last
+    /// pass there is no new garbage at all, so both halves of the skip
+    /// test keep an idle or mostly-live volume cheap. The trim is what
+    /// actually returns the collector's freed bytes: collection drops the
+    /// live-set references, the allocator's free lists grow, and
+    /// `malloc_trim` releases the freeable pages.
+    fn maintain_memory(&self) -> Result<()> {
+        let interval = std::env::var("BANYAN_GC_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(600);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let last_run = self.last_gc_unixtime.load(Ordering::Acquire);
+        if now.saturating_sub(last_run) < interval {
+            return Ok(());
+        }
+        // Stamp the attempt before any early return so a persistently
+        // failing or idle volume is revisited one interval later rather
+        // than retried every minute.
+        self.last_gc_unixtime.store(now, Ordering::Release);
+        let head = self.volume.head_tx();
+        if head == self.last_gc_tx.load(Ordering::Acquire) && last_run != 0 {
+            return Ok(());
+        }
+        self.last_gc_tx.store(head, Ordering::Release);
+        self.volume.collect_garbage()?;
+        trim_heap();
         Ok(())
     }
 
@@ -690,6 +742,17 @@ impl Engine {
     }
 }
 
+/// Return freeable heap pages to the kernel. glibc-only; other
+/// allocators either reclaim eagerly or expose no such hook, and the
+/// collection above still bounds their live set.
+#[cfg(target_env = "gnu")]
+fn trim_heap() {
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_heap() {}
+
 fn main() -> Result<()> {
     // Opt-in offline operation: `worldlined import-git DRIVE REPO COMMIT`.
     // Plain `worldlined PRIVATE_DIRECTORY` daemon startup is unchanged.
@@ -737,6 +800,8 @@ fn main() -> Result<()> {
         volume,
         mounts: Mutex::default(),
         root,
+        last_gc_unixtime: AtomicU64::new(0),
+        last_gc_tx: AtomicU64::new(0),
     };
     std::thread::scope(|scope| {
         let maintenance = scope.spawn(|| {
@@ -786,6 +851,8 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
         };
         engine.configure("fresh", &BranchLimits::default()).unwrap();
         assert!(!temp.path().join("policies").exists());
@@ -809,6 +876,8 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
         };
         engine.volume.put("main", "a", vec![42]).unwrap();
         engine
@@ -853,6 +922,8 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
         };
         let payload: Vec<u8> = (0..=255).collect();
         engine
