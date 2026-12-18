@@ -5202,8 +5202,12 @@ fn ssh_publish_script(
            if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
            if [ -e \"$identity_path\" ]; then \
              if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
-             if [ $(wc -c < \"$identity_path\") -ne {identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+             len=$(wc -c < \"$identity_path\"); if [ \"$len\" -ne {identity_len} ] && [ \"$len\" -ne {legacy_identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
              remote_identity=$(cat -- \"$identity_path\"); \
+             case \"$remote_identity\" in banyan-volume-id-v1:*|agentfs-volume-id-v1:*) ;; *) echo 'remote replica lineage identity is malformed' >&2; exit 48;; esac; \
+             remote_identity=${{remote_identity#*:}}; \
+             if [ ${{#remote_identity}} -ne 64 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+             case \"$remote_identity\" in *[!0-9a-f]*) echo 'remote replica lineage identity is malformed' >&2; exit 48;; esac; \
            fi; \
            if [ -n \"$expected_identity\" ]; then \
              if [ -n \"$remote_identity\" ] && [ \"$remote_identity\" != \"$expected_identity\" ]; then echo 'remote replica belongs to a different volume lineage' >&2; exit 48; fi; \
@@ -5227,6 +5231,7 @@ fn ssh_publish_script(
         expected_identity = shell_quote(expected_identity.unwrap_or("")),
         allow_missing_identity = if allow_missing_identity { 1 } else { 0 },
         identity_len = VOLUME_ID_FILE_LEN,
+        legacy_identity_len = VOLUME_ID_FILE_LEN + 1,
     )
 }
 
@@ -5402,13 +5407,19 @@ fn ssh_remote_identity_script(generation: &str) -> String {
          if [ -L \"$identity_path\" ]; then echo 'remote replica lineage identity is a symlink' >&2; exit 48; fi; \
          if [ -e \"$identity_path\" ]; then \
            if [ ! -f \"$identity_path\" ]; then echo 'remote replica lineage identity is not a regular file' >&2; exit 48; fi; \
-           if [ $(wc -c < \"$identity_path\") -ne {identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
-           printf 'AFSID:'; cat -- \"$identity_path\"; \
+           len=$(wc -c < \"$identity_path\"); if [ \"$len\" -ne {identity_len} ] && [ \"$len\" -ne {legacy_identity_len} ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+           remote_identity=$(cat -- \"$identity_path\"); \
+           case \"$remote_identity\" in banyan-volume-id-v1:*|agentfs-volume-id-v1:*) ;; *) echo 'remote replica lineage identity is malformed' >&2; exit 48;; esac; \
+           remote_identity=${{remote_identity#*:}}; \
+           if [ ${{#remote_identity}} -ne 64 ]; then echo 'remote replica lineage identity is malformed' >&2; exit 48; fi; \
+           case \"$remote_identity\" in *[!0-9a-f]*) echo 'remote replica lineage identity is malformed' >&2; exit 48;; esac; \
+           printf 'AFSID:%s\\n' \"$remote_identity\"; \
          else \
            printf 'AFSID-MISSING\\n'; \
          fi",
         generation = generation,
         identity_len = VOLUME_ID_FILE_LEN,
+        legacy_identity_len = VOLUME_ID_FILE_LEN + 1,
     )
 }
 
@@ -6444,7 +6455,7 @@ fn replicate_ssh_command(
         };
         match (source_identity.as_deref(), remote_matches_source) {
             (Some(source), Some(remote)) => {
-                let expected = format!("banyan-volume-id-v1:{source}\n");
+                let expected = format!("{source}\n");
                 if remote != expected.as_bytes() {
                     return Err(anyhow!(
                         "remote replica lineage identity does not match the source volume (or is malformed)"
@@ -6670,15 +6681,12 @@ fn replicate_ssh_command(
     // comparison is also quiesced-generation order. An older verified
     // generation can publish first, but never overwrite a newer one.
     let temp_link = format!("{}.banyan-link.{}", destination.path, std::process::id());
-    let publish_identity = source_identity
-        .as_deref()
-        .map(|identity| format!("banyan-volume-id-v1:{identity}"));
     let publish = ssh_publish_script(
         &generation_base,
         &destination.path,
         &generation,
         &temp_link,
-        publish_identity.as_deref(),
+        source_identity.as_deref(),
         allow_unidentified_remote,
     );
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &publish);
@@ -12161,10 +12169,13 @@ fn export_command(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let is_symlink = info
+            // Pre-rename volumes carry the type under `agentfs.posix.type`;
+            // namespace entries are never rewritten, so export checks both.
+            let posix_type = info
                 .attrs
                 .get(POSIX_TYPE_ATTR)
-                .is_some_and(|kind| kind == "symlink")
+                .or_else(|| info.attrs.get("agentfs.posix.type"));
+            let is_symlink = posix_type.is_some_and(|kind| kind == "symlink")
                 && info.size <= MAX_SYMLINK_TARGET_BYTES;
             if is_symlink {
                 use std::os::unix::ffi::OsStringExt as _;
@@ -15342,7 +15353,9 @@ mod tests {
         let gen2 = gen2_path.to_string_lossy().into_owned();
         let temp_link = format!("{destination}.banyan-link.test");
         let identity =
-            "banyan-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let current_identity_file = format!("banyan-volume-id-v1:{identity}");
+        let legacy_identity_file = format!("agentfs-volume-id-v1:{identity}");
 
         assert!(run_shell_script(&ssh_publish_script(
             &base,
@@ -15388,7 +15401,7 @@ mod tests {
             true,
         ));
         assert_eq!(malformed.status.code(), Some(48));
-        std::fs::write(gen2_path.join("volume.id"), format!("{identity}\n")).unwrap();
+        std::fs::write(gen2_path.join("volume.id"), format!("{current_identity_file}\n")).unwrap();
         let matching = run_shell_script(&ssh_publish_script(
             &base,
             &destination,
@@ -15402,6 +15415,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&matching.stderr)
         );
+        std::fs::write(gen2_path.join("volume.id"), format!("{legacy_identity_file}\n")).unwrap();
+        let legacy_matching = run_shell_script(&ssh_publish_script(
+            &base,
+            &destination,
+            &gen2,
+            &temp_link,
+            Some(identity),
+            false,
+        ));
+        assert!(
+            legacy_matching.status.success(),
+            "legacy identity prefix must match the same lineage hex: {}",
+            String::from_utf8_lossy(&legacy_matching.stderr)
+        );
         std::fs::write(gen2_path.join("volume.id"), "banyan-volume-id-v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n").unwrap();
         let mismatch = run_shell_script(&ssh_publish_script(
             &base,
@@ -15412,6 +15439,37 @@ mod tests {
             false,
         ));
         assert_eq!(mismatch.status.code(), Some(48));
+    }
+
+    #[test]
+    fn ssh_remote_identity_script_accepts_legacy_prefix_and_outputs_hex() {
+        if !shell_commands_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp.path().join("generation");
+        std::fs::create_dir_all(&generation).unwrap();
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(
+            generation.join("volume.id"),
+            format!("agentfs-volume-id-v1:{hex}\n"),
+        )
+        .unwrap();
+        let output = run_shell_script(&ssh_remote_identity_script(
+            &generation.to_string_lossy(),
+        ));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, format!("AFSID:{hex}\n").into_bytes());
+
+        std::fs::write(generation.join("volume.id"), "wrong-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n").unwrap();
+        let malformed = run_shell_script(&ssh_remote_identity_script(
+            &generation.to_string_lossy(),
+        ));
+        assert_eq!(malformed.status.code(), Some(48));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen,
     ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
@@ -29,6 +29,11 @@ const POSIX_CTIME_ATTR: &str = "banyan.posix.ctime";
 const POSIX_BTIME_ATTR: &str = "banyan.posix.btime";
 const POSIX_RDEV_ATTR: &str = "banyan.posix.rdev";
 const XATTR_ATTR_PREFIX: &str = "banyan.xattr.";
+/// User xattrs written by AgentFS v0.1.x releases use the pre-rename
+/// namespace. Those entries are committed user data and are never rewritten
+/// in place, so projection accepts both namespaces; writes always use the
+/// current `banyan.xattr.` keys.
+const LEGACY_XATTR_ATTR_PREFIX: &str = "agentfs.xattr.";
 const ORPHAN_PREFIX: &str = "\u{1}banyan/orphan";
 const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -73,10 +78,21 @@ struct FuseNode {
     posix_parsed: bool,
 }
 
+/// Reads one posix projection attribute with fallback to the pre-rename
+/// `agentfs.posix.*` namespace. Files written by AgentFS v0.1.x releases
+/// carry the legacy keys and namespace entries are never rewritten in
+/// place, so both namespaces must project; writes always use the current
+/// `banyan.posix.*` keys.
+fn posix_attr_get<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(value) = attrs.get(key) {
+        return Some(value.as_str());
+    }
+    let legacy = key.strip_prefix("banyan.").map(|rest| format!("agentfs.{rest}"))?;
+    attrs.get(&legacy).map(String::as_str)
+}
+
 fn parse_posix_attr(attrs: &BTreeMap<String, String>, key: &str, radix: u32) -> Option<u32> {
-    attrs
-        .get(key)
-        .and_then(|value| u32::from_str_radix(value, radix).ok())
+    posix_attr_get(attrs, key).and_then(|value| u32::from_str_radix(value, radix).ok())
 }
 
 impl FuseNode {
@@ -425,7 +441,7 @@ fn build_nodes(
             continue;
         }
         let index = nodes.len();
-        let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+        let posix_type = posix_attr_get(&file.attrs, POSIX_DIR_ATTR);
         let parent_ino = nodes[directory].ino;
         let ino = inodes.inode_for(&file.path, file.object);
         if *attrs != file.attrs {
@@ -504,6 +520,33 @@ fn xattr_storage_key(name: &OsStr) -> Option<String> {
         return None;
     }
     Some(format!("{XATTR_ATTR_PREFIX}{name}"))
+}
+
+fn legacy_xattr_storage_key(key: &str) -> Option<String> {
+    key.strip_prefix(XATTR_ATTR_PREFIX)
+        .map(|rest| format!("{LEGACY_XATTR_ATTR_PREFIX}{rest}"))
+}
+
+fn xattr_attr_get<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(value) = attrs.get(key) {
+        return Some(value.as_str());
+    }
+    let legacy = legacy_xattr_storage_key(key)?;
+    attrs.get(&legacy).map(String::as_str)
+}
+
+fn xattr_name_from_storage_key(key: &str) -> Option<&str> {
+    key.strip_prefix(XATTR_ATTR_PREFIX)
+        .or_else(|| key.strip_prefix(LEGACY_XATTR_ATTR_PREFIX))
+}
+
+fn projected_xattr_names(attrs: &BTreeMap<String, String>) -> Vec<&str> {
+    attrs
+        .keys()
+        .filter_map(|key| xattr_name_from_storage_key(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn coalesce_writes(writes: VecDeque<DirtyWrite>) -> VecDeque<DirtyWrite> {
@@ -1002,7 +1045,7 @@ impl AgentFuse {
         // already used the marker; this covers any other birth path).
         if let Some(marker) = &self_file {
             if !dir_key.is_empty()
-                && marker.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir")
+                && posix_attr_get(&marker.attrs, POSIX_DIR_ATTR) == Some("dir")
                 && (self.nodes[dir_index].object != marker.object
                     || *self.nodes[dir_index].attrs != marker.attrs)
             {
@@ -1069,7 +1112,7 @@ impl AgentFuse {
             let index = self.nodes.len();
             match child.file {
                 Some(file) => {
-                    let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+                    let posix_type = posix_attr_get(&file.attrs, POSIX_DIR_ATTR);
                     let (ino, owned_key) = self.inodes.inode_for_owned(child_key, file.object);
                     let attrs_arc = match &cached_attrs {
                         Some(prev) if **prev == file.attrs => prev.clone(),
@@ -1681,9 +1724,8 @@ impl AgentFuse {
             if !changes.contains_key(POSIX_CTIME_ATTR) {
                 attrs.insert(POSIX_CTIME_ATTR.to_string(), now.clone());
             }
-            if let Some(mtime) = attrs
-                .get(POSIX_MTIME_ATTR)
-                .and_then(|value| decode_posix_time(value))
+            if let Some(mtime) =
+                posix_attr_get(&attrs, POSIX_MTIME_ATTR).and_then(|value| decode_posix_time(value))
             {
                 node.mtime = mtime;
             }
@@ -1958,7 +2000,7 @@ impl AgentFuse {
                 key,
                 file.attrs.clone(),
             );
-            let posix_type = node.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+            let posix_type = posix_attr_get(&node.attrs, POSIX_DIR_ATTR);
             if posix_type == Some("symlink") {
                 node.kind = NodeKind::Symlink;
             } else if let Some(kind) = posix_type.and_then(special_kind_from_type) {
@@ -2195,7 +2237,7 @@ impl AgentFuse {
             .map_err(|error| crate_io_error(&error))?
             .into_iter()
             .any(|file| {
-                file.path == key && file.attrs.get(POSIX_DIR_ATTR).is_some_and(|v| v == "dir")
+                file.path == key && posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir")
             });
         if has_marker {
             return Ok(());
@@ -2318,7 +2360,7 @@ impl AgentFuse {
                 continue;
             }
             let is_dir = match &child.file {
-                Some(file) => file.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir"),
+                Some(file) => posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir"),
                 None => child.descendants > 0,
             };
             if is_dir {
@@ -3022,15 +3064,13 @@ fn decode_posix_time(value: &str) -> Option<SystemTime> {
 }
 
 fn node_time_attr(node: &FuseNode, key: &str, fallback: SystemTime) -> SystemTime {
-    node.attrs
-        .get(key)
+    posix_attr_get(&node.attrs, key)
         .and_then(|value| decode_posix_time(value))
         .unwrap_or(fallback)
 }
 
 fn node_rdev(node: &FuseNode) -> u32 {
-    node.attrs
-        .get(POSIX_RDEV_ATTR)
+    posix_attr_get(&node.attrs, POSIX_RDEV_ATTR)
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(0)
@@ -3811,10 +3851,8 @@ impl Filesystem for AgentFuse {
                                 .is_some_and(|files| {
                                     files.iter().any(|file| {
                                         file.path == parent_key
-                                            && file
-                                                .attrs
-                                                .get(POSIX_DIR_ATTR)
-                                                .is_some_and(|v| v == "dir")
+                                            && posix_attr_get(&file.attrs, POSIX_DIR_ATTR)
+                                                == Some("dir")
                                     })
                                 });
                             let has_other_children = self
@@ -3891,11 +3929,7 @@ impl Filesystem for AgentFuse {
             .ok()
             .is_some_and(|files| {
                 files.iter().any(|file| {
-                    file.path == node.key
-                        && file
-                            .attrs
-                            .get(POSIX_DIR_ATTR)
-                            .is_some_and(|value| value == "dir")
+                    file.path == node.key && posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir")
                 })
             })
             && self
@@ -4971,7 +5005,9 @@ impl Filesystem for AgentFuse {
         };
         let key = node.key.clone();
         let node_kind = node.kind;
-        let xattr_exists = node.attrs.contains_key(&storage_key);
+        let xattr_exists = xattr_attr_get(&node.attrs, &storage_key).is_some();
+        let legacy_xattr_exists = legacy_xattr_storage_key(&storage_key)
+            .is_some_and(|legacy_key| node.attrs.contains_key(&legacy_key));
         if node_kind == NodeKind::Directory && !self.is_native_key(&key) && !key.is_empty() {
             if let Err(error) = self.ensure_implicit_directory(ino) {
                 reply.error(errno_of(&error));
@@ -5017,8 +5053,14 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENODATA);
             return;
         }
+        let encoded = hex_encode(value);
         let mut changes = BTreeMap::new();
-        changes.insert(storage_key.clone(), Some(hex_encode(value)));
+        changes.insert(storage_key.clone(), Some(encoded.clone()));
+        if legacy_xattr_exists {
+            if let Some(legacy_key) = legacy_xattr_storage_key(&storage_key) {
+                changes.insert(legacy_key, None);
+            }
+        }
         // Materialize a pending create before re-attributing it in the
         // volume (see `flush_pending_for`).
         if self.flush_pending_for(&key).is_err() {
@@ -5027,16 +5069,13 @@ impl Filesystem for AgentFuse {
         }
         if self
             .volume
-            .update_file_attrs(&self.worldline, &key, changes)
+            .update_file_attrs(&self.worldline, &key, changes.clone())
             .is_err()
         {
             reply.error(libc::EIO);
             return;
         }
-        self.update_object_attrs(
-            &key,
-            &BTreeMap::from([(storage_key, Some(hex_encode(value)))]),
-        );
+        self.update_object_attrs(&key, &changes);
         reply.ok();
     }
 
@@ -5108,7 +5147,7 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        let Some(encoded) = node.attrs.get(&storage_key) else {
+        let Some(encoded) = xattr_attr_get(&node.attrs, &storage_key) else {
             reply.error(libc::ENODATA);
             return;
         };
@@ -5178,11 +5217,9 @@ impl Filesystem for AgentFuse {
             return;
         }
         let mut names = Vec::new();
-        for key in node.attrs.keys() {
-            if let Some(name) = key.strip_prefix(XATTR_ATTR_PREFIX) {
-                names.extend_from_slice(name.as_bytes());
-                names.push(0);
-            }
+        for name in projected_xattr_names(&node.attrs) {
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
         }
         if size == 0 {
             reply.size(names.len() as u32);
@@ -5237,25 +5274,30 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        if !node.attrs.contains_key(&storage_key) {
+        if xattr_attr_get(&node.attrs, &storage_key).is_none() {
             reply.error(libc::ENODATA);
             return;
         }
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
+        if let Some(legacy_key) = legacy_xattr_storage_key(&storage_key) {
+            if node.attrs.contains_key(&legacy_key) {
+                changes.insert(legacy_key, None);
+            }
+        }
         if self.flush_pending_for(&key).is_err() {
             reply.error(libc::EIO);
             return;
         }
         if self
             .volume
-            .update_file_attrs(&self.worldline, &key, changes)
+            .update_file_attrs(&self.worldline, &key, changes.clone())
             .is_err()
         {
             reply.error(libc::EIO);
             return;
         }
-        self.update_object_attrs(&key, &BTreeMap::from([(storage_key, None)]));
+        self.update_object_attrs(&key, &changes);
         reply.ok();
     }
 
@@ -6345,6 +6387,34 @@ mod tests {
         let files = vec![info("a"), info("a/b")];
         let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         assert_eq!(fs.omitted_conflicts(), 1);
+    }
+
+    #[test]
+    fn legacy_xattrs_project_and_current_values_win() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "agentfs.xattr.user.legacy".to_string(),
+            super::hex_encode(b"legacy"),
+        );
+        attrs.insert("banyan.xattr.user.current".to_string(), super::hex_encode(b"current"));
+        attrs.insert("agentfs.xattr.user.duplicate".to_string(), super::hex_encode(b"old"));
+        attrs.insert("banyan.xattr.user.duplicate".to_string(), super::hex_encode(b"new"));
+        attrs.insert("banyan.posix.type".to_string(), "file".to_string());
+
+        let legacy_encoded = super::hex_encode(b"legacy");
+        let new_encoded = super::hex_encode(b"new");
+        assert_eq!(
+            super::xattr_attr_get(&attrs, "banyan.xattr.user.legacy"),
+            Some(legacy_encoded.as_str())
+        );
+        assert_eq!(
+            super::xattr_attr_get(&attrs, "banyan.xattr.user.duplicate"),
+            Some(new_encoded.as_str())
+        );
+        assert_eq!(
+            super::projected_xattr_names(&attrs),
+            vec!["user.current", "user.duplicate", "user.legacy"]
+        );
     }
 
     #[test]

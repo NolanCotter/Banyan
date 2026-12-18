@@ -132,7 +132,7 @@
         var itemType: FSItem.ItemType {
             if isSymbolicLink { return .symlink }
             if isDirectory { return .directory }
-            switch cachedAttrs?["banyan.posix.type"] {
+            switch cachedAttrs.flatMap({ $0.posixProjectedValue("banyan.posix.type") }) {
             case "fifo": return .fifo
             case "socket": return .socket
             case "char": return .charDevice
@@ -155,33 +155,33 @@
                 attributes.parentID = FSItem.Identifier(rawValue: parentID)!
             }
             attributes.type = itemType
-            if let time = posixAttrs["banyan.posix.atime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.atime").flatMap(ArchiveMetadata.decode) {
                 attributes.accessTime = time
             }
-            if let time = posixAttrs["banyan.posix.mtime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.mtime").flatMap(ArchiveMetadata.decode) {
                 attributes.modifyTime = time
             }
-            if let time = posixAttrs["banyan.posix.ctime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.ctime").flatMap(ArchiveMetadata.decode) {
                 attributes.changeTime = time
             }
-            if let time = posixAttrs["banyan.posix.btime"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.btime").flatMap(ArchiveMetadata.decode) {
                 attributes.birthTime = time
             }
-            if let time = posixAttrs["banyan.posix.backup"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.backup").flatMap(ArchiveMetadata.decode) {
                 attributes.backupTime = time
             }
-            if let time = posixAttrs["banyan.posix.added"].flatMap(ArchiveMetadata.decode) {
+            if let time = posixAttrs.posixProjectedValue("banyan.posix.added").flatMap(ArchiveMetadata.decode) {
                 attributes.addedTime = time
             }
             attributes.size = size
             attributes.allocSize = size
             attributes.linkCount = linkCount
             let defaultMode: UInt32 = isDirectory ? 0o755 : (isSymbolicLink ? 0o777 : 0o644)
-            attributes.mode = posixAttrs[PosixMetadata.modeAttributeKey]
+            attributes.mode = posixAttrs.posixProjectedValue(PosixMetadata.modeAttributeKey)
                 .flatMap(PosixMetadata.decodeMode) ?? defaultMode
-            attributes.uid = posixAttrs[PosixMetadata.uidAttributeKey]
+            attributes.uid = posixAttrs.posixProjectedValue(PosixMetadata.uidAttributeKey)
                 .flatMap(UInt32.init) ?? getuid()
-            attributes.gid = posixAttrs[PosixMetadata.gidAttributeKey]
+            attributes.gid = posixAttrs.posixProjectedValue(PosixMetadata.gidAttributeKey)
                 .flatMap(UInt32.init) ?? getgid()
         }
     }

@@ -264,7 +264,7 @@ top-level marker. The detailed current inventory is in [FORMAT.md](FORMAT.md):
 
 | Component | Current encoding evidence |
 | --- | --- |
-| Volume marker | Exact byte string `banyan-volume-v1\n`. |
+| Volume marker | Exact byte string `banyan-volume-v1\n` for Banyan-created volumes; legacy `agentfs-volume-v1\n` accepted and never rewritten. |
 | Slabs | `AFSLAB01`, slab version 1; entry versions 1 (legacy raw bytes) and 2 (tagged compressed/encrypted payload). |
 | Journal | Length/CRC-framed bincode `Event` values; variants and field order are tied to Rust/Serde declarations. |
 | Journal head anchor | `journal.anchor` text file: decimal newest segment id plus a mandatory CRC32 line; rewritten by atomic rename inside each rotation's directory-sync window. Optional on read (absent or stale-low anchors are adopted/healed on the next successful writable open); a newest surviving segment below the anchored id, or any gap in segment ids, is a loud `CorruptJournal` error. |
