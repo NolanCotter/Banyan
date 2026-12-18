@@ -5475,6 +5475,71 @@ fn retention_watermark_lands_on_checkpoint_and_window_replays() {
 }
 
 #[test]
+fn prune_retries_stranded_segments_below_the_watermark() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.put("main", "a", b"2".to_vec()).unwrap();
+    assert_eq!(volume.checkpoint().unwrap(), 2);
+    volume.put("main", "a", b"3".to_vec()).unwrap();
+    let root = _temp.path().join("volume");
+    let journal_dir = root.join("journal");
+    let segment_count = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| is_journal_segment_path(&entry.as_ref().unwrap().path()))
+            .count()
+    };
+
+    // Prune without backfilling first: the watermark durably advances to
+    // 2, but journal2 segments whose payloads are still journal-resident
+    // cannot delete — they strand underneath the watermark (the same
+    // state a crash after the watermark rename leaves).
+    let first = volume.prune_journal_before(2).unwrap();
+    let count_after_first = segment_count(&journal_dir);
+    // The retry is the whole point: before watermark-driven deletion, a
+    // repeat prune at the same tx early-returned Ok(0) and the stranded
+    // segments stayed pinned forever on an idle volume. Now the same-tx
+    // retry after backfill must finish the deletion the first pass could
+    // not.
+    volume.backfill_journal().unwrap();
+    let retry = volume.prune_journal_before(2).unwrap();
+    let count_after_retry = segment_count(&journal_dir);
+    assert!(
+        first + retry >= 1,
+        "some segment must delete across the two passes"
+    );
+    assert!(
+        count_after_retry <= count_after_first,
+        "retry must never resurrect segments"
+    );
+    if first == 0 {
+        assert!(
+            retry >= 1,
+            "stranded segments must delete on the same-tx retry after backfill, got {retry}"
+        );
+        assert!(
+            count_after_retry < count_after_first,
+            "the stranded segment count must shrink"
+        );
+    }
+    drop(volume);
+
+    // Replay invariants are untouched: head converges, the watermark
+    // transaction replays, below the watermark refuses loudly.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"3");
+    drop(volume);
+    assert_eq!(
+        Volume::open_at(&root, 2).unwrap().get("main", "a").unwrap(),
+        b"2"
+    );
+    assert!(matches!(
+        Volume::open_at(&root, 1),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
     std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();

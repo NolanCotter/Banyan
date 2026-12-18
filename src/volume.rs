@@ -6116,38 +6116,46 @@ impl Volume {
                     .into(),
             ));
         }
-        if tx <= prune_watermark(&self.root)? {
-            return Ok(0);
-        }
-        let manifests = manifest_segments(&self.root.join("manifests"))?;
-        let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
-        if newest_manifest_tx < tx {
-            return Err(Error::InvalidInput(format!(
-                "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
-            )));
+        let prior_watermark = prune_watermark(&self.root)?;
+        if tx > prior_watermark {
+            // The checkpoint precondition guards watermark advancement:
+            // replay at the watermark needs a manifest at or after it.
+            let manifests = manifest_segments(&self.root.join("manifests"))?;
+            let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
+            if newest_manifest_tx < tx {
+                return Err(Error::InvalidInput(format!(
+                    "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
+                )));
+            }
         }
         let _write_guard = self.mutation_guard()?;
-        if tx <= prune_watermark(&self.root)? {
-            return Ok(0);
-        }
+        let prior_watermark = prune_watermark(&self.root)?;
 
         // 1. Durable watermark first (tmp + rename + dir sync), so a crash
         //    mid-prune can only over-restrict history, never corrupt replay.
-        let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
-        {
-            let mut file = std::fs::File::create(&tmp_path)?;
-            // Second line: CRC32 of the decimal digits, so a flipped digit
-            // is detected loudly instead of silently relaxing the prune
-            // guard. Readers accept the legacy single-line form.
-            let digits = tx.to_string();
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(digits.as_bytes());
-            file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
-            file.sync_data()?;
+        //    Skipped when the watermark already covers tx — but the
+        //    deletion pass below still runs: the watermark leads deletion
+        //    by design, so a crash or a backfill-pending .journal2 segment
+        //    can leave covered segments stranded underneath it, and only a
+        //    later call deletes them.
+        if tx > prior_watermark {
+            let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
+            {
+                let mut file = std::fs::File::create(&tmp_path)?;
+                // Second line: CRC32 of the decimal digits, so a flipped digit
+                // is detected loudly instead of silently relaxing the prune
+                // guard. Readers accept the legacy single-line form.
+                let digits = tx.to_string();
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(digits.as_bytes());
+                file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
+                file.sync_data()?;
+            }
+            std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
+            volume_fault("prune-watermark-renamed");
+            sync_directory(&self.root)?;
         }
-        std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
-        volume_fault("prune-watermark-renamed");
-        sync_directory(&self.root)?;
+        let effective_watermark = tx.max(prior_watermark);
 
         // 2. Remove covered segments (never the active writer segment).
         //    A `.journal2` segment additionally requires that its payloads
@@ -6175,7 +6183,7 @@ impl Volume {
             let range = journal_segment_tx_range(&path)?;
             let covered = match range {
                 Some((first, last)) => {
-                    last <= tx
+                    last <= effective_watermark
                         && (!is_journal2_path(&path)
                             || (last <= frontier
                                 && pending_txs.range(first..=last).next().is_none()))
@@ -6209,7 +6217,7 @@ impl Volume {
         {
             let mut below: Vec<(u64, PathBuf)> = manifest_segments(&self.root.join("manifests"))?
                 .into_iter()
-                .filter(|(manifest_tx, _)| *manifest_tx < tx)
+                .filter(|(manifest_tx, _)| *manifest_tx < effective_watermark)
                 .collect();
             below.sort_by_key(|(manifest_tx, _)| *manifest_tx);
             if below.len() > 1 {
