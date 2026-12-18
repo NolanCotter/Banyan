@@ -4460,6 +4460,56 @@ impl Volume {
         self.state.read().expect("state lock poisoned").last_tx
     }
 
+    /// Number of entries in the chunk index. Grows with every slab or
+    /// backfill insertion — including orphaned appends from streamed
+    /// writes that fail before their commit advances the head — and
+    /// shrinks only inside garbage collection, so alongside `head_tx`
+    /// it lets maintenance distinguish "nothing new to collect" from
+    /// "garbage exists but no transaction ever landed".
+    pub fn chunk_index_len(&self) -> usize {
+        self.chunks.read().expect("chunks lock poisoned").len()
+    }
+
+    /// Durable prune watermark: journal segments before this transaction
+    /// have been intentionally discarded (0 means nothing was pruned).
+    /// Maintenance compares a retention target against it so checkpointing
+    /// and pruning happen only when the watermark still lags.
+    pub fn journal_prune_watermark(&self) -> Result<u64> {
+        prune_watermark(&self.root)
+    }
+
+    /// Newest checkpoint manifest transaction at or before `tx`, if any.
+    /// Retention pruning uses it to land the watermark exactly on a
+    /// checkpoint: `open_at` inside the retained window replays from the
+    /// newest manifest at-or-before the asked transaction plus later
+    /// journal records, and journal records below the watermark are gone
+    /// — a watermark between checkpoints would strand that replay base.
+    pub fn newest_checkpoint_at_or_before(&self, tx: u64) -> Result<Option<u64>> {
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        // Filename order alone cannot choose the watermark: a corrupt
+        // manifest, or one whose payload transaction does not match its
+        // filename, is skipped by replay — advancing the watermark past
+        // it would strand open_at on an older checkpoint below the
+        // watermark and make the advertised boundary unreconstructible.
+        // Apply the same usability check replay uses and pick the newest
+        // usable candidate instead.
+        Ok(manifests
+            .iter()
+            .filter(|(t, _)| *t <= tx)
+            .rev()
+            .find(|(t, path)| usable_manifest(*t, path).is_some())
+            .map(|(t, _)| *t))
+    }
+
+    /// Newest checkpoint manifest transaction overall, if any. Retention
+    /// seeding uses it to checkpoint only when the head has advanced past
+    /// the newest manifest instead of rewriting an unchanged one every
+    /// maintenance interval.
+    pub fn newest_checkpoint_tx(&self) -> Result<Option<u64>> {
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        Ok(manifests.last().map(|(t, _)| *t))
+    }
+
     /// Canonical digest of the logical namespace state replayed by this
     /// handle. Divergent writers that coincidentally reach the same
     /// transaction height produce different digests, allowing replication
@@ -4815,6 +4865,7 @@ impl Volume {
 
         if dead_chunks == 0 {
             return Ok(GcReport {
+                index_len_after: self.chunks.read().expect("chunks lock poisoned").len(),
                 live_chunks: total_live_chunks,
                 copied_chunks: 0,
                 copied_bytes: 0,
@@ -4943,6 +4994,7 @@ impl Volume {
         let slabs_after = self.slabs.read().expect("slab lock poisoned").len();
 
         Ok(GcReport {
+            index_len_after: self.chunks.read().expect("chunks lock poisoned").len(),
             live_chunks: total_live_chunks,
             copied_chunks,
             copied_bytes,
@@ -6072,38 +6124,46 @@ impl Volume {
                     .into(),
             ));
         }
-        if tx <= prune_watermark(&self.root)? {
-            return Ok(0);
-        }
-        let manifests = manifest_segments(&self.root.join("manifests"))?;
-        let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
-        if newest_manifest_tx < tx {
-            return Err(Error::InvalidInput(format!(
-                "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
-            )));
+        let prior_watermark = prune_watermark(&self.root)?;
+        if tx > prior_watermark {
+            // The checkpoint precondition guards watermark advancement:
+            // replay at the watermark needs a manifest at or after it.
+            let manifests = manifest_segments(&self.root.join("manifests"))?;
+            let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
+            if newest_manifest_tx < tx {
+                return Err(Error::InvalidInput(format!(
+                    "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
+                )));
+            }
         }
         let _write_guard = self.mutation_guard()?;
-        if tx <= prune_watermark(&self.root)? {
-            return Ok(0);
-        }
+        let prior_watermark = prune_watermark(&self.root)?;
 
         // 1. Durable watermark first (tmp + rename + dir sync), so a crash
         //    mid-prune can only over-restrict history, never corrupt replay.
-        let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
-        {
-            let mut file = std::fs::File::create(&tmp_path)?;
-            // Second line: CRC32 of the decimal digits, so a flipped digit
-            // is detected loudly instead of silently relaxing the prune
-            // guard. Readers accept the legacy single-line form.
-            let digits = tx.to_string();
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(digits.as_bytes());
-            file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
-            file.sync_data()?;
+        //    Skipped when the watermark already covers tx — but the
+        //    deletion pass below still runs: the watermark leads deletion
+        //    by design, so a crash or a backfill-pending .journal2 segment
+        //    can leave covered segments stranded underneath it, and only a
+        //    later call deletes them.
+        if tx > prior_watermark {
+            let tmp_path = self.root.join(format!("{PRUNE_WATERMARK_FILE}.tmp"));
+            {
+                let mut file = std::fs::File::create(&tmp_path)?;
+                // Second line: CRC32 of the decimal digits, so a flipped digit
+                // is detected loudly instead of silently relaxing the prune
+                // guard. Readers accept the legacy single-line form.
+                let digits = tx.to_string();
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(digits.as_bytes());
+                file.write_all(format!("{digits}\n{:08x}\n", hasher.finalize()).as_bytes())?;
+                file.sync_data()?;
+            }
+            std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
+            volume_fault("prune-watermark-renamed");
+            sync_directory(&self.root)?;
         }
-        std::fs::rename(&tmp_path, self.root.join(PRUNE_WATERMARK_FILE))?;
-        volume_fault("prune-watermark-renamed");
-        sync_directory(&self.root)?;
+        let effective_watermark = tx.max(prior_watermark);
 
         // 2. Remove covered segments (never the active writer segment).
         //    A `.journal2` segment additionally requires that its payloads
@@ -6131,7 +6191,7 @@ impl Volume {
             let range = journal_segment_tx_range(&path)?;
             let covered = match range {
                 Some((first, last)) => {
-                    last <= tx
+                    last <= effective_watermark
                         && (!is_journal2_path(&path)
                             || (last <= frontier
                                 && pending_txs.range(first..=last).next().is_none()))
@@ -6151,6 +6211,38 @@ impl Volume {
             }
         }
         sync_directory(&self.root.join("journal"))?;
+        // Bounded manifests: a checkpoint manifest strictly below the new
+        // watermark can never serve head replay, and serving time-travel
+        // into the retained window requires only the newest of them — a
+        // straddling journal segment can carry its events forward, but an
+        // older below-watermark manifest is strictly useless because the
+        // newer one is always a better base. Dropping everything older
+        // keeps prune/checkpoint cadence from accumulating unbounded
+        // manifests, each of which would otherwise pin its namespace
+        // snapshot in the collector's live set forever. Removal happens
+        // only after the watermark is durable, so a crash can only
+        // over-retain, never corrupt.
+        {
+            let mut below: Vec<(u64, PathBuf)> = manifest_segments(&self.root.join("manifests"))?
+                .into_iter()
+                .filter(|(manifest_tx, _)| *manifest_tx < effective_watermark)
+                .collect();
+            below.sort_by_key(|(manifest_tx, _)| *manifest_tx);
+            if below.len() > 1 {
+                for (_, path) in below.iter().take(below.len() - 1) {
+                    std::fs::remove_file(path)?;
+                    // Manifest removal unpins exactly like segment
+                    // removal — the collector treats every retained
+                    // manifest's namespace as live — so it counts toward
+                    // the returned total: callers key their
+                    // collection-forcing on whether this prune unpinned
+                    // anything, and a manifest-only cleanup must not
+                    // report zero.
+                    removed += 1;
+                }
+                sync_directory(&self.root.join("manifests"))?;
+            }
+        }
         // Retained history changed under the same head tx: drop the cached
         // ancestry index so the next merge rebuilds from retained segments.
         *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
