@@ -10113,6 +10113,16 @@ fn erasure_seniority_scan(
                 }
             }
         }
+        erasure_fault("arbitrate-scan-site-read");
+        // Pass 2 reads holder, intent, and senior-evidence objects off the
+        // sites — round trips with the same starvation exposure as the
+        // pass-1 listings — so it renews on the same cadence. Without it a
+        // pass whose reads outlast the TTL could return clean over a lease
+        // already lapsed: a peer may claim seniority in the gap while this
+        // spread goes on to report success.
+        if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
+            extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
+        }
     }
     match blocked {
         Some(block) => Ok(Err(block)),
@@ -16327,34 +16337,46 @@ mod tests {
             std::process::exit(0);
         }
         let temp = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(stable_child_exe())
-            .args([
-                "tests::erasure_arbitration_renews_intra_pass_under_slow_scans",
-                "--exact",
-                "--include-ignored",
-                "--nocapture",
-            ])
-            .env("BANYAN_FAULT_CHILD", "1")
-            .env("BANYAN_FAULT_ROOT", temp.path())
-            .env("BANYAN_ERASURE_FAULT", "arbitrate-scan-site-slow")
-            .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "1200")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "slow-scan child must complete the spread: status {} stderr {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Converged state: byte-identical restore.
-        let input = erasure_fault_fixture(temp.path());
-        let restored = temp.path().join("restored");
-        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &restored).unwrap();
-        for relative in ["a.txt", "sub/b.bin"] {
-            assert_eq!(
-                std::fs::read(input.join(relative)).unwrap(),
-                std::fs::read(restored.join(relative)).unwrap()
+        // Both scan passes carry round trips: pass 1 lists four object
+        // classes per site, pass 2 reads holder/intent/senior evidence.
+        // Each gets its own slow-fault child so the intra-pass renewal is
+        // discriminated per pass — the pass not under test runs at full
+        // speed and cannot be what keeps the lease warm.
+        for (index, point) in ["arbitrate-scan-site-slow", "arbitrate-scan-site-read-slow"]
+            .iter()
+            .enumerate()
+        {
+            let root = temp.path().join(format!("case{index}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let output = std::process::Command::new(stable_child_exe())
+                .args([
+                    "tests::erasure_arbitration_renews_intra_pass_under_slow_scans",
+                    "--exact",
+                    "--include-ignored",
+                    "--nocapture",
+                ])
+                .env("BANYAN_FAULT_CHILD", "1")
+                .env("BANYAN_FAULT_ROOT", &root)
+                .env("BANYAN_ERASURE_FAULT", point)
+                .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "1200")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "slow-scan child ({point}) must complete the spread: status {} stderr {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
+            // Converged state: byte-identical restore.
+            let input = erasure_fault_fixture(&root);
+            let restored = root.join("restored");
+            super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &restored).unwrap();
+            for relative in ["a.txt", "sub/b.bin"] {
+                assert_eq!(
+                    std::fs::read(input.join(relative)).unwrap(),
+                    std::fs::read(restored.join(relative)).unwrap()
+                );
+            }
         }
     }
 
