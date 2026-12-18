@@ -2225,10 +2225,12 @@ impl AgentFuse {
             reply.error(libc::EXDEV);
             return;
         }
-        if self.flush_dirty_prefix(&source_key).is_err()
-            || self.flush_dirty_prefix(&target_key).is_err()
-        {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty_prefix(&source_key) {
+            reply.error(crate_errno(&error));
+            return;
+        }
+        if let Err(error) = self.flush_dirty_prefix(&target_key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // Staged creates materialized by the flushes above adopt their
@@ -3046,7 +3048,8 @@ impl AgentFuse {
         let source_path = if source_native {
             self.cache_path(source).ok_or(libc::ENOENT)?
         } else {
-            self.flush_dirty(source).map_err(|_| libc::EIO)?;
+            self.flush_dirty(source)
+                .map_err(|error| crate_errno(&error))?;
             PathBuf::new()
         };
         let source_file = if source_native {
@@ -3064,7 +3067,8 @@ impl AgentFuse {
         let target_path = if target_native {
             self.cache_path(target).ok_or(libc::ENOENT)?
         } else {
-            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+            self.flush_dirty(target)
+                .map_err(|error| crate_errno(&error))?;
             PathBuf::new()
         };
         let target_file = if target_native {
@@ -3106,7 +3110,7 @@ impl AgentFuse {
                 None => {
                     let data = self
                         .read_with_dirty(source, offset_in + copied, want as u64, source_committed)
-                        .map_err(|_| libc::EIO)?;
+                        .map_err(|error| crate_errno(&error))?;
                     buffer[..data.len()].copy_from_slice(&data);
                     data.len()
                 }
@@ -3138,7 +3142,8 @@ impl AgentFuse {
                 }
             }
         } else {
-            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+            self.flush_dirty(target)
+                .map_err(|error| crate_errno(&error))?;
         }
         Ok(copied)
     }
@@ -3482,11 +3487,11 @@ impl Filesystem for AgentFuse {
                         // truncate is already staged cleanly (the kernel
                         // sends SETATTR(size=0) before OPEN for O_TRUNC),
                         // which must not be committed early here.
-                        if !self.staged_truncate_clean(&key)
-                            && self.flush_object_dirty(&key).is_err()
-                        {
-                            reply.error(libc::EIO);
-                            return;
+                        if !self.staged_truncate_clean(&key) {
+                            if let Err(error) = self.flush_object_dirty(&key) {
+                                reply.error(crate_errno(&error));
+                                return;
+                            }
                         }
                         // Stage the truncate instead of committing it now:
                         // it merges into this handle's first writeback flush
@@ -3499,8 +3504,8 @@ impl Filesystem for AgentFuse {
                         // Admission-limited branches truncate
                         // synchronously: policy failures surface at the
                         // operation that causes them.
-                        if self.flush_object_dirty(&key).is_err() {
-                            reply.error(libc::EIO);
+                        if let Err(error) = self.flush_object_dirty(&key) {
+                            reply.error(crate_errno(&error));
                             return;
                         }
                         // The flush materializes staged creates and adopts
@@ -3748,14 +3753,16 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EROFS);
                     return;
                 }
-                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
-                    return;
+                if !self.staged_truncate_clean(&key) {
+                    if let Err(error) = self.flush_object_dirty(&key) {
+                        reply.error(crate_errno(&error));
+                        return;
+                    }
                 }
                 self.stage_pending_truncate(&key);
             } else {
-                if self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
+                if let Err(error) = self.flush_object_dirty(&key) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
                 // The flushes above materialize staged creates and adopt
@@ -3797,8 +3804,8 @@ impl Filesystem for AgentFuse {
             // A pending create has no volume file to re-attribute yet;
             // materialize it (with any queued writes) before applying
             // the attr change to the committed object.
-            if self.flush_pending_for(&key).is_err() {
-                reply.error(libc::EIO);
+            if let Err(error) = self.flush_pending_for(&key) {
+                reply.error(crate_errno(&error));
                 return;
             }
             // Resolved after the materializing flush: a staged create's
@@ -3973,8 +3980,8 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        if self.flush_dirty(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // A pending create adopts its object during the flush; re-resolve so
@@ -4192,8 +4199,8 @@ impl Filesystem for AgentFuse {
             reply.ok();
             return;
         }
-        if self.flush_object_dirty(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_object_dirty(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
         let offset = offset as u64;
@@ -4311,8 +4318,8 @@ impl Filesystem for AgentFuse {
         }
         // A pending create has no volume object to link yet; a pending
         // truncate must land before the new path shares the object.
-        if self.flush_pending_for(&source_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&source_key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // A pending create adopts its object during the flush; re-resolve so
@@ -4474,13 +4481,15 @@ impl Filesystem for AgentFuse {
         // keyed by path, so the stale subtree simply stays under the
         // old key in the cache root where it can be deleted; the
         // renamed directory starts with an empty cache.
-        if self.flush_dirty_prefix(&source_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty_prefix(&source_key) {
+            reply.error(crate_errno(&error));
             return;
         }
-        if target_key != source_key && self.flush_dirty(&target_key).is_err() {
-            reply.error(libc::EIO);
-            return;
+        if target_key != source_key {
+            if let Err(error) = self.flush_dirty(&target_key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
         }
         // Staged creates materialized by the flushes above adopt their
         // committed objects; resolve both identities now so a cross-writer
@@ -4926,17 +4935,19 @@ impl Filesystem for AgentFuse {
                 return;
             }
             let committed_synchronously = if self.volume.allows_native_caches(&self.worldline) {
-                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
-                    return;
+                if !self.staged_truncate_clean(&key) {
+                    if let Err(error) = self.flush_object_dirty(&key) {
+                        reply.error(crate_errno(&error));
+                        return;
+                    }
                 }
                 self.stage_pending_truncate(&key);
                 false
             } else {
                 // Admission-limited branches truncate synchronously (see
                 // the create path above).
-                if self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
+                if let Err(error) = self.flush_object_dirty(&key) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
                 // The flush materializes a staged create at this path and
@@ -5291,8 +5302,8 @@ impl Filesystem for AgentFuse {
         changes.insert(storage_key.clone(), Some(hex_encode(value)));
         // Materialize a pending create before re-attributing it in the
         // volume (see `flush_pending_for`).
-        if self.flush_pending_for(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // Resolved after the materializing flush: a staged create's
@@ -5515,8 +5526,8 @@ impl Filesystem for AgentFuse {
         }
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
-        if self.flush_pending_for(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // Resolved after the materializing flush: a staged create's
@@ -5582,8 +5593,12 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        if self.flush_dirty(&src_key).is_err() || self.flush_dirty(&dst_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty(&src_key) {
+            reply.error(crate_errno(&error));
+            return;
+        }
+        if let Err(error) = self.flush_dirty(&dst_key) {
+            reply.error(crate_errno(&error));
             return;
         }
         // A destination opened on a staged create only binds its object
