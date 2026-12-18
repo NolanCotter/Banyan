@@ -3599,6 +3599,7 @@ impl Volume {
                         let directory = file
                             .attrs
                             .get("banyan.posix.type")
+                            .or_else(|| file.attrs.get("agentfs.posix.type"))
                             .is_some_and(|v| v == "dir");
                         let prefix = format!("{}/", file.path);
                         if world.files.contains_key(&file.path)

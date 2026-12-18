@@ -2119,7 +2119,7 @@ struct VolumeInspection {
     /// banyan build id of the binary that answered this inspection
     /// (`banyan-vX.Y.Z` on gated builds, `unreleased` in dev). Older
     /// binaries do not emit it — `None` means "pre-negotiation peer".
-    #[serde(default)]
+    #[serde(default, alias = "agentfs_build")]
     banyan_build: Option<String>,
 }
 
@@ -2331,6 +2331,19 @@ fn generation_leaf(leaf: &str) -> Option<(u64, u64)> {
 fn generation_link(base: &str, link: &str) -> Option<u64> {
     let rest = link.strip_prefix(base)?.strip_prefix('/')?;
     generation_leaf(rest).map(|(tx, _)| tx)
+}
+
+/// Choose the remote generation namespace for an existing managed symlink.
+/// Replicas first published by AgentFS v0.1.x live under
+/// `<destination>.agentfs-generations`; their symlink targets are stable
+/// remote paths and are never rewritten merely because the product was
+/// renamed. New/empty destinations use the current banyan namespace.
+fn ssh_generation_base_for_link(remote_path: &str, link_target: &str) -> String {
+    let legacy = format!("{remote_path}.agentfs-generations");
+    if !link_target.is_empty() && link_target.starts_with(&format!("{legacy}/")) {
+        return legacy;
+    }
+    format!("{remote_path}.banyan-generations")
 }
 
 fn remote_parent(path: &str) -> &str {
@@ -4764,7 +4777,14 @@ fn check_sync_replica_claim(
 /// incomparable build never constrains adoption, so dev workflows are
 /// not fenced by the upgrade-order check.
 fn parse_banyan_build_version(build: &str) -> Option<(u64, u64, u64)> {
-    let start = build.find("banyan-v")? + "banyan-v".len();
+    let start = build
+        .find("banyan-v")
+        .map(|index| index + "banyan-v".len())
+        .or_else(|| {
+            build
+                .find("agentfs-v")
+                .map(|index| index + "agentfs-v".len())
+        })?;
     let mut nums = build[start..]
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty());
@@ -5454,7 +5474,6 @@ fn status_ssh_command(
     drop(source);
 
     let remote = parse_ssh_destination(destination)?;
-    let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
     let remote_banyan_command = shell_quote_remote(remote_banyan);
     let preflight = format!(
@@ -5471,6 +5490,7 @@ fn status_ssh_command(
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
     let output = run_output(&mut ssh, "remote replica status preflight")?;
     let generation = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let generation_base = ssh_generation_base_for_link(&remote.path, &generation);
     if generation_link(&generation_base, &generation).is_none() {
         return Err(anyhow!(
             "remote replica symlink points outside the managed generation directory: {generation}"
@@ -6193,7 +6213,6 @@ fn restore_ssh_command(
         ));
     }
 
-    let generation_base = format!("{}.banyan-generations", remote.path);
     let q_remote_path = shell_quote(&remote.path);
     let remote_banyan_command = shell_quote_remote(remote_banyan);
     let preflight = format!(
@@ -6215,6 +6234,7 @@ fn restore_ssh_command(
     let mut ssh = ssh_command(&remote.target, ssh_port, identity_file, &preflight);
     let output = run_output(&mut ssh, "remote replica restore preflight")?;
     let generation = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let generation_base = ssh_generation_base_for_link(&remote.path, &generation);
     if generation_link(&generation_base, &generation).is_none() {
         return Err(anyhow!(
             "remote replica symlink points outside the managed generation directory: {generation}"
@@ -6375,9 +6395,7 @@ fn replicate_ssh_command(
 
     let source_identity = volume_identity_at(&volume)?;
 
-    let generation_base = format!("{}.banyan-generations", destination.path);
     let q_destination = shell_quote(&destination.path);
-    let q_generation_base = shell_quote(&generation_base);
     let remote_banyan_command = shell_quote_remote(remote_banyan);
 
     // Remote preflight happens before quiescing the source. The generation
@@ -6402,6 +6420,8 @@ fn replicate_ssh_command(
     let mut ssh = ssh_command(&destination.target, ssh_port, identity_file, &preflight);
     let output = run_output(&mut ssh, "remote destination preflight")?;
     let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let generation_base = ssh_generation_base_for_link(&destination.path, &current);
+    let q_generation_base = shell_quote(&generation_base);
     let previous_generation = if current.is_empty() {
         None
     } else {
@@ -12439,11 +12459,12 @@ mod tests {
         remote_parent, remote_volume_inspection, rename_noreplace, renew_replication_lease,
         shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
-        ssh_prune_generations_script, ssh_publish_script, ssh_replication_rsync_rules,
-        synchronous_control_path, validate_remote_doctor_identity, validate_replication_epoch,
-        validate_sync_quorum, write_replication_lease_locked, Cli, Commands, EndpointOp,
-        JointPhase, ReplicationLease, ReplicationMembership, SshReplicationEndpoint,
-        SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
+        ssh_generation_base_for_link, ssh_prune_generations_script, ssh_publish_script,
+        ssh_replication_rsync_rules, synchronous_control_path, validate_remote_doctor_identity,
+        validate_replication_epoch, validate_sync_quorum, write_replication_lease_locked, Cli,
+        Commands, EndpointOp, JointPhase, ReplicationLease, ReplicationMembership,
+        SshReplicationEndpoint, SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH,
+        ENDPOINT_QUEUE_MAX_BYTES,
     };
     use super::{export_command, write_options, write_output, write_stream_output, VolumeAccess};
     use banyan::{Volume, VolumeOpenOptions};
@@ -14479,6 +14500,28 @@ mod tests {
     }
 
     #[test]
+    fn ssh_generation_base_preserves_legacy_namespace_for_existing_links() {
+        assert_eq!(
+            ssh_generation_base_for_link(
+                "/srv/replica",
+                "/srv/replica.agentfs-generations/000000000000002a-0000000000000007"
+            ),
+            "/srv/replica.agentfs-generations"
+        );
+        assert_eq!(
+            ssh_generation_base_for_link(
+                "/srv/replica",
+                "/srv/replica.banyan-generations/000000000000002a-0000000000000007"
+            ),
+            "/srv/replica.banyan-generations"
+        );
+        assert_eq!(
+            ssh_generation_base_for_link("/srv/replica", ""),
+            "/srv/replica.banyan-generations"
+        );
+    }
+
+    #[test]
     fn remote_parent_handles_root_and_nested_paths() {
         assert_eq!(remote_parent("/replica"), "/");
         assert_eq!(remote_parent("/srv/replica"), "/srv");
@@ -14528,6 +14571,12 @@ mod tests {
         let newer = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false,"banyan_build":"banyan-v9.9.9","some_future_field":42}"#;
         let parsed = parse_volume_inspection(newer, "/replica").unwrap();
         assert_eq!(parsed.banyan_build.as_deref(), Some("banyan-v9.9.9"));
+        let legacy = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false,"agentfs_build":"agentfs-v0.1.161"}"#;
+        let parsed_legacy = parse_volume_inspection(legacy, "/replica").unwrap();
+        assert_eq!(
+            parsed_legacy.banyan_build.as_deref(),
+            Some("agentfs-v0.1.161")
+        );
         let older = br#"{"last_tx":7,"state_digest":"0000000000000000000000000000000000000000000000000000000000000000","volume_identity":null,"writer_locked":false}"#;
         assert_eq!(
             parse_volume_inspection(older, "/replica")
@@ -14546,6 +14595,10 @@ mod tests {
         assert_eq!(
             parse_banyan_build_version("banyan-v0.1.148"),
             Some((0, 1, 148))
+        );
+        assert_eq!(
+            parse_banyan_build_version("agentfs-v0.1.161"),
+            Some((0, 1, 161))
         );
         assert_eq!(parse_banyan_build_version("banyan-v9.9.9"), Some((9, 9, 9)));
         assert_eq!(

@@ -35,7 +35,16 @@ const XATTR_ATTR_PREFIX: &str = "banyan.xattr.";
 /// current `banyan.xattr.` keys.
 const LEGACY_XATTR_ATTR_PREFIX: &str = "agentfs.xattr.";
 const ORPHAN_PREFIX: &str = "\u{1}banyan/orphan";
+/// Open-unlinked objects written by AgentFS v0.1.x mounts live in the
+/// pre-rename internal namespace. Those keys are committed volume entries,
+/// so projection and crash cleanup must recognize both prefixes; newly
+/// allocated orphans always use `ORPHAN_PREFIX`.
+const LEGACY_ORPHAN_PREFIX: &str = "\u{1}agentfs/orphan";
 const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_orphan_key(key: &str) -> bool {
+    key.starts_with(ORPHAN_PREFIX) || key.starts_with(LEGACY_ORPHAN_PREFIX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeKind {
@@ -418,7 +427,7 @@ fn build_nodes(
             .split('/')
             .filter(|part| !part.is_empty())
             .collect();
-        if parts.is_empty() || file.path.starts_with(ORPHAN_PREFIX) {
+        if parts.is_empty() || is_orphan_key(&file.path) {
             continue;
         }
         let mut directory = 0usize;
@@ -656,12 +665,18 @@ impl AgentFuse {
         if !self.orphan_cleanup_pending {
             return Ok(());
         }
-        let orphans: Vec<String> = self
+        let mut orphans: Vec<String> = self
             .volume
             .list(&self.worldline, ORPHAN_PREFIX)?
             .into_iter()
             .map(|file| file.path)
             .collect();
+        orphans.extend(
+            self.volume
+                .list(&self.worldline, LEGACY_ORPHAN_PREFIX)?
+                .into_iter()
+                .map(|file| file.path),
+        );
         if !orphans.is_empty() {
             self.volume.delete_batch(&self.worldline, &orphans)?;
         }
@@ -1021,13 +1036,14 @@ impl AgentFuse {
     /// below it, so it must not be projected as a directory. Mixed
     /// subtrees stay visible. Only called for the rare ancestor case.
     fn subtree_is_all_orphans(&self, child_key: &str) -> bool {
-        if !ORPHAN_PREFIX.starts_with(child_key) || child_key == ORPHAN_PREFIX {
+        let current_ancestor = ORPHAN_PREFIX.starts_with(child_key) && child_key != ORPHAN_PREFIX;
+        let legacy_ancestor =
+            LEGACY_ORPHAN_PREFIX.starts_with(child_key) && child_key != LEGACY_ORPHAN_PREFIX;
+        if !current_ancestor && !legacy_ancestor {
             return false;
         }
         match self.volume.list(&self.worldline, child_key) {
-            Ok(files) => {
-                !files.is_empty() && files.iter().all(|f| f.path.starts_with(ORPHAN_PREFIX))
-            }
+            Ok(files) => !files.is_empty() && files.iter().all(|f| is_orphan_key(&f.path)),
             Err(_) => false,
         }
     }
@@ -1113,7 +1129,7 @@ impl AgentFuse {
             if skip_native && is_native_cache_key(&child_key) {
                 continue;
             }
-            if child_key.starts_with(ORPHAN_PREFIX) {
+            if is_orphan_key(&child_key) {
                 continue;
             }
             if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
@@ -1402,7 +1418,7 @@ impl AgentFuse {
         self.dirty.entry(key.to_string()).or_default().pending = Some(PendingNamespace::Create {
             attrs: attrs.clone(),
         });
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+        if self.omitted_conflicts != 0 || is_orphan_key(key) {
             return self.refresh();
         }
         let Some(&dir) = self.ino_index.get(&parent) else {
@@ -2548,8 +2564,7 @@ impl AgentFuse {
     }
 
     fn numeric_attr(node: &FuseNode, key: &str, default: u32, radix: u32) -> u32 {
-        node.attrs
-            .get(key)
+        posix_attr_get(&node.attrs, key)
             .and_then(|value| u32::from_str_radix(value, radix).ok())
             .unwrap_or(default)
     }
@@ -2562,7 +2577,7 @@ impl AgentFuse {
         let mut count = 0u32;
         for child in &children {
             let child_key = join_key(dir_key, &child.name);
-            if child_key.starts_with(ORPHAN_PREFIX) {
+            if is_orphan_key(&child_key) {
                 continue;
             }
             if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
@@ -4803,7 +4818,7 @@ impl Filesystem for AgentFuse {
             return;
         }
         let result = self.flush_dirty(&key).and_then(|_| {
-            if key.starts_with(ORPHAN_PREFIX) && !self.has_open_handles(&key) {
+            if is_orphan_key(&key) && !self.has_open_handles(&key) {
                 self.detached.remove(&key);
                 // Orphan keys are per-mount counters, so the same key can
                 // be another mount's live orphan: only delete the object
@@ -6025,7 +6040,7 @@ impl AgentFuse {
     // A new leaf cannot change sibling mappings. Avoid rebuilding every
     // inode for each compiler output; ambiguous projections still refresh.
     fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+        if self.omitted_conflicts != 0 || is_orphan_key(key) {
             return self.refresh();
         }
         // Direct insertion is only safe into a materialized parent;
@@ -6932,7 +6947,20 @@ mod tests {
         volume
             .rename_file("main", "crash-victim", "\u{1}banyan/orphan/7")
             .unwrap();
+        volume
+            .put("main", "legacy-crash-victim", b"legacy-orphan".to_vec())
+            .unwrap();
+        volume
+            .rename_file("main", "legacy-crash-victim", "\u{1}agentfs/orphan/3")
+            .unwrap();
         assert_eq!(volume.list("main", super::ORPHAN_PREFIX).unwrap().len(), 1);
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            1
+        );
 
         let mut fs = AgentFuse::writable_snapshot(volume.clone(), "main").unwrap();
         // Construction no longer scans or deletes orphans.
@@ -6941,11 +6969,27 @@ mod tests {
             1,
             "orphan cleanup deferred past construction"
         );
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            1,
+            "legacy orphan cleanup deferred past construction"
+        );
         fs.ensure_dir_materialized(super::ROOT_INO).unwrap();
         assert_eq!(
             volume.list("main", super::ORPHAN_PREFIX).unwrap().len(),
             0,
             "orphan cleanup ran at first materialization"
+        );
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            0,
+            "legacy orphan cleanup ran at first materialization"
         );
         assert!(!fs.orphan_cleanup_pending);
     }

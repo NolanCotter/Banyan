@@ -303,6 +303,11 @@ impl<'v> ScopedVolume<'v> {
 }
 
 const TOKEN_PREFIX: &str = "banyan1";
+/// AgentFS v0.1.x tokens used this prefix. The MAC does not cover the
+/// human-readable prefix, so accepting it preserves already-issued bearer
+/// tokens without weakening token authentication; newly issued tokens always
+/// use `TOKEN_PREFIX`.
+const LEGACY_TOKEN_PREFIX: &str = "afs1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CapabilityTokenPayload {
@@ -401,7 +406,7 @@ impl Volume {
         let prefix = parts.next().unwrap_or_default();
         let payload_hex = parts.next().unwrap_or_default();
         let mac_hex = parts.next().unwrap_or_default();
-        if prefix != TOKEN_PREFIX
+        if (prefix != TOKEN_PREFIX && prefix != LEGACY_TOKEN_PREFIX)
             || parts.next().is_some()
             || payload_hex.is_empty()
             || mac_hex.is_empty()
