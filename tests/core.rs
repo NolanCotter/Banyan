@@ -5540,6 +5540,62 @@ fn prune_retries_stranded_segments_below_the_watermark() {
 }
 
 #[test]
+fn prune_watermark_skips_unusable_manifests_and_counts_manifest_cleanup() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "a", b"2".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    volume.put("main", "a", b"3".to_vec()).unwrap();
+    volume.checkpoint().unwrap();
+    assert_eq!(volume.head_tx(), 3);
+    let root = _temp.path().join("volume");
+
+    // Selection is usability-aware: with every manifest intact the newest
+    // at-or-below 2 is tx 2; corrupting that manifest must fall back to
+    // the usable tx-1 checkpoint, mirroring what replay would choose —
+    // a watermark landing on the corrupt tx-2 manifest would be
+    // unreconstructible after its covered segments are pruned.
+    assert_eq!(volume.newest_checkpoint_at_or_before(2).unwrap(), Some(2));
+    drop(volume);
+    let tx2_manifest = std::fs::read_dir(root.join("manifests"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0000000000000002")
+        })
+        .expect("tx-2 manifest exists");
+    std::fs::write(&tx2_manifest, b"not a manifest").unwrap();
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(
+        volume.newest_checkpoint_at_or_before(2).unwrap(),
+        Some(1),
+        "corrupt manifest must not anchor the prune watermark"
+    );
+    assert_eq!(volume.newest_checkpoint_at_or_before(3).unwrap(), Some(3));
+
+    // Manifest cleanup unpins exactly like segment deletion: the prune
+    // must count removed manifests in its total so the daemon's
+    // collection-forcing cannot miss a manifest-only cleanup.
+    let manifests_before = std::fs::read_dir(root.join("manifests")).unwrap().count();
+    volume.backfill_journal().unwrap();
+    let removed = volume.prune_journal_before(3).unwrap();
+    let manifests_after = std::fs::read_dir(root.join("manifests")).unwrap().count();
+    let deleted_manifests = manifests_before - manifests_after;
+    assert!(
+        deleted_manifests >= 1,
+        "below-watermark manifests must be trimmed (before={manifests_before} after={manifests_after})"
+    );
+    assert!(
+        removed >= deleted_manifests,
+        "removed count {removed} must include the {deleted_manifests} deleted manifests"
+    );
+}
+
+#[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
     std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();
