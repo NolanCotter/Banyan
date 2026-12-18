@@ -159,9 +159,9 @@ older engine-only releases it falls back to the deprecated `<tag>-banyan`
 asset with a clear warning.
 
 ```sh
-# v0.1.161 is the last legacy engine-only release example; use the newer
-# release tag when fetching a complete-bundle release.
-tag=banyan-v0.1.161
+# v0.1.162 is the first complete-bundle release; substitute the current
+# release tag when a newer release is available.
+tag=banyan-v0.1.162
 dest=$(mktemp -d)
 ./scripts/fetch_release.sh "$tag" NolanCotter/banyan "$dest"
 ```
