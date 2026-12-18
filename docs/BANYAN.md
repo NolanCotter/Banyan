@@ -1,7 +1,7 @@
 # Banyan on Linux
 
 Banyan manages development workspaces backed by the Banyan storage engine.
-The executable is `banyan`, not Turso's `banyan`. Use a disposable
+The executable is `banyan`, not Turso's `agentfs`. Use a disposable
 project first. This is an experimental source build.
 
 Install with `scripts/install-banyan` from the repository root. It needs
