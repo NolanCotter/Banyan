@@ -11,32 +11,22 @@ concurrency:
 
 jobs:
   fmt-clippy:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, banyan-vm]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, banyan-vm]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: install openssh
-        run: sudo apt-get update && sudo apt-get install -y openssh-server openssh-client
       - name: test suite (ephemeral sshd harness)
         run: scripts/with_test_sshd.sh cargo test -- --test-threads=1
         timeout-minutes: 340
 
   build-release:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, banyan-vm]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
