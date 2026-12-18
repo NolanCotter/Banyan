@@ -23,11 +23,11 @@ pub use reader::VolumeReader;
 pub use types::{
     BackupReport, ChunkDesc, DagExecutionRecord, DiffEntry, DiffKind, DoctorReport, Durability,
     FileInfo, FileMeta, GcOptions, GcReport, ImmediateChild, MergePreference, MergeReport,
-    PhysicalUsage, PromotionReport, Provenance, QueryFilter, QueryHit, RepairOptions, RepairReport,
-    ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator, ReplicationFrame,
-    ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport, VolumeStats,
-    WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
-    REPLICATION_FRAME_VERSION,
+    ObjectExpectation, PhysicalUsage, PromotionReport, Provenance, QueryFilter, QueryHit,
+    RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk, ReplicationCoordinator,
+    ReplicationFrame, ReplicationReport, StreamingWorldlineBatch, StreamingWrite, VerifyReport,
+    VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE, MAX_CHUNK_SIZE,
+    MIN_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
 };
 pub use volume::{
     volume_identity_at, BranchLimits, Volume, REPLICATION_FENCED_FILE, VOLUME_ID_FILE,
