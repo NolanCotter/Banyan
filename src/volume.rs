@@ -4825,6 +4825,7 @@ impl Volume {
 
         if dead_chunks == 0 {
             return Ok(GcReport {
+                index_len_after: self.chunks.read().expect("chunks lock poisoned").len(),
                 live_chunks: total_live_chunks,
                 copied_chunks: 0,
                 copied_bytes: 0,
@@ -4953,6 +4954,7 @@ impl Volume {
         let slabs_after = self.slabs.read().expect("slab lock poisoned").len();
 
         Ok(GcReport {
+            index_len_after: self.chunks.read().expect("chunks lock poisoned").len(),
             live_chunks: total_live_chunks,
             copied_chunks,
             copied_bytes,
