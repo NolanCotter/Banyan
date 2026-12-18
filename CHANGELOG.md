@@ -32,6 +32,24 @@ Highlights:
 - Qualification harnesses, explicit containment documentation, physical
   storage accounting, session ceilings and additional crash/fault-injection
   evidence.
+- Object-qualified operations across the FUSE mount: reads, copies and
+  compare-and-swap commits carry object identity, so concurrent replacement
+  of a source or target is reported as a stale-object conflict (ESTALE)
+  instead of silently operating on the wrong bytes. Partial copy progress
+  is reported POSIX-style whenever bytes were transferred.
+- Daemon memory maintenance: a garbage-collection loop with bounded
+  history retention. The prune watermark anchors only to usable
+  checkpoints, and manifest-only cleanup counts toward collection so
+  retained manifests cannot pin the journal forever.
+- Object-qualified operations across the FUSE mount: reads, copies and
+  compare-and-swap commits carry object identity, so concurrent replacement
+  of a source or target is reported as a stale-object conflict (ESTALE)
+  instead of silently operating on the wrong bytes. Partial copy progress
+  is reported POSIX-style whenever bytes were transferred.
+- Daemon memory maintenance: a garbage-collection loop with bounded
+  history retention. The prune watermark anchors only to usable
+  checkpoints, and manifest-only cleanup counts toward collection so
+  retained manifests cannot pin the journal forever.
 - Expanded macOS FSKit companion prototype. It is still a development
   prototype, not a shippable Finder drive.
 - Legacy Worldline command aliases and upgrade documentation remain
