@@ -3030,6 +3030,7 @@ impl AgentFuse {
         std::fs::rename(&source_path, &target_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_range_mixed(
         &mut self,
         source: &str,
@@ -3037,7 +3038,8 @@ impl AgentFuse {
         offset_in: u64,
         offset_out: u64,
         len: u64,
-        target_object: Option<u64>,
+        ino_out: u64,
+        fh_out: u64,
     ) -> std::result::Result<u64, i32> {
         let source_native = self.is_native_key(source);
         let target_native = self.is_native_key(target);
@@ -3074,6 +3076,15 @@ impl AgentFuse {
             )
         } else {
             None
+        };
+        // A volume target opened on a staged create only binds its object
+        // when the flush above commits the create; resolve afterwards so
+        // the queued copy compare-and-swaps against the identity it
+        // actually lands on (same shape as the volume-to-volume path).
+        let target_object = if target_native {
+            None
+        } else {
+            self.handle_object(ino_out, fh_out)
         };
         let mut copied = 0u64;
         while copied < len {
@@ -4232,8 +4243,7 @@ impl Filesystem for AgentFuse {
                 Ok(()) => reply.ok(),
                 Err(_) => reply.error(libc::EIO),
             },
-            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -5557,7 +5567,6 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EINVAL);
             return;
         }
-        let dst_object = self.handle_object(ino_out, fh_out);
         if self.is_native_key(&src_key) || self.is_native_key(&dst_key) {
             match self.copy_range_mixed(
                 &src_key,
@@ -5565,7 +5574,8 @@ impl Filesystem for AgentFuse {
                 offset_in as u64,
                 offset_out as u64,
                 len,
-                dst_object,
+                ino_out,
+                fh_out,
             ) {
                 Ok(copied) => reply.written(copied as u32),
                 Err(error) => reply.error(error),
@@ -6152,6 +6162,22 @@ mod tests {
         // The unqualified capture (None) — the pre-fix behavior — would have
         // committed onto the replacement instead; the fix is precisely that
         // the post-flush resolution above is Some.
+    }
+
+    #[test]
+    fn crate_errno_preserves_compare_and_swap_rejection() {
+        // Bespoke handler error matches have twice swallowed the CAS
+        // rejection into EIO in review; the shared mapping must keep the
+        // POSIX stale-handle errno so callers can distinguish a generation
+        // swap from an IO failure.
+        let stale = crate::Error::StaleObject {
+            path: "victim".to_string(),
+            expected: 7,
+            actual: Some(9),
+        };
+        assert_eq!(super::crate_errno(&stale), libc::ESTALE);
+        let missing = crate::Error::FileNotFound("main".to_string(), "victim".to_string());
+        assert_eq!(super::crate_errno(&missing), libc::ENOENT);
     }
 
     #[test]
