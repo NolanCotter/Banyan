@@ -4426,12 +4426,15 @@ impl Volume {
         let snap = self.read_snap.load();
         let meta = match Self::borrow_meta(&snap, worldline, path) {
             Ok(meta) => meta,
-            Err(Error::FileNotFound(_, _)) => {
+            // A vacated path is stale, not missing, for a pinned read:
+            // the caller holds a handle to an object that used to exist
+            // there, and ENOENT would tell it the wrong story.
+            Err(Error::FileNotFound(..)) => {
                 return Err(Error::StaleObject {
                     path: normalize_path(path)?,
                     expected,
                     actual: None,
-                })
+                });
             }
             Err(error) => return Err(error),
         };
@@ -4917,12 +4920,19 @@ impl Volume {
     /// — a watermark between checkpoints would strand that replay base.
     pub fn newest_checkpoint_at_or_before(&self, tx: u64) -> Result<Option<u64>> {
         let manifests = manifest_segments(&self.root.join("manifests"))?;
+        // Filename order alone cannot choose the watermark: a corrupt
+        // manifest, or one whose payload transaction does not match its
+        // filename, is skipped by replay — advancing the watermark past
+        // it would strand open_at on an older checkpoint below the
+        // watermark and make the advertised boundary unreconstructible.
+        // Apply the same usability check replay uses and pick the newest
+        // usable candidate instead.
         Ok(manifests
             .iter()
             .rev()
             .filter(|(t, _)| *t <= tx)
-            .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
-            .map(|entry| entry.0))
+            .find(|(t, path)| usable_manifest(*t, path).is_some())
+            .map(|(t, _)| *t))
     }
 
     /// Newest usable checkpoint manifest transaction overall, if any.
@@ -6684,6 +6694,10 @@ impl Volume {
             if below.len() > 1 {
                 for (_, path) in below.iter().take(below.len() - 1) {
                     std::fs::remove_file(path)?;
+                    // Manifest removal unpins chunks just like segment
+                    // removal, but report it separately: the legacy wrapper
+                    // contract remains a journal-segment count while the
+                    // daemon uses the detailed report to force collection.
                     manifests_removed += 1;
                 }
                 sync_directory(&self.root.join("manifests"))?;
