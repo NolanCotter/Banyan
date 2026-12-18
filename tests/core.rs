@@ -663,6 +663,36 @@ fn verify_checks_all_chunks() {
 }
 
 #[test]
+fn doctor_reports_undecryptable_wal_pending_chunks() {
+    // A small commit rides the WAL as an inline payload instead of a slab
+    // entry. On a keyless read-only open that payload stays pending and
+    // cannot be decrypted; doctor must count it as a bad chunk exactly
+    // like verify does, never as a vacuous pass.
+    let (temp, volume) = new_volume();
+    volume
+        .put("main", "small.txt", b"tiny".to_vec())
+        .expect("put");
+    drop(volume);
+
+    let root = temp.path().join("volume");
+    std::fs::remove_file(root.join("capability.key")).expect("remove capability key");
+    let keyless = Volume::open_read_only(&root).expect("keyless read-only open");
+    let report = keyless.doctor().expect("doctor");
+    assert_eq!(
+        report.chunks_checked, 1,
+        "pending WAL payload must be rehashed by doctor"
+    );
+    assert_eq!(
+        report.bad_chunks, 1,
+        "undecryptable pending payload must count as a bad chunk"
+    );
+    assert!(!report.healthy);
+    let verify = keyless.verify().expect("verify");
+    assert_eq!(verify.chunks_checked, 1);
+    assert_eq!(verify.bad_chunks, 1);
+}
+
+#[test]
 fn mixed_commit_is_atomic_and_single_transaction() {
     let (_temp, volume) = new_volume();
     let first = volume
