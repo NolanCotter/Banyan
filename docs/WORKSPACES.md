@@ -19,7 +19,7 @@ also verifies that a failed worker cannot be accepted.
 - [Riftri](https://github.com/assistant-ui/riftri) and
   [simgit](https://github.com/abendrothj/simgit) share data while keeping
   native Git worktrees. Consider them if each worker needs its own Git index.
-  [Turso Banyan](https://turso.tech/blog/banyan-overlay) offers copy-on-write
+  [Turso AgentFS](https://turso.tech/blog/agentfs-overlay) offers copy-on-write
   overlays for agent workloads.
 - [SwarmAnything](https://github.com/krishhgg/swarmanything) targets repeated
   tool lookups on macOS under sandbox restrictions. Its command startup

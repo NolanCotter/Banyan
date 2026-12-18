@@ -1,6 +1,6 @@
 ---
 name: banyan
-description: Work on an isolated Banyan or Banyan branch, run Rust builds outside the versioned tree, and review changes before merging.
+description: Work on an isolated Banyan branch or volume, run Rust builds outside the versioned tree, and review changes before merging.
 ---
 
 For a named Banyan drive use `banyan status "$drive"` first. Do not
@@ -21,7 +21,7 @@ granted `workspace_*` tools, not a shell workaround for denied operations.
    disconnected request may have committed; inspect status before retrying.
 
 For legacy images and directory volumes use this project's `banyan` binary,
-not Turso's `banyan`. Check `banyan --version`.
+not Turso's `agentfs`. Check `banyan --version`.
 Use a build containing the FUSE mtime fix, not v0.1.161. Confirm the exact
 volume or drive image, base branch and task before writing. A writable open
 can upgrade older volumes; verify a backup first. Never initialize over an

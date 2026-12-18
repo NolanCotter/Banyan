@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify an Banyan/Banyan release manifest and the artifacts it attests.
+# Verify a Banyan release manifest and the artifacts it attests.
 #
 # Signed mode (default; required for anything obtained from a release):
 #   verify_release.sh MANIFEST --allowed-signers FILE --identity PRINCIPAL
