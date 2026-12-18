@@ -4478,6 +4478,30 @@ impl Volume {
         prune_watermark(&self.root)
     }
 
+    /// Newest checkpoint manifest transaction at or before `tx`, if any.
+    /// Retention pruning uses it to land the watermark exactly on a
+    /// checkpoint: `open_at` inside the retained window replays from the
+    /// newest manifest at-or-before the asked transaction plus later
+    /// journal records, and journal records below the watermark are gone
+    /// — a watermark between checkpoints would strand that replay base.
+    pub fn newest_checkpoint_at_or_before(&self, tx: u64) -> Result<Option<u64>> {
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        Ok(manifests
+            .iter()
+            .filter(|(t, _)| *t <= tx)
+            .map(|(t, _)| *t)
+            .next_back())
+    }
+
+    /// Newest checkpoint manifest transaction overall, if any. Retention
+    /// seeding uses it to checkpoint only when the head has advanced past
+    /// the newest manifest instead of rewriting an unchanged one every
+    /// maintenance interval.
+    pub fn newest_checkpoint_tx(&self) -> Result<Option<u64>> {
+        let manifests = manifest_segments(&self.root.join("manifests"))?;
+        Ok(manifests.last().map(|(t, _)| *t))
+    }
+
     /// Canonical digest of the logical namespace state replayed by this
     /// handle. Divergent writers that coincidentally reach the same
     /// transaction height produce different digests, allowing replication

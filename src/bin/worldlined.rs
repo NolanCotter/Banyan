@@ -249,10 +249,14 @@ impl Engine {
     /// overwrite/delete churn is reclaimable only once its history is
     /// pruned. `BANYAN_HISTORY_RETENTION_TX` (default 0, disabled) sets
     /// how many head transactions of history to keep: when nonzero and
-    /// the watermark lags `head - retention`, maintenance checkpoints,
-    /// prunes the covered journal segments, and only then collects, so
-    /// superseded versions outside the window become reclaimable in the
-    /// same pass. Pruning intentionally destroys time-travel and
+    /// the watermark lags `head - retention`, maintenance checkpoints as
+    /// the head advances, prunes the journal segments covered by the
+    /// newest checkpoint at or below `head - retention`, and only then
+    /// collects, so superseded versions outside the window become
+    /// reclaimable in the same pass. The watermark always lands exactly
+    /// on a checkpoint so every transaction it advertises stays
+    /// replayable; the effective window is therefore a superset of the
+    /// configured one, ratcheting forward as checkpoints become eligible. Pruning intentionally destroys time-travel and
     /// merge-ancestry before the watermark (merges with ancestors at or
     /// after it are unaffected); the disabled default preserves the
     /// retain-everything semantics exactly, at the cost of unbounded
@@ -295,27 +299,59 @@ impl Engine {
             let target = head.saturating_sub(retention);
             let watermark = self.volume.journal_prune_watermark().unwrap_or(0);
             if target > watermark {
-                // Pruning requires a checkpoint manifest at or after the
-                // target; checkpointing at the current head always
-                // satisfies that. Failures degrade to skipping the prune
-                // for this pass — collection below is unaffected either
-                // way, and the next interval retries.
-                match self.volume.checkpoint() {
-                    Ok(_) => match self.volume.prune_journal_before(target) {
-                        Ok(removed) => {
-                            pruned_segments = removed;
-                            if removed > 0 {
+                // The watermark must land exactly on a checkpoint
+                // manifest: open_at inside the retained window replays
+                // from the newest manifest at-or-before the asked
+                // transaction plus later journal records, and journal
+                // records below the watermark are gone — a watermark
+                // between checkpoints strands that replay base and makes
+                // an in-window transaction unreconstructible. The prune
+                // target is therefore the newest checkpoint at or below
+                // head - retention, so the effective window is a superset
+                // of the configured one and ratchets forward as new
+                // checkpoints become eligible.
+                //
+                // Checkpointing here seeds that eligibility — but only
+                // when the head advanced past the newest manifest, since
+                // an unchanged head would just rewrite the same manifest
+                // every interval. All failures degrade to skipping the
+                // prune for this pass; the next interval retries.
+                match self.volume.newest_checkpoint_tx() {
+                    Ok(newest) => {
+                        if newest.is_none_or(|tx| head > tx) {
+                            if let Err(error) = self.volume.checkpoint() {
                                 eprintln!(
-                                    "memory maintenance: pruned {removed} journal segments before tx {target} (retention {retention})"
+                                    "memory maintenance: checkpoint before prune failed: {error}"
                                 );
                             }
                         }
-                        Err(error) => {
-                            eprintln!("memory maintenance: journal prune refused: {error}")
-                        }
-                    },
+                    }
                     Err(error) => {
-                        eprintln!("memory maintenance: checkpoint before prune failed: {error}")
+                        eprintln!("memory maintenance: checkpoint scan failed: {error}")
+                    }
+                }
+                let eligible = match self.volume.newest_checkpoint_at_or_before(target) {
+                    Ok(eligible) => eligible,
+                    Err(error) => {
+                        eprintln!("memory maintenance: checkpoint scan failed: {error}");
+                        None
+                    }
+                };
+                if let Some(eligible) = eligible {
+                    if eligible > watermark {
+                        match self.volume.prune_journal_before(eligible) {
+                            Ok(removed) => {
+                                pruned_segments = removed;
+                                if removed > 0 {
+                                    eprintln!(
+                                        "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("memory maintenance: journal prune refused: {error}")
+                            }
+                        }
                     }
                 }
             }
@@ -340,7 +376,21 @@ impl Engine {
         // never retry. Stamping only on success means the next interval
         // re-runs the collection; the unixtime stamp above already
         // rate-limits the retry cadence.
-        let report = self.volume.collect_garbage()?;
+        let report = match self.volume.collect_garbage() {
+            Ok(report) => report,
+            Err(error) => {
+                // Invalidate the skip stamps: a failed pass scanned
+                // nothing, yet the stamps can still hold a coincidentally
+                // matching pair from an earlier success (for example
+                // branch-retirement GC). Left intact on an idle volume,
+                // the unchanged-pair skip would match forever and never
+                // retry — stranding chunks a prune in this very pass may
+                // just have unpinned.
+                self.last_gc_tx.store(0, Ordering::Release);
+                self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
+                return Err(error.into());
+            }
+        };
         self.last_gc_tx.store(head, Ordering::Release);
         // The length stamp must describe exactly the state this pass
         // scanned: anything appended after the collector released its
