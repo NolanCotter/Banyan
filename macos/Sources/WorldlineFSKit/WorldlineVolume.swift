@@ -808,6 +808,9 @@
                             key: storageKey,
                             value: PosixXattr.encode(value)
                         )
+                        if let legacyKey = PosixXattr.legacyStorageKey(forName: xattrName), attrs.attrs[legacyKey] != nil {
+                            try backend.removeAttribute(worldline: worldline, path: path, key: legacyKey)
+                        }
                     }
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
