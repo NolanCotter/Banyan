@@ -3126,7 +3126,7 @@ impl AgentFuse {
                         &buffer[..read],
                         target_object,
                     )
-                    .map_err(|_| libc::EIO)?;
+                    .map_err(|error| crate_errno(&error))?;
                 }
             }
             copied += read as u64;
@@ -5652,11 +5652,10 @@ impl Filesystem for AgentFuse {
             if data.is_empty() {
                 break;
             }
-            if self
-                .queue_write(dst_key.clone(), offset_out + copied, &data, dst_object)
-                .is_err()
+            if let Err(error) =
+                self.queue_write(dst_key.clone(), offset_out + copied, &data, dst_object)
             {
-                reply.error(libc::EIO);
+                reply.error(crate_errno(&error));
                 return;
             }
             copied += data.len() as u64;
