@@ -1884,8 +1884,7 @@ impl AgentFuse {
             if !changes.contains_key(POSIX_CTIME_ATTR) {
                 attrs.insert(POSIX_CTIME_ATTR.to_string(), now.clone());
             }
-            if let Some(mtime) =
-                posix_attr_get(&attrs, POSIX_MTIME_ATTR).and_then(|value| decode_posix_time(value))
+            if let Some(mtime) = posix_attr_get(attrs, POSIX_MTIME_ATTR).and_then(decode_posix_time)
             {
                 node.mtime = mtime;
             }
@@ -3358,7 +3357,7 @@ fn decode_posix_time(value: &str) -> Option<SystemTime> {
 
 fn node_time_attr(node: &FuseNode, key: &str, fallback: SystemTime) -> SystemTime {
     posix_attr_get(&node.attrs, key)
-        .and_then(|value| decode_posix_time(value))
+        .and_then(decode_posix_time)
         .unwrap_or(fallback)
 }
 
