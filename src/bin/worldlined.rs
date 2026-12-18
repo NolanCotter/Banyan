@@ -242,6 +242,26 @@ impl Engine {
     /// actually returns the collector's freed bytes: collection drops the
     /// live-set references, the allocator's free lists grow, and
     /// `malloc_trim` releases the freeable pages.
+    ///
+    /// History retention is explicit: collection runs with the default
+    /// `reclaim_history=false`, so every chunk reachable from retained
+    /// journal segments and checkpoint manifests is pinned as live —
+    /// overwrite/delete churn is reclaimable only once its history is
+    /// pruned. `BANYAN_HISTORY_RETENTION_TX` (default 0, disabled) sets
+    /// how many head transactions of history to keep: when nonzero and
+    /// the watermark lags `head - retention`, maintenance checkpoints,
+    /// prunes the covered journal segments, and only then collects, so
+    /// superseded versions outside the window become reclaimable in the
+    /// same pass. Pruning intentionally destroys time-travel and
+    /// merge-ancestry before the watermark (merges with ancestors at or
+    /// after it are unaffected); the disabled default preserves the
+    /// retain-everything semantics exactly, at the cost of unbounded
+    /// history pinning for churn workloads. Journal pruning also drops
+    /// checkpoint manifests strictly below the watermark — keeping only
+    /// the newest of them as a time-travel base — so the checkpoint
+    /// cadence pruning requires cannot accumulate unbounded manifests,
+    /// each of which otherwise pins its namespace snapshot in the
+    /// collector's live set.
     fn maintain_memory(&self) -> Result<()> {
         let interval = std::env::var("BANYAN_GC_INTERVAL_SECS")
             .ok()
@@ -260,6 +280,46 @@ impl Engine {
         // than retried every minute.
         self.last_gc_unixtime.store(now, Ordering::Release);
         let head = self.volume.head_tx();
+        // Bounded history retention, when enabled, runs before the skip
+        // test: a volume that idles after heavy churn shows an unchanged
+        // head, yet the first pass after retention is enabled still has
+        // a watermark to advance. A prune that removed segments forces
+        // the collection below — the newly unpinned chunks are exactly
+        // the garbage the unchanged-pair skip cannot see.
+        let mut pruned_segments = 0usize;
+        let retention = std::env::var("BANYAN_HISTORY_RETENTION_TX")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if retention > 0 {
+            let target = head.saturating_sub(retention);
+            let watermark = self.volume.journal_prune_watermark().unwrap_or(0);
+            if target > watermark {
+                // Pruning requires a checkpoint manifest at or after the
+                // target; checkpointing at the current head always
+                // satisfies that. Failures degrade to skipping the prune
+                // for this pass — collection below is unaffected either
+                // way, and the next interval retries.
+                match self.volume.checkpoint() {
+                    Ok(_) => match self.volume.prune_journal_before(target) {
+                        Ok(removed) => {
+                            pruned_segments = removed;
+                            if removed > 0 {
+                                eprintln!(
+                                    "memory maintenance: pruned {removed} journal segments before tx {target} (retention {retention})"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("memory maintenance: journal prune refused: {error}")
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("memory maintenance: checkpoint before prune failed: {error}")
+                    }
+                }
+            }
+        }
         let chunk_len = self.volume.chunk_index_len() as u64;
         // The skip needs both stamps to match: a streamed write can
         // append slab chunks and then fail before its commit advances
@@ -270,6 +330,7 @@ impl Engine {
         if head == self.last_gc_tx.load(Ordering::Acquire)
             && chunk_len == self.last_gc_chunk_len.load(Ordering::Acquire)
             && last_run != 0
+            && pruned_segments == 0
         {
             return Ok(());
         }
