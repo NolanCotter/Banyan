@@ -4486,11 +4486,19 @@ impl Volume {
     /// — a watermark between checkpoints would strand that replay base.
     pub fn newest_checkpoint_at_or_before(&self, tx: u64) -> Result<Option<u64>> {
         let manifests = manifest_segments(&self.root.join("manifests"))?;
+        // Filename order alone cannot choose the watermark: a corrupt
+        // manifest, or one whose payload transaction does not match its
+        // filename, is skipped by replay — advancing the watermark past
+        // it would strand open_at on an older checkpoint below the
+        // watermark and make the advertised boundary unreconstructible.
+        // Apply the same usability check replay uses and pick the newest
+        // usable candidate instead.
         Ok(manifests
             .iter()
             .filter(|(t, _)| *t <= tx)
-            .map(|(t, _)| *t)
-            .next_back())
+            .rev()
+            .find(|(t, path)| usable_manifest(*t, path).is_some())
+            .map(|(t, _)| *t))
     }
 
     /// Newest checkpoint manifest transaction overall, if any. Retention
@@ -6223,6 +6231,14 @@ impl Volume {
             if below.len() > 1 {
                 for (_, path) in below.iter().take(below.len() - 1) {
                     std::fs::remove_file(path)?;
+                    // Manifest removal unpins exactly like segment
+                    // removal — the collector treats every retained
+                    // manifest's namespace as live — so it counts toward
+                    // the returned total: callers key their
+                    // collection-forcing on whether this prune unpinned
+                    // anything, and a manifest-only cleanup must not
+                    // report zero.
+                    removed += 1;
                 }
                 sync_directory(&self.root.join("manifests"))?;
             }
