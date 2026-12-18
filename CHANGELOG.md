@@ -42,6 +42,14 @@ Highlights:
   extents.
 - Replication and erasure hardening: multiplexed SSH transports, lease
   renewal anchored to the published deadline, bounded claim retries.
+- Concurrent-writer correctness: backend mutations are qualified by object
+  identity end-to-end, closing the validate-then-mutate race where a
+  mutation validated against one object generation could commit onto
+  another; stale generations reject with ESTALE instead of corrupting
+  replacements.
+- Daemon memory maintenance: graded garbage collection on the minute
+  maintenance loop with malloc_trim heap return, ending the unbounded RSS
+  growth that failed endurance-soak criteria.
 - Backend mutation hardening: object-qualified writes, stale-object
   propagation and copy-source validation reduce race-driven filesystem
   corruption classes.
