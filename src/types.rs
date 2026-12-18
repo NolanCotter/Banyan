@@ -125,6 +125,20 @@ pub struct WriteOptions {
     pub durability: Durability,
 }
 
+/// A compare-and-swap precondition on a mutation: the caller validated that
+/// `path` in `worldline` was backed by object `object`, and the volume
+/// re-checks that identity inside the mutation critical section. A mutation
+/// carrying expectations rejects with `Error::StaleObject` when any of them
+/// no longer matches -- including when the path has been vacated entirely.
+/// Expectations are an API-level contract only: they are checked before the
+/// event is constructed and are never serialized into the journal.
+#[derive(Clone, Debug)]
+pub struct ObjectExpectation {
+    pub worldline: String,
+    pub path: String,
+    pub object: u64,
+}
+
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
