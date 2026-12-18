@@ -3315,7 +3315,14 @@ impl Filesystem for AgentFuse {
                         self.refresh_native_node_from_metadata(&key, &metadata);
                     }
                     let fh = self.allocate_handle(key, flags, Some(file));
-                    reply.opened(fh, 0);
+                    // Immutable content-addressed data: a read-only open may
+                    // keep the kernel page cache instead of dropping it.
+                    let open_flags = if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                        consts::FOPEN_KEEP_CACHE
+                    } else {
+                        0
+                    };
+                    reply.opened(fh, open_flags);
                 }
                 Err(error) => reply.error(errno_of(&error)),
             }
@@ -3370,7 +3377,14 @@ impl Filesystem for AgentFuse {
                     }
                 }
                 let fh = self.allocate_handle(key, flags, None);
-                reply.opened(fh, 0);
+                // See the native-file branch: read-only opens of immutable
+                // content may keep the page cache; writable handles must not.
+                let open_flags = if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                    consts::FOPEN_KEEP_CACHE
+                } else {
+                    0
+                };
+                reply.opened(fh, open_flags);
             }
             NodeKind::Directory => reply.error(libc::EISDIR),
             NodeKind::Symlink => reply.error(libc::ELOOP),
