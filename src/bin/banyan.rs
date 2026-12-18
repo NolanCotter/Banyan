@@ -15352,8 +15352,7 @@ mod tests {
         let gen1 = gen1_path.to_string_lossy().into_owned();
         let gen2 = gen2_path.to_string_lossy().into_owned();
         let temp_link = format!("{destination}.banyan-link.test");
-        let identity =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let identity = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let current_identity_file = format!("banyan-volume-id-v1:{identity}");
         let legacy_identity_file = format!("agentfs-volume-id-v1:{identity}");
 
@@ -15401,7 +15400,11 @@ mod tests {
             true,
         ));
         assert_eq!(malformed.status.code(), Some(48));
-        std::fs::write(gen2_path.join("volume.id"), format!("{current_identity_file}\n")).unwrap();
+        std::fs::write(
+            gen2_path.join("volume.id"),
+            format!("{current_identity_file}\n"),
+        )
+        .unwrap();
         let matching = run_shell_script(&ssh_publish_script(
             &base,
             &destination,
@@ -15415,7 +15418,11 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&matching.stderr)
         );
-        std::fs::write(gen2_path.join("volume.id"), format!("{legacy_identity_file}\n")).unwrap();
+        std::fs::write(
+            gen2_path.join("volume.id"),
+            format!("{legacy_identity_file}\n"),
+        )
+        .unwrap();
         let legacy_matching = run_shell_script(&ssh_publish_script(
             &base,
             &destination,
@@ -15455,9 +15462,7 @@ mod tests {
             format!("agentfs-volume-id-v1:{hex}\n"),
         )
         .unwrap();
-        let output = run_shell_script(&ssh_remote_identity_script(
-            &generation.to_string_lossy(),
-        ));
+        let output = run_shell_script(&ssh_remote_identity_script(&generation.to_string_lossy()));
         assert!(
             output.status.success(),
             "{}",
@@ -15465,10 +15470,13 @@ mod tests {
         );
         assert_eq!(output.stdout, format!("AFSID:{hex}\n").into_bytes());
 
-        std::fs::write(generation.join("volume.id"), "wrong-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n").unwrap();
-        let malformed = run_shell_script(&ssh_remote_identity_script(
-            &generation.to_string_lossy(),
-        ));
+        std::fs::write(
+            generation.join("volume.id"),
+            "wrong-volume-id-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        let malformed =
+            run_shell_script(&ssh_remote_identity_script(&generation.to_string_lossy()));
         assert_eq!(malformed.status.code(), Some(48));
     }
 

@@ -745,9 +745,7 @@ mod tests {
     fn legacy_key_binding_and_fingerprint_domain_remain_accepted() {
         let key = [9u8; 32];
         let legacy_fingerprint = hex_encode_bytes(&legacy_key_fingerprint(&key));
-        let body = format!(
-            "agentfs-key-binding-v1\nmode=external\ncurrent={legacy_fingerprint}\n"
-        );
+        let body = format!("agentfs-key-binding-v1\nmode=external\ncurrent={legacy_fingerprint}\n");
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(body.as_bytes());
         let text = format!("{body}crc={:08x}\n", hasher.finalize());
