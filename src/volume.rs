@@ -2438,11 +2438,22 @@ impl Volume {
             .worldlines
             .get(worldline)
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
-        let mut meta = world
-            .files
-            .get(&path)
-            .cloned()
-            .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?;
+        let mut meta = match world.files.get(&path).cloned() {
+            Some(meta) => meta,
+            None => {
+                // A vacated path with an expected identity is stale, not
+                // missing: the caller holds a handle to an object that
+                // used to exist there.
+                return Err(match expected {
+                    Some(expected) => Error::StaleObject {
+                        path: path.clone(),
+                        expected,
+                        actual: None,
+                    },
+                    None => Error::FileNotFound(path.clone(), worldline.into()),
+                });
+            }
+        };
         if let Some(expected) = expected {
             if meta.object != expected {
                 return Err(Error::StaleObject {
@@ -2884,11 +2895,22 @@ impl Volume {
                 .worldlines
                 .get(worldline)
                 .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
-            world
-                .files
-                .get(&path)
-                .cloned()
-                .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?
+            match world.files.get(&path).cloned() {
+                Some(meta) => meta,
+                None => {
+                    // A vacated path with an expected identity is stale,
+                    // not missing: the caller holds a handle to an object
+                    // that used to exist there.
+                    return Err(match expected {
+                        Some(expected) => Error::StaleObject {
+                            path: path.clone(),
+                            expected,
+                            actual: None,
+                        },
+                        None => Error::FileNotFound(path.clone(), worldline.into()),
+                    });
+                }
+            }
         };
         if let Some(expected) = expected {
             if existing.object != expected {
@@ -3528,6 +3550,12 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            // Expectations validate before the per-path lookups below:
+            // an expected path another writer vacated must surface
+            // StaleObject with `actual: None` — the object-expectation
+            // contract for a removed object — rather than FileNotFound,
+            // which would tell the handle-holder the wrong story.
+            Self::check_object_expectations(&state, expectations)?;
             for (worldline, prepared, deletes) in &prepared_batches {
                 let world = state
                     .worldlines
@@ -3560,7 +3588,6 @@ impl Volume {
                     }
                 }
             }
-            Self::check_object_expectations(&state, expectations)?;
         }
 
         let append_start = Instant::now();
@@ -3857,6 +3884,12 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            // Expectations validate before the per-path lookups below:
+            // an expected path another writer vacated must surface
+            // StaleObject with `actual: None` — the object-expectation
+            // contract for a removed object — rather than FileNotFound,
+            // which would tell the handle-holder the wrong story.
+            Self::check_object_expectations(&state, expectations)?;
             for (worldline, _, deletes) in &normalized {
                 let world = state
                     .worldlines
@@ -3868,7 +3901,6 @@ impl Volume {
                     }
                 }
             }
-            Self::check_object_expectations(&state, expectations)?;
         }
 
         let ingest_start = Instant::now();
@@ -4311,6 +4343,76 @@ impl Volume {
             return Ok(Vec::new());
         }
 
+        let mut out = Vec::new();
+        let mut chunk_start = 0u64;
+        for desc in &meta.chunks {
+            let chunk_end = chunk_start + desc.len as u64;
+            if chunk_end > offset && chunk_start < end {
+                let overlap_start = offset.max(chunk_start);
+                let overlap_end = end.min(chunk_end);
+                let within_start = overlap_start - chunk_start;
+                let read_len = overlap_end - overlap_start;
+                if read_len == len {
+                    return self.read_chunk_part_snap(&snap, desc, within_start, read_len);
+                }
+                if out.is_empty() {
+                    out.reserve_exact(len as usize);
+                }
+                out.extend_from_slice(&self.read_chunk_part_snap(
+                    &snap,
+                    desc,
+                    within_start,
+                    read_len,
+                )?);
+            }
+            chunk_start = chunk_end;
+            if chunk_start >= end {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read a byte range with object-identity validation atomic against
+    /// the snapshot: the meta lookup and object comparison observe one
+    /// consistent state, so a matching object proves these bytes belong to
+    /// the object the caller pinned — a path swapped to a different object
+    /// surfaces `Error::StaleObject` instead of silently reading
+    /// replacement bytes. Handle-based copy loops use this per chunk: the
+    /// copy either reads every chunk of the original object or fails,
+    /// never a torn mix of two objects.
+    pub fn read_range_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        len: u64,
+        expected: u64,
+    ) -> Result<Vec<u8>> {
+        let snap = self.read_snap.load();
+        let meta = Self::borrow_meta(&snap, worldline, path)?;
+        if meta.object != expected {
+            return Err(Error::StaleObject {
+                path: normalize_path(path)?,
+                expected,
+                actual: Some(meta.object),
+            });
+        }
+        let end = offset.saturating_add(len);
+        if offset > meta.size || len > meta.size - offset {
+            return Err(Error::RangeOutOfBounds {
+                offset,
+                end,
+                len: meta.size,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Read against the same snapshot the object comparison observed:
+        // the validation and every chunk read form one atomic observation,
+        // so replacement bytes can never be returned for the pinned object.
         let mut out = Vec::new();
         let mut chunk_start = 0u64;
         for desc in &meta.chunks {
@@ -11403,5 +11505,131 @@ mod tests {
             .expect("writable open did not finish after snapshot release")
             .expect("writable open");
         opener.join().expect("join opener");
+    }
+
+    #[test]
+    fn qualified_ops_report_stale_for_vacated_paths_and_pinned_reads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put_batch(
+                "main",
+                vec![WriteFile::new("file", b"hello world".to_vec())],
+            )
+            .expect("seed file");
+        let object = volume.stat("main", "file").expect("stat").object;
+
+        // Pinned reads: matching object reads the bytes; a wrong object
+        // surfaces StaleObject rather than reading anything.
+        assert_eq!(
+            volume
+                .read_range_object_qualified("main", "file", 0, 5, object)
+                .expect("qualified read"),
+            b"hello"
+        );
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, object + 1)
+            .expect_err("mismatched object must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: Some(actual), .. } if actual == object),
+            "wrong object reports the actual identity: {stale:?}"
+        );
+
+        // Replacement at the same path (delete + recreate, the shape a
+        // broker swap takes): reads pinned to the pre-replacement object
+        // fail rather than returning replacement bytes.
+        volume
+            .delete_batch("main", &["file".to_string()])
+            .expect("delete for replacement");
+        volume
+            .put_batch(
+                "main",
+                vec![WriteFile::new("file", b"replacement!".to_vec())],
+            )
+            .expect("replace file");
+        let replacement = volume.stat("main", "file").expect("stat").object;
+        assert_ne!(object, replacement, "replacement must change identity");
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, object)
+            .expect_err("read pinned to the pre-replacement object must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: Some(actual), .. } if actual == replacement),
+            "replacement surfaces its own identity: {stale:?}"
+        );
+        assert_eq!(
+            volume
+                .read_range_object_qualified("main", "file", 0, 5, replacement)
+                .expect("read pinned to the replacement object"),
+            b"repla"
+        );
+
+        // Vacated paths: qualified truncate and attr updates report
+        // StaleObject(actual: None), not FileNotFound; unqualified callers
+        // still see FileNotFound.
+        volume
+            .delete_batch("main", &["file".to_string()])
+            .expect("delete file");
+        let stale = volume
+            .truncate_file_object_qualified(
+                "main",
+                "file",
+                4,
+                WriteOptions::default(),
+                Some(object),
+            )
+            .expect_err("truncate of a vacated path with an expectation must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { expected, actual: None, .. } if expected == object),
+            "vacated truncate reports StaleObject with no actual: {stale:?}"
+        );
+        let missing = volume
+            .truncate_file_object_qualified("main", "file", 4, WriteOptions::default(), None)
+            .expect_err("unqualified truncate of a vacated path must fail");
+        assert!(
+            matches!(missing, Error::FileNotFound(..)),
+            "unqualified vacated truncate reports FileNotFound: {missing:?}"
+        );
+        let stale = volume
+            .update_file_attrs_object_qualified(
+                "main",
+                "file",
+                [("k".to_string(), Some("v".to_string()))]
+                    .into_iter()
+                    .collect(),
+                Some(object),
+            )
+            .expect_err("attr update of a vacated path with an expectation must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "vacated attr update reports StaleObject with no actual: {stale:?}"
+        );
+
+        // Qualified batch deletes: an expectation on an absent path
+        // surfaces StaleObject even when the delete target is missing —
+        // expectations validate before the per-path existence lookups.
+        let stale = volume
+            .delete_batch_object_qualified(
+                "main",
+                &["file".to_string()],
+                WriteOptions::default(),
+                &[crate::types::ObjectExpectation {
+                    worldline: "main".to_string(),
+                    path: "file".to_string(),
+                    object,
+                }],
+            )
+            .expect_err("delete with an expectation on the absent path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "batch delete reports StaleObject, not FileNotFound: {stale:?}"
+        );
+        let missing = volume
+            .delete_batch("main", &["file".to_string()])
+            .expect_err("unqualified delete of an absent path must fail");
+        assert!(
+            matches!(missing, Error::FileNotFound(..)),
+            "unqualified batch delete still reports FileNotFound: {missing:?}"
+        );
     }
 }

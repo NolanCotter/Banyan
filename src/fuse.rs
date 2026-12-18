@@ -1507,6 +1507,33 @@ impl AgentFuse {
     }
 
     fn read_with_dirty(&self, key: &str, offset: u64, len: u64, size: u64) -> Result<Vec<u8>> {
+        self.read_with_dirty_inner(key, offset, len, size, None)
+    }
+
+    /// Read with the dirty overlay, validating the committed content
+    /// against a pinned object identity: each chunk of a handle-based copy
+    /// either belongs to the object the copy validated at start or the
+    /// read fails ESTALE, so a mid-copy replacement aborts instead of
+    /// silently contributing replacement bytes.
+    fn read_with_dirty_qualified(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        size: u64,
+        expected: u64,
+    ) -> Result<Vec<u8>> {
+        self.read_with_dirty_inner(key, offset, len, size, Some(expected))
+    }
+
+    fn read_with_dirty_inner(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        size: u64,
+        expected: Option<u64>,
+    ) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -1521,8 +1548,18 @@ impl AgentFuse {
         let mut output = if committed_len == 0 {
             Vec::new()
         } else {
-            self.volume
-                .read_range(&self.worldline, key, offset, committed_len)?
+            match expected {
+                Some(expected) => self.volume.read_range_object_qualified(
+                    &self.worldline,
+                    key,
+                    offset,
+                    committed_len,
+                    expected,
+                )?,
+                None => self
+                    .volume
+                    .read_range(&self.worldline, key, offset, committed_len)?,
+            }
         };
         output.resize(len as usize, 0);
         if self.dirty.is_empty() {
@@ -3047,20 +3084,24 @@ impl AgentFuse {
     ) -> std::result::Result<u64, i32> {
         let source_native = self.is_native_key(source);
         let target_native = self.is_native_key(target);
+        let mut source_bound: Option<u64> = None;
         let source_path = if source_native {
             self.cache_path(source).ok_or(libc::ENOENT)?
         } else {
             self.flush_dirty(source)
                 .map_err(|error| crate_errno(&error))?;
-            // Byte copies read through `read_with_dirty` without the
-            // compare-and-swap the qualified mutations get, so reject a
-            // source handle whose path was replaced since it was opened
-            // instead of silently copying the replacement's bytes.
-            if let Some(bound) = self.handle_object(ino_in, fh_in) {
+            // Byte copies pin the source object for the whole loop: the
+            // up-front comparison rejects a handle whose path was already
+            // replaced, and every chunk read below is object-qualified so
+            // a mid-copy replacement aborts ESTALE instead of silently
+            // copying the replacement's bytes through the open handle.
+            let bound = self.handle_object(ino_in, fh_in);
+            if let Some(bound) = bound {
                 if self.object_for_key(source) != Some(bound) {
                     return Err(libc::ESTALE);
                 }
             }
+            source_bound = bound;
             PathBuf::new()
         };
         let source_file = if source_native {
@@ -3119,9 +3160,25 @@ impl AgentFuse {
                     .read_at(&mut buffer, offset_in + copied)
                     .map_err(|error| errno_of(&error))?,
                 None => {
-                    let data = self
-                        .read_with_dirty(source, offset_in + copied, want as u64, source_committed)
-                        .map_err(|error| crate_errno(&error))?;
+                    let data = match source_bound {
+                        Some(bound) => self
+                            .read_with_dirty_qualified(
+                                source,
+                                offset_in + copied,
+                                want as u64,
+                                source_committed,
+                                bound,
+                            )
+                            .map_err(|error| crate_errno(&error))?,
+                        None => self
+                            .read_with_dirty(
+                                source,
+                                offset_in + copied,
+                                want as u64,
+                                source_committed,
+                            )
+                            .map_err(|error| crate_errno(&error))?,
+                    };
                     buffer[..data.len()].copy_from_slice(&data);
                     data.len()
                 }
@@ -5661,11 +5718,13 @@ impl Filesystem for AgentFuse {
                 }
             }
         }
-        // Byte copies read through `read_with_dirty` without the
-        // compare-and-swap the clone fast-path gets, so reject a source
-        // handle whose path was replaced since it was opened instead of
-        // silently copying the replacement's bytes.
-        if let Some(bound) = self.handle_object(ino_in, fh_in) {
+        // Byte copies pin the source object for the whole loop: the
+        // up-front comparison rejects a handle whose path was already
+        // replaced, and every chunk read below is object-qualified so a
+        // mid-copy replacement aborts ESTALE instead of silently copying
+        // the replacement's bytes through the still-open handle.
+        let src_bound = self.handle_object(ino_in, fh_in);
+        if let Some(bound) = src_bound {
             if self.object_for_key(&src_key) != Some(bound) {
                 reply.error(libc::ESTALE);
                 return;
@@ -5679,8 +5738,16 @@ impl Filesystem for AgentFuse {
                 break;
             }
             let want = (len - copied).min(1024 * 1024).min(avail);
-            let data = match self.read_with_dirty(&src_key, offset_in + copied, want, src_committed)
-            {
+            let data = match match src_bound {
+                Some(bound) => self.read_with_dirty_qualified(
+                    &src_key,
+                    offset_in + copied,
+                    want,
+                    src_committed,
+                    bound,
+                ),
+                None => self.read_with_dirty(&src_key, offset_in + copied, want, src_committed),
+            } {
                 Ok(data) => data,
                 Err(_) => {
                     reply.error(libc::EIO);
