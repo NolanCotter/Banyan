@@ -276,11 +276,18 @@ demonstrated recovery path.
 ## Release-readiness boundary
 
 Run the repository's repeatable local release gate on the intended build host
-with the pinned Forge installation:
+with the pinned Forge installation. A signed release needs an explicit
+build id/tag — a bare run defaults to an `unsigned-local`/`unreleased`
+build:
 
 ```sh
-scripts/release_gate.sh
+BANYAN_BUILD_ID=banyan-v0.1.162 BANYAN_RELEASE_TAG=banyan-v0.1.162 BANYAN_RELEASE_MODE=signed-release scripts/release_gate.sh
 ```
+
+Set `BANYAN_RELEASE_KEY`, `BANYAN_RELEASE_ALLOWED_SIGNERS` and
+`BANYAN_RELEASE_IDENTITY` as well (all three are required in
+`signed-release` mode); add `BANYAN_RELEASE_PUBLISH=github` when
+publishing.
 
 It runs format check, Clippy with warnings denied, the default full test suite,
 and a release build in sequence; logs and the binary SHA-256 are kept under
