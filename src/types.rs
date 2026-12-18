@@ -308,6 +308,12 @@ pub struct DagExecutionRecord {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GcReport {
+    /// Chunk-index entries after this pass finished pruning, measured
+    /// while the collection's write guard is still held. Stamping state
+    /// for maintenance skips must come from inside the collection epoch:
+    /// a length read after the guard is released can already include
+    /// orphaned appends the pass never scanned.
+    pub index_len_after: usize,
     pub live_chunks: usize,
     pub copied_chunks: usize,
     pub copied_bytes: u64,
