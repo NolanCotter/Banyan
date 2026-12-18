@@ -5749,8 +5749,19 @@ impl Filesystem for AgentFuse {
                 None => self.read_with_dirty(&src_key, offset_in + copied, want, src_committed),
             } {
                 Ok(data) => data,
-                Err(_) => {
-                    reply.error(libc::EIO);
+                Err(error) => {
+                    // POSIX partial-progress semantics: chunks already
+                    // staged to the destination are a copied prefix the
+                    // caller is entitled to hear about — reporting the
+                    // count matches what a mid-copy failure means on a
+                    // real copy_file_range. Only a zero-progress failure
+                    // is an error, and it keeps the read's errno (ESTALE
+                    // for a mid-copy source replacement, not EIO).
+                    if copied > 0 {
+                        reply.written(copied as u32);
+                    } else {
+                        reply.error(crate_errno(&error));
+                    }
                     return;
                 }
             };
@@ -5760,7 +5771,11 @@ impl Filesystem for AgentFuse {
             if let Err(error) =
                 self.queue_write(dst_key.clone(), offset_out + copied, &data, dst_object)
             {
-                reply.error(crate_errno(&error));
+                if copied > 0 {
+                    reply.written(copied as u32);
+                } else {
+                    reply.error(crate_errno(&error));
+                }
                 return;
             }
             copied += data.len() as u64;

@@ -2343,6 +2343,7 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            Self::check_object_expectations(&state, expectations)?;
             let world = state
                 .worldlines
                 .get(worldline)
@@ -2352,7 +2353,6 @@ impl Volume {
                     return Err(Error::FileNotFound(path.clone(), worldline.into()));
                 }
             }
-            Self::check_object_expectations(&state, expectations)?;
         }
 
         let mut touched_slabs = BTreeMap::new();
@@ -11630,6 +11630,26 @@ mod tests {
         assert!(
             matches!(missing, Error::FileNotFound(..)),
             "unqualified batch delete still reports FileNotFound: {missing:?}"
+        );
+
+        // The streaming single-batch commit path validates expectations
+        // before its delete-existence lookups, too.
+        let stale = volume
+            .commit_streaming_batch_object_qualified(
+                "main",
+                Vec::new(),
+                vec!["file".to_string()],
+                WriteOptions::default(),
+                &[crate::types::ObjectExpectation {
+                    worldline: "main".to_string(),
+                    path: "file".to_string(),
+                    object,
+                }],
+            )
+            .expect_err("streaming delete with an expectation on the absent path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "streaming batch delete reports StaleObject, not FileNotFound: {stale:?}"
         );
     }
 }
