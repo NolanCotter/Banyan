@@ -2288,7 +2288,7 @@ impl AgentFuse {
                 self.swap_handle_prefixes(&source_key, &target_key);
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
             Err(error) => {
@@ -3040,6 +3040,8 @@ impl AgentFuse {
         offset_in: u64,
         offset_out: u64,
         len: u64,
+        ino_in: u64,
+        fh_in: u64,
         ino_out: u64,
         fh_out: u64,
     ) -> std::result::Result<u64, i32> {
@@ -3050,6 +3052,15 @@ impl AgentFuse {
         } else {
             self.flush_dirty(source)
                 .map_err(|error| crate_errno(&error))?;
+            // Byte copies read through `read_with_dirty` without the
+            // compare-and-swap the qualified mutations get, so reject a
+            // source handle whose path was replaced since it was opened
+            // instead of silently copying the replacement's bytes.
+            if let Some(bound) = self.handle_object(ino_in, fh_in) {
+                if self.object_for_key(source) != Some(bound) {
+                    return Err(libc::ESTALE);
+                }
+            }
             PathBuf::new()
         };
         let source_file = if source_native {
@@ -3567,7 +3578,7 @@ impl Filesystem for AgentFuse {
             .read_range(&self.worldline, &node.key, 0, node.size)
         {
             Ok(target) => reply.data(&target),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4059,7 +4070,7 @@ impl Filesystem for AgentFuse {
                 }
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
             Err(error) => reply.error(crate_errno(&error)),
@@ -4140,7 +4151,7 @@ impl Filesystem for AgentFuse {
         }
         match self.refresh() {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4248,7 +4259,7 @@ impl Filesystem for AgentFuse {
         match result {
             Ok(()) => match self.refresh() {
                 Ok(()) => reply.ok(),
-                Err(_) => reply.error(libc::EIO),
+                Err(error) => reply.error(crate_errno(&error)),
             },
             Err(error) => reply.error(crate_errno(&error)),
         }
@@ -4543,7 +4554,7 @@ impl Filesystem for AgentFuse {
                 self.rewrite_handle_prefix(&source_key, &target_key);
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
             Err(error) => {
@@ -4707,7 +4718,7 @@ impl Filesystem for AgentFuse {
         });
         match result {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4739,7 +4750,7 @@ impl Filesystem for AgentFuse {
         }
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4827,7 +4838,7 @@ impl Filesystem for AgentFuse {
         };
         match result {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -5224,7 +5235,7 @@ impl Filesystem for AgentFuse {
         let len = (size as u64).min(logical_size - offset);
         match self.read_with_dirty(&key, offset, len, committed_size) {
             Ok(bytes) => reply.data(&bytes),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -5585,6 +5596,8 @@ impl Filesystem for AgentFuse {
                 offset_in as u64,
                 offset_out as u64,
                 len,
+                ino_in,
+                fh_in,
                 ino_out,
                 fh_out,
             ) {
@@ -5646,6 +5659,16 @@ impl Filesystem for AgentFuse {
                     reply.error(crate_errno(&error));
                     return;
                 }
+            }
+        }
+        // Byte copies read through `read_with_dirty` without the
+        // compare-and-swap the clone fast-path gets, so reject a source
+        // handle whose path was replaced since it was opened instead of
+        // silently copying the replacement's bytes.
+        if let Some(bound) = self.handle_object(ino_in, fh_in) {
+            if self.object_for_key(&src_key) != Some(bound) {
+                reply.error(libc::ESTALE);
+                return;
             }
         }
         let mut copied: u64 = 0;
