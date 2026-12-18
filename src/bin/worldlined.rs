@@ -380,6 +380,12 @@ impl Engine {
                         }
                     }
                     Err(error) => {
+                        // A prune can fail after advancing the watermark or
+                        // deleting a prefix of its segments/manifests. Treat
+                        // that as possible new garbage and force the next
+                        // collection rather than trusting a stale skip pair.
+                        self.last_gc_tx.store(0, Ordering::Release);
+                        self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
                         eprintln!("memory maintenance: journal prune refused: {error}")
                     }
                 }

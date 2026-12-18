@@ -4925,13 +4925,19 @@ impl Volume {
             .map(|entry| entry.0))
     }
 
-    /// Newest checkpoint manifest transaction overall, if any. Retention
-    /// seeding uses it to checkpoint only when the head has advanced past
-    /// the newest manifest instead of rewriting an unchanged one every
-    /// maintenance interval.
+    /// Newest usable checkpoint manifest transaction overall, if any.
+    /// Retention seeding uses it to checkpoint only when the head has
+    /// advanced past the newest replayable manifest instead of rewriting an
+    /// unchanged one every maintenance interval. A corrupt newest manifest
+    /// must not suppress that re-checkpointing merely because its filename
+    /// carries the current transaction.
     pub fn newest_checkpoint_tx(&self) -> Result<Option<u64>> {
         let manifests = manifest_segments(&self.root.join("manifests"))?;
-        Ok(manifests.last().map(|(t, _)| *t))
+        Ok(manifests
+            .iter()
+            .rev()
+            .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
+            .map(|entry| entry.0))
     }
 
     /// Canonical digest of the logical namespace state replayed by this
