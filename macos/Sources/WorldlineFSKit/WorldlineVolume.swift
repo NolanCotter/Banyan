@@ -714,7 +714,7 @@
                         reply(Data(id.utf8), nil)
                         return
                     }
-                    guard let encoded = attrs.attrs[storageKey], let value = PosixXattr.decode(encoded) else {
+                    guard let encoded = PosixXattr.storedValue(forName: xattrName, in: attrs.attrs), let value = PosixXattr.decode(encoded) else {
                         reply(nil, noAttributeError)
                         return
                     }
@@ -771,7 +771,7 @@
                     }
                     var path = try validatedBackingPath(for: item)
                     let attrs = try backend.stat(worldline: worldline, path: path)
-                    let exists = attrs.attrs[storageKey] != nil
+                    let exists = PosixXattr.storedValue(forName: xattrName, in: attrs.attrs) != nil
                     if policy == .mustCreate && exists {
                         reply(POSIXError(.EEXIST))
                         return
@@ -786,7 +786,16 @@
                             return
                         }
                         path = try validatedBackingPath(for: item)
-                        try backend.removeAttribute(worldline: worldline, path: path, key: storageKey)
+                        var removalKeys: [String] = []
+                        if let legacyKey = PosixXattr.legacyStorageKey(forName: xattrName), attrs.attrs[legacyKey] != nil {
+                            removalKeys.append(legacyKey)
+                        }
+                        if attrs.attrs[storageKey] != nil {
+                            removalKeys.append(storageKey)
+                        }
+                        for removalKey in removalKeys {
+                            try backend.removeAttribute(worldline: worldline, path: path, key: removalKey)
+                        }
                     } else {
                         guard let value else {
                             reply(POSIXError(.EINVAL))
@@ -799,6 +808,13 @@
                             key: storageKey,
                             value: PosixXattr.encode(value)
                         )
+                        if let legacyKey = PosixXattr.legacyStorageKey(forName: xattrName), attrs.attrs[legacyKey] != nil {
+                            // Best effort: the committed current-namespace value
+                            // already shadows a stranded legacy twin, and making
+                            // the purge failure the operation result would falsely
+                            // report that the write did not happen.
+                            _ = try? backend.removeAttribute(worldline: worldline, path: path, key: legacyKey)
+                        }
                     }
                     invalidateStatisticsCache()
                     invalidateEnumerationSnapshots()
@@ -1382,7 +1398,7 @@
                 guard case .fileNotFound = error else { throw error }
                 let prefix = path + "/"
                 let entries = try backend.list(worldline: worldline, prefix: prefix)
-                if entries.contains(where: { $0.path.hasPrefix(prefix) }) {
+                if entries.contains(where: { $0.path.hasPrefix(prefix) && !WorldlinePath.isInternal($0.path) }) {
                     return internedItem(WorldlineItem(
                         path: path, isDirectory: true,
                         objectID: syntheticDirectoryObjectID(for: path),

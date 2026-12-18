@@ -73,9 +73,18 @@ fn immutable_v1_volume_fixture_remains_readable() {
     )
     .expect("chmod fixture capability.key");
 
+    // The fixture carries the pre-rename marker exactly as v0.1.x releases
+    // wrote it: field volumes are never rewritten, so the compatibility
+    // regression must exercise the legacy bytes, not the current marker.
     assert_eq!(
         std::fs::read(root.join("VOLUME")).unwrap(),
-        b"banyan-volume-v1\n"
+        b"agentfs-volume-v1\n"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("volume.id"))
+            .unwrap()
+            .starts_with("agentfs-volume-id-v1:"),
+        "fixture must exercise the pre-rename lineage identity prefix"
     );
     let volume = Volume::open(&root).expect("open v1 compatibility fixture");
     assert_eq!(volume.head_tx(), 1);
@@ -84,6 +93,11 @@ fn immutable_v1_volume_fixture_remains_readable() {
     assert_eq!(report.files_checked, 1);
     assert_eq!(report.bytes_checked, PAYLOAD.len() as u64);
     assert_eq!(report.bad_chunks, 0);
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "writable open and verify must not rewrite the legacy volume marker"
+    );
 
     // The frozen journal itself must replay too: without manifests the
     // open cannot shortcut through the checkpoint and must deserialize
@@ -96,6 +110,11 @@ fn immutable_v1_volume_fixture_remains_readable() {
     assert_eq!(
         replayed.get("main", "compatibility/v1.txt").unwrap(),
         PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(journal_only.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "read-only journal replay must not rewrite the legacy volume marker"
     );
 }
 
@@ -641,6 +660,36 @@ fn verify_checks_all_chunks() {
     let report = volume.verify().expect("verify");
     assert_eq!(report.chunks_checked, 2);
     assert_eq!(report.bad_chunks, 0);
+}
+
+#[test]
+fn doctor_reports_undecryptable_wal_pending_chunks() {
+    // A small commit rides the WAL as an inline payload instead of a slab
+    // entry. On a keyless read-only open that payload stays pending and
+    // cannot be decrypted; doctor must count it as a bad chunk exactly
+    // like verify does, never as a vacuous pass.
+    let (temp, volume) = new_volume();
+    volume
+        .put("main", "small.txt", b"tiny".to_vec())
+        .expect("put");
+    drop(volume);
+
+    let root = temp.path().join("volume");
+    std::fs::remove_file(root.join("capability.key")).expect("remove capability key");
+    let keyless = Volume::open_read_only(&root).expect("keyless read-only open");
+    let report = keyless.doctor().expect("doctor");
+    assert_eq!(
+        report.chunks_checked, 1,
+        "pending WAL payload must be rehashed by doctor"
+    );
+    assert_eq!(
+        report.bad_chunks, 1,
+        "undecryptable pending payload must count as a bad chunk"
+    );
+    assert!(!report.healthy);
+    let verify = keyless.verify().expect("verify");
+    assert_eq!(verify.chunks_checked, 1);
+    assert_eq!(verify.bad_chunks, 1);
 }
 
 #[test]
@@ -1534,8 +1583,24 @@ fn capability_tokens_roundtrip_and_reject_tampering_or_expiry() {
     let token = volume
         .issue_token(Capability::read_only("main"), None)
         .expect("issue token");
+    assert!(
+        token.starts_with("banyan1:"),
+        "new tokens use the current prefix"
+    );
     let scoped = volume.open_token(&token).expect("open token");
     assert_eq!(scoped.get("secret").expect("token read"), b"classified");
+
+    // AgentFS v0.1.x bearer tokens remain valid across the rename: the
+    // prefix is human-readable framing and the MAC still authenticates the
+    // same payload bytes.
+    let legacy_token = token.replacen("banyan1:", "afs1:", 1);
+    let legacy_scoped = volume
+        .open_token(&legacy_token)
+        .expect("legacy-prefixed token opens");
+    assert_eq!(
+        legacy_scoped.get("secret").expect("legacy token read"),
+        b"classified"
+    );
     assert!(matches!(
         scoped.put_batch_with_options(
             vec![banyan::WriteFile::new("x", b"x".to_vec())],
@@ -5079,6 +5144,71 @@ fn wasm_effects_read_only_allowlisted_files() {
     );
 }
 
+#[test]
+fn wasm_legacy_agentfs_import_module_remains_supported() {
+    let (_temp, volume) = new_volume();
+    let legacy_module = READ_FILE_WAT.replace(
+        "(import \"banyan\" \"read_file\"",
+        "(import \"agentfs\" \"read_file\"",
+    );
+    assert_ne!(legacy_module, READ_FILE_WAT);
+    volume
+        .put(
+            "main",
+            "modules/legacy-reader.wat",
+            legacy_module.as_bytes().to_vec(),
+        )
+        .unwrap();
+    volume
+        .put("main", "secret.txt", b"legacy-guest-data".to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"go".to_vec()).unwrap();
+
+    banyan::execute_dag(
+        &volume,
+        &[
+            banyan::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            banyan::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/legacy-reader.wat".into(),
+                worldline: None,
+                fuel: Some(1_000_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024 * 1024),
+                effects: vec!["secret.txt".into()],
+                max_file_bytes: Some(4096),
+                write_effects: vec![],
+                max_write_bytes: None,
+                tx: false,
+                depends_on: vec![],
+            },
+            banyan::DagOp::Write {
+                id: "write".into(),
+                path: "legacy-output.bin".into(),
+                worldline: None,
+                input: Some("transform".into()),
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: Vec::new(),
+                depends_on: vec![],
+            },
+        ],
+        Default::default(),
+    )
+    .expect("legacy agentfs import executes");
+    assert_eq!(
+        volume.get("main", "legacy-output.bin").unwrap(),
+        b"legacy-guest-data"
+    );
+}
+
 const WRITE_FILE_WAT: &str = r#"
 (module
   (import "banyan" "write_file" (func $write_file (param i32 i32 i32 i32) (result i32)))
@@ -5401,7 +5531,16 @@ fn prune_bounds_manifests_below_watermark_keeping_best_base() {
     // M@2. Only the newest of them (M@2) may survive as a time-travel
     // base; M@1 is strictly useless and must be dropped so checkpoint
     // cadence cannot accumulate unbounded pinning manifests.
-    volume.prune_journal_before(3).unwrap();
+    let report = volume.prune_journal_before_report(3).unwrap();
+    assert!(
+        report.journal_segments_removed >= 1,
+        "expected covered journal segments to be removed: {report:?}"
+    );
+    assert_eq!(
+        report.manifests_removed, 1,
+        "M@1 removal must be reported so maintenance can invalidate GC state: {report:?}"
+    );
+    assert!(report.changed());
     assert_eq!(
         manifest_count(&root),
         3,
@@ -5472,6 +5611,36 @@ fn retention_watermark_lands_on_checkpoint_and_window_replays() {
         Volume::open_at(&root, 3),
         Err(Error::InvalidInput(_))
     ));
+}
+
+#[test]
+fn retention_checkpoint_selection_skips_unusable_manifests() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=4 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        if generation == 2 || generation == 4 {
+            volume.checkpoint().unwrap(); // manifests at tx 2 and 4
+        }
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+    let manifest4 = root.join("manifests/0000000000000004.manifest");
+    assert!(manifest4.is_file());
+    std::fs::write(&manifest4, b"not a usable manifest").unwrap();
+
+    // The retention watermark chooser must use replay usability, not the
+    // filename alone: tx 4 is corrupt, so the newest usable checkpoint is
+    // tx 2 and pruning to the corrupt tx 4 boundary is refused fail-closed.
+    assert_eq!(volume.newest_checkpoint_at_or_before(5).unwrap(), Some(2));
+    assert_eq!(volume.newest_checkpoint_at_or_before(4).unwrap(), Some(2));
+    assert_eq!(volume.newest_checkpoint_tx().unwrap(), Some(2));
+    assert!(matches!(
+        volume.prune_journal_before(4),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(volume.prune_journal_before(2).is_ok());
 }
 
 #[test]
@@ -5577,22 +5746,23 @@ fn prune_watermark_skips_unusable_manifests_and_counts_manifest_cleanup() {
     );
     assert_eq!(volume.newest_checkpoint_at_or_before(3).unwrap(), Some(3));
 
-    // Manifest cleanup unpins exactly like segment deletion: the prune
-    // must count removed manifests in its total so the daemon's
-    // collection-forcing cannot miss a manifest-only cleanup.
+    // Manifest cleanup unpins exactly like segment deletion. The detailed
+    // report counts it separately so the daemon's collection-forcing cannot
+    // miss a cleanup even when no journal segment was removable.
     let manifests_before = std::fs::read_dir(root.join("manifests")).unwrap().count();
     volume.backfill_journal().unwrap();
-    let removed = volume.prune_journal_before(3).unwrap();
+    let report = volume.prune_journal_before_report(3).unwrap();
     let manifests_after = std::fs::read_dir(root.join("manifests")).unwrap().count();
     let deleted_manifests = manifests_before - manifests_after;
     assert!(
         deleted_manifests >= 1,
         "below-watermark manifests must be trimmed (before={manifests_before} after={manifests_after})"
     );
-    assert!(
-        removed >= deleted_manifests,
-        "removed count {removed} must include the {deleted_manifests} deleted manifests"
+    assert_eq!(
+        report.manifests_removed, deleted_manifests,
+        "manifest removals must be reported distinctly: {report:?}"
     );
+    assert!(report.changed());
 }
 
 #[test]
@@ -7443,6 +7613,48 @@ fn live_backup_coordinates_with_open_writer_and_concurrent_commits() {
 }
 
 #[test]
+fn legacy_marker_live_backup_and_replication_preserve_marker() {
+    const PAYLOAD: &[u8] = b"AgentFS format v1 compatibility fixture.\n";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-v1");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source = temp.path().join("legacy-source");
+    copy_dir_recursive(&fixture, &source);
+    std::fs::set_permissions(
+        source.join("capability.key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod fixture capability.key");
+    let source_volume = Volume::open(&source).expect("open legacy source");
+    assert_eq!(source_volume.head_tx(), 1);
+
+    let backup = temp.path().join("legacy-backup");
+    Volume::backup_live_to(&source, &backup).expect("live backup legacy source");
+    let backup_volume = Volume::open_read_only(&backup).expect("open legacy backup");
+    assert_eq!(
+        backup_volume.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(backup.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "live backup must copy the legacy marker verbatim"
+    );
+
+    let replica = temp.path().join("legacy-replica");
+    Volume::replicate_live_to(&source, &replica).expect("live replication legacy source");
+    let replica_volume = Volume::open_read_only(&replica).expect("open legacy replica");
+    assert_eq!(
+        replica_volume.get("main", "compatibility/v1.txt").unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(replica.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "live replication must copy the legacy marker verbatim"
+    );
+}
+
+#[test]
 fn live_replication_uses_open_writer_snapshot_lock() {
     let (_temp, volume) = new_volume();
     volume
@@ -8390,6 +8602,10 @@ fn wal_upgrades_pure_v1_volume_in_place() {
         0,
         "fixture must start as a pure v1 volume"
     );
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n"
+    );
 
     let volume = Volume::open(&root).expect("writable open upgrades");
     assert!(
@@ -8413,6 +8629,11 @@ fn wal_upgrades_pure_v1_volume_in_place() {
         b"post-upgrade"
     );
     assert_eq!(reopened.verify().unwrap().bad_chunks, 0);
+    assert_eq!(
+        std::fs::read(root.join("VOLUME")).unwrap(),
+        b"agentfs-volume-v1\n",
+        "WAL upgrade, write, and reopen must not rewrite the legacy volume marker"
+    );
 }
 
 /// GC pin: a `.journal2` segment holding not-yet-backfilled payloads is not

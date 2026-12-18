@@ -359,27 +359,33 @@ impl Engine {
                 if let Err(error) = self.volume.backfill_journal() {
                     eprintln!("memory maintenance: WAL backfill before prune failed: {error}");
                 }
-                match self.volume.prune_journal_before(eligible) {
-                    Ok(removed) => {
-                        pruned_segments = removed;
-                        if removed > 0 {
+                match self.volume.prune_journal_before_report(eligible) {
+                    Ok(report) => {
+                        pruned_segments = report.journal_segments_removed;
+                        if report.changed() {
                             // Invalidate the collection skip stamps, not
-                            // just this pass's skip test: pruning unpinning
-                            // chunks is new garbage the unchanged-pair skip
-                            // cannot see, and the pass-local count only
-                            // forces the collection below — if that
-                            // collection is interrupted or its retry state
-                            // is lost, a coincidentally matching stamp pair
-                            // on an idle volume would skip collection
-                            // forever with the unpinned chunks stranded.
+                            // just this pass's skip test: pruning journal
+                            // segments or below-watermark manifests can
+                            // unpin chunks in ways the unchanged-pair skip
+                            // cannot see. In particular, manifest cleanup
+                            // still happens when a covered .journal2 blocks
+                            // segment removal and the segment count is zero.
                             self.last_gc_tx.store(0, Ordering::Release);
                             self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
                             eprintln!(
-                                "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
+                                "memory maintenance: pruned {} journal segments and {} manifests before tx {eligible} (retention {retention})",
+                                report.journal_segments_removed,
+                                report.manifests_removed,
                             );
                         }
                     }
                     Err(error) => {
+                        // A prune can fail after advancing the watermark or
+                        // deleting a prefix of its segments/manifests. Treat
+                        // that as possible new garbage and force the next
+                        // collection rather than trusting a stale skip pair.
+                        self.last_gc_tx.store(0, Ordering::Release);
+                        self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
                         eprintln!("memory maintenance: journal prune refused: {error}")
                     }
                 }

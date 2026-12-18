@@ -7,7 +7,7 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen,
     ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
@@ -29,8 +29,22 @@ const POSIX_CTIME_ATTR: &str = "banyan.posix.ctime";
 const POSIX_BTIME_ATTR: &str = "banyan.posix.btime";
 const POSIX_RDEV_ATTR: &str = "banyan.posix.rdev";
 const XATTR_ATTR_PREFIX: &str = "banyan.xattr.";
+/// User xattrs written by AgentFS v0.1.x releases use the pre-rename
+/// namespace. Those entries are committed user data and are never rewritten
+/// in place, so projection accepts both namespaces; writes always use the
+/// current `banyan.xattr.` keys.
+const LEGACY_XATTR_ATTR_PREFIX: &str = "agentfs.xattr.";
 const ORPHAN_PREFIX: &str = "\u{1}banyan/orphan";
+/// Open-unlinked objects written by AgentFS v0.1.x mounts live in the
+/// pre-rename internal namespace. Those keys are committed volume entries,
+/// so projection and crash cleanup must recognize both prefixes; newly
+/// allocated orphans always use `ORPHAN_PREFIX`.
+const LEGACY_ORPHAN_PREFIX: &str = "\u{1}agentfs/orphan";
 const MAX_DIRTY_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_orphan_key(key: &str) -> bool {
+    key.starts_with(ORPHAN_PREFIX) || key.starts_with(LEGACY_ORPHAN_PREFIX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeKind {
@@ -73,10 +87,23 @@ struct FuseNode {
     posix_parsed: bool,
 }
 
+/// Reads one posix projection attribute with fallback to the pre-rename
+/// `agentfs.posix.*` namespace. Files written by AgentFS v0.1.x releases
+/// carry the legacy keys and namespace entries are never rewritten in
+/// place, so both namespaces must project; writes always use the current
+/// `banyan.posix.*` keys.
+fn posix_attr_get<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(value) = attrs.get(key) {
+        return Some(value.as_str());
+    }
+    let legacy = key
+        .strip_prefix("banyan.")
+        .map(|rest| format!("agentfs.{rest}"))?;
+    attrs.get(&legacy).map(String::as_str)
+}
+
 fn parse_posix_attr(attrs: &BTreeMap<String, String>, key: &str, radix: u32) -> Option<u32> {
-    attrs
-        .get(key)
-        .and_then(|value| u32::from_str_radix(value, radix).ok())
+    posix_attr_get(attrs, key).and_then(|value| u32::from_str_radix(value, radix).ok())
 }
 
 impl FuseNode {
@@ -400,7 +427,7 @@ fn build_nodes(
             .split('/')
             .filter(|part| !part.is_empty())
             .collect();
-        if parts.is_empty() || file.path.starts_with(ORPHAN_PREFIX) {
+        if parts.is_empty() || is_orphan_key(&file.path) {
             continue;
         }
         let mut directory = 0usize;
@@ -436,7 +463,7 @@ fn build_nodes(
             continue;
         }
         let index = nodes.len();
-        let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+        let posix_type = posix_attr_get(&file.attrs, POSIX_DIR_ATTR);
         let parent_ino = nodes[directory].ino;
         let ino = inodes.inode_for(&file.path, file.object);
         if *attrs != file.attrs {
@@ -515,6 +542,33 @@ fn xattr_storage_key(name: &OsStr) -> Option<String> {
         return None;
     }
     Some(format!("{XATTR_ATTR_PREFIX}{name}"))
+}
+
+fn legacy_xattr_storage_key(key: &str) -> Option<String> {
+    key.strip_prefix(XATTR_ATTR_PREFIX)
+        .map(|rest| format!("{LEGACY_XATTR_ATTR_PREFIX}{rest}"))
+}
+
+fn xattr_attr_get<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(value) = attrs.get(key) {
+        return Some(value.as_str());
+    }
+    let legacy = legacy_xattr_storage_key(key)?;
+    attrs.get(&legacy).map(String::as_str)
+}
+
+fn xattr_name_from_storage_key(key: &str) -> Option<&str> {
+    key.strip_prefix(XATTR_ATTR_PREFIX)
+        .or_else(|| key.strip_prefix(LEGACY_XATTR_ATTR_PREFIX))
+}
+
+fn projected_xattr_names(attrs: &BTreeMap<String, String>) -> Vec<&str> {
+    attrs
+        .keys()
+        .filter_map(|key| xattr_name_from_storage_key(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn coalesce_writes(writes: VecDeque<DirtyWrite>) -> VecDeque<DirtyWrite> {
@@ -611,12 +665,18 @@ impl AgentFuse {
         if !self.orphan_cleanup_pending {
             return Ok(());
         }
-        let orphans: Vec<String> = self
+        let mut orphans: Vec<String> = self
             .volume
             .list(&self.worldline, ORPHAN_PREFIX)?
             .into_iter()
             .map(|file| file.path)
             .collect();
+        orphans.extend(
+            self.volume
+                .list(&self.worldline, LEGACY_ORPHAN_PREFIX)?
+                .into_iter()
+                .map(|file| file.path),
+        );
         if !orphans.is_empty() {
             self.volume.delete_batch(&self.worldline, &orphans)?;
         }
@@ -976,13 +1036,14 @@ impl AgentFuse {
     /// below it, so it must not be projected as a directory. Mixed
     /// subtrees stay visible. Only called for the rare ancestor case.
     fn subtree_is_all_orphans(&self, child_key: &str) -> bool {
-        if !ORPHAN_PREFIX.starts_with(child_key) || child_key == ORPHAN_PREFIX {
+        let current_ancestor = ORPHAN_PREFIX.starts_with(child_key) && child_key != ORPHAN_PREFIX;
+        let legacy_ancestor =
+            LEGACY_ORPHAN_PREFIX.starts_with(child_key) && child_key != LEGACY_ORPHAN_PREFIX;
+        if !current_ancestor && !legacy_ancestor {
             return false;
         }
         match self.volume.list(&self.worldline, child_key) {
-            Ok(files) => {
-                !files.is_empty() && files.iter().all(|f| f.path.starts_with(ORPHAN_PREFIX))
-            }
+            Ok(files) => !files.is_empty() && files.iter().all(|f| is_orphan_key(&f.path)),
             Err(_) => false,
         }
     }
@@ -1013,7 +1074,7 @@ impl AgentFuse {
         // already used the marker; this covers any other birth path).
         if let Some(marker) = &self_file {
             if !dir_key.is_empty()
-                && marker.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir")
+                && posix_attr_get(&marker.attrs, POSIX_DIR_ATTR) == Some("dir")
                 && (self.nodes[dir_index].object != marker.object
                     || *self.nodes[dir_index].attrs != marker.attrs)
             {
@@ -1068,7 +1129,7 @@ impl AgentFuse {
             if skip_native && is_native_cache_key(&child_key) {
                 continue;
             }
-            if child_key.starts_with(ORPHAN_PREFIX) {
+            if is_orphan_key(&child_key) {
                 continue;
             }
             if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
@@ -1080,7 +1141,7 @@ impl AgentFuse {
             let index = self.nodes.len();
             match child.file {
                 Some(file) => {
-                    let posix_type = file.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+                    let posix_type = posix_attr_get(&file.attrs, POSIX_DIR_ATTR);
                     let (ino, owned_key) = self.inodes.inode_for_owned(child_key, file.object);
                     let attrs_arc = match &cached_attrs {
                         Some(prev) if **prev == file.attrs => prev.clone(),
@@ -1357,7 +1418,7 @@ impl AgentFuse {
         self.dirty.entry(key.to_string()).or_default().pending = Some(PendingNamespace::Create {
             attrs: attrs.clone(),
         });
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+        if self.omitted_conflicts != 0 || is_orphan_key(key) {
             return self.refresh();
         }
         let Some(&dir) = self.ino_index.get(&parent) else {
@@ -1823,9 +1884,7 @@ impl AgentFuse {
             if !changes.contains_key(POSIX_CTIME_ATTR) {
                 attrs.insert(POSIX_CTIME_ATTR.to_string(), now.clone());
             }
-            if let Some(mtime) = attrs
-                .get(POSIX_MTIME_ATTR)
-                .and_then(|value| decode_posix_time(value))
+            if let Some(mtime) = posix_attr_get(attrs, POSIX_MTIME_ATTR).and_then(decode_posix_time)
             {
                 node.mtime = mtime;
             }
@@ -2153,7 +2212,7 @@ impl AgentFuse {
                 key,
                 file.attrs.clone(),
             );
-            let posix_type = node.attrs.get(POSIX_DIR_ATTR).map(String::as_str);
+            let posix_type = posix_attr_get(&node.attrs, POSIX_DIR_ATTR);
             if posix_type == Some("symlink") {
                 node.kind = NodeKind::Symlink;
             } else if let Some(kind) = posix_type.and_then(special_kind_from_type) {
@@ -2402,26 +2461,12 @@ impl AgentFuse {
             .map_err(|error| crate_io_error(&error))?
             .into_iter()
             .any(|file| {
-                file.path == key && file.attrs.get(POSIX_DIR_ATTR).is_some_and(|v| v == "dir")
+                file.path == key && posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir")
             });
         if has_marker {
             return Ok(());
         }
-        let mut attrs = BTreeMap::new();
-        attrs.insert(POSIX_DIR_ATTR.to_string(), "dir".to_string());
-        for key in [
-            POSIX_MODE_ATTR,
-            POSIX_UID_ATTR,
-            POSIX_GID_ATTR,
-            POSIX_ATIME_ATTR,
-            POSIX_MTIME_ATTR,
-            POSIX_CTIME_ATTR,
-            POSIX_BTIME_ATTR,
-        ] {
-            if let Some(value) = node.attrs.get(key) {
-                attrs.insert(key.to_string(), value.clone());
-            }
-        }
+        let attrs = Self::preserved_dir_attrs(node);
         let mut write = WriteFile::new(key.clone(), Vec::new());
         write.attrs = attrs;
         self.volume
@@ -2452,8 +2497,8 @@ impl AgentFuse {
             POSIX_CTIME_ATTR,
             POSIX_BTIME_ATTR,
         ] {
-            if let Some(value) = node.attrs.get(key) {
-                attrs.insert(key.to_string(), value.clone());
+            if let Some(value) = posix_attr_get(&node.attrs, key) {
+                attrs.insert(key.to_string(), value.to_string());
             }
         }
         attrs
@@ -2504,8 +2549,7 @@ impl AgentFuse {
     }
 
     fn numeric_attr(node: &FuseNode, key: &str, default: u32, radix: u32) -> u32 {
-        node.attrs
-            .get(key)
+        posix_attr_get(&node.attrs, key)
             .and_then(|value| u32::from_str_radix(value, radix).ok())
             .unwrap_or(default)
     }
@@ -2518,14 +2562,14 @@ impl AgentFuse {
         let mut count = 0u32;
         for child in &children {
             let child_key = join_key(dir_key, &child.name);
-            if child_key.starts_with(ORPHAN_PREFIX) {
+            if is_orphan_key(&child_key) {
                 continue;
             }
             if child.file.is_none() && self.subtree_is_all_orphans(&child_key) {
                 continue;
             }
             let is_dir = match &child.file {
-                Some(file) => file.attrs.get(POSIX_DIR_ATTR).map(String::as_str) == Some("dir"),
+                Some(file) => posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir"),
                 None => child.descendants > 0,
             };
             if is_dir {
@@ -3069,6 +3113,14 @@ impl AgentFuse {
         std::fs::rename(&source_path, &target_path)
     }
 
+    fn refresh_native_copy_target(&mut self, target: &str, target_file: &Option<std::fs::File>) {
+        if let Some(file) = target_file {
+            if let Ok(metadata) = file.metadata() {
+                self.refresh_native_node_from_metadata(target, &metadata);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn copy_range_mixed(
         &mut self,
@@ -3186,11 +3238,15 @@ impl AgentFuse {
             // POSIX partial-progress semantics, same as the volume-to-
             // volume loop: chunks already written to the target are a
             // copied prefix the caller is entitled to — only a
-            // zero-progress failure is an error.
+            // zero-progress failure is an error (including ESTALE from a
+            // replaced pinned volume source).
             let read = match read_result {
                 Ok(read) => read,
                 Err(errno) => {
                     if copied > 0 {
+                        if target_native {
+                            self.refresh_native_copy_target(target, &target_file);
+                        }
                         return Ok(copied);
                     }
                     return Err(errno);
@@ -3201,8 +3257,7 @@ impl AgentFuse {
             }
             let write_result: std::result::Result<(), i32> = match &target_file {
                 Some(file) => file
-                    .write_at(&buffer[..read], offset_out + copied)
-                    .map(|_| ())
+                    .write_all_at(&buffer[..read], offset_out + copied)
                     .map_err(|error| errno_of(&error)),
                 None => self
                     .queue_write(
@@ -3215,6 +3270,9 @@ impl AgentFuse {
             };
             if let Err(errno) = write_result {
                 if copied > 0 {
+                    if target_native {
+                        self.refresh_native_copy_target(target, &target_file);
+                    }
                     return Ok(copied);
                 }
                 return Err(errno);
@@ -3222,11 +3280,7 @@ impl AgentFuse {
             copied += read as u64;
         }
         if target_native {
-            if let Some(file) = &target_file {
-                if let Ok(metadata) = file.metadata() {
-                    self.refresh_native_node_from_metadata(target, &metadata);
-                }
-            }
+            self.refresh_native_copy_target(target, &target_file);
         } else {
             self.flush_dirty(target)
                 .map_err(|error| crate_errno(&error))?;
@@ -3302,15 +3356,13 @@ fn decode_posix_time(value: &str) -> Option<SystemTime> {
 }
 
 fn node_time_attr(node: &FuseNode, key: &str, fallback: SystemTime) -> SystemTime {
-    node.attrs
-        .get(key)
-        .and_then(|value| decode_posix_time(value))
+    posix_attr_get(&node.attrs, key)
+        .and_then(decode_posix_time)
         .unwrap_or(fallback)
 }
 
 fn node_rdev(node: &FuseNode) -> u32 {
-    node.attrs
-        .get(POSIX_RDEV_ATTR)
+    posix_attr_get(&node.attrs, POSIX_RDEV_ATTR)
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(0)
@@ -3555,7 +3607,14 @@ impl Filesystem for AgentFuse {
                         self.refresh_native_node_from_metadata(&key, &metadata);
                     }
                     let fh = self.allocate_handle(key, flags, Some(file));
-                    reply.opened(fh, 0);
+                    // Immutable content-addressed data: a read-only open may
+                    // keep the kernel page cache instead of dropping it.
+                    let open_flags = if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                        consts::FOPEN_KEEP_CACHE
+                    } else {
+                        0
+                    };
+                    reply.opened(fh, open_flags);
                 }
                 Err(error) => reply.error(errno_of(&error)),
             }
@@ -3614,7 +3673,14 @@ impl Filesystem for AgentFuse {
                     }
                 }
                 let fh = self.allocate_handle(key, flags, None);
-                reply.opened(fh, 0);
+                // See the native-file branch: read-only opens of immutable
+                // content may keep the page cache; writable handles must not.
+                let open_flags = if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                    consts::FOPEN_KEEP_CACHE
+                } else {
+                    0
+                };
+                reply.opened(fh, open_flags);
             }
             NodeKind::Directory => reply.error(libc::EISDIR),
             NodeKind::Symlink => reply.error(libc::ELOOP),
@@ -4124,10 +4190,8 @@ impl Filesystem for AgentFuse {
                                 .is_some_and(|files| {
                                     files.iter().any(|file| {
                                         file.path == parent_key
-                                            && file
-                                                .attrs
-                                                .get(POSIX_DIR_ATTR)
-                                                .is_some_and(|v| v == "dir")
+                                            && posix_attr_get(&file.attrs, POSIX_DIR_ATTR)
+                                                == Some("dir")
                                     })
                                 });
                             let has_other_children = self
@@ -4206,10 +4270,7 @@ impl Filesystem for AgentFuse {
                     .iter()
                     .find(|file| {
                         file.path == node.key
-                            && file
-                                .attrs
-                                .get(POSIX_DIR_ATTR)
-                                .is_some_and(|value| value == "dir")
+                            && posix_attr_get(&file.attrs, POSIX_DIR_ATTR) == Some("dir")
                     })
                     .map(|file| file.object)
             });
@@ -4770,7 +4831,7 @@ impl Filesystem for AgentFuse {
             return;
         }
         let result = self.flush_dirty(&key).and_then(|_| {
-            if key.starts_with(ORPHAN_PREFIX) && !self.has_open_handles(&key) {
+            if is_orphan_key(&key) && !self.has_open_handles(&key) {
                 self.detached.remove(&key);
                 // Orphan keys are per-mount counters, so the same key can
                 // be another mount's live orphan: only delete the object
@@ -5338,7 +5399,9 @@ impl Filesystem for AgentFuse {
         };
         let key = node.key.clone();
         let node_kind = node.kind;
-        let xattr_exists = node.attrs.contains_key(&storage_key);
+        let xattr_exists = xattr_attr_get(&node.attrs, &storage_key).is_some();
+        let legacy_xattr_exists = legacy_xattr_storage_key(&storage_key)
+            .is_some_and(|legacy_key| node.attrs.contains_key(&legacy_key));
         if node_kind == NodeKind::Directory && !self.is_native_key(&key) && !key.is_empty() {
             if let Err(error) = self.ensure_implicit_directory(ino) {
                 reply.error(errno_of(&error));
@@ -5384,8 +5447,14 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENODATA);
             return;
         }
+        let encoded = hex_encode(value);
         let mut changes = BTreeMap::new();
-        changes.insert(storage_key.clone(), Some(hex_encode(value)));
+        changes.insert(storage_key.clone(), Some(encoded.clone()));
+        if legacy_xattr_exists {
+            if let Some(legacy_key) = legacy_xattr_storage_key(&storage_key) {
+                changes.insert(legacy_key, None);
+            }
+        }
         // Materialize a pending create before re-attributing it in the
         // volume (see `flush_pending_for`).
         if let Err(error) = self.flush_pending_for(&key) {
@@ -5395,17 +5464,16 @@ impl Filesystem for AgentFuse {
         // Resolved after the materializing flush: a staged create's
         // object only exists once the flush commit adopts it.
         let object = self.object_for_key(&key);
-        if let Err(error) =
-            self.volume
-                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
-        {
+        if let Err(error) = self.volume.update_file_attrs_object_qualified(
+            &self.worldline,
+            &key,
+            changes.clone(),
+            object,
+        ) {
             reply.error(crate_errno(&error));
             return;
         }
-        self.update_object_attrs(
-            &key,
-            &BTreeMap::from([(storage_key, Some(hex_encode(value)))]),
-        );
+        self.update_object_attrs(&key, &changes);
         reply.ok();
     }
 
@@ -5477,7 +5545,7 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        let Some(encoded) = node.attrs.get(&storage_key) else {
+        let Some(encoded) = xattr_attr_get(&node.attrs, &storage_key) else {
             reply.error(libc::ENODATA);
             return;
         };
@@ -5547,11 +5615,9 @@ impl Filesystem for AgentFuse {
             return;
         }
         let mut names = Vec::new();
-        for key in node.attrs.keys() {
-            if let Some(name) = key.strip_prefix(XATTR_ATTR_PREFIX) {
-                names.extend_from_slice(name.as_bytes());
-                names.push(0);
-            }
+        for name in projected_xattr_names(&node.attrs) {
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
         }
         if size == 0 {
             reply.size(names.len() as u32);
@@ -5606,12 +5672,17 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        if !node.attrs.contains_key(&storage_key) {
+        if xattr_attr_get(&node.attrs, &storage_key).is_none() {
             reply.error(libc::ENODATA);
             return;
         }
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
+        if let Some(legacy_key) = legacy_xattr_storage_key(&storage_key) {
+            if node.attrs.contains_key(&legacy_key) {
+                changes.insert(legacy_key, None);
+            }
+        }
         if let Err(error) = self.flush_pending_for(&key) {
             reply.error(crate_errno(&error));
             return;
@@ -5619,14 +5690,16 @@ impl Filesystem for AgentFuse {
         // Resolved after the materializing flush: a staged create's
         // object only exists once the flush commit adopts it.
         let object = self.object_for_key(&key);
-        if let Err(error) =
-            self.volume
-                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
-        {
+        if let Err(error) = self.volume.update_file_attrs_object_qualified(
+            &self.worldline,
+            &key,
+            changes.clone(),
+            object,
+        ) {
             reply.error(crate_errno(&error));
             return;
         }
-        self.update_object_attrs(&key, &BTreeMap::from([(storage_key, None)]));
+        self.update_object_attrs(&key, &changes);
         reply.ok();
     }
 
@@ -5980,7 +6053,7 @@ impl AgentFuse {
     // A new leaf cannot change sibling mappings. Avoid rebuilding every
     // inode for each compiler output; ambiguous projections still refresh.
     fn index_created_file(&mut self, parent: u64, key: &str) -> Result<()> {
-        if self.omitted_conflicts != 0 || key.starts_with(ORPHAN_PREFIX) {
+        if self.omitted_conflicts != 0 || is_orphan_key(key) {
             return self.refresh();
         }
         // Direct insertion is only safe into a materialized parent;
@@ -6887,7 +6960,20 @@ mod tests {
         volume
             .rename_file("main", "crash-victim", "\u{1}banyan/orphan/7")
             .unwrap();
+        volume
+            .put("main", "legacy-crash-victim", b"legacy-orphan".to_vec())
+            .unwrap();
+        volume
+            .rename_file("main", "legacy-crash-victim", "\u{1}agentfs/orphan/3")
+            .unwrap();
         assert_eq!(volume.list("main", super::ORPHAN_PREFIX).unwrap().len(), 1);
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            1
+        );
 
         let mut fs = AgentFuse::writable_snapshot(volume.clone(), "main").unwrap();
         // Construction no longer scans or deletes orphans.
@@ -6896,11 +6982,27 @@ mod tests {
             1,
             "orphan cleanup deferred past construction"
         );
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            1,
+            "legacy orphan cleanup deferred past construction"
+        );
         fs.ensure_dir_materialized(super::ROOT_INO).unwrap();
         assert_eq!(
             volume.list("main", super::ORPHAN_PREFIX).unwrap().len(),
             0,
             "orphan cleanup ran at first materialization"
+        );
+        assert_eq!(
+            volume
+                .list("main", super::LEGACY_ORPHAN_PREFIX)
+                .unwrap()
+                .len(),
+            0,
+            "legacy orphan cleanup ran at first materialization"
         );
         assert!(!fs.orphan_cleanup_pending);
     }
@@ -6926,6 +7028,76 @@ mod tests {
         let files = vec![info("a"), info("a/b")];
         let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         assert_eq!(fs.omitted_conflicts(), 1);
+    }
+
+    #[test]
+    fn legacy_posix_attrs_feed_numeric_and_directory_preservation() {
+        let mut file = info("legacydir");
+        file.attrs
+            .insert("agentfs.posix.type".to_string(), "dir".to_string());
+        file.attrs
+            .insert("agentfs.posix.mode".to_string(), "2755".to_string());
+        file.attrs
+            .insert("agentfs.posix.gid".to_string(), "1234".to_string());
+        let (nodes, _, _) = super::build_nodes(&[file], &mut super::InodeAllocator::new(), false);
+        let node = nodes
+            .iter()
+            .find(|node| node.key == "legacydir")
+            .expect("legacy directory node");
+        assert_eq!(
+            AgentFuse::numeric_attr(node, super::POSIX_MODE_ATTR, 0o755, 8),
+            0o2755
+        );
+        assert_eq!(
+            AgentFuse::numeric_attr(node, super::POSIX_GID_ATTR, 0, 10),
+            1234
+        );
+        let preserved = AgentFuse::preserved_dir_attrs(node);
+        assert_eq!(
+            preserved.get(super::POSIX_MODE_ATTR).map(String::as_str),
+            Some("2755")
+        );
+        assert_eq!(
+            preserved.get(super::POSIX_GID_ATTR).map(String::as_str),
+            Some("1234")
+        );
+    }
+
+    #[test]
+    fn legacy_xattrs_project_and_current_values_win() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "agentfs.xattr.user.legacy".to_string(),
+            super::hex_encode(b"legacy"),
+        );
+        attrs.insert(
+            "banyan.xattr.user.current".to_string(),
+            super::hex_encode(b"current"),
+        );
+        attrs.insert(
+            "agentfs.xattr.user.duplicate".to_string(),
+            super::hex_encode(b"old"),
+        );
+        attrs.insert(
+            "banyan.xattr.user.duplicate".to_string(),
+            super::hex_encode(b"new"),
+        );
+        attrs.insert("banyan.posix.type".to_string(), "file".to_string());
+
+        let legacy_encoded = super::hex_encode(b"legacy");
+        let new_encoded = super::hex_encode(b"new");
+        assert_eq!(
+            super::xattr_attr_get(&attrs, "banyan.xattr.user.legacy"),
+            Some(legacy_encoded.as_str())
+        );
+        assert_eq!(
+            super::xattr_attr_get(&attrs, "banyan.xattr.user.duplicate"),
+            Some(new_encoded.as_str())
+        );
+        assert_eq!(
+            super::projected_xattr_names(&attrs),
+            vec!["user.current", "user.duplicate", "user.legacy"]
+        );
     }
 
     #[test]

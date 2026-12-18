@@ -68,6 +68,21 @@ public struct WorldlineAttributes: Equatable, Sendable {
     }
 }
 
+extension Dictionary where Key == String, Value == String {
+    /// Reads one posix projection attribute with fallback to the pre-rename
+    /// `agentfs.posix.*` namespace. Files written by AgentFS v0.1.x releases
+    /// carry the legacy keys and namespace entries are never rewritten in
+    /// place, so both namespaces must project; writes always use the current
+    /// `banyan.posix.*` keys. Mirrors `posix_attr_get` in `src/fuse.rs`.
+    public func posixProjectedValue(_ key: String) -> String? {
+        if let value = self[key] { return value }
+        if key.hasPrefix("banyan.") {
+            return self["agentfs." + String(key.dropFirst("banyan.".count))]
+        }
+        return nil
+    }
+}
+
 /// Explicit POSIX object markers stored in Banyan file attrs.
 ///
 /// The Linux FUSE projection (`POSIX_DIR_ATTR` in `src/fuse.rs`)
@@ -82,11 +97,11 @@ public enum PosixObjectMarker {
     public static let directoryValue = "dir"
 
     public static func isDirectory(attrs: [String: String]) -> Bool {
-        attrs[typeAttributeKey] == directoryValue
+        attrs.posixProjectedValue(typeAttributeKey) == directoryValue
     }
 
     public static func isSymlink(attrs: [String: String]) -> Bool {
-        attrs[typeAttributeKey] == symlinkValue
+        attrs.posixProjectedValue(typeAttributeKey) == symlinkValue
     }
 
     public static let symlinkValue = "symlink"
@@ -115,6 +130,10 @@ public enum PosixMetadata {
 /// Linux user xattr `user.note`.
 public enum PosixXattr {
     public static let attributePrefix = "banyan.xattr."
+    /// User xattrs written by AgentFS v0.1.x releases are committed user
+    /// data in the pre-rename namespace. Projection accepts both namespaces;
+    /// writes always use the current `banyan.xattr.` keys.
+    public static let legacyAttributePrefix = "agentfs.xattr."
     public static let linuxUserNamespace = "user."
 
     public static func storageKey(forName name: String) -> String? {
@@ -122,9 +141,29 @@ public enum PosixXattr {
         return attributePrefix + linuxUserNamespace + name
     }
 
+    public static func legacyStorageKey(forName name: String) -> String? {
+        guard !name.isEmpty, !name.contains("\0") else { return nil }
+        return legacyAttributePrefix + linuxUserNamespace + name
+    }
+
+    public static func storedValue(forName name: String, in attrs: [String: String]) -> String? {
+        if let key = storageKey(forName: name), let value = attrs[key] {
+            return value
+        }
+        guard let legacyKey = legacyStorageKey(forName: name) else { return nil }
+        return attrs[legacyKey]
+    }
+
     public static func name(forStorageKey key: String) -> String? {
-        guard key.hasPrefix(attributePrefix) else { return nil }
-        let namespaced = String(key.dropFirst(attributePrefix.count))
+        let prefix: String
+        if key.hasPrefix(attributePrefix) {
+            prefix = attributePrefix
+        } else if key.hasPrefix(legacyAttributePrefix) {
+            prefix = legacyAttributePrefix
+        } else {
+            return nil
+        }
+        let namespaced = String(key.dropFirst(prefix.count))
         guard namespaced.hasPrefix(linuxUserNamespace) else { return nil }
         let name = String(namespaced.dropFirst(linuxUserNamespace.count))
         return name.isEmpty ? nil : name

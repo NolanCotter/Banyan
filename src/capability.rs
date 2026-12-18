@@ -303,6 +303,11 @@ impl<'v> ScopedVolume<'v> {
 }
 
 const TOKEN_PREFIX: &str = "banyan1";
+/// AgentFS v0.1.x tokens used this prefix. The MAC does not cover the
+/// human-readable prefix, so accepting it preserves already-issued bearer
+/// tokens without weakening token authentication; newly issued tokens always
+/// use `TOKEN_PREFIX`.
+const LEGACY_TOKEN_PREFIX: &str = "afs1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CapabilityTokenPayload {
@@ -401,7 +406,7 @@ impl Volume {
         let prefix = parts.next().unwrap_or_default();
         let payload_hex = parts.next().unwrap_or_default();
         let mac_hex = parts.next().unwrap_or_default();
-        if prefix != TOKEN_PREFIX
+        if (prefix != TOKEN_PREFIX && prefix != LEGACY_TOKEN_PREFIX)
             || parts.next().is_some()
             || payload_hex.is_empty()
             || mac_hex.is_empty()
@@ -487,6 +492,20 @@ pub(crate) fn key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("banyan external key fingerprint v1", key)
 }
 
+/// Pre-rename fingerprint domain. Key binding files written by AgentFS
+/// v0.1.x releases store fingerprints derived under this string, and those
+/// binding files are static until the next rotation — so verifications of a
+/// presented key against a stored fingerprint must accept either domain.
+/// Accepting both cannot weaken wrong-key detection: a wrong key matches
+/// neither domain-separated value.
+fn legacy_key_fingerprint(key: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("agentfs external key fingerprint v1", key)
+}
+
+pub(crate) fn key_fingerprint_matches(key: &[u8; 32], stored: &[u8; 32]) -> bool {
+    &key_fingerprint(key) == stored || &legacy_key_fingerprint(key) == stored
+}
+
 fn serialize_key_binding(binding: &KeyBinding) -> String {
     let mode = if binding.external {
         "external"
@@ -507,8 +526,12 @@ fn serialize_key_binding(binding: &KeyBinding) -> String {
 
 pub(crate) fn parse_key_binding(text: &str) -> Option<KeyBinding> {
     let mut lines = text.lines();
-    if lines.next()? != "banyan-key-binding-v1" {
-        return None;
+    // AgentFS v0.1.x wrote the same binding layout under the pre-rename
+    // header; the format version is unchanged, so accept either. New
+    // bindings are always serialized with the current header.
+    match lines.next()? {
+        "banyan-key-binding-v1" | "agentfs-key-binding-v1" => {}
+        _ => return None,
     }
     let mode = lines.next()?.strip_prefix("mode=")?;
     let external = match mode {
@@ -696,7 +719,10 @@ fn hex_decode_bytes(hex: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex_decode_bytes, parse_capability_key, serialize_capability_key};
+    use super::{
+        hex_decode_bytes, hex_encode_bytes, key_fingerprint, key_fingerprint_matches,
+        legacy_key_fingerprint, parse_capability_key, parse_key_binding, serialize_capability_key,
+    };
 
     #[test]
     fn capability_key_encoding_roundtrips_and_detects_corruption() {
@@ -718,6 +744,21 @@ mod tests {
             );
         }
         assert_eq!(parse_capability_key(&encoded[..20]), None);
+    }
+
+    #[test]
+    fn legacy_key_binding_and_fingerprint_domain_remain_accepted() {
+        let key = [9u8; 32];
+        let legacy_fingerprint = hex_encode_bytes(&legacy_key_fingerprint(&key));
+        let body = format!("agentfs-key-binding-v1\nmode=external\ncurrent={legacy_fingerprint}\n");
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(body.as_bytes());
+        let text = format!("{body}crc={:08x}\n", hasher.finalize());
+        let binding = parse_key_binding(&text).expect("legacy key binding parses");
+        assert!(binding.external);
+        assert!(key_fingerprint_matches(&key, &binding.current));
+        assert!(!key_fingerprint_matches(&[8u8; 32], &binding.current));
+        assert_ne!(key_fingerprint(&key), legacy_key_fingerprint(&key));
     }
 
     #[test]

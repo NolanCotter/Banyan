@@ -349,20 +349,29 @@ pub(crate) fn execute_wasm_transform(
 
     let mut linker = Linker::new(engine);
     if has_effects {
-        linker
-            .func_wrap("banyan", "read_file", read_file_host)
-            .map_err(|error| Error::Compute(format!("cannot register host effects: {error}")))?;
+        // AgentFS v0.1.x guests import the same host ABI from module
+        // `agentfs`. Register both module names; the ABI, allowlists and
+        // resource limits are identical either way.
+        for module in ["banyan", "agentfs"] {
+            linker
+                .func_wrap(module, "read_file", read_file_host)
+                .map_err(|error| {
+                    Error::Compute(format!("cannot register host effects: {error}"))
+                })?;
+        }
         let has_writer = ACTIVE_EFFECTS.with(|cell| {
             cell.borrow()
                 .as_ref()
                 .is_some_and(|context| context.writer.is_some())
         });
         if has_writer {
-            linker
-                .func_wrap("banyan", "write_file", write_file_host)
-                .map_err(|error| {
-                    Error::Compute(format!("cannot register host effects: {error}"))
-                })?;
+            for module in ["banyan", "agentfs"] {
+                linker
+                    .func_wrap(module, "write_file", write_file_host)
+                    .map_err(|error| {
+                        Error::Compute(format!("cannot register host effects: {error}"))
+                    })?;
+            }
         }
         let has_tx = ACTIVE_EFFECTS.with(|cell| {
             cell.borrow()
@@ -370,9 +379,11 @@ pub(crate) fn execute_wasm_transform(
                 .is_some_and(|context| context.tx.is_some())
         });
         if has_tx {
-            linker.func_wrap("banyan", "tx", tx_host).map_err(|error| {
-                Error::Compute(format!("cannot register host effects: {error}"))
-            })?;
+            for module in ["banyan", "agentfs"] {
+                linker.func_wrap(module, "tx", tx_host).map_err(|error| {
+                    Error::Compute(format!("cannot register host effects: {error}"))
+                })?;
+            }
         }
     }
     let instance = linker

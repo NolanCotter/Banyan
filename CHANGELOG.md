@@ -14,6 +14,20 @@ complete signed bundle containing the storage engine, daemon, CLI, MCP server,
 remote helpers, project modules and dashboard rather than an engine-only
 binary.
 
+The rename preserves every persistent format guarantee: volumes created by
+any AgentFS v0.1.x release open read-write under the v1 contract. The legacy
+`agentfs-volume-v1` marker, `agentfs-volume-id-v1:` identity prefix,
+`agentfs-key-binding-v1` binding header, agentfs-derived key fingerprints,
+`agentfs.posix.*` projection metadata and `agentfs.xattr.*` user extended
+attributes are all accepted on read exactly as written in the field. Volume
+markers and lineage identities are never rewritten merely because they use
+the pre-rename product name. Cross-version replication keeps the frozen
+state-digest domain and existing `.agentfs-generations` layouts; AgentFS
+capability tokens and WebAssembly host-import modules remain accepted.
+Command names, install paths and the daemon/socket layout move to `banyan`; see
+[the upgrade notes](docs/INSTALL.md#upgrading-from-worldline) before
+scripting against old paths.
+
 Highlights:
 
 - Parallel copy-on-write workspaces with writable Linux FUSE mounts, strict
@@ -25,33 +39,31 @@ Highlights:
   requested isolation cannot be enforced.
 - Much faster offline Git import and workspace session operations, plus
   write-pipeline, lazy-materialization, metadata, commit and slab-storage
-  performance improvements.
+  performance improvements. Slab-group writes overlap encode production,
+  verified plaintext survives reopen in memory, and slab files preallocate
+  extents.
+- Replication and erasure hardening: multiplexed SSH transports, lease
+  renewal anchored to the published deadline, bounded claim retries.
+- Concurrent-writer correctness: backend mutations are qualified by object
+  identity end-to-end, including pinned reads and copy source/target pairs.
+  This closes the validate-then-mutate race where a mutation validated
+  against one object generation could commit onto another; stale generations
+  reject with ESTALE instead of corrupting replacements, and byte copies
+  report POSIX-style partial progress whenever a prefix was transferred.
+- Daemon memory maintenance: graded garbage collection, malloc_trim heap
+  return and explicit history-retention pruning on the minute maintenance
+  loop, ending the unbounded RSS growth that failed endurance-soak criteria.
+  Prune watermarks anchor only to replayable checkpoints, and journal or
+  manifest cleanup both force the collector to rescan newly unpinned chunks.
 - Release packaging and verification hardening: bundle contents are hashed,
   the build manifest is signed, and publishing an engine-only artifact is
   refused unless explicitly overridden for legacy compatibility.
 - Qualification harnesses, explicit containment documentation, physical
   storage accounting, session ceilings and additional crash/fault-injection
   evidence.
-- Object-qualified operations across the FUSE mount: reads, copies and
-  compare-and-swap commits carry object identity, so concurrent replacement
-  of a source or target is reported as a stale-object conflict (ESTALE)
-  instead of silently operating on the wrong bytes. Partial copy progress
-  is reported POSIX-style whenever bytes were transferred.
-- Daemon memory maintenance: a garbage-collection loop with bounded
-  history retention. The prune watermark anchors only to usable
-  checkpoints, and manifest-only cleanup counts toward collection so
-  retained manifests cannot pin the journal forever.
-- Object-qualified operations across the FUSE mount: reads, copies and
-  compare-and-swap commits carry object identity, so concurrent replacement
-  of a source or target is reported as a stale-object conflict (ESTALE)
-  instead of silently operating on the wrong bytes. Partial copy progress
-  is reported POSIX-style whenever bytes were transferred.
-- Daemon memory maintenance: a garbage-collection loop with bounded
-  history retention. The prune watermark anchors only to usable
-  checkpoints, and manifest-only cleanup counts toward collection so
-  retained manifests cannot pin the journal forever.
-- Expanded macOS FSKit companion prototype. It is still a development
-  prototype, not a shippable Finder drive.
+- Expanded macOS FSKit companion prototype, with a Linux cross-typecheck
+  harness keeping the module honest. It is still a development prototype,
+  not a shippable Finder drive.
 - Legacy Worldline command aliases and upgrade documentation remain
   available while the new `banyan` commands are the primary interface.
 

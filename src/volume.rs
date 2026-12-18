@@ -285,8 +285,8 @@ use crate::slab::{
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
-    MergePreference, MergeReport, PhysicalUsage, PromotionReport, Provenance, QueryFilter,
-    QueryHit, RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk,
+    MergePreference, MergeReport, PhysicalUsage, PromotionReport, Provenance, PruneReport,
+    QueryFilter, QueryHit, RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk,
     ReplicationCoordinator, ReplicationFrame, ReplicationReport, StreamingWorldlineBatch,
     StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
     MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
@@ -315,6 +315,10 @@ const VOLUME_FILE: &str = "VOLUME";
 pub const REPLICATION_FENCED_FILE: &str = "replication.fenced";
 pub const VOLUME_ID_FILE: &str = "volume.id";
 const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
+/// Pre-rename identity prefix. AgentFS v0.1.x wrote volume.id under this
+/// prefix; the identity content is the same hex random in either form, and
+/// the file is never rewritten after creation, so parsing accepts both.
+const LEGACY_VOLUME_ID_PREFIX: &str = "agentfs-volume-id-v1:";
 /// Byte length of a well-formed `volume.id` file: prefix + 64 lowercase
 /// hex chars + newline, matching parse_volume_identity_bytes. The SSH
 /// publish scripts validate this length in shell, so it must track the
@@ -323,6 +327,19 @@ const VOLUME_ID_PREFIX: &str = "banyan-volume-id-v1:";
 pub const VOLUME_ID_FILE_LEN: usize = VOLUME_ID_PREFIX.len() + 64 + 1;
 const SNAPSHOT_LOCK_FILE: &str = "snapshot.lock";
 const VOLUME_MAGIC: &[u8] = b"banyan-volume-v1\n";
+/// Volume marker written by AgentFS releases (v0.1.x) before the Banyan
+/// rename. The bytes are the product identifier only — the format version
+/// is identical v1 — so both markers denote the same v1 volume format and
+/// every v1 volume in the field carries the legacy magic. The v1 read
+/// guarantee covers those volumes: opens accept either marker. New volumes
+/// are created with the current marker; existing markers are never
+/// rewritten, since older releases strict-match the legacy marker and a
+/// rewrite would needlessly cut their access to unmodified volumes.
+const LEGACY_VOLUME_MAGIC: &[u8] = b"agentfs-volume-v1\n";
+
+fn volume_marker_matches(bytes: &[u8]) -> bool {
+    bytes == VOLUME_MAGIC || bytes == LEGACY_VOLUME_MAGIC
+}
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"AFSMFST\0");
 const MANIFEST_VERSION: u64 = 2;
 
@@ -947,7 +964,9 @@ pub fn volume_identity_at(root: impl AsRef<Path>) -> Result<Option<String>> {
 
 fn parse_volume_identity_bytes(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
-    let hex = text.strip_prefix(VOLUME_ID_PREFIX)?;
+    let hex = text
+        .strip_prefix(VOLUME_ID_PREFIX)
+        .or_else(|| text.strip_prefix(LEGACY_VOLUME_ID_PREFIX))?;
     if hex.len() == 64
         && hex
             .bytes()
@@ -1224,7 +1243,13 @@ fn digest_file_map(hasher: &mut blake3::Hasher, files: &OrdMap<String, FileMeta>
 /// exact replicated state even when head file bytes happen to be equal.
 fn canonical_state_digest(state: &State) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"banyan-state-digest-v1\0");
+    // The derivation domain intentionally keeps the pre-rename product
+    // name: the digest is live-computed on both sides of every comparison
+    // (replication frames, failover health inspection), so the string is
+    // never user-visible, and rolling upgrades replicate mixed
+    // AgentFS/Banyan release pairs whose digests must agree on identical
+    // state. Same argument as the chunk encryption derivation below.
+    hasher.update(b"agentfs-state-digest-v1\0");
     digest_u64(&mut hasher, state.last_tx);
     digest_u64(&mut hasher, state.next_object);
     digest_u64(&mut hasher, state.worldlines.len() as u64);
@@ -1391,7 +1416,7 @@ impl Volume {
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let volume_file = root.join(VOLUME_FILE);
-        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+        if !volume_file.exists() || !volume_marker_matches(&std::fs::read(&volume_file)?) {
             return Err(Error::NotVolume(root.display().to_string()));
         }
 
@@ -1490,7 +1515,12 @@ impl Volume {
                 }
             };
             let key = crate::capability::read_capability_key_file(&key_path)?;
-            let fingerprint = crate::capability::key_fingerprint(&key);
+            let presented_is_current =
+                crate::capability::key_fingerprint_matches(&key, &binding.current);
+            let presented_is_previous = binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&key, &previous))
+                .unwrap_or(false);
             let mut accepted = vec![binding.current];
             if let Some(previous) = binding.previous {
                 if !accepted.contains(&previous) {
@@ -1503,14 +1533,14 @@ impl Volume {
             // the `.prev` sidecar still contains the binding's current key.
             // This prevents pointing `--key-file` directly at `.next` and
             // silently making staged material the primary encryption domain.
-            let stale_post_activation = binding.previous == Some(fingerprint)
-                && fingerprint != binding.current
+            let stale_post_activation = presented_is_previous
+                && !presented_is_current
                 && crate::capability::read_capability_key_file(&suffixed_path(&key_path, ".prev"))
                     .map(|previous_key| {
-                        crate::capability::key_fingerprint(&previous_key) == binding.current
+                        crate::capability::key_fingerprint_matches(&previous_key, &binding.current)
                     })
                     .unwrap_or(false);
-            if fingerprint != binding.current && !stale_post_activation {
+            if !presented_is_current && !stale_post_activation {
                 return Err(Error::InvalidInput(format!(
                     "external capability key `{}` does not match the current key binding for volume `{}`",
                     key_path.display(),
@@ -1536,8 +1566,11 @@ impl Volume {
                     Err(error) if !read_only => return Err(error),
                     Err(_) => continue,
                 };
-                let sidecar_fp = crate::capability::key_fingerprint(&sidecar_key);
-                if accepted.contains(&sidecar_fp) && !master_keys.contains(&sidecar_key) {
+                if accepted
+                    .iter()
+                    .any(|stored| crate::capability::key_fingerprint_matches(&sidecar_key, stored))
+                    && !master_keys.contains(&sidecar_key)
+                {
                     master_keys.push(sidecar_key);
                 }
             }
@@ -1592,7 +1625,7 @@ impl Volume {
                 Ok(key) => {
                     if let Some(binding) = key_binding.as_ref().filter(|binding| !binding.external)
                     {
-                        if crate::capability::key_fingerprint(&key) != binding.current {
+                        if !crate::capability::key_fingerprint_matches(&key, &binding.current) {
                             return Err(Error::InvalidInput(format!(
                                 "capability key `{}` does not match the volume key binding",
                                 key_path.display()
@@ -3566,6 +3599,7 @@ impl Volume {
                         let directory = file
                             .attrs
                             .get("banyan.posix.type")
+                            .or_else(|| file.attrs.get("agentfs.posix.type"))
                             .is_some_and(|v| v == "dir");
                         let prefix = format!("{}/", file.path);
                         if world.files.contains_key(&file.path)
@@ -4895,19 +4929,25 @@ impl Volume {
         // usable candidate instead.
         Ok(manifests
             .iter()
-            .filter(|(t, _)| *t <= tx)
             .rev()
+            .filter(|(t, _)| *t <= tx)
             .find(|(t, path)| usable_manifest(*t, path).is_some())
             .map(|(t, _)| *t))
     }
 
-    /// Newest checkpoint manifest transaction overall, if any. Retention
-    /// seeding uses it to checkpoint only when the head has advanced past
-    /// the newest manifest instead of rewriting an unchanged one every
-    /// maintenance interval.
+    /// Newest usable checkpoint manifest transaction overall, if any.
+    /// Retention seeding uses it to checkpoint only when the head has
+    /// advanced past the newest replayable manifest instead of rewriting an
+    /// unchanged one every maintenance interval. A corrupt newest manifest
+    /// must not suppress that re-checkpointing merely because its filename
+    /// carries the current transaction.
     pub fn newest_checkpoint_tx(&self) -> Result<Option<u64>> {
         let manifests = manifest_segments(&self.root.join("manifests"))?;
-        Ok(manifests.last().map(|(t, _)| *t))
+        Ok(manifests
+            .iter()
+            .rev()
+            .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
+            .map(|entry| entry.0))
     }
 
     /// Canonical digest of the logical namespace state replayed by this
@@ -5587,6 +5627,19 @@ impl Volume {
                 .keys()
                 .copied(),
         );
+        // Journal-resident payloads are part of stored truth too: rehash
+        // them exactly like slab entries so a corrupt or undecryptable
+        // WAL frame is reported instead of hiding until backfill. This
+        // mirrors `verify`; without it a keyless open reports a vacuous
+        // `healthy` with `chunks_checked: 0` while encrypted payloads
+        // sit invisibly in the pending index.
+        let pending: Vec<(Hash, Arc<Vec<u8>>)> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .iter()
+            .map(|(hash, payload)| (*hash, payload.bytes.clone()))
+            .collect();
         let referenced_slabs: BTreeSet<u64> =
             entries.iter().map(|(_, chunk)| chunk.slab_id).collect();
 
@@ -5749,6 +5802,17 @@ impl Volume {
             bytes_checked += bytes;
             bad_chunks += usize::from(bad);
         }
+        for (expected, stored) in &pending {
+            match decode_chunk_payload(stored, 0, 0, &enc_keys) {
+                Ok(bytes) => {
+                    bytes_checked += bytes.len() as u64;
+                    if blake3::hash(&bytes).as_bytes() != expected {
+                        bad_chunks += 1;
+                    }
+                }
+                Err(_) => bad_chunks += 1,
+            }
+        }
 
         // Capability key shape (absent is a legacy plaintext volume and
         // is not penalized in internal mode; a present key must parse —
@@ -5776,14 +5840,20 @@ impl Volume {
                     let mode_ok = std::fs::metadata(&key_path)
                         .map(|meta| meta.mode() & 0o077 == 0)
                         .unwrap_or(false);
-                    let fingerprint = crate::capability::key_fingerprint(&key);
                     let bound = crate::capability::read_key_binding(&self.root)
                         .ok()
                         .flatten()
                         .map(|binding| {
                             binding.external
-                                && (binding.current == fingerprint
-                                    || binding.previous == Some(fingerprint))
+                                && (crate::capability::key_fingerprint_matches(
+                                    &key,
+                                    &binding.current,
+                                ) || binding
+                                    .previous
+                                    .map(|previous| {
+                                        crate::capability::key_fingerprint_matches(&key, &previous)
+                                    })
+                                    .unwrap_or(false))
                         })
                         .unwrap_or(false);
                     mode_ok && bound
@@ -5829,7 +5899,7 @@ impl Volume {
 
         Ok(DoctorReport {
             healthy,
-            chunks_checked: entries.len(),
+            chunks_checked: entries.len() + pending.len(),
             bad_chunks,
             bytes_checked,
             last_tx,
@@ -5904,7 +5974,28 @@ impl Volume {
                 }
             })
             .collect();
-        results.into_iter().flatten().collect()
+        let mut bad: Vec<Hash> = results.into_iter().flatten().collect();
+        // Journal-resident payloads are stored truth exactly like slab
+        // entries; an undecryptable or hash-mismatched WAL payload is a
+        // repair target too, not an invisible pass.
+        let pending: Vec<(Hash, Arc<Vec<u8>>)> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .iter()
+            .map(|(hash, payload)| (*hash, payload.bytes.clone()))
+            .collect();
+        for (expected, stored) in &pending {
+            match decode_chunk_payload(stored, 0, 0, &enc_keys) {
+                Ok(bytes) => {
+                    if blake3::hash(&bytes).as_bytes() != expected {
+                        bad.push(*expected);
+                    }
+                }
+                Err(_) => bad.push(*expected),
+            }
+        }
+        bad
     }
 
     /// Verify every chunk in the destination volume, recopied from this
@@ -6290,7 +6381,7 @@ impl Volume {
     ) -> Result<BackupReport> {
         let source = source.as_ref();
         let volume_file = source.join(VOLUME_FILE);
-        if !volume_file.exists() || std::fs::read(&volume_file)? != VOLUME_MAGIC {
+        if !volume_file.exists() || !volume_marker_matches(&std::fs::read(&volume_file)?) {
             return Err(Error::NotVolume(source.display().to_string()));
         }
         let lock_file = OpenOptions::new()
@@ -6512,6 +6603,17 @@ impl Volume {
     /// before `tx`; head state and merges with ancestors at/after `tx` are
     /// unaffected.
     pub fn prune_journal_before(&self, tx: u64) -> Result<usize> {
+        Ok(self
+            .prune_journal_before_report(tx)?
+            .journal_segments_removed)
+    }
+
+    /// Detailed form of [`Self::prune_journal_before`]. Callers that
+    /// maintain garbage-collection skip state need the manifest count too:
+    /// deleting below-watermark manifests can unpin chunks even when no
+    /// journal segment was removable in this pass (for example while a
+    /// covered `.journal2` segment still waits on backfill).
+    pub fn prune_journal_before_report(&self, tx: u64) -> Result<PruneReport> {
         self.ensure_writable()?;
         if self
             .replication_coordinator
@@ -6529,7 +6631,12 @@ impl Volume {
             // The checkpoint precondition guards watermark advancement:
             // replay at the watermark needs a manifest at or after it.
             let manifests = manifest_segments(&self.root.join("manifests"))?;
-            let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
+            let newest_manifest_tx = manifests
+                .iter()
+                .rev()
+                .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
+                .map(|entry| entry.0)
+                .unwrap_or(0);
             if newest_manifest_tx < tx {
                 return Err(Error::InvalidInput(format!(
                     "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
@@ -6622,6 +6729,7 @@ impl Volume {
         // snapshot in the collector's live set forever. Removal happens
         // only after the watermark is durable, so a crash can only
         // over-retain, never corrupt.
+        let mut manifests_removed = 0usize;
         {
             let mut below: Vec<(u64, PathBuf)> = manifest_segments(&self.root.join("manifests"))?
                 .into_iter()
@@ -6631,14 +6739,11 @@ impl Volume {
             if below.len() > 1 {
                 for (_, path) in below.iter().take(below.len() - 1) {
                     std::fs::remove_file(path)?;
-                    // Manifest removal unpins exactly like segment
-                    // removal — the collector treats every retained
-                    // manifest's namespace as live — so it counts toward
-                    // the returned total: callers key their
-                    // collection-forcing on whether this prune unpinned
-                    // anything, and a manifest-only cleanup must not
-                    // report zero.
-                    removed += 1;
+                    // Manifest removal unpins chunks just like segment
+                    // removal, but report it separately: the legacy wrapper
+                    // contract remains a journal-segment count while the
+                    // daemon uses the detailed report to force collection.
+                    manifests_removed += 1;
                 }
                 sync_directory(&self.root.join("manifests"))?;
             }
@@ -6646,7 +6751,11 @@ impl Volume {
         // Retained history changed under the same head tx: drop the cached
         // ancestry index so the next merge rebuilds from retained segments.
         *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
-        Ok(removed)
+        Ok(PruneReport {
+            journal_segments_removed: removed,
+            manifests_removed,
+            watermark: effective_watermark,
+        })
     }
 
     /// Repair rebuildable/derived state that `doctor` reports as damaged.
@@ -7433,7 +7542,9 @@ impl Volume {
         // Remove that artifact instead of bricking a later retry. Once the
         // binding names a staged key, the file is load-bearing and mismatch
         // remains fail-closed.
-        if path_present(&next_path)? && binding.current == main_fp && binding.previous.is_none() {
+        let main_is_bound_current =
+            crate::capability::key_fingerprint_matches(&main_key, &binding.current);
+        if path_present(&next_path)? && main_is_bound_current && binding.previous.is_none() {
             std::fs::remove_file(&next_path)?;
             sync_key_parent(&key_path)?;
         }
@@ -7459,22 +7570,29 @@ impl Volume {
         // (`.prev` without `.next`) resumes with the already active main key.
         let (next_bytes, preactivation) = if next_exists {
             let staged = crate::capability::read_capability_key_file(&next_path)?;
-            let staged_fp = crate::capability::key_fingerprint(&staged);
-            if binding.current != main_fp || binding.previous != Some(staged_fp) {
+            let staged_matches_bound_previous = binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&staged, &previous))
+                .unwrap_or(false);
+            if !main_is_bound_current || !staged_matches_bound_previous {
                 return Err(Error::InvalidInput(
                     "interrupted external-key rotation has inconsistent key metadata; restore the key sidecars or key.meta before retrying".into(),
                 ));
             }
             (staged, true)
         } else if prev_exists {
-            let old_fp = if binding.current == main_fp {
+            let old_fp = if main_is_bound_current {
                 binding.previous.ok_or_else(|| {
                     Error::InvalidInput(
                         "interrupted external-key rotation is missing its previous-key fingerprint"
                             .into(),
                     )
                 })?
-            } else if binding.previous == Some(main_fp) {
+            } else if binding
+                .previous
+                .map(|previous| crate::capability::key_fingerprint_matches(&main_key, &previous))
+                .unwrap_or(false)
+            {
                 // Crash after activating the new main key but before updating
                 // key.meta: the old current fingerprint names the previous key.
                 binding.current
@@ -7493,7 +7611,7 @@ impl Volume {
             )?;
             (main_key, false)
         } else {
-            if binding.current != main_fp {
+            if !main_is_bound_current {
                 return Err(Error::InvalidInput(
                     "external key file does not match the volume key binding".into(),
                 ));
@@ -11676,11 +11794,11 @@ mod tests {
             .delete_batch("main", &["file".to_string()])
             .expect("delete file");
         let stale = volume
-            .read_range_object_qualified("main", "file", 0, 5, replacement)
-            .expect_err("pinned read of a vacated path must fail");
+            .read_range_object_qualified("main", "file", 0, 5, object)
+            .expect_err("read pinned to a vacated path must fail");
         assert!(
-            matches!(stale, Error::StaleObject { actual: None, .. }),
-            "vacated pinned read reports StaleObject, not FileNotFound: {stale:?}"
+            matches!(stale, Error::StaleObject { expected: seen, actual: None, .. } if seen == object),
+            "vacated pinned read reports StaleObject with no actual: {stale:?}"
         );
         let stale = volume
             .truncate_file_object_qualified(
