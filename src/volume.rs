@@ -5627,6 +5627,19 @@ impl Volume {
                 .keys()
                 .copied(),
         );
+        // Journal-resident payloads are part of stored truth too: rehash
+        // them exactly like slab entries so a corrupt or undecryptable
+        // WAL frame is reported instead of hiding until backfill. This
+        // mirrors `verify`; without it a keyless open reports a vacuous
+        // `healthy` with `chunks_checked: 0` while encrypted payloads
+        // sit invisibly in the pending index.
+        let pending: Vec<(Hash, Arc<Vec<u8>>)> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .iter()
+            .map(|(hash, payload)| (*hash, payload.bytes.clone()))
+            .collect();
         let referenced_slabs: BTreeSet<u64> =
             entries.iter().map(|(_, chunk)| chunk.slab_id).collect();
 
@@ -5789,6 +5802,17 @@ impl Volume {
             bytes_checked += bytes;
             bad_chunks += usize::from(bad);
         }
+        for (expected, stored) in &pending {
+            match decode_chunk_payload(stored, 0, 0, &enc_keys) {
+                Ok(bytes) => {
+                    bytes_checked += bytes.len() as u64;
+                    if blake3::hash(&bytes).as_bytes() != expected {
+                        bad_chunks += 1;
+                    }
+                }
+                Err(_) => bad_chunks += 1,
+            }
+        }
 
         // Capability key shape (absent is a legacy plaintext volume and
         // is not penalized in internal mode; a present key must parse —
@@ -5875,7 +5899,7 @@ impl Volume {
 
         Ok(DoctorReport {
             healthy,
-            chunks_checked: entries.len(),
+            chunks_checked: entries.len() + pending.len(),
             bad_chunks,
             bytes_checked,
             last_tx,
@@ -5950,7 +5974,28 @@ impl Volume {
                 }
             })
             .collect();
-        results.into_iter().flatten().collect()
+        let mut bad: Vec<Hash> = results.into_iter().flatten().collect();
+        // Journal-resident payloads are stored truth exactly like slab
+        // entries; an undecryptable or hash-mismatched WAL payload is a
+        // repair target too, not an invisible pass.
+        let pending: Vec<(Hash, Arc<Vec<u8>>)> = self
+            .pending_payloads
+            .read()
+            .expect("pending lock poisoned")
+            .iter()
+            .map(|(hash, payload)| (*hash, payload.bytes.clone()))
+            .collect();
+        for (expected, stored) in &pending {
+            match decode_chunk_payload(stored, 0, 0, &enc_keys) {
+                Ok(bytes) => {
+                    if blake3::hash(&bytes).as_bytes() != expected {
+                        bad.push(*expected);
+                    }
+                }
+                Err(_) => bad.push(*expected),
+            }
+        }
+        bad
     }
 
     /// Verify every chunk in the destination volume, recopied from this
