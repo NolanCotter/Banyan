@@ -207,6 +207,10 @@ impl PendingNamespace {
 struct DirtyFile {
     writes: VecDeque<DirtyWrite>,
     bytes: usize,
+    /// Object identity the staged writes were validated against, captured
+    /// at first staging. Flushes compare-and-swap against it: bytes belong
+    /// to the generation that wrote them, never to a replacement object.
+    object: Option<u64>,
     /// Staged CREATE/O_TRUNC namespace mutation awaiting its merged
     /// durable commit (see `PendingNamespace`). Present even when
     /// `writes` is empty, which is why this entry can be the only
@@ -217,6 +221,13 @@ struct DirtyFile {
 #[derive(Debug)]
 struct OpenHandle {
     key: String,
+    /// Object identity the handle was opened on, captured at allocation.
+    /// Writes through the handle are compare-and-swap qualified against it:
+    /// an unlink+recreate at the same path (visible only from another
+    /// writer -- this daemon retargets its own unlinks to orphan keys)
+    /// then rejects with ESTALE instead of silently mutating the
+    /// replacement object.
+    object: Option<u64>,
     readable: bool,
     writable: bool,
     /// Host file backing a native-cache open. Native-cache files are
@@ -1226,9 +1237,11 @@ impl AgentFuse {
         let fh = self.next_fh;
         self.next_fh += 1;
         let access = flags & libc::O_ACCMODE;
+        let object = self.object_for_key(&key);
         self.handles.insert(
             fh,
             OpenHandle {
+                object,
                 key,
                 readable: access != libc::O_WRONLY,
                 writable: access != libc::O_RDONLY,
@@ -1243,6 +1256,27 @@ impl AgentFuse {
             .get(&fh)
             .map(|handle| handle.key.clone())
             .or_else(|| self.node(ino).map(|node| node.key.clone()))
+    }
+
+    /// Object identity bound to the handle at open time, falling back to
+    /// the inode's object when the kernel addresses an operation by ino
+    /// without a file handle. `None` means the object was not committed
+    /// yet at open time (a staged create), which the create-side
+    /// no-overwrite work covers separately.
+    fn handle_object(&self, ino: u64, fh: u64) -> Option<u64> {
+        // A handle taken on a staged create predates the commit that
+        // materializes the object; once committed, the table object for
+        // the handle's key is the object the create produced, so the
+        // fallback is exact for that case.
+        let bound = self
+            .handles
+            .get(&fh)
+            .and_then(|handle| handle.object.or_else(|| self.object_for_key(&handle.key)));
+        bound.or_else(|| {
+            self.node(ino)
+                .map(|node| node.object)
+                .filter(|object| *object != 0)
+        })
     }
 
     fn handle_readable(&self, fh: u64) -> bool {
@@ -1377,8 +1411,12 @@ impl AgentFuse {
     /// first (unless `staged_truncate_clean`), so no queued write can
     /// be reordered behind the truncate.
     fn stage_pending_truncate(&mut self, key: &str) {
-        self.dirty.entry(key.to_string()).or_default().pending =
-            Some(PendingNamespace::TruncateZero);
+        let object = self.object_for_key(key);
+        let dirty = self.dirty.entry(key.to_string()).or_default();
+        if dirty.object.is_none() {
+            dirty.object = object;
+        }
+        dirty.pending = Some(PendingNamespace::TruncateZero);
         let modified_tx = self
             .node_index_for_key(key)
             .map(|index| self.nodes[index].modified_tx)
@@ -1420,6 +1458,14 @@ impl AgentFuse {
             node.object = file.object;
             (node.ino, 0)
         };
+        // Handles opened while the create was still staged carry no object;
+        // adopt the committed identity so their writes compare-and-swap
+        // against the object this create actually produced.
+        for handle in self.handles.values_mut() {
+            if handle.key == key && handle.object.is_none() {
+                handle.object = Some(file.object);
+            }
+        }
         self.inodes.object_inodes.insert(file.object, ino);
         let linkable = matches!(self.nodes[index].kind, NodeKind::File | NodeKind::Fifo);
         self.reindex_replaced_node(index, key, ino, old_object, linkable);
@@ -1461,6 +1507,33 @@ impl AgentFuse {
     }
 
     fn read_with_dirty(&self, key: &str, offset: u64, len: u64, size: u64) -> Result<Vec<u8>> {
+        self.read_with_dirty_inner(key, offset, len, size, None)
+    }
+
+    /// Read with the dirty overlay, validating the committed content
+    /// against a pinned object identity: each chunk of a handle-based copy
+    /// either belongs to the object the copy validated at start or the
+    /// read fails ESTALE, so a mid-copy replacement aborts instead of
+    /// silently contributing replacement bytes.
+    fn read_with_dirty_qualified(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        size: u64,
+        expected: u64,
+    ) -> Result<Vec<u8>> {
+        self.read_with_dirty_inner(key, offset, len, size, Some(expected))
+    }
+
+    fn read_with_dirty_inner(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        size: u64,
+        expected: Option<u64>,
+    ) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -1475,8 +1548,18 @@ impl AgentFuse {
         let mut output = if committed_len == 0 {
             Vec::new()
         } else {
-            self.volume
-                .read_range(&self.worldline, key, offset, committed_len)?
+            match expected {
+                Some(expected) => self.volume.read_range_object_qualified(
+                    &self.worldline,
+                    key,
+                    offset,
+                    committed_len,
+                    expected,
+                )?,
+                None => self
+                    .volume
+                    .read_range(&self.worldline, key, offset, committed_len)?,
+            }
         };
         output.resize(len as usize, 0);
         if self.dirty.is_empty() {
@@ -1512,7 +1595,18 @@ impl AgentFuse {
         Ok(output)
     }
 
-    fn queue_write(&mut self, key: String, offset: u64, data: &[u8]) -> Result<()> {
+    /// Queue a write for the volume writeback path. `expected` is the
+    /// object identity the caller validated (from the open handle or the
+    /// inode); commits are compare-and-swap qualified against it so a
+    /// cross-writer unlink+recreate rejects with ESTALE instead of landing
+    /// the bytes on the replacement object.
+    fn queue_write(
+        &mut self,
+        key: String,
+        offset: u64,
+        data: &[u8],
+        expected: Option<u64>,
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -1543,15 +1637,31 @@ impl AgentFuse {
             // pending entry is consumed only once the commit lands, so
             // a failed write leaves it staged for the retry.
             let pending = self.dirty.get(&key).and_then(|dirty| dirty.pending.clone());
-            let tx = match &pending {
-                Some(pending) => self.volume.write_range_fresh(
+            let tx = match (&pending, expected) {
+                (Some(pending), Some(expected)) => self.volume.write_range_fresh_object_qualified(
+                    &self.worldline,
+                    &key,
+                    offset,
+                    data,
+                    pending.fresh_attrs(),
+                    expected,
+                )?,
+                (Some(pending), None) => self.volume.write_range_fresh(
                     &self.worldline,
                     &key,
                     offset,
                     data,
                     pending.fresh_attrs(),
                 )?,
-                None => self
+                (None, Some(expected)) => self.volume.write_range_object_qualified(
+                    &self.worldline,
+                    &key,
+                    offset,
+                    data,
+                    Default::default(),
+                    expected,
+                )?,
+                (None, None) => self
                     .volume
                     .write_range(&self.worldline, &key, offset, data)?,
             };
@@ -1580,7 +1690,22 @@ impl AgentFuse {
             self.update_object_nodes(&key, size, tx);
             return Ok(());
         }
+        // Cross-generation guard: a dirty entry carries the object identity
+        // of the generation its writes were validated against. Writes bound
+        // to a different generation (visible only with a second writer) must
+        // not merge -- flush the elder generation first so its commit is
+        // adjudicated by its own compare-and-swap.
+        if self
+            .dirty
+            .get(&key)
+            .is_some_and(|dirty| dirty.object.is_some() && dirty.object != expected)
+        {
+            self.flush_dirty(&key)?;
+        }
         let dirty = self.dirty.entry(key.clone()).or_default();
+        if dirty.object.is_none() {
+            dirty.object = expected;
+        }
         dirty.bytes += data.len();
         dirty.writes.push_back(DirtyWrite {
             offset,
@@ -1597,9 +1722,13 @@ impl AgentFuse {
     }
 
     /// Object identity for `key`, if a node for it currently exists.
+    /// Zero is the unset sentinel for staged creates awaiting their first
+    /// commit and is reported as no identity: an expectation of zero could
+    /// never match any real object (ids allocate from 1).
     fn object_for_key(&self, key: &str) -> Option<u64> {
         self.node_index_for_key(key)
             .map(|index| self.nodes[index].object)
+            .filter(|object| *object != 0)
     }
 
     /// Indices of every node sharing the object behind `key`
@@ -1644,6 +1773,19 @@ impl AgentFuse {
     /// (hard links have distinct paths but one object), so a write or
     /// truncate performed through one link is immediately visible through
     /// all of them instead of leaving sibling nodes with stale sizes.
+    /// Build a compare-and-swap expectation binding the object identity this
+    /// daemon validated for `key`. Because object identity is stable for the
+    /// life of a namespace entry, the inode-table object is correct for the
+    /// entry's whole life; it only mismatches after unlink+recreate, which is
+    /// exactly the race the volume must reject.
+    fn expectation(&self, key: &str, object: u64) -> crate::types::ObjectExpectation {
+        crate::types::ObjectExpectation {
+            worldline: self.worldline.clone(),
+            path: key.to_string(),
+            object,
+        }
+    }
+
     fn update_object_nodes(&mut self, key: &str, size: u64, modified_tx: u64) {
         let now = SystemTime::now();
         let encoded = encode_posix_time(now);
@@ -1762,11 +1904,12 @@ impl AgentFuse {
                     }
                 }
                 Some(PendingNamespace::TruncateZero) => {
-                    match self.volume.truncate_file_with_options(
+                    match self.volume.truncate_file_object_qualified(
                         &self.worldline,
                         key,
                         0,
                         Default::default(),
+                        dirty.object,
                     ) {
                         Ok(tx) => {
                             modified_tx = tx;
@@ -1788,22 +1931,52 @@ impl AgentFuse {
             let len = write.data.len();
             logical_size = logical_size.max(write.end());
             let result = if first_write {
-                match &pending {
-                    Some(pending) => self.volume.write_range_fresh(
+                match (&pending, dirty.object) {
+                    (Some(pending), Some(object)) => {
+                        self.volume.write_range_fresh_object_qualified(
+                            &self.worldline,
+                            key,
+                            write.offset,
+                            &write.data,
+                            pending.fresh_attrs(),
+                            object,
+                        )
+                    }
+                    (Some(pending), None) => self.volume.write_range_fresh(
                         &self.worldline,
                         key,
                         write.offset,
                         &write.data,
                         pending.fresh_attrs(),
                     ),
-                    None => {
+                    (None, Some(object)) => self.volume.write_range_object_qualified(
+                        &self.worldline,
+                        key,
+                        write.offset,
+                        &write.data,
+                        Default::default(),
+                        object,
+                    ),
+                    (None, None) => {
                         self.volume
                             .write_range(&self.worldline, key, write.offset, &write.data)
                     }
                 }
             } else {
-                self.volume
-                    .write_range(&self.worldline, key, write.offset, &write.data)
+                match dirty.object {
+                    Some(object) => self.volume.write_range_object_qualified(
+                        &self.worldline,
+                        key,
+                        write.offset,
+                        &write.data,
+                        Default::default(),
+                        object,
+                    ),
+                    None => {
+                        self.volume
+                            .write_range(&self.worldline, key, write.offset, &write.data)
+                    }
+                }
             };
             match result {
                 Ok(tx) => {
@@ -1815,6 +1988,9 @@ impl AgentFuse {
                         pending = None;
                         if was_create {
                             self.adopt_committed_object(key);
+                            // The create's object now exists; later writes in
+                            // this same flush compare-and-swap against it.
+                            dirty.object = self.object_for_key(key);
                         }
                     }
                     first_write = false;
@@ -1833,13 +2009,32 @@ impl AgentFuse {
     }
 
     /// Zero-fill a logical range in 1 MiB write_range commits (zero chunks
-    /// deduplicate, so punched/zeroed ranges stay cheap).
-    fn zero_range(&mut self, key: &str, offset: u64, len: u64) -> Result<()> {
+    /// deduplicate, so punched/zeroed ranges stay cheap). Commits are
+    /// compare-and-swap qualified against the caller-validated object.
+    fn zero_range(
+        &mut self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        expected: Option<u64>,
+    ) -> Result<()> {
         let mut written = 0u64;
         while written < len {
             let chunk = (len - written).min(1024 * 1024) as usize;
-            self.volume
-                .write_range(&self.worldline, key, offset + written, &vec![0u8; chunk])?;
+            let data = vec![0u8; chunk];
+            let _tx = match expected {
+                Some(object) => self.volume.write_range_object_qualified(
+                    &self.worldline,
+                    key,
+                    offset + written,
+                    &data,
+                    Default::default(),
+                    object,
+                )?,
+                None => self
+                    .volume
+                    .write_range(&self.worldline, key, offset + written, &data)?,
+            };
             written += chunk as u64;
         }
         Ok(())
@@ -2067,12 +2262,19 @@ impl AgentFuse {
             reply.error(libc::EXDEV);
             return;
         }
-        if self.flush_dirty_prefix(&source_key).is_err()
-            || self.flush_dirty_prefix(&target_key).is_err()
-        {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty_prefix(&source_key) {
+            reply.error(crate_errno(&error));
             return;
         }
+        if let Err(error) = self.flush_dirty_prefix(&target_key) {
+            reply.error(crate_errno(&error));
+            return;
+        }
+        // Staged creates materialized by the flushes above adopt their
+        // committed objects; resolve both identities now so a cross-writer
+        // replace landing between flush and exchange is rejected.
+        let source_object = self.object_for_key(&source_key);
+        let target_object = self.object_for_key(&target_key);
         // Subtree inode bookkeeping below needs every descendant
         // materialized, not just the placeholder roots.
         if self.materialize_subtree(source_ino).is_err()
@@ -2106,24 +2308,29 @@ impl AgentFuse {
             };
             self.record_inode_override(new_key, ino, &mut recorded_overrides);
         }
-        match self
-            .volume
-            .exchange_prefixes(&self.worldline, &source_key, &target_key)
-        {
+        let mut expectations = Vec::new();
+        if let Some(object) = source_object {
+            expectations.push(self.expectation(&source_key, object));
+        }
+        if let Some(object) = target_object {
+            expectations.push(self.expectation(&target_key, object));
+        }
+        match self.volume.exchange_prefixes_object_qualified(
+            &self.worldline,
+            &source_key,
+            &target_key,
+            &expectations,
+        ) {
             Ok(_) => {
                 self.swap_handle_prefixes(&source_key, &target_key);
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
             Err(error) => {
                 self.rollback_inode_overrides(&recorded_overrides);
-                match error {
-                    crate::Error::ReadOnly => reply.error(libc::EROFS),
-                    crate::Error::FileNotFound(_, _) => reply.error(libc::ENOENT),
-                    _ => reply.error(libc::EIO),
-                }
+                reply.error(crate_errno(&error))
             }
         }
     }
@@ -2862,6 +3069,7 @@ impl AgentFuse {
         std::fs::rename(&source_path, &target_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_range_mixed(
         &mut self,
         source: &str,
@@ -2869,13 +3077,31 @@ impl AgentFuse {
         offset_in: u64,
         offset_out: u64,
         len: u64,
+        ino_in: u64,
+        fh_in: u64,
+        ino_out: u64,
+        fh_out: u64,
     ) -> std::result::Result<u64, i32> {
         let source_native = self.is_native_key(source);
         let target_native = self.is_native_key(target);
+        let mut source_bound: Option<u64> = None;
         let source_path = if source_native {
             self.cache_path(source).ok_or(libc::ENOENT)?
         } else {
-            self.flush_dirty(source).map_err(|_| libc::EIO)?;
+            self.flush_dirty(source)
+                .map_err(|error| crate_errno(&error))?;
+            // Byte copies pin the source object for the whole loop: the
+            // up-front comparison rejects a handle whose path was already
+            // replaced, and every chunk read below is object-qualified so
+            // a mid-copy replacement aborts ESTALE instead of silently
+            // copying the replacement's bytes through the open handle.
+            let bound = self.handle_object(ino_in, fh_in);
+            if let Some(bound) = bound {
+                if self.object_for_key(source) != Some(bound) {
+                    return Err(libc::ESTALE);
+                }
+            }
+            source_bound = bound;
             PathBuf::new()
         };
         let source_file = if source_native {
@@ -2893,7 +3119,8 @@ impl AgentFuse {
         let target_path = if target_native {
             self.cache_path(target).ok_or(libc::ENOENT)?
         } else {
-            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+            self.flush_dirty(target)
+                .map_err(|error| crate_errno(&error))?;
             PathBuf::new()
         };
         let target_file = if target_native {
@@ -2905,6 +3132,15 @@ impl AgentFuse {
             )
         } else {
             None
+        };
+        // A volume target opened on a staged create only binds its object
+        // when the flush above commits the create; resolve afterwards so
+        // the queued copy compare-and-swaps against the identity it
+        // actually lands on (same shape as the volume-to-volume path).
+        let target_object = if target_native {
+            None
+        } else {
+            self.handle_object(ino_out, fh_out)
         };
         let mut copied = 0u64;
         while copied < len {
@@ -2919,30 +3155,69 @@ impl AgentFuse {
             }
             let want = (len - copied).min(1024 * 1024).min(avail) as usize;
             let mut buffer = vec![0u8; want];
-            let read = match &source_file {
+            let read_result: std::result::Result<usize, i32> = match &source_file {
                 Some(file) => file
                     .read_at(&mut buffer, offset_in + copied)
-                    .map_err(|error| errno_of(&error))?,
+                    .map_err(|error| errno_of(&error)),
                 None => {
-                    let data = self
-                        .read_with_dirty(source, offset_in + copied, want as u64, source_committed)
-                        .map_err(|_| libc::EIO)?;
-                    buffer[..data.len()].copy_from_slice(&data);
-                    data.len()
+                    let data_result = match source_bound {
+                        Some(bound) => self.read_with_dirty_qualified(
+                            source,
+                            offset_in + copied,
+                            want as u64,
+                            source_committed,
+                            bound,
+                        ),
+                        None => self.read_with_dirty(
+                            source,
+                            offset_in + copied,
+                            want as u64,
+                            source_committed,
+                        ),
+                    };
+                    data_result
+                        .map(|data| {
+                            buffer[..data.len()].copy_from_slice(&data);
+                            data.len()
+                        })
+                        .map_err(|error| crate_errno(&error))
+                }
+            };
+            // POSIX partial-progress semantics, same as the volume-to-
+            // volume loop: chunks already written to the target are a
+            // copied prefix the caller is entitled to — only a
+            // zero-progress failure is an error.
+            let read = match read_result {
+                Ok(read) => read,
+                Err(errno) => {
+                    if copied > 0 {
+                        return Ok(copied);
+                    }
+                    return Err(errno);
                 }
             };
             if read == 0 {
                 break;
             }
-            match &target_file {
-                Some(file) => {
-                    file.write_at(&buffer[..read], offset_out + copied)
-                        .map_err(|error| errno_of(&error))?;
+            let write_result: std::result::Result<(), i32> = match &target_file {
+                Some(file) => file
+                    .write_at(&buffer[..read], offset_out + copied)
+                    .map(|_| ())
+                    .map_err(|error| errno_of(&error)),
+                None => self
+                    .queue_write(
+                        target.to_string(),
+                        offset_out + copied,
+                        &buffer[..read],
+                        target_object,
+                    )
+                    .map_err(|error| crate_errno(&error)),
+            };
+            if let Err(errno) = write_result {
+                if copied > 0 {
+                    return Ok(copied);
                 }
-                None => {
-                    self.queue_write(target.to_string(), offset_out + copied, &buffer[..read])
-                        .map_err(|_| libc::EIO)?;
-                }
+                return Err(errno);
             }
             copied += read as u64;
         }
@@ -2953,7 +3228,8 @@ impl AgentFuse {
                 }
             }
         } else {
-            self.flush_dirty(target).map_err(|_| libc::EIO)?;
+            self.flush_dirty(target)
+                .map_err(|error| crate_errno(&error))?;
         }
         Ok(copied)
     }
@@ -2968,6 +3244,10 @@ fn crate_errno(error: &crate::Error) -> i32 {
         crate::Error::BranchPolicy(_, _, errno) => *errno,
         crate::Error::ReadOnly => libc::EROFS,
         crate::Error::FileNotFound(_, _) => libc::ENOENT,
+        // Compare-and-swap rejection: the object the caller validated was
+        // swapped before the mutation committed -- exactly the POSIX
+        // "stale file handle" semantic.
+        crate::Error::StaleObject { .. } => libc::ESTALE,
         crate::Error::Io(io) => errno_of(io),
         _ => libc::EIO,
     }
@@ -3293,11 +3573,11 @@ impl Filesystem for AgentFuse {
                         // truncate is already staged cleanly (the kernel
                         // sends SETATTR(size=0) before OPEN for O_TRUNC),
                         // which must not be committed early here.
-                        if !self.staged_truncate_clean(&key)
-                            && self.flush_object_dirty(&key).is_err()
-                        {
-                            reply.error(libc::EIO);
-                            return;
+                        if !self.staged_truncate_clean(&key) {
+                            if let Err(error) = self.flush_object_dirty(&key) {
+                                reply.error(crate_errno(&error));
+                                return;
+                            }
                         }
                         // Stage the truncate instead of committing it now:
                         // it merges into this handle's first writeback flush
@@ -3310,19 +3590,23 @@ impl Filesystem for AgentFuse {
                         // Admission-limited branches truncate
                         // synchronously: policy failures surface at the
                         // operation that causes them.
-                        if self.flush_object_dirty(&key).is_err() {
-                            reply.error(libc::EIO);
+                        if let Err(error) = self.flush_object_dirty(&key) {
+                            reply.error(crate_errno(&error));
                             return;
                         }
-                        let tx = match self.volume.truncate_file_with_options(
+                        // The flush materializes staged creates and adopts
+                        // their objects; resolve the identity afterwards.
+                        let object = self.object_for_key(&key);
+                        let tx = match self.volume.truncate_file_object_qualified(
                             &self.worldline,
                             &key,
                             0,
                             Default::default(),
+                            object,
                         ) {
                             Ok(tx) => tx,
-                            Err(_) => {
-                                reply.error(libc::EIO);
+                            Err(error) => {
+                                reply.error(crate_errno(&error));
                                 return;
                             }
                         };
@@ -3369,7 +3653,7 @@ impl Filesystem for AgentFuse {
             .read_range(&self.worldline, &node.key, 0, node.size)
         {
             Ok(target) => reply.data(&target),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -3555,28 +3839,32 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EROFS);
                     return;
                 }
-                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
-                    return;
+                if !self.staged_truncate_clean(&key) {
+                    if let Err(error) = self.flush_object_dirty(&key) {
+                        reply.error(crate_errno(&error));
+                        return;
+                    }
                 }
                 self.stage_pending_truncate(&key);
             } else {
-                if self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
+                if let Err(error) = self.flush_object_dirty(&key) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
-                let tx = match self.volume.truncate_file_with_options(
+                // The flushes above materialize staged creates and adopt
+                // their committed objects; resolve the identity now so a
+                // cross-writer replacement after the flush is rejected.
+                let object = self.object_for_key(&key);
+                let tx = match self.volume.truncate_file_object_qualified(
                     &self.worldline,
                     &key,
                     size,
                     Default::default(),
+                    object,
                 ) {
                     Ok(tx) => tx,
                     Err(error) => {
-                        reply.error(match error {
-                            crate::Error::FileNotFound(_, _) => libc::ENOENT,
-                            _ => libc::EIO,
-                        });
+                        reply.error(crate_errno(&error));
                         return;
                     }
                 };
@@ -3602,16 +3890,20 @@ impl Filesystem for AgentFuse {
             // A pending create has no volume file to re-attribute yet;
             // materialize it (with any queued writes) before applying
             // the attr change to the committed object.
-            if self.flush_pending_for(&key).is_err() {
-                reply.error(libc::EIO);
+            if let Err(error) = self.flush_pending_for(&key) {
+                reply.error(crate_errno(&error));
                 return;
             }
-            if self
-                .volume
-                .update_file_attrs(&self.worldline, &key, changes.clone())
-                .is_err()
-            {
-                reply.error(libc::EIO);
+            // Resolved after the materializing flush: a staged create's
+            // object only exists once the flush commit adopts it.
+            let object = self.object_for_key(&key);
+            if let Err(error) = self.volume.update_file_attrs_object_qualified(
+                &self.worldline,
+                &key,
+                changes.clone(),
+                object,
+            ) {
+                reply.error(crate_errno(&error));
                 return;
             }
             self.update_object_attrs(&key, &changes);
@@ -3736,6 +4028,7 @@ impl Filesystem for AgentFuse {
             return;
         }
         let key = node.key.clone();
+        let expected_object = (node.object != 0).then_some(node.object);
         let parent_key = self.node(parent).map(|n| n.key.clone());
         let preserved_parent = self.node(parent).and_then(|n| {
             (n.kind == NodeKind::Directory && !n.key.is_empty())
@@ -3773,10 +4066,17 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        if self.flush_dirty(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
+        // A pending create adopts its object during the flush; re-resolve so
+        // the qualification binds the object the mutation will actually see.
+        let expected_object = self
+            .node_index_for_key(&key)
+            .map(|index| self.nodes[index].object)
+            .filter(|object| *object != 0)
+            .or(expected_object);
         if let Some(attrs) = preserved_parent.clone() {
             if let Err(error) = self.ensure_implicit_directory(parent) {
                 reply.error(errno_of(&error));
@@ -3787,15 +4087,28 @@ impl Filesystem for AgentFuse {
         }
         let result = if self.has_open_handles(&key) {
             let orphan = self.allocate_orphan_key();
+            let expectations: Vec<_> = expected_object
+                .map(|object| self.expectation(&key, object))
+                .into_iter()
+                .collect();
             self.volume
-                .rename_file(&self.worldline, &key, &orphan)
+                .rename_file_object_qualified(&self.worldline, &key, &orphan, &expectations)
                 .map(|_| {
                     self.retarget_open_handles(&key, &orphan);
                     self.detached.insert(orphan, ino);
                 })
         } else {
+            let expectations: Vec<_> = expected_object
+                .map(|object| self.expectation(&key, object))
+                .into_iter()
+                .collect();
             self.volume
-                .delete_batch(&self.worldline, std::slice::from_ref(&key))
+                .delete_batch_object_qualified(
+                    &self.worldline,
+                    std::slice::from_ref(&key),
+                    Default::default(),
+                    &expectations,
+                )
                 .map(|_| ())
         };
         match result {
@@ -3832,11 +4145,10 @@ impl Filesystem for AgentFuse {
                 }
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
-            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -3885,30 +4197,36 @@ impl Filesystem for AgentFuse {
             return;
         }
         // Implicit directories have no object to remove. Explicit directory markers do.
-        if self
+        let marker_object = self
             .volume
             .list(&self.worldline, &node.key)
             .ok()
-            .is_some_and(|files| {
-                files.iter().any(|file| {
-                    file.path == node.key
-                        && file
-                            .attrs
-                            .get(POSIX_DIR_ATTR)
-                            .is_some_and(|value| value == "dir")
-                })
-            })
-            && self
-                .volume
-                .delete_batch(&self.worldline, std::slice::from_ref(&node.key))
-                .is_err()
-        {
-            reply.error(libc::EIO);
-            return;
+            .and_then(|files| {
+                files
+                    .iter()
+                    .find(|file| {
+                        file.path == node.key
+                            && file
+                                .attrs
+                                .get(POSIX_DIR_ATTR)
+                                .is_some_and(|value| value == "dir")
+                    })
+                    .map(|file| file.object)
+            });
+        if let Some(object) = marker_object {
+            if let Err(error) = self.volume.delete_batch_object_qualified(
+                &self.worldline,
+                std::slice::from_ref(&node.key),
+                Default::default(),
+                &[self.expectation(&node.key, object)],
+            ) {
+                reply.error(crate_errno(&error));
+                return;
+            }
         }
         match self.refresh() {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -3967,34 +4285,36 @@ impl Filesystem for AgentFuse {
             reply.ok();
             return;
         }
-        if self.flush_object_dirty(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_object_dirty(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
         let offset = offset as u64;
         let length = length as u64;
         let end = offset.saturating_add(length);
         let size = self.committed_file_size(&key);
+        let object = self.handle_object(ino, fh);
         let truncate_to = |fuse: &mut Self, new_size: u64| -> Result<()> {
             fuse.volume
-                .truncate_file_with_options(
+                .truncate_file_object_qualified(
                     &fuse.worldline.clone(),
                     &key.clone(),
                     new_size,
                     Default::default(),
+                    object,
                 )
                 .map(|_| ())
         };
         let result = if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 {
             let zero_end = end.min(size);
             if zero_end > offset {
-                self.zero_range(&key, offset, zero_end - offset)
+                self.zero_range(&key, offset, zero_end - offset, object)
             } else {
                 Ok(())
             }
         } else if mode & libc::FALLOC_FL_ZERO_RANGE != 0 {
             let mut outcome = if length > 0 {
-                self.zero_range(&key, offset, length)
+                self.zero_range(&key, offset, length, object)
             } else {
                 Ok(())
             };
@@ -4014,10 +4334,9 @@ impl Filesystem for AgentFuse {
         match result {
             Ok(()) => match self.refresh() {
                 Ok(()) => reply.ok(),
-                Err(_) => reply.error(libc::EIO),
+                Err(error) => reply.error(crate_errno(&error)),
             },
-            Err(crate::Error::FileNotFound(_, _)) => reply.error(libc::ENOENT),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4045,6 +4364,7 @@ impl Filesystem for AgentFuse {
             });
             return;
         }
+        let source_object = (source_node.object != 0).then_some(source_node.object);
         if self.child(newparent, newname).is_some() {
             reply.error(libc::EEXIST);
             return;
@@ -4084,16 +4404,29 @@ impl Filesystem for AgentFuse {
         }
         // A pending create has no volume object to link yet; a pending
         // truncate must land before the new path shares the object.
-        if self.flush_pending_for(&source_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&source_key) {
+            reply.error(crate_errno(&error));
             return;
         }
-        if self
-            .volume
-            .hard_link(&self.worldline, &source_key, &target_key)
-            .is_err()
-        {
-            reply.error(libc::EIO);
+        // A pending create adopts its object during the flush; re-resolve so
+        // the qualification binds the object the mutation will actually see
+        // rather than linking a replacement after a swap (same shape as
+        // unlink's re-resolution).
+        let source_object = self
+            .node_index_for_key(&source_key)
+            .map(|index| self.nodes[index].object)
+            .filter(|object| *object != 0)
+            .or(source_object);
+        let expectations: Vec<_> = source_object
+            .map(|object| vec![self.expectation(&source_key, object)])
+            .unwrap_or_default();
+        if let Err(error) = self.volume.hard_link_object_qualified(
+            &self.worldline,
+            &source_key,
+            &target_key,
+            &expectations,
+        ) {
+            reply.error(crate_errno(&error));
             return;
         }
         if self.refresh().is_err() {
@@ -4234,14 +4567,21 @@ impl Filesystem for AgentFuse {
         // keyed by path, so the stale subtree simply stays under the
         // old key in the cache root where it can be deleted; the
         // renamed directory starts with an empty cache.
-        if self.flush_dirty_prefix(&source_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty_prefix(&source_key) {
+            reply.error(crate_errno(&error));
             return;
         }
-        if target_key != source_key && self.flush_dirty(&target_key).is_err() {
-            reply.error(libc::EIO);
-            return;
+        if target_key != source_key {
+            if let Err(error) = self.flush_dirty(&target_key) {
+                reply.error(crate_errno(&error));
+                return;
+            }
         }
+        // Staged creates materialized by the flushes above adopt their
+        // committed objects; resolve both identities now so a cross-writer
+        // replace landing between flush and rename is rejected.
+        let source_object = self.object_for_key(&source_key);
+        let target_object = self.object_for_key(&target_key);
         let target_orphan = if self.has_open_handles(&target_key) {
             Some(self.allocate_orphan_key())
         } else {
@@ -4265,11 +4605,19 @@ impl Filesystem for AgentFuse {
             };
             self.record_inode_override(new_key, ino, &mut recorded_overrides);
         }
-        match self.volume.rename_prefix_with_target_orphan(
+        let mut expectations = Vec::new();
+        if let Some(object) = source_object {
+            expectations.push(self.expectation(&source_key, object));
+        }
+        if let Some(object) = target_object {
+            expectations.push(self.expectation(&target_key, object));
+        }
+        match self.volume.rename_prefix_object_qualified(
             &self.worldline,
             &source_key,
             &target_key,
             target_orphan.as_deref(),
+            &expectations,
         ) {
             Ok(_) => {
                 if let Some(orphan) = target_orphan {
@@ -4281,7 +4629,7 @@ impl Filesystem for AgentFuse {
                 self.rewrite_handle_prefix(&source_key, &target_key);
                 match self.refresh() {
                     Ok(()) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(error) => reply.error(crate_errno(&error)),
                 }
             }
             Err(error) => {
@@ -4289,11 +4637,7 @@ impl Filesystem for AgentFuse {
                 // otherwise be applied by the next refresh to nodes that
                 // still hold their old keys.
                 self.rollback_inode_overrides(&recorded_overrides);
-                match error {
-                    crate::Error::ReadOnly => reply.error(libc::EROFS),
-                    crate::Error::FileNotFound(_, _) => reply.error(libc::ENOENT),
-                    _ => reply.error(libc::EIO),
-                }
+                reply.error(crate_errno(&error))
             }
         }
     }
@@ -4360,7 +4704,8 @@ impl Filesystem for AgentFuse {
             }
             return;
         }
-        match self.queue_write(key, offset as u64, data) {
+        let expected = self.handle_object(ino, _fh);
+        match self.queue_write(key, offset as u64, data, expected) {
             Ok(()) => reply.written(data.len() as u32),
             Err(error) => reply.error(crate_errno(&error)),
         }
@@ -4427,8 +4772,20 @@ impl Filesystem for AgentFuse {
         let result = self.flush_dirty(&key).and_then(|_| {
             if key.starts_with(ORPHAN_PREFIX) && !self.has_open_handles(&key) {
                 self.detached.remove(&key);
+                // Orphan keys are per-mount counters, so the same key can
+                // be another mount's live orphan: only delete the object
+                // this mount actually detached.
+                let object = self.object_for_key(&key);
+                let expectations: Vec<_> = object
+                    .map(|object| vec![self.expectation(&key, object)])
+                    .unwrap_or_default();
                 self.volume
-                    .delete_batch(&self.worldline, &[key])
+                    .delete_batch_object_qualified(
+                        &self.worldline,
+                        &[key],
+                        Default::default(),
+                        &expectations,
+                    )
                     .map(|_| ())
             } else {
                 Ok(())
@@ -4436,7 +4793,7 @@ impl Filesystem for AgentFuse {
         });
         match result {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4468,7 +4825,7 @@ impl Filesystem for AgentFuse {
         }
         match self.flush_dirty(&key) {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4556,7 +4913,7 @@ impl Filesystem for AgentFuse {
         };
         match result {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4664,25 +5021,32 @@ impl Filesystem for AgentFuse {
                 return;
             }
             let committed_synchronously = if self.volume.allows_native_caches(&self.worldline) {
-                if !self.staged_truncate_clean(&key) && self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
-                    return;
+                if !self.staged_truncate_clean(&key) {
+                    if let Err(error) = self.flush_object_dirty(&key) {
+                        reply.error(crate_errno(&error));
+                        return;
+                    }
                 }
                 self.stage_pending_truncate(&key);
                 false
             } else {
                 // Admission-limited branches truncate synchronously (see
                 // the create path above).
-                if self.flush_object_dirty(&key).is_err() {
-                    reply.error(libc::EIO);
+                if let Err(error) = self.flush_object_dirty(&key) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
-                if self
-                    .volume
-                    .truncate_file_with_options(&self.worldline, &key, 0, Default::default())
-                    .is_err()
-                {
-                    reply.error(libc::EIO);
+                // The flush materializes a staged create at this path and
+                // adopts its object; resolve the identity afterwards so the
+                // truncate binds the object it actually truncates.
+                if let Err(error) = self.volume.truncate_file_object_qualified(
+                    &self.worldline,
+                    &key,
+                    0,
+                    Default::default(),
+                    self.object_for_key(&key),
+                ) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
                 true
@@ -4701,9 +5065,12 @@ impl Filesystem for AgentFuse {
             changes.insert(POSIX_MTIME_ATTR.to_string(), Some(now.clone()));
             changes.insert(POSIX_CTIME_ATTR.to_string(), Some(now));
             if committed_synchronously {
-                let _ = self
-                    .volume
-                    .update_file_attrs(&self.worldline, &key, changes.clone());
+                let _ = self.volume.update_file_attrs_object_qualified(
+                    &self.worldline,
+                    &key,
+                    changes.clone(),
+                    self.object_for_key(&key),
+                );
             }
             self.update_object_attrs(&key, &changes);
             if committed_synchronously {
@@ -4943,7 +5310,7 @@ impl Filesystem for AgentFuse {
         let len = (size as u64).min(logical_size - offset);
         match self.read_with_dirty(&key, offset, len, committed_size) {
             Ok(bytes) => reply.data(&bytes),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -5021,16 +5388,18 @@ impl Filesystem for AgentFuse {
         changes.insert(storage_key.clone(), Some(hex_encode(value)));
         // Materialize a pending create before re-attributing it in the
         // volume (see `flush_pending_for`).
-        if self.flush_pending_for(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
-        if self
-            .volume
-            .update_file_attrs(&self.worldline, &key, changes)
-            .is_err()
+        // Resolved after the materializing flush: a staged create's
+        // object only exists once the flush commit adopts it.
+        let object = self.object_for_key(&key);
+        if let Err(error) =
+            self.volume
+                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
         {
-            reply.error(libc::EIO);
+            reply.error(crate_errno(&error));
             return;
         }
         self.update_object_attrs(
@@ -5243,16 +5612,18 @@ impl Filesystem for AgentFuse {
         }
         let mut changes = BTreeMap::new();
         changes.insert(storage_key.clone(), None);
-        if self.flush_pending_for(&key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_pending_for(&key) {
+            reply.error(crate_errno(&error));
             return;
         }
-        if self
-            .volume
-            .update_file_attrs(&self.worldline, &key, changes)
-            .is_err()
+        // Resolved after the materializing flush: a staged create's
+        // object only exists once the flush commit adopts it.
+        let object = self.object_for_key(&key);
+        if let Err(error) =
+            self.volume
+                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
         {
-            reply.error(libc::EIO);
+            reply.error(crate_errno(&error));
             return;
         }
         self.update_object_attrs(&key, &BTreeMap::from([(storage_key, None)]));
@@ -5300,16 +5671,28 @@ impl Filesystem for AgentFuse {
                 offset_in as u64,
                 offset_out as u64,
                 len,
+                ino_in,
+                fh_in,
+                ino_out,
+                fh_out,
             ) {
                 Ok(copied) => reply.written(copied as u32),
                 Err(error) => reply.error(error),
             }
             return;
         }
-        if self.flush_dirty(&src_key).is_err() || self.flush_dirty(&dst_key).is_err() {
-            reply.error(libc::EIO);
+        if let Err(error) = self.flush_dirty(&src_key) {
+            reply.error(crate_errno(&error));
             return;
         }
+        if let Err(error) = self.flush_dirty(&dst_key) {
+            reply.error(crate_errno(&error));
+            return;
+        }
+        // A destination opened on a staged create only binds its object
+        // when the flush above commits the create; re-resolve so the clone
+        // and byte-copy paths compare-and-swap against it.
+        let dst_object = self.handle_object(ino_out, fh_out);
         let src_committed = self.committed_file_size(&src_key);
         let dst_committed = self.committed_file_size(&dst_key);
         let offset_in = offset_in as u64;
@@ -5325,11 +5708,19 @@ impl Filesystem for AgentFuse {
             && len >= src_committed
             && src_key != dst_key
         {
-            match self.volume.clone_file_content(
+            let mut expectations = Vec::new();
+            if let Some(object) = self.handle_object(ino_in, fh_in) {
+                expectations.push(self.expectation(&src_key, object));
+            }
+            if let Some(object) = dst_object {
+                expectations.push(self.expectation(&dst_key, object));
+            }
+            match self.volume.clone_file_content_object_qualified(
                 &self.worldline,
                 &src_key,
                 &dst_key,
                 crate::Durability::DataAndJournal,
+                &expectations,
             ) {
                 Ok(_) => {
                     if self.refresh().is_err() {
@@ -5339,10 +5730,22 @@ impl Filesystem for AgentFuse {
                     reply.written(src_committed as u32);
                     return;
                 }
-                Err(_) => {
-                    reply.error(libc::EIO);
+                Err(error) => {
+                    reply.error(crate_errno(&error));
                     return;
                 }
+            }
+        }
+        // Byte copies pin the source object for the whole loop: the
+        // up-front comparison rejects a handle whose path was already
+        // replaced, and every chunk read below is object-qualified so a
+        // mid-copy replacement aborts ESTALE instead of silently copying
+        // the replacement's bytes through the still-open handle.
+        let src_bound = self.handle_object(ino_in, fh_in);
+        if let Some(bound) = src_bound {
+            if self.object_for_key(&src_key) != Some(bound) {
+                reply.error(libc::ESTALE);
+                return;
             }
         }
         let mut copied: u64 = 0;
@@ -5353,22 +5756,44 @@ impl Filesystem for AgentFuse {
                 break;
             }
             let want = (len - copied).min(1024 * 1024).min(avail);
-            let data = match self.read_with_dirty(&src_key, offset_in + copied, want, src_committed)
-            {
+            let data = match match src_bound {
+                Some(bound) => self.read_with_dirty_qualified(
+                    &src_key,
+                    offset_in + copied,
+                    want,
+                    src_committed,
+                    bound,
+                ),
+                None => self.read_with_dirty(&src_key, offset_in + copied, want, src_committed),
+            } {
                 Ok(data) => data,
-                Err(_) => {
-                    reply.error(libc::EIO);
+                Err(error) => {
+                    // POSIX partial-progress semantics: chunks already
+                    // staged to the destination are a copied prefix the
+                    // caller is entitled to hear about — reporting the
+                    // count matches what a mid-copy failure means on a
+                    // real copy_file_range. Only a zero-progress failure
+                    // is an error, and it keeps the read's errno (ESTALE
+                    // for a mid-copy source replacement, not EIO).
+                    if copied > 0 {
+                        reply.written(copied as u32);
+                    } else {
+                        reply.error(crate_errno(&error));
+                    }
                     return;
                 }
             };
             if data.is_empty() {
                 break;
             }
-            if self
-                .queue_write(dst_key.clone(), offset_out + copied, &data)
-                .is_err()
+            if let Err(error) =
+                self.queue_write(dst_key.clone(), offset_out + copied, &data, dst_object)
             {
-                reply.error(libc::EIO);
+                if copied > 0 {
+                    reply.written(copied as u32);
+                } else {
+                    reply.error(crate_errno(&error));
+                }
                 return;
             }
             copied += data.len() as u64;
@@ -5737,6 +6162,161 @@ mod tests {
         assert_eq!(src.ino, src_ino);
     }
 
+    /// The validate-then-mutate race, end-to-end through the writeback
+    /// machinery: bytes staged for one object generation must never land
+    /// on a replacement object created by a concurrent writer. Before
+    /// object-qualified mutations the flush committed them blindly onto
+    /// whatever the path currently named.
+    #[test]
+    fn writeback_rejects_flush_after_cross_writer_recreate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        // One writable volume shared by the mount and the "concurrent
+        // writer": object identity is a volume-level concern, so the race
+        // replays faithfully through one shared handle.
+        let shared = std::sync::Arc::new(Volume::open(&root).unwrap());
+        shared.put("main", "victim", b"original".to_vec()).unwrap();
+        let original_object = shared.stat("main", "victim").expect("stat").object;
+        let mut fs = AgentFuse::writable_snapshot(shared.clone(), "main").unwrap();
+        fs.materialize_all().unwrap();
+
+        // Stage writeback bytes bound to the original object generation,
+        // exactly as a write through an open handle binds them.
+        fs.queue_write("victim".into(), 0, b"CORRUPT", Some(original_object))
+            .unwrap();
+
+        // A concurrent writer (another mount or external volume handle)
+        // unlinks and recreates the path: a fresh object generation.
+        shared
+            .delete_batch("main", &["victim".to_string()])
+            .unwrap();
+        shared
+            .put("main", "victim", b"replacement".to_vec())
+            .unwrap();
+        let replacement_object = shared.stat("main", "victim").expect("stat").object;
+        assert_ne!(original_object, replacement_object);
+
+        // The flush must reject, and the replacement object must be
+        // byte-for-byte intact.
+        let result = fs.flush_dirty("victim");
+        assert!(
+            result.is_err(),
+            "flush of a swapped generation must reject, got {result:?}"
+        );
+        assert_eq!(
+            shared.get("main", "victim").unwrap(),
+            b"replacement",
+            "staged bytes must never land on the replacement object"
+        );
+    }
+
+    /// Same race through the immediate-commit path: writes on a restricted
+    /// branch commit synchronously, still compare-and-swapped.
+    #[test]
+    fn immediate_write_rejects_after_cross_writer_recreate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        volume.put("main", "victim", b"original".to_vec()).unwrap();
+        let original_object = volume.stat("main", "victim").expect("stat").object;
+        // The CAS contract itself, volume-level: the daemon-independent
+        // guarantee every fuse path threads into.
+        let result = volume.write_range_object_qualified(
+            "main",
+            "victim",
+            0,
+            b"X",
+            Default::default(),
+            original_object,
+        );
+        assert!(result.is_ok(), "matching generation must commit");
+        volume
+            .delete_batch("main", &["victim".to_string()])
+            .unwrap();
+        volume
+            .put("main", "victim", b"replacement".to_vec())
+            .unwrap();
+        let result = volume.write_range_object_qualified(
+            "main",
+            "victim",
+            0,
+            b"X",
+            Default::default(),
+            original_object,
+        );
+        assert!(
+            matches!(result, Err(crate::Error::StaleObject { .. })),
+            "swapped generation must reject with StaleObject, got {result:?}"
+        );
+        assert_eq!(volume.get("main", "victim").unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn post_flush_resolution_binds_adopted_object() {
+        // The capture-before-flush class: a staged create carries object 0,
+        // so any expectation captured before the materializing flush is
+        // absent. The flush adopts the committed object into the inode
+        // table; resolving afterwards must yield it, and a mutation
+        // qualified with it must reject after a cross-writer replace
+        // instead of landing on the replacement.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.stage_pending_create(1, "victim", &create_attrs("640"))
+            .unwrap();
+        // Pre-materialization the resolution primitive sees nothing.
+        assert_eq!(fs.object_for_key("victim"), None);
+        fs.flush_pending_for("victim").unwrap();
+        let adopted = fs
+            .object_for_key("victim")
+            .expect("flush must adopt the committed object into the table");
+        assert_ne!(adopted, 0);
+        // Qualified with the adopted identity, a mutation commits.
+        let changes =
+            BTreeMap::from([(super::POSIX_MODE_ATTR.to_string(), Some("600".to_string()))]);
+        fs.volume
+            .update_file_attrs_object_qualified("main", "victim", changes.clone(), Some(adopted))
+            .expect("matching object must commit");
+        // A cross-writer replace underneath: delete + recreate swaps the
+        // object generation at the same path.
+        fs.volume
+            .delete_batch("main", &["victim".to_string()])
+            .unwrap();
+        fs.volume
+            .put("main", "victim", b"replacement".to_vec())
+            .unwrap();
+        let result =
+            fs.volume
+                .update_file_attrs_object_qualified("main", "victim", changes, Some(adopted));
+        assert!(
+            matches!(result, Err(crate::Error::StaleObject { .. })),
+            "the captured-then-swapped identity must reject, got {result:?}"
+        );
+        // The unqualified capture (None) — the pre-fix behavior — would have
+        // committed onto the replacement instead; the fix is precisely that
+        // the post-flush resolution above is Some.
+    }
+
+    #[test]
+    fn crate_errno_preserves_compare_and_swap_rejection() {
+        // Bespoke handler error matches have twice swallowed the CAS
+        // rejection into EIO in review; the shared mapping must keep the
+        // POSIX stale-handle errno so callers can distinguish a generation
+        // swap from an IO failure.
+        let stale = crate::Error::StaleObject {
+            path: "victim".to_string(),
+            expected: 7,
+            actual: Some(9),
+        };
+        assert_eq!(super::crate_errno(&stale), libc::ESTALE);
+        let missing = crate::Error::FileNotFound("main".to_string(), "victim".to_string());
+        assert_eq!(super::crate_errno(&missing), libc::ENOENT);
+    }
+
     #[test]
     fn dirty_writeback_flushes_ordered_overlapping_writes() {
         let temp = tempfile::tempdir().unwrap();
@@ -5746,9 +6326,9 @@ mod tests {
         volume.put("main", "file", Vec::new()).unwrap();
         let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
         fs.materialize_all().unwrap();
-        fs.queue_write("file".into(), 0, b"abcdef").unwrap();
-        fs.queue_write("file".into(), 6, b"ghij").unwrap();
-        fs.queue_write("file".into(), 1, b"XY").unwrap();
+        fs.queue_write("file".into(), 0, b"abcdef", None).unwrap();
+        fs.queue_write("file".into(), 6, b"ghij", None).unwrap();
+        fs.queue_write("file".into(), 1, b"XY", None).unwrap();
         assert_eq!(fs.read_with_dirty("file", 0, 10, 0).unwrap(), b"aXYdefghij");
         fs.flush_dirty("file").unwrap();
         let reader = Volume::open_read_only(&root).unwrap();
@@ -5771,8 +6351,8 @@ mod tests {
         // Visible through this mount immediately, absent from the volume.
         assert!(fs.child(1, std::ffi::OsStr::new("newfile")).is_some());
         assert!(fs.volume.stat("main", "newfile").is_err());
-        fs.queue_write("newfile".into(), 0, b"hello").unwrap();
-        fs.queue_write("newfile".into(), 8, b"!").unwrap();
+        fs.queue_write("newfile".into(), 0, b"hello", None).unwrap();
+        fs.queue_write("newfile".into(), 8, b"!", None).unwrap();
         assert_eq!(fs.logical_size("newfile", 0), 9);
         assert_eq!(
             fs.read_with_dirty("newfile", 0, 9, 0).unwrap(),
@@ -5829,7 +6409,7 @@ mod tests {
         assert!(fs.staged_truncate_clean("file"));
         // A queued write behind the truncate blocks the skip: it must
         // flush (ordered before the truncate) first.
-        fs.queue_write("file".into(), 0, b"X").unwrap();
+        fs.queue_write("file".into(), 0, b"X", None).unwrap();
         assert!(!fs.staged_truncate_clean("file"));
         fs.flush_dirty("file").unwrap();
         assert!(fs.staged_truncate_clean("file"));
@@ -5854,7 +6434,7 @@ mod tests {
         // This mount sees size 0; the volume (every other mount) does not.
         assert_eq!(fs.logical_size("file", fs.committed_file_size("file")), 0);
         assert_eq!(fs.volume.get("main", "file").unwrap(), b"hello world");
-        fs.queue_write("file".into(), 3, b"XY").unwrap();
+        fs.queue_write("file".into(), 3, b"XY", None).unwrap();
         assert_eq!(
             fs.read_with_dirty("file", 0, 5, fs.committed_file_size("file"))
                 .unwrap(),
@@ -5915,7 +6495,8 @@ mod tests {
             .unwrap();
         // Limited writes commit inside queue_write; the staged create
         // must land in that same commit, attrs included.
-        fs.queue_write("limited".into(), 0, b"durable").unwrap();
+        fs.queue_write("limited".into(), 0, b"durable", None)
+            .unwrap();
         assert!(!fs.has_pending_namespace("limited"));
         let committed = fs.volume.stat("main", "limited").unwrap();
         assert_eq!(committed.attrs[super::POSIX_MODE_ATTR], "600");
@@ -6121,7 +6702,7 @@ mod tests {
         assert_eq!(fs.object_for_key("src"), fs.object_for_key("dst"));
         assert_ne!(fs.object_for_key("src"), Some(0));
 
-        fs.queue_write("src".into(), 5, b"!").unwrap();
+        fs.queue_write("src".into(), 5, b"!", None).unwrap();
         let committed = fs.committed_file_size("dst");
         assert_eq!(committed, 5);
         assert_eq!(fs.logical_size("dst", committed), 6);

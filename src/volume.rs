@@ -2295,9 +2295,24 @@ impl Volume {
     pub fn commit_streaming_batch_with_options(
         &self,
         worldline: &str,
+        writes: Vec<StreamingWrite<'_>>,
+        deletes: Vec<String>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        self.commit_streaming_batch_object_qualified(worldline, writes, deletes, options, &[])
+    }
+
+    /// Streaming batch commit with compare-and-swap object expectations,
+    /// re-checked inside the mutation critical section. The first mismatch
+    /// rejects the whole batch with `Error::StaleObject`; nothing is
+    /// journaled.
+    pub fn commit_streaming_batch_object_qualified(
+        &self,
+        worldline: &str,
         mut writes: Vec<StreamingWrite<'_>>,
         deletes: Vec<String>,
         options: WriteOptions,
+        expectations: &[crate::types::ObjectExpectation],
     ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
@@ -2328,6 +2343,7 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            Self::check_object_expectations(&state, expectations)?;
             let world = state
                 .worldlines
                 .get(worldline)
@@ -2398,6 +2414,18 @@ impl Volume {
         path: &str,
         changes: BTreeMap<String, Option<String>>,
     ) -> Result<u64> {
+        self.update_file_attrs_object_qualified(worldline, path, changes, None)
+    }
+
+    /// Object-qualified attr update: compare-and-swap on the object identity
+    /// the caller validated, re-checked inside the mutation guard.
+    pub fn update_file_attrs_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        changes: BTreeMap<String, Option<String>>,
+        expected: Option<u64>,
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let path = normalize_path(path)?;
@@ -2410,11 +2438,31 @@ impl Volume {
             .worldlines
             .get(worldline)
             .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
-        let mut meta = world
-            .files
-            .get(&path)
-            .cloned()
-            .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?;
+        let mut meta = match world.files.get(&path).cloned() {
+            Some(meta) => meta,
+            None => {
+                // A vacated path with an expected identity is stale, not
+                // missing: the caller holds a handle to an object that
+                // used to exist there.
+                return Err(match expected {
+                    Some(expected) => Error::StaleObject {
+                        path: path.clone(),
+                        expected,
+                        actual: None,
+                    },
+                    None => Error::FileNotFound(path.clone(), worldline.into()),
+                });
+            }
+        };
+        if let Some(expected) = expected {
+            if meta.object != expected {
+                return Err(Error::StaleObject {
+                    path: path.clone(),
+                    expected,
+                    actual: Some(meta.object),
+                });
+            }
+        }
         let tx = state.last_tx + 1;
         for (key, value) in changes {
             match value {
@@ -2447,6 +2495,19 @@ impl Volume {
     /// link in the same worldline in the same atomic commit, preserving POSIX
     /// shared-inode behavior without mutable chunks.
     pub fn hard_link(&self, worldline: &str, source: &str, target: &str) -> Result<u64> {
+        self.hard_link_object_qualified(worldline, source, target, &[])
+    }
+
+    /// Object-qualified hard link: compare-and-swap expectations re-checked
+    /// inside the mutation guard. Binding the source object ensures the link
+    /// is taken on the object the caller validated, not a replacement.
+    pub fn hard_link_object_qualified(
+        &self,
+        worldline: &str,
+        source: &str,
+        target: &str,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let source = normalize_path(source)?;
@@ -2458,6 +2519,7 @@ impl Volume {
         }
         let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
+        Self::check_object_expectations(&state, expectations)?;
         let world = state
             .worldlines
             .get(worldline)
@@ -2507,6 +2569,21 @@ impl Volume {
         to: &str,
         target_orphan: Option<&str>,
     ) -> Result<u64> {
+        self.rename_prefix_object_qualified(worldline, from, to, target_orphan, &[])
+    }
+
+    /// Object-qualified prefix rename: compare-and-swap expectations
+    /// re-checked inside the mutation guard. The caller typically binds the
+    /// source directory object; a swapped source rejects with
+    /// `Error::StaleObject` rather than moving a replacement tree.
+    pub fn rename_prefix_object_qualified(
+        &self,
+        worldline: &str,
+        from: &str,
+        to: &str,
+        target_orphan: Option<&str>,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let from = normalize_path(from)?;
@@ -2521,6 +2598,7 @@ impl Volume {
         }
         let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
+        Self::check_object_expectations(&state, expectations)?;
         let world = state
             .worldlines
             .get(worldline)
@@ -2588,6 +2666,20 @@ impl Volume {
     /// Atomically rename one file while preserving immutable chunk references.
     /// An existing target file is replaced in the same journal transaction.
     pub fn rename_file(&self, worldline: &str, from: &str, to: &str) -> Result<u64> {
+        self.rename_file_object_qualified(worldline, from, to, &[])
+    }
+
+    /// Object-qualified rename: compare-and-swap expectations re-checked
+    /// inside the mutation guard. The caller typically binds the source
+    /// object; a swapped source rejects with `Error::StaleObject` rather
+    /// than moving a replacement object the caller never validated.
+    pub fn rename_file_object_qualified(
+        &self,
+        worldline: &str,
+        from: &str,
+        to: &str,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let from = normalize_path(from)?;
@@ -2596,6 +2688,10 @@ impl Volume {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
         let _write_guard = self.mutation_guard()?;
+        {
+            let state = self.state.read().expect("state lock poisoned");
+            Self::check_object_expectations(&state, expectations)?;
+        }
         let mut state = self.state.write().expect("state lock poisoned");
         let world = state
             .worldlines
@@ -2681,6 +2777,20 @@ impl Volume {
     /// objects keep their identity; links outside the exchanged prefixes
     /// observe updated metadata through normal propagation.
     pub fn exchange_prefixes(&self, worldline: &str, first: &str, second: &str) -> Result<u64> {
+        self.exchange_prefixes_object_qualified(worldline, first, second, &[])
+    }
+
+    /// Object-qualified prefix exchange: compare-and-swap expectations
+    /// re-checked inside the mutation guard. The caller typically binds
+    /// both endpoint objects; a swapped endpoint rejects with
+    /// `Error::StaleObject` rather than exchanging a replacement tree.
+    pub fn exchange_prefixes_object_qualified(
+        &self,
+        worldline: &str,
+        first: &str,
+        second: &str,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let first = normalize_path(first)?;
@@ -2695,6 +2805,7 @@ impl Volume {
         }
         let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
+        Self::check_object_expectations(&state, expectations)?;
         let world = state
             .worldlines
             .get(worldline)
@@ -2760,6 +2871,20 @@ impl Volume {
         len: u64,
         options: WriteOptions,
     ) -> Result<u64> {
+        self.truncate_file_object_qualified(worldline, path, len, options, None)
+    }
+
+    /// Object-qualified truncate: compare-and-swap on the object identity
+    /// the caller validated, re-checked inside the mutation guard. Pass
+    /// `None` for the unqualified behavior.
+    pub fn truncate_file_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        len: u64,
+        options: WriteOptions,
+        expected: Option<u64>,
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let path = normalize_path(path)?;
@@ -2770,12 +2895,32 @@ impl Volume {
                 .worldlines
                 .get(worldline)
                 .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
-            world
-                .files
-                .get(&path)
-                .cloned()
-                .ok_or_else(|| Error::FileNotFound(path.clone(), worldline.into()))?
+            match world.files.get(&path).cloned() {
+                Some(meta) => meta,
+                None => {
+                    // A vacated path with an expected identity is stale,
+                    // not missing: the caller holds a handle to an object
+                    // that used to exist there.
+                    return Err(match expected {
+                        Some(expected) => Error::StaleObject {
+                            path: path.clone(),
+                            expected,
+                            actual: None,
+                        },
+                        None => Error::FileNotFound(path.clone(), worldline.into()),
+                    });
+                }
+            }
         };
+        if let Some(expected) = expected {
+            if existing.object != expected {
+                return Err(Error::StaleObject {
+                    path: path.clone(),
+                    expected,
+                    actual: Some(existing.object),
+                });
+            }
+        }
         if len == existing.size {
             return Ok(self.state.read().expect("state lock poisoned").last_tx);
         }
@@ -2866,6 +3011,22 @@ impl Volume {
         target: &str,
         durability: Durability,
     ) -> Result<u64> {
+        self.clone_file_content_object_qualified(worldline, source, target, durability, &[])
+    }
+
+    /// Object-qualified clone: compare-and-swap expectations re-checked
+    /// inside the mutation guard. Binding the source object ensures the
+    /// bytes come from the object the caller validated; binding the target
+    /// ensures the overwrite lands on the validated target rather than a
+    /// replacement.
+    pub fn clone_file_content_object_qualified(
+        &self,
+        worldline: &str,
+        source: &str,
+        target: &str,
+        durability: Durability,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
         let source = normalize_path(source)?;
@@ -2877,6 +3038,7 @@ impl Volume {
         }
         let _write_guard = self.mutation_guard()?;
         let mut state = self.state.write().expect("state lock poisoned");
+        Self::check_object_expectations(&state, expectations)?;
         let world = state
             .worldlines
             .get(worldline)
@@ -2948,6 +3110,33 @@ impl Volume {
             options,
             false,
             BTreeMap::new(),
+            None,
+        )
+    }
+
+    /// Object-qualified overwrite: compare-and-swap on the object identity
+    /// the caller validated. The expectation is re-checked inside the
+    /// mutation guard -- the same critical section as the commit -- so a
+    /// concurrent unlink/recreate at `path` rejects with StaleObject rather
+    /// than silently mutating the replacement object.
+    pub fn write_range_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        options: WriteOptions,
+        expected: u64,
+    ) -> Result<u64> {
+        self.write_range_inner(
+            worldline,
+            path,
+            offset,
+            data,
+            options,
+            false,
+            BTreeMap::new(),
+            Some(expected),
         )
     }
 
@@ -2977,6 +3166,33 @@ impl Volume {
             WriteOptions::default(),
             true,
             attrs,
+            None,
+        )
+    }
+
+    /// Object-qualified variant of `write_range_fresh`: the caller-validated
+    /// object identity is re-checked inside the mutation guard. A staged
+    /// truncate+rewrite that loses the race to an unlink+recreate rejects
+    /// with `Error::StaleObject` instead of discarding the replacement
+    /// object's content.
+    pub fn write_range_fresh_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        attrs: BTreeMap<String, String>,
+        expected: u64,
+    ) -> Result<u64> {
+        self.write_range_inner(
+            worldline,
+            path,
+            offset,
+            data,
+            WriteOptions::default(),
+            true,
+            attrs,
+            Some(expected),
         )
     }
 
@@ -2990,6 +3206,7 @@ impl Volume {
         options: WriteOptions,
         fresh: bool,
         attrs: BTreeMap<String, String>,
+        expected: Option<u64>,
     ) -> Result<u64> {
         self.ensure_writable()?;
         validate_worldline_name(worldline)?;
@@ -3007,6 +3224,20 @@ impl Volume {
                 .ok_or_else(|| Error::WorldlineNotFound(worldline.into()))?;
             world.files.get(&path).cloned()
         };
+        // Compare-and-swap: the expectation was captured by the caller when
+        // it validated the object, and it is re-checked here inside the
+        // mutation guard -- the same critical section as the commit -- so a
+        // concurrent unlink/recreate cannot slip between check and apply.
+        if let Some(expected) = expected {
+            let actual = existing.as_ref().map(|meta| meta.object);
+            if actual != Some(expected) {
+                return Err(Error::StaleObject {
+                    path: path.clone(),
+                    expected,
+                    actual,
+                });
+            }
+        }
         let old_size = if fresh {
             0
         } else {
@@ -3199,7 +3430,21 @@ impl Volume {
         batches: Vec<WorldlineBatch>,
         options: WriteOptions,
     ) -> Result<u64> {
-        self.commit_group_checked(batches, options, false)
+        self.commit_group_checked(batches, options, false, &[])
+    }
+
+    /// Atomically apply a multi-worldline commit with explicit durability
+    /// and compare-and-swap object expectations. Every expectation is
+    /// re-checked inside the mutation critical section; the first mismatch
+    /// rejects the whole group with `Error::StaleObject` and nothing is
+    /// journaled.
+    pub fn commit_group_object_qualified(
+        &self,
+        batches: Vec<WorldlineBatch>,
+        options: WriteOptions,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
+        self.commit_group_checked(batches, options, false, expectations)
     }
 
     /// Create one entry without overwriting an existing object. A directory
@@ -3209,7 +3454,34 @@ impl Volume {
             vec![WorldlineBatch::new(worldline, vec![write], Vec::new())],
             WriteOptions::default(),
             true,
+            &[],
         )
+    }
+
+    /// Validate caller-supplied object expectations against current state.
+    /// Must be called inside the mutation guard so the check is atomic with
+    /// the commit: a matching expectation proves the object the caller
+    /// validated is still the object at that path.
+    fn check_object_expectations(
+        state: &State,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<()> {
+        for expectation in expectations {
+            let world = state
+                .worldlines
+                .get(&expectation.worldline)
+                .ok_or_else(|| Error::WorldlineNotFound(expectation.worldline.clone()))?;
+            let path = normalize_path(&expectation.path)?;
+            let actual = world.files.get(&path).map(|meta| meta.object);
+            if actual != Some(expectation.object) {
+                return Err(Error::StaleObject {
+                    path,
+                    expected: expectation.object,
+                    actual,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn commit_group_checked(
@@ -3217,6 +3489,7 @@ impl Volume {
         batches: Vec<WorldlineBatch>,
         options: WriteOptions,
         create_only: bool,
+        expectations: &[crate::types::ObjectExpectation],
     ) -> Result<u64> {
         self.ensure_writable()?;
         if batches.is_empty() {
@@ -3277,6 +3550,12 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            // Expectations validate before the per-path lookups below:
+            // an expected path another writer vacated must surface
+            // StaleObject with `actual: None` — the object-expectation
+            // contract for a removed object — rather than FileNotFound,
+            // which would tell the handle-holder the wrong story.
+            Self::check_object_expectations(&state, expectations)?;
             for (worldline, prepared, deletes) in &prepared_batches {
                 let world = state
                     .worldlines
@@ -3543,6 +3822,19 @@ impl Volume {
         batches: Vec<StreamingWorldlineBatch<'_>>,
         options: WriteOptions,
     ) -> Result<u64> {
+        self.commit_streaming_group_object_qualified(batches, options, &[])
+    }
+
+    /// Streaming group commit with compare-and-swap object expectations,
+    /// re-checked inside the mutation critical section. The first mismatch
+    /// rejects the whole group with `Error::StaleObject`; nothing is
+    /// journaled.
+    pub fn commit_streaming_group_object_qualified(
+        &self,
+        batches: Vec<StreamingWorldlineBatch<'_>>,
+        options: WriteOptions,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
         self.ensure_writable()?;
         if batches.is_empty() {
             return Err(Error::EmptyBatch);
@@ -3592,6 +3884,12 @@ impl Volume {
         let _write_guard = self.mutation_guard()?;
         {
             let state = self.state.read().expect("state lock poisoned");
+            // Expectations validate before the per-path lookups below:
+            // an expected path another writer vacated must surface
+            // StaleObject with `actual: None` — the object-expectation
+            // contract for a removed object — rather than FileNotFound,
+            // which would tell the handle-holder the wrong story.
+            Self::check_object_expectations(&state, expectations)?;
             for (worldline, _, deletes) in &normalized {
                 let world = state
                     .worldlines
@@ -3667,6 +3965,25 @@ impl Volume {
         options: WriteOptions,
     ) -> Result<u64> {
         self.commit_batch_with_options(worldline, Vec::new(), paths.to_vec(), options)
+    }
+
+    /// Object-qualified delete batch: compare-and-swap expectations
+    /// re-checked inside the mutation critical section. Binding each deleted
+    /// path's object ensures an unlink removes the object the caller
+    /// validated; if a concurrent recreate swapped it, the delete rejects
+    /// with `Error::StaleObject` instead of removing the wrong object.
+    pub fn delete_batch_object_qualified(
+        &self,
+        worldline: &str,
+        paths: &[String],
+        options: WriteOptions,
+        expectations: &[crate::types::ObjectExpectation],
+    ) -> Result<u64> {
+        self.commit_group_object_qualified(
+            vec![WorldlineBatch::new(worldline, Vec::new(), paths.to_vec())],
+            options,
+            expectations,
+        )
     }
 
     pub fn set_attr(
@@ -4026,6 +4343,89 @@ impl Volume {
             return Ok(Vec::new());
         }
 
+        let mut out = Vec::new();
+        let mut chunk_start = 0u64;
+        for desc in &meta.chunks {
+            let chunk_end = chunk_start + desc.len as u64;
+            if chunk_end > offset && chunk_start < end {
+                let overlap_start = offset.max(chunk_start);
+                let overlap_end = end.min(chunk_end);
+                let within_start = overlap_start - chunk_start;
+                let read_len = overlap_end - overlap_start;
+                if read_len == len {
+                    return self.read_chunk_part_snap(&snap, desc, within_start, read_len);
+                }
+                if out.is_empty() {
+                    out.reserve_exact(len as usize);
+                }
+                out.extend_from_slice(&self.read_chunk_part_snap(
+                    &snap,
+                    desc,
+                    within_start,
+                    read_len,
+                )?);
+            }
+            chunk_start = chunk_end;
+            if chunk_start >= end {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read a byte range with object-identity validation atomic against
+    /// the snapshot: the meta lookup and object comparison observe one
+    /// consistent state, so a matching object proves these bytes belong to
+    /// the object the caller pinned — a path swapped to a different object
+    /// surfaces `Error::StaleObject` instead of silently reading
+    /// replacement bytes. Handle-based copy loops use this per chunk: the
+    /// copy either reads every chunk of the original object or fails,
+    /// never a torn mix of two objects.
+    pub fn read_range_object_qualified(
+        &self,
+        worldline: &str,
+        path: &str,
+        offset: u64,
+        len: u64,
+        expected: u64,
+    ) -> Result<Vec<u8>> {
+        let snap = self.read_snap.load();
+        let meta = match Self::borrow_meta(&snap, worldline, path) {
+            Ok(meta) => meta,
+            // A vacated path is stale, not missing, for a pinned read:
+            // the caller holds a handle to an object that used to exist
+            // there, and ENOENT would tell it the wrong story.
+            Err(Error::FileNotFound(..)) => {
+                return Err(Error::StaleObject {
+                    path: normalize_path(path)?,
+                    expected,
+                    actual: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if meta.object != expected {
+            return Err(Error::StaleObject {
+                path: normalize_path(path)?,
+                expected,
+                actual: Some(meta.object),
+            });
+        }
+        let end = offset.saturating_add(len);
+        if offset > meta.size || len > meta.size - offset {
+            return Err(Error::RangeOutOfBounds {
+                offset,
+                end,
+                len: meta.size,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Read against the same snapshot the object comparison observed:
+        // the validation and every chunk read form one atomic observation,
+        // so replacement bytes can never be returned for the pinned object.
         let mut out = Vec::new();
         let mut chunk_start = 0u64;
         for desc in &meta.chunks {
@@ -10480,6 +10880,126 @@ mod tests {
         }
     }
 
+    /// Object-qualified mutations are compare-and-swap: the caller proves
+    /// which object it validated, and the volume refuses to land the
+    /// mutation when a concurrent unlink/recreate has swapped the object at
+    /// that path. Without the expectation the same write would silently
+    /// mutate the replacement object — the validate-then-mutate race.
+    #[test]
+    fn object_qualified_write_rejects_swapped_and_vacated_objects() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put("main", "a.txt", incompressible_bytes(1, 64))
+            .expect("seed write");
+        let original = volume
+            .list("main", "")
+            .expect("list")
+            .into_iter()
+            .find(|f| f.path == "a.txt")
+            .expect("a.txt present")
+            .object;
+
+        // Correct expectation commits.
+        volume
+            .write_range_object_qualified(
+                "main",
+                "a.txt",
+                0,
+                b"AA",
+                WriteOptions::default(),
+                original,
+            )
+            .expect("matching expectation commits");
+
+        // Unlink + recreate swaps the object identity at the path.
+        volume
+            .delete_batch("main", &["a.txt".to_string()])
+            .expect("delete");
+        volume
+            .put("main", "a.txt", incompressible_bytes(2, 64))
+            .expect("recreate");
+        let replacement = volume
+            .list("main", "")
+            .expect("list")
+            .into_iter()
+            .find(|f| f.path == "a.txt")
+            .expect("a.txt present")
+            .object;
+        assert_ne!(
+            original, replacement,
+            "recreate must allocate a fresh object"
+        );
+
+        // The stale expectation must reject with StaleObject naming both ids.
+        let err = volume
+            .write_range_object_qualified(
+                "main",
+                "a.txt",
+                0,
+                b"BB",
+                WriteOptions::default(),
+                original,
+            )
+            .expect_err("stale expectation must reject");
+        match err {
+            Error::StaleObject {
+                path,
+                expected,
+                actual,
+            } => {
+                assert_eq!(path, "a.txt");
+                assert_eq!(expected, original);
+                assert_eq!(actual, Some(replacement));
+            }
+            other => panic!("expected StaleObject, got {other:?}"),
+        }
+
+        // A vacated path rejects too: the validated object no longer exists
+        // anywhere at that path.
+        volume
+            .delete_batch("main", &["a.txt".to_string()])
+            .expect("delete again");
+        let err = volume
+            .write_range_object_qualified(
+                "main",
+                "a.txt",
+                0,
+                b"CC",
+                WriteOptions::default(),
+                replacement,
+            )
+            .expect_err("vacated path must reject");
+        assert!(
+            matches!(err, Error::StaleObject { actual: None, .. }),
+            "expected StaleObject with actual None, got {err:?}"
+        );
+
+        // And the correct expectation still commits against the recreation,
+        // proving the check is not just a blanket refusal.
+        volume
+            .put("main", "a.txt", incompressible_bytes(3, 64))
+            .expect("recreate again");
+        let current = volume
+            .list("main", "")
+            .expect("list")
+            .into_iter()
+            .find(|f| f.path == "a.txt")
+            .expect("a.txt present")
+            .object;
+        volume
+            .write_range_object_qualified(
+                "main",
+                "a.txt",
+                0,
+                b"DD",
+                WriteOptions::default(),
+                current,
+            )
+            .expect("correct expectation commits after recreation");
+    }
+
     /// A version-1 (raw) entry serves bytes under whatever hash its header
     /// declares — the on-disk shape of a corrupted legacy entry. Every read
     /// must verify the payload against that declared hash; this branch
@@ -11090,5 +11610,158 @@ mod tests {
             .expect("writable open did not finish after snapshot release")
             .expect("writable open");
         opener.join().expect("join opener");
+    }
+
+    #[test]
+    fn qualified_ops_report_stale_for_vacated_paths_and_pinned_reads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("volume");
+        let volume = Volume::create(&root).expect("create volume");
+        volume
+            .put_batch(
+                "main",
+                vec![WriteFile::new("file", b"hello world".to_vec())],
+            )
+            .expect("seed file");
+        let object = volume.stat("main", "file").expect("stat").object;
+
+        // Pinned reads: matching object reads the bytes; a wrong object
+        // surfaces StaleObject rather than reading anything.
+        assert_eq!(
+            volume
+                .read_range_object_qualified("main", "file", 0, 5, object)
+                .expect("qualified read"),
+            b"hello"
+        );
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, object + 1)
+            .expect_err("mismatched object must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: Some(actual), .. } if actual == object),
+            "wrong object reports the actual identity: {stale:?}"
+        );
+
+        // Replacement at the same path (delete + recreate, the shape a
+        // broker swap takes): reads pinned to the pre-replacement object
+        // fail rather than returning replacement bytes.
+        volume
+            .delete_batch("main", &["file".to_string()])
+            .expect("delete for replacement");
+        volume
+            .put_batch(
+                "main",
+                vec![WriteFile::new("file", b"replacement!".to_vec())],
+            )
+            .expect("replace file");
+        let replacement = volume.stat("main", "file").expect("stat").object;
+        assert_ne!(object, replacement, "replacement must change identity");
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, object)
+            .expect_err("read pinned to the pre-replacement object must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: Some(actual), .. } if actual == replacement),
+            "replacement surfaces its own identity: {stale:?}"
+        );
+        assert_eq!(
+            volume
+                .read_range_object_qualified("main", "file", 0, 5, replacement)
+                .expect("read pinned to the replacement object"),
+            b"repla"
+        );
+
+        // Vacated paths: qualified truncate and attr updates report
+        // StaleObject(actual: None), not FileNotFound; unqualified callers
+        // still see FileNotFound.
+        volume
+            .delete_batch("main", &["file".to_string()])
+            .expect("delete file");
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, replacement)
+            .expect_err("pinned read of a vacated path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "vacated pinned read reports StaleObject, not FileNotFound: {stale:?}"
+        );
+        let stale = volume
+            .truncate_file_object_qualified(
+                "main",
+                "file",
+                4,
+                WriteOptions::default(),
+                Some(object),
+            )
+            .expect_err("truncate of a vacated path with an expectation must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { expected, actual: None, .. } if expected == object),
+            "vacated truncate reports StaleObject with no actual: {stale:?}"
+        );
+        let missing = volume
+            .truncate_file_object_qualified("main", "file", 4, WriteOptions::default(), None)
+            .expect_err("unqualified truncate of a vacated path must fail");
+        assert!(
+            matches!(missing, Error::FileNotFound(..)),
+            "unqualified vacated truncate reports FileNotFound: {missing:?}"
+        );
+        let stale = volume
+            .update_file_attrs_object_qualified(
+                "main",
+                "file",
+                [("k".to_string(), Some("v".to_string()))]
+                    .into_iter()
+                    .collect(),
+                Some(object),
+            )
+            .expect_err("attr update of a vacated path with an expectation must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "vacated attr update reports StaleObject with no actual: {stale:?}"
+        );
+
+        // Qualified batch deletes: an expectation on an absent path
+        // surfaces StaleObject even when the delete target is missing —
+        // expectations validate before the per-path existence lookups.
+        let stale = volume
+            .delete_batch_object_qualified(
+                "main",
+                &["file".to_string()],
+                WriteOptions::default(),
+                &[crate::types::ObjectExpectation {
+                    worldline: "main".to_string(),
+                    path: "file".to_string(),
+                    object,
+                }],
+            )
+            .expect_err("delete with an expectation on the absent path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "batch delete reports StaleObject, not FileNotFound: {stale:?}"
+        );
+        let missing = volume
+            .delete_batch("main", &["file".to_string()])
+            .expect_err("unqualified delete of an absent path must fail");
+        assert!(
+            matches!(missing, Error::FileNotFound(..)),
+            "unqualified batch delete still reports FileNotFound: {missing:?}"
+        );
+
+        // The streaming single-batch commit path validates expectations
+        // before its delete-existence lookups, too.
+        let stale = volume
+            .commit_streaming_batch_object_qualified(
+                "main",
+                Vec::new(),
+                vec!["file".to_string()],
+                WriteOptions::default(),
+                &[crate::types::ObjectExpectation {
+                    worldline: "main".to_string(),
+                    path: "file".to_string(),
+                    object,
+                }],
+            )
+            .expect_err("streaming delete with an expectation on the absent path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "streaming batch delete reports StaleObject, not FileNotFound: {stale:?}"
+        );
     }
 }
