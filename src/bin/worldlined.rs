@@ -212,7 +212,7 @@ impl Engine {
             }
         }
         if changed {
-            self.volume.collect_garbage()?;
+            let report = self.volume.collect_garbage()?;
             // The branch-retirement collection already did this cycle's
             // memory maintenance work; stamp the state so the interval
             // gate below does not immediately run a second pass.
@@ -224,7 +224,7 @@ impl Engine {
             self.last_gc_tx
                 .store(self.volume.head_tx(), Ordering::Release);
             self.last_gc_chunk_len
-                .store(self.volume.chunk_index_len() as u64, Ordering::Release);
+                .store(report.index_len_after as u64, Ordering::Release);
             trim_heap();
         }
         self.maintain_memory()?;
@@ -281,8 +281,14 @@ impl Engine {
         // rate-limits the retry cadence.
         let report = self.volume.collect_garbage()?;
         self.last_gc_tx.store(head, Ordering::Release);
+        // The length stamp must describe exactly the state this pass
+        // scanned: anything appended after the collector released its
+        // write guard — including orphan chunks from writes that go on
+        // to fail before committing — must count as uncollected work,
+        // or the unchanged-pair skip could match forever while orphans
+        // linger. The report measures inside the collection epoch.
         self.last_gc_chunk_len
-            .store(self.volume.chunk_index_len() as u64, Ordering::Release);
+            .store(report.index_len_after as u64, Ordering::Release);
         trim_heap();
         // The maintenance loop is otherwise silent: without this line the
         // only evidence of collection is RSS shape in an external observer.
