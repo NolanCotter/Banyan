@@ -5434,6 +5434,47 @@ fn prune_bounds_manifests_below_watermark_keeping_best_base() {
 }
 
 #[test]
+fn retention_watermark_lands_on_checkpoint_and_window_replays() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=6 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        if generation % 2 == 0 {
+            volume.checkpoint().unwrap(); // manifests at tx 2, 4, 6
+        }
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+
+    // The retention primitive picks the exact checkpoint a
+    // reconstructible watermark must land on.
+    assert_eq!(volume.newest_checkpoint_at_or_before(5).unwrap(), Some(4));
+    assert_eq!(volume.newest_checkpoint_at_or_before(4).unwrap(), Some(4));
+    assert_eq!(volume.newest_checkpoint_at_or_before(1).unwrap(), None);
+    assert_eq!(volume.newest_checkpoint_tx().unwrap(), Some(6));
+
+    // Pruning to the checkpoint-exact target must leave every
+    // transaction inside the retained window replayable: the watermark
+    // itself replays from its exact manifest, later transactions replay
+    // from it plus the retained journal suffix.
+    volume.prune_journal_before(4).unwrap();
+    drop(volume);
+    for tx in 4..=6u64 {
+        let replayed = Volume::open_at(&root, tx).unwrap();
+        assert_eq!(
+            replayed.get("main", "a").unwrap(),
+            tx.to_string().into_bytes().as_slice(),
+            "open_at({tx}) inside the retained window must reconstruct"
+        );
+    }
+    assert!(matches!(
+        Volume::open_at(&root, 3),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
     std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();
