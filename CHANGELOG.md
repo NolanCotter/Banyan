@@ -52,11 +52,7 @@ Highlights:
 - Daemon memory maintenance: graded garbage collection on the minute
   maintenance loop with malloc_trim heap return, ending the unbounded RSS
   growth that failed endurance-soak criteria.
-- Backend mutation hardening: object-qualified writes, stale-object
-  propagation and copy-source validation reduce race-driven filesystem
-  corruption classes.
-- Daemon memory maintenance: garbage collection, heap trimming and explicit
-  history-retention pruning now run through the maintenance loop.
+- Daemon memory maintenance also prunes explicit history-retention state.
 - Release packaging and verification hardening: bundle contents are hashed,
   the build manifest is signed, and publishing an engine-only artifact is
   refused unless explicitly overridden for legacy compatibility.
