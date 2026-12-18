@@ -190,6 +190,40 @@ either namespace and a current key wins if both exist. Writes use the current
 namespace, and deletion removes both forms so a legacy value cannot
 unexpectedly reappear.
 
+## Cross-rename compatibility details
+
+The v1 promise also covers persistent or externally visible namespaces that
+were renamed with the product:
+
+- Provenance kinds already present in committed metadata, including
+  `agentfs.operation`, `agentfs.derived_from`, `agentfs.merge` and
+  `agentfs.wasm_write`, remain valid forever. They are historical data and
+  are never normalized inside journals, manifests or state digests.
+- Open-unlinked internal objects written by AgentFS v0.1.x mounts live under
+  the internal prefix `\x01agentfs/orphan`; Banyan uses
+  `\x01banyan/orphan`. Both are hidden from projections and cleaned as crash
+  orphans, while new writable mounts allocate only the Banyan prefix.
+- State-digest derivation intentionally continues to use the frozen domain
+  `agentfs-state-digest-v1`. This is not a branding accident: mixed-version
+  replication and doctor output must compare the same digest for the same
+  logical volume state.
+- SSH replication generations published by AgentFS v0.1.x live beside the
+  replica in `<destination>.agentfs-generations`; new replica sets use
+  `<destination>.banyan-generations`. Banyan preserves an existing legacy
+  generation namespace when its managed symlink points there instead of
+  forcing operators to copy or rename old generations. Upgrade the remote
+  binary before sending new replication generations to that remote.
+- Capability bearer tokens issued as `afs1:<payload>:<mac>` by AgentFS
+  v0.1.x remain acceptable. New tokens are issued as
+  `banyan1:<payload>:<mac>`; in both cases the MAC authenticates the payload.
+- WebAssembly guest host effects remain available under the legacy
+  `agentfs` import module as well as the current `banyan` module. The ABI,
+  path allowlists and resource accounting are identical.
+- Inspection JSON written by pre-rename binaries may carry
+  `agentfs_build`; readers accept it as the build-negotiation field and
+  version parsing accepts both `agentfs-vX.Y.Z` and `banyan-vX.Y.Z` release
+  identifiers.
+
 ## v1 compatibility requirements
 
 - New volumes are created with the `banyan-volume-v1\n` root marker.

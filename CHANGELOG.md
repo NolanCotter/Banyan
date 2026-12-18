@@ -21,8 +21,10 @@ any AgentFS v0.1.x release open read-write under the v1 contract. The legacy
 `agentfs.posix.*` projection metadata and `agentfs.xattr.*` user extended
 attributes are all accepted on read exactly as written in the field. Volume
 markers and lineage identities are never rewritten merely because they use
-the pre-rename product name. Command names, install paths and the
-daemon/socket layout move to `banyan`; see
+the pre-rename product name. Cross-version replication keeps the frozen
+state-digest domain and existing `.agentfs-generations` layouts; AgentFS
+capability tokens and WebAssembly host-import modules remain accepted.
+Command names, install paths and the daemon/socket layout move to `banyan`; see
 [the upgrade notes](docs/INSTALL.md#upgrading-from-worldline) before
 scripting against old paths.
 

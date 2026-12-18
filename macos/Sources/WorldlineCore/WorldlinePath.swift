@@ -16,6 +16,10 @@ public enum WorldlinePath {
     /// bookkeeping and must never surface as user files (or be indexed).
     public static let internalOrphanPrefix = "\u{1}banyan/orphan"
 
+    /// Pre-rename orphan namespace written by AgentFS v0.1.x mounts.
+    /// Legacy entries are committed volume state and must stay hidden.
+    public static let legacyInternalOrphanPrefix = "\u{1}agentfs/orphan"
+
     /// Normalizes `path` to root-relative form, or returns `nil` when the
     /// path is empty-named (empty string, only separators), escapes the
     /// root via `..`, or contains a NUL byte.
@@ -48,6 +52,8 @@ public enum WorldlinePath {
     public static func isInternal(_ normalizedPath: String) -> Bool {
         normalizedPath == internalOrphanPrefix
             || normalizedPath.hasPrefix(internalOrphanPrefix + "/")
+            || normalizedPath == legacyInternalOrphanPrefix
+            || normalizedPath.hasPrefix(legacyInternalOrphanPrefix + "/")
     }
 
     /// Joins an already-normalized parent with a single file name.

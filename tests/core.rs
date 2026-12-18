@@ -1553,8 +1553,24 @@ fn capability_tokens_roundtrip_and_reject_tampering_or_expiry() {
     let token = volume
         .issue_token(Capability::read_only("main"), None)
         .expect("issue token");
+    assert!(
+        token.starts_with("banyan1:"),
+        "new tokens use the current prefix"
+    );
     let scoped = volume.open_token(&token).expect("open token");
     assert_eq!(scoped.get("secret").expect("token read"), b"classified");
+
+    // AgentFS v0.1.x bearer tokens remain valid across the rename: the
+    // prefix is human-readable framing and the MAC still authenticates the
+    // same payload bytes.
+    let legacy_token = token.replacen("banyan1:", "afs1:", 1);
+    let legacy_scoped = volume
+        .open_token(&legacy_token)
+        .expect("legacy-prefixed token opens");
+    assert_eq!(
+        legacy_scoped.get("secret").expect("legacy token read"),
+        b"classified"
+    );
     assert!(matches!(
         scoped.put_batch_with_options(
             vec![banyan::WriteFile::new("x", b"x".to_vec())],
@@ -5095,6 +5111,71 @@ fn wasm_effects_read_only_allowlisted_files() {
     // A different allowlist entry does not cover secret.txt.
     assert!(
         banyan::execute_dag(&volume, &ops(vec!["input.bin".into()]), Default::default()).is_err()
+    );
+}
+
+#[test]
+fn wasm_legacy_agentfs_import_module_remains_supported() {
+    let (_temp, volume) = new_volume();
+    let legacy_module = READ_FILE_WAT.replace(
+        "(import \"banyan\" \"read_file\"",
+        "(import \"agentfs\" \"read_file\"",
+    );
+    assert_ne!(legacy_module, READ_FILE_WAT);
+    volume
+        .put(
+            "main",
+            "modules/legacy-reader.wat",
+            legacy_module.as_bytes().to_vec(),
+        )
+        .unwrap();
+    volume
+        .put("main", "secret.txt", b"legacy-guest-data".to_vec())
+        .unwrap();
+    volume.put("main", "input.bin", b"go".to_vec()).unwrap();
+
+    banyan::execute_dag(
+        &volume,
+        &[
+            banyan::DagOp::Read {
+                id: "input".into(),
+                path: "input.bin".into(),
+                worldline: None,
+                depends_on: vec![],
+            },
+            banyan::DagOp::Wasm {
+                id: "transform".into(),
+                input: "input".into(),
+                module: "modules/legacy-reader.wat".into(),
+                worldline: None,
+                fuel: Some(1_000_000),
+                max_memory: Some(1024 * 1024),
+                max_output: Some(1024 * 1024),
+                effects: vec!["secret.txt".into()],
+                max_file_bytes: Some(4096),
+                write_effects: vec![],
+                max_write_bytes: None,
+                tx: false,
+                depends_on: vec![],
+            },
+            banyan::DagOp::Write {
+                id: "write".into(),
+                path: "legacy-output.bin".into(),
+                worldline: None,
+                input: Some("transform".into()),
+                text: None,
+                hex: None,
+                attrs: Default::default(),
+                provenance: Vec::new(),
+                depends_on: vec![],
+            },
+        ],
+        Default::default(),
+    )
+    .expect("legacy agentfs import executes");
+    assert_eq!(
+        volume.get("main", "legacy-output.bin").unwrap(),
+        b"legacy-guest-data"
     );
 }
 
