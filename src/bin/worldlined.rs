@@ -260,8 +260,14 @@ impl Engine {
         if head == self.last_gc_tx.load(Ordering::Acquire) && last_run != 0 {
             return Ok(());
         }
-        self.last_gc_tx.store(head, Ordering::Release);
+        // The transaction stamp follows the collection: had it been
+        // recorded first, a transiently failing pass on a volume that
+        // then idles would match the unchanged-head skip forever and
+        // never retry. Stamping only on success means the next interval
+        // re-runs the collection; the unixtime stamp above already
+        // rate-limits the retry cadence.
         self.volume.collect_garbage()?;
+        self.last_gc_tx.store(head, Ordering::Release);
         trim_heap();
         Ok(())
     }
