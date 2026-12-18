@@ -3155,51 +3155,69 @@ impl AgentFuse {
             }
             let want = (len - copied).min(1024 * 1024).min(avail) as usize;
             let mut buffer = vec![0u8; want];
-            let read = match &source_file {
+            let read_result: std::result::Result<usize, i32> = match &source_file {
                 Some(file) => file
                     .read_at(&mut buffer, offset_in + copied)
-                    .map_err(|error| errno_of(&error))?,
+                    .map_err(|error| errno_of(&error)),
                 None => {
-                    let data = match source_bound {
-                        Some(bound) => self
-                            .read_with_dirty_qualified(
-                                source,
-                                offset_in + copied,
-                                want as u64,
-                                source_committed,
-                                bound,
-                            )
-                            .map_err(|error| crate_errno(&error))?,
-                        None => self
-                            .read_with_dirty(
-                                source,
-                                offset_in + copied,
-                                want as u64,
-                                source_committed,
-                            )
-                            .map_err(|error| crate_errno(&error))?,
+                    let data_result = match source_bound {
+                        Some(bound) => self.read_with_dirty_qualified(
+                            source,
+                            offset_in + copied,
+                            want as u64,
+                            source_committed,
+                            bound,
+                        ),
+                        None => self.read_with_dirty(
+                            source,
+                            offset_in + copied,
+                            want as u64,
+                            source_committed,
+                        ),
                     };
-                    buffer[..data.len()].copy_from_slice(&data);
-                    data.len()
+                    data_result
+                        .map(|data| {
+                            buffer[..data.len()].copy_from_slice(&data);
+                            data.len()
+                        })
+                        .map_err(|error| crate_errno(&error))
+                }
+            };
+            // POSIX partial-progress semantics, same as the volume-to-
+            // volume loop: chunks already written to the target are a
+            // copied prefix the caller is entitled to — only a
+            // zero-progress failure is an error.
+            let read = match read_result {
+                Ok(read) => read,
+                Err(errno) => {
+                    if copied > 0 {
+                        return Ok(copied);
+                    }
+                    return Err(errno);
                 }
             };
             if read == 0 {
                 break;
             }
-            match &target_file {
-                Some(file) => {
-                    file.write_at(&buffer[..read], offset_out + copied)
-                        .map_err(|error| errno_of(&error))?;
-                }
-                None => {
-                    self.queue_write(
+            let write_result: std::result::Result<(), i32> = match &target_file {
+                Some(file) => file
+                    .write_at(&buffer[..read], offset_out + copied)
+                    .map(|_| ())
+                    .map_err(|error| errno_of(&error)),
+                None => self
+                    .queue_write(
                         target.to_string(),
                         offset_out + copied,
                         &buffer[..read],
                         target_object,
                     )
-                    .map_err(|error| crate_errno(&error))?;
+                    .map_err(|error| crate_errno(&error)),
+            };
+            if let Err(errno) = write_result {
+                if copied > 0 {
+                    return Ok(copied);
                 }
+                return Err(errno);
             }
             copied += read as u64;
         }

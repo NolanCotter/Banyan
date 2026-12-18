@@ -4390,7 +4390,20 @@ impl Volume {
         expected: u64,
     ) -> Result<Vec<u8>> {
         let snap = self.read_snap.load();
-        let meta = Self::borrow_meta(&snap, worldline, path)?;
+        let meta = match Self::borrow_meta(&snap, worldline, path) {
+            Ok(meta) => meta,
+            // A vacated path is stale, not missing, for a pinned read:
+            // the caller holds a handle to an object that used to exist
+            // there, and ENOENT would tell it the wrong story.
+            Err(Error::FileNotFound(..)) => {
+                return Err(Error::StaleObject {
+                    path: normalize_path(path)?,
+                    expected,
+                    actual: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if meta.object != expected {
             return Err(Error::StaleObject {
                 path: normalize_path(path)?,
@@ -11570,6 +11583,13 @@ mod tests {
         volume
             .delete_batch("main", &["file".to_string()])
             .expect("delete file");
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, replacement)
+            .expect_err("pinned read of a vacated path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { actual: None, .. }),
+            "vacated pinned read reports StaleObject, not FileNotFound: {stale:?}"
+        );
         let stale = volume
             .truncate_file_object_qualified(
                 "main",
