@@ -13,9 +13,9 @@
 #
 # Uploaded assets: the complete bundle tarball (`<tag>-<bundle-name>`), the
 # signed manifest and its signature, the allowed_signers file, and a
-# deprecated compatibility asset `<tag>-banyan` extracted from the verified
-# bundle so the legacy fetch_release.sh flow keeps working. The bundle
-# tarball is the primary, complete artifact: the engine binary alone
+# deprecated compatibility asset `<tag>-banyan` containing the verified
+# `banyan-engine` payload so the legacy fetch_release.sh flow keeps working.
+# The bundle tarball is the primary, complete artifact: the engine binary alone
 # cannot run Banyan.
 #
 # Legacy usage (deprecated, refused by default):
@@ -159,17 +159,17 @@ src, manifest_path, dst = sys.argv[1:4]
 manifest = json.load(open(manifest_path))
 expected = None
 for entry in manifest.get("bundle", {}).get("contents", []):
-    if entry.get("path") == "banyan" and entry.get("type") == "file":
+    if entry.get("path") == "banyan-engine" and entry.get("type") == "file":
         expected = entry.get("sha256")
         break
 if not expected:
-    sys.exit("error: signed manifest bundle contents contain no banyan hash")
+    sys.exit("error: signed manifest bundle contents contain no banyan-engine hash")
 matches = []
 with tarfile.open(src, "r:gz") as archive:
     for member in archive.getmembers():
         name = member.name[2:] if member.name.startswith("./") else member.name
         parts = [p for p in name.split("/") if p not in ("", ".")]
-        if len(parts) == 2 and parts[1] == "banyan" and member.isfile():
+        if len(parts) == 2 and parts[1] == "banyan-engine" and member.isfile():
             payload = archive.extractfile(member).read()
             if hashlib.sha256(payload).hexdigest() == expected:
                 matches.append(payload)
