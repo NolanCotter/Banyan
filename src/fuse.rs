@@ -3501,8 +3501,8 @@ impl Filesystem for AgentFuse {
                             object,
                         ) {
                             Ok(tx) => tx,
-                            Err(_) => {
-                                reply.error(libc::EIO);
+                            Err(error) => {
+                                reply.error(crate_errno(&error));
                                 return;
                             }
                         };
@@ -3758,10 +3758,7 @@ impl Filesystem for AgentFuse {
                 ) {
                     Ok(tx) => tx,
                     Err(error) => {
-                        reply.error(match error {
-                            crate::Error::FileNotFound(_, _) => libc::ENOENT,
-                            _ => libc::EIO,
-                        });
+                        reply.error(crate_errno(&error));
                         return;
                     }
                 };
@@ -3791,12 +3788,13 @@ impl Filesystem for AgentFuse {
                 reply.error(libc::EIO);
                 return;
             }
-            if self
-                .volume
-                .update_file_attrs_object_qualified(&self.worldline, &key, changes.clone(), object)
-                .is_err()
-            {
-                reply.error(libc::EIO);
+            if let Err(error) = self.volume.update_file_attrs_object_qualified(
+                &self.worldline,
+                &key,
+                changes.clone(),
+                object,
+            ) {
+                reply.error(crate_errno(&error));
                 return;
             }
             self.update_object_attrs(&key, &changes);
@@ -4041,8 +4039,7 @@ impl Filesystem for AgentFuse {
                     Err(_) => reply.error(libc::EIO),
                 }
             }
-            Err(crate::Error::ReadOnly) => reply.error(libc::EROFS),
-            Err(_) => reply.error(libc::EIO),
+            Err(error) => reply.error(crate_errno(&error)),
         }
     }
 
@@ -4108,17 +4105,13 @@ impl Filesystem for AgentFuse {
                     .map(|file| file.object)
             });
         if let Some(object) = marker_object {
-            if self
-                .volume
-                .delete_batch_object_qualified(
-                    &self.worldline,
-                    std::slice::from_ref(&node.key),
-                    Default::default(),
-                    &[self.expectation(&node.key, object)],
-                )
-                .is_err()
-            {
-                reply.error(libc::EIO);
+            if let Err(error) = self.volume.delete_batch_object_qualified(
+                &self.worldline,
+                std::slice::from_ref(&node.key),
+                Default::default(),
+                &[self.expectation(&node.key, object)],
+            ) {
+                reply.error(crate_errno(&error));
                 return;
             }
         }
@@ -4307,15 +4300,25 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // A pending create adopts its object during the flush; re-resolve so
+        // the qualification binds the object the mutation will actually see
+        // rather than linking a replacement after a swap (same shape as
+        // unlink's re-resolution).
+        let source_object = self
+            .node_index_for_key(&source_key)
+            .map(|index| self.nodes[index].object)
+            .filter(|object| *object != 0)
+            .or(source_object);
         let expectations: Vec<_> = source_object
             .map(|object| vec![self.expectation(&source_key, object)])
             .unwrap_or_default();
-        if self
-            .volume
-            .hard_link_object_qualified(&self.worldline, &source_key, &target_key, &expectations)
-            .is_err()
-        {
-            reply.error(libc::EIO);
+        if let Err(error) = self.volume.hard_link_object_qualified(
+            &self.worldline,
+            &source_key,
+            &target_key,
+            &expectations,
+        ) {
+            reply.error(crate_errno(&error));
             return;
         }
         if self.refresh().is_err() {
@@ -4925,18 +4928,14 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EIO);
                     return;
                 }
-                if self
-                    .volume
-                    .truncate_file_object_qualified(
-                        &self.worldline,
-                        &key,
-                        0,
-                        Default::default(),
-                        existing_object,
-                    )
-                    .is_err()
-                {
-                    reply.error(libc::EIO);
+                if let Err(error) = self.volume.truncate_file_object_qualified(
+                    &self.worldline,
+                    &key,
+                    0,
+                    Default::default(),
+                    existing_object,
+                ) {
+                    reply.error(crate_errno(&error));
                     return;
                 }
                 true
@@ -5283,12 +5282,11 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
-        if self
-            .volume
-            .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
-            .is_err()
+        if let Err(error) =
+            self.volume
+                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
         {
-            reply.error(libc::EIO);
+            reply.error(crate_errno(&error));
             return;
         }
         self.update_object_attrs(
@@ -5506,12 +5504,11 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
-        if self
-            .volume
-            .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
-            .is_err()
+        if let Err(error) =
+            self.volume
+                .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
         {
-            reply.error(libc::EIO);
+            reply.error(crate_errno(&error));
             return;
         }
         self.update_object_attrs(&key, &BTreeMap::from([(storage_key, None)]));
@@ -5608,8 +5605,8 @@ impl Filesystem for AgentFuse {
                     reply.written(src_committed as u32);
                     return;
                 }
-                Err(_) => {
-                    reply.error(libc::EIO);
+                Err(error) => {
+                    reply.error(crate_errno(&error));
                     return;
                 }
             }
