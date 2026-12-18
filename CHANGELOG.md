@@ -45,13 +45,16 @@ Highlights:
 - Replication and erasure hardening: multiplexed SSH transports, lease
   renewal anchored to the published deadline, bounded claim retries.
 - Concurrent-writer correctness: backend mutations are qualified by object
-  identity end-to-end, closing the validate-then-mutate race where a
-  mutation validated against one object generation could commit onto
-  another; stale generations reject with ESTALE instead of corrupting
-  replacements.
+  identity end-to-end, including pinned reads and copy source/target pairs.
+  This closes the validate-then-mutate race where a mutation validated
+  against one object generation could commit onto another; stale generations
+  reject with ESTALE instead of corrupting replacements, and byte copies
+  report POSIX-style partial progress whenever a prefix was transferred.
 - Daemon memory maintenance: graded garbage collection, malloc_trim heap
   return and explicit history-retention pruning on the minute maintenance
   loop, ending the unbounded RSS growth that failed endurance-soak criteria.
+  Prune watermarks anchor only to replayable checkpoints, and journal or
+  manifest cleanup both force the collector to rescan newly unpinned chunks.
 - Release packaging and verification hardening: bundle contents are hashed,
   the build manifest is signed, and publishing an engine-only artifact is
   refused unless explicitly overridden for legacy compatibility.

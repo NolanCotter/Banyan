@@ -3239,7 +3239,8 @@ impl AgentFuse {
             // POSIX partial-progress semantics, same as the volume-to-
             // volume loop: chunks already written to the target are a
             // copied prefix the caller is entitled to — only a
-            // zero-progress failure is an error.
+            // zero-progress failure is an error (including ESTALE from a
+            // replaced pinned volume source).
             let read = match read_result {
                 Ok(read) => read,
                 Err(errno) => {
