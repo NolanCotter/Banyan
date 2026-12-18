@@ -62,6 +62,12 @@ pub enum Error {
     RangeOutOfBounds { offset: u64, end: u64, len: u64 },
     #[error("checksum mismatch for chunk {0}")]
     ChecksumMismatch(String),
+    #[error("object at {path} changed before the mutation committed: expected object {expected}, found {actual:?}")]
+    StaleObject {
+        path: String,
+        expected: u64,
+        actual: Option<u64>,
+    },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
