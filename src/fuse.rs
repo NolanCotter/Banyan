@@ -87,7 +87,9 @@ fn posix_attr_get<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<
     if let Some(value) = attrs.get(key) {
         return Some(value.as_str());
     }
-    let legacy = key.strip_prefix("banyan.").map(|rest| format!("agentfs.{rest}"))?;
+    let legacy = key
+        .strip_prefix("banyan.")
+        .map(|rest| format!("agentfs.{rest}"))?;
     attrs.get(&legacy).map(String::as_str)
 }
 
@@ -6978,9 +6980,18 @@ mod tests {
             "agentfs.xattr.user.legacy".to_string(),
             super::hex_encode(b"legacy"),
         );
-        attrs.insert("banyan.xattr.user.current".to_string(), super::hex_encode(b"current"));
-        attrs.insert("agentfs.xattr.user.duplicate".to_string(), super::hex_encode(b"old"));
-        attrs.insert("banyan.xattr.user.duplicate".to_string(), super::hex_encode(b"new"));
+        attrs.insert(
+            "banyan.xattr.user.current".to_string(),
+            super::hex_encode(b"current"),
+        );
+        attrs.insert(
+            "agentfs.xattr.user.duplicate".to_string(),
+            super::hex_encode(b"old"),
+        );
+        attrs.insert(
+            "banyan.xattr.user.duplicate".to_string(),
+            super::hex_encode(b"new"),
+        );
         attrs.insert("banyan.posix.type".to_string(), "file".to_string());
 
         let legacy_encoded = super::hex_encode(b"legacy");
