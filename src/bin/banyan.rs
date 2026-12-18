@@ -12460,11 +12460,11 @@ mod tests {
         shell_quote, shell_quote_remote, ssh_allocate_sequence_script,
         ssh_break_appendable_hardlinks_script, ssh_capability_probe_script,
         ssh_generation_base_for_link, ssh_prune_generations_script, ssh_publish_script,
-        ssh_replication_rsync_rules, synchronous_control_path, validate_remote_doctor_identity,
-        validate_replication_epoch, validate_sync_quorum, write_replication_lease_locked, Cli,
-        Commands, EndpointOp, JointPhase, ReplicationLease, ReplicationMembership,
-        SshReplicationEndpoint, SshRestoreConfig, VolumeInspection, ENDPOINT_QUEUE_DEPTH,
-        ENDPOINT_QUEUE_MAX_BYTES,
+        ssh_remote_identity_script, ssh_replication_rsync_rules, synchronous_control_path,
+        validate_remote_doctor_identity, validate_replication_epoch, validate_sync_quorum,
+        write_replication_lease_locked, Cli, Commands, EndpointOp, JointPhase, ReplicationLease,
+        ReplicationMembership, SshReplicationEndpoint, SshRestoreConfig, VolumeInspection,
+        ENDPOINT_QUEUE_DEPTH, ENDPOINT_QUEUE_MAX_BYTES,
     };
     use super::{export_command, write_options, write_output, write_stream_output, VolumeAccess};
     use banyan::{Volume, VolumeOpenOptions};
