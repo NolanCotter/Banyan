@@ -114,7 +114,7 @@ with tarfile.open(bundle, "r:gz") as archive:
     internal_name = next(n for n in members if n.endswith("/BUNDLE-MANIFEST.json"))
     internal = json.loads(archive.extractfile(members[internal_name]).read())
     root = internal["root"]
-    banyan_sha = sha(archive.extractfile(members[f"{root}/banyan"]).read())
+    banyan_sha = sha(archive.extractfile(members[f"{root}/banyan-engine"]).read())
     worldlined_sha = sha(archive.extractfile(members[f"{root}/worldlined"]).read())
 
 manifest = {
@@ -175,7 +175,7 @@ assert manifest["mode"] == expected_mode, manifest["mode"]
 assert manifest["format_version"] == 2
 paths = {entry["path"] for entry in manifest["contents"]}
 required = {
-    "banyan", "worldlined", "banyan", "banyan-mcp", "banyan-remote",
+    "banyan", "banyan-engine", "worldlined", "banyan-mcp", "banyan-remote",
     "worldline", "worldline-mcp", "worldline-remote", ".worldline-bundle",
     "dashboard/index.html", "INSTALL.md",
     "wl_install.py", "wl_project.py", "wl_race.py", "wl_sandbox.py",
@@ -187,6 +187,8 @@ assert "BUNDLE-MANIFEST.json" not in paths, "manifest must exclude itself"
 assert "__pycache__" not in " ".join(paths)
 by_path = {entry["path"]: entry for entry in manifest["contents"]}
 assert by_path["banyan"]["type"] == "file" and by_path["banyan"]["sha256"]
+assert by_path["banyan-engine"]["type"] == "file" and by_path["banyan-engine"]["sha256"]
+assert by_path["banyan"]["sha256"] != by_path["banyan-engine"]["sha256"]
 assert by_path["worldline"] == {"path": "worldline", "type": "symlink",
                                 "target": "banyan"}
 PY
@@ -351,7 +353,7 @@ tar -xzf "$signed_tar" -C "$work/extract"
 expect_success "verify_release checks signature + binary + bundle tarball" \
   "$repo/scripts/verify_release.sh" "$signed_manifest" \
   --allowed-signers "$work/allowed_signers" --identity releases@banyan \
-  --binary "$work/extract/banyan-linux/banyan" --bundle "$signed_tar"
+  --binary "$work/extract/banyan-linux/banyan-engine" --bundle "$signed_tar"
 check_grep "bundle verification is reported" "$work/last.out" \
   "bundle: contents verified"
 
@@ -539,7 +541,7 @@ if [[ \${1:-} == release && \${2:-} == download ]]; then
     '$fetch_tag-build-manifest.json.sig') cp '$signed_manifest.sig' "\$dest/\$pattern" ;;
     '$fetch_tag-allowed_signers') cp '$work/fetch_allowed_signers' "\$dest/\$pattern" ;;
     '$fetch_tag-banyan-linux.tar.gz') cp '$signed_tar' "\$dest/\$pattern" ;;
-    '$fetch_tag-banyan') cp '$work/extract/banyan-linux/banyan' "\$dest/\$pattern" ;;
+    '$fetch_tag-banyan') cp '$work/extract/banyan-linux/banyan-engine' "\$dest/\$pattern" ;;
     *) echo "missing fixture asset: \$pattern" >&2; exit 1 ;;
   esac
   exit 0
@@ -943,8 +945,8 @@ import sys
 
 manifest = json.load(open(sys.argv[1]))
 by_path = {entry["path"]: entry for entry in manifest["bundle"]["contents"]}
-assert manifest["binaries"]["banyan"] == by_path["banyan"]["sha256"]
-assert manifest["binary_sha256"] == by_path["banyan"]["sha256"]
+assert manifest["binaries"]["banyan"] == by_path["banyan-engine"]["sha256"]
+assert manifest["binary_sha256"] == by_path["banyan-engine"]["sha256"]
 assert manifest["binaries"]["worldlined"] == by_path["worldlined"]["sha256"]
 assert manifest["macos"]["app"] is None
 PY
