@@ -297,74 +297,90 @@ impl Engine {
             .unwrap_or(0);
         if retention > 0 {
             let target = head.saturating_sub(retention);
-            let watermark = self.volume.journal_prune_watermark().unwrap_or(0);
-            if target > watermark {
-                // The watermark must land exactly on a checkpoint
-                // manifest: open_at inside the retained window replays
-                // from the newest manifest at-or-before the asked
-                // transaction plus later journal records, and journal
-                // records below the watermark are gone — a watermark
-                // between checkpoints strands that replay base and makes
-                // an in-window transaction unreconstructible. The prune
-                // target is therefore the newest checkpoint at or below
-                // head - retention, so the effective window is a superset
-                // of the configured one and ratchets forward as new
-                // checkpoints become eligible.
-                //
-                // Checkpointing here seeds that eligibility — but only
-                // when the head advanced past the newest manifest, since
-                // an unchanged head would just rewrite the same manifest
-                // every interval. All failures degrade to skipping the
-                // prune for this pass; the next interval retries.
-                match self.volume.newest_checkpoint_tx() {
-                    Ok(newest) => {
-                        if newest.is_none_or(|tx| head > tx) {
-                            if let Err(error) = self.volume.checkpoint() {
-                                eprintln!(
-                                    "memory maintenance: checkpoint before prune failed: {error}"
-                                );
-                            }
+            // No target > watermark gate: the watermark is durable-first
+            // by design, so segments can strand beneath it after a crash
+            // or a backfill-pending .journal2 — and when the watermark
+            // catches up exactly (watermark == target), gating would skip
+            // the backfill and the primitive's same-watermark deletion
+            // retry forever on an idle volume. Running every interval
+            // costs only a no-op backfill and a journal scan when fully
+            // pruned.
+            // The watermark must land exactly on a checkpoint
+            // manifest: open_at inside the retained window replays
+            // from the newest manifest at-or-before the asked
+            // transaction plus later journal records, and journal
+            // records below the watermark are gone — a watermark
+            // between checkpoints strands that replay base and makes
+            // an in-window transaction unreconstructible. The prune
+            // target is therefore the newest checkpoint at or below
+            // head - retention, so the effective window is a superset
+            // of the configured one and ratchets forward as new
+            // checkpoints become eligible.
+            //
+            // Checkpointing here seeds that eligibility — but only
+            // when the head advanced past the newest manifest, since
+            // an unchanged head would just rewrite the same manifest
+            // every interval. All failures degrade to skipping the
+            // prune for this pass; the next interval retries.
+            match self.volume.newest_checkpoint_tx() {
+                Ok(newest) => {
+                    if newest.is_none_or(|tx| head > tx) {
+                        if let Err(error) = self.volume.checkpoint() {
+                            eprintln!(
+                                "memory maintenance: checkpoint before prune failed: {error}"
+                            );
                         }
-                    }
-                    Err(error) => {
-                        eprintln!("memory maintenance: checkpoint scan failed: {error}")
                     }
                 }
-                let eligible = match self.volume.newest_checkpoint_at_or_before(target) {
-                    Ok(eligible) => eligible,
+                Err(error) => {
+                    eprintln!("memory maintenance: checkpoint scan failed: {error}")
+                }
+            }
+            let eligible = match self.volume.newest_checkpoint_at_or_before(target) {
+                Ok(eligible) => eligible,
+                Err(error) => {
+                    eprintln!("memory maintenance: checkpoint scan failed: {error}");
+                    None
+                }
+            };
+            if let Some(eligible) = eligible {
+                // No eligible > watermark guard: the watermark leads
+                // deletion by design (durable-first), so segments can
+                // strand underneath it after a crash or a backfill-
+                // pending .journal2 — the primitive now finishes such
+                // deletion even when the watermark cannot advance,
+                // and costs only a journal scan when fully pruned.
+                //
+                // Covered .journal2 segments only delete once their
+                // payloads are backfilled to slabs, so drain the WAL
+                // first and deletion can complete in this pass; a
+                // backfill failure degrades to a partial prune and
+                // the next interval retries.
+                if let Err(error) = self.volume.backfill_journal() {
+                    eprintln!("memory maintenance: WAL backfill before prune failed: {error}");
+                }
+                match self.volume.prune_journal_before(eligible) {
+                    Ok(removed) => {
+                        pruned_segments = removed;
+                        if removed > 0 {
+                            // Invalidate the collection skip stamps, not
+                            // just this pass's skip test: pruning unpinning
+                            // chunks is new garbage the unchanged-pair skip
+                            // cannot see, and the pass-local count only
+                            // forces the collection below — if that
+                            // collection is interrupted or its retry state
+                            // is lost, a coincidentally matching stamp pair
+                            // on an idle volume would skip collection
+                            // forever with the unpinned chunks stranded.
+                            self.last_gc_tx.store(0, Ordering::Release);
+                            self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
+                            eprintln!(
+                                "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
+                            );
+                        }
+                    }
                     Err(error) => {
-                        eprintln!("memory maintenance: checkpoint scan failed: {error}");
-                        None
-                    }
-                };
-                if let Some(eligible) = eligible {
-                    // No eligible > watermark guard: the watermark leads
-                    // deletion by design (durable-first), so segments can
-                    // strand underneath it after a crash or a backfill-
-                    // pending .journal2 — the primitive now finishes such
-                    // deletion even when the watermark cannot advance,
-                    // and costs only a journal scan when fully pruned.
-                    //
-                    // Covered .journal2 segments only delete once their
-                    // payloads are backfilled to slabs, so drain the WAL
-                    // first and deletion can complete in this pass; a
-                    // backfill failure degrades to a partial prune and
-                    // the next interval retries.
-                    if let Err(error) = self.volume.backfill_journal() {
-                        eprintln!("memory maintenance: WAL backfill before prune failed: {error}");
-                    }
-                    match self.volume.prune_journal_before(eligible) {
-                        Ok(removed) => {
-                            pruned_segments = removed;
-                            if removed > 0 {
-                                eprintln!(
-                                    "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!("memory maintenance: journal prune refused: {error}")
-                        }
+                        eprintln!("memory maintenance: journal prune refused: {error}")
                     }
                 }
             }
