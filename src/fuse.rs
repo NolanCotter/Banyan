@@ -2195,8 +2195,6 @@ impl AgentFuse {
         }
         let source_key = source_node.key.clone();
         let target_key = target_node.key.clone();
-        let source_object = (source_node.object != 0).then_some(source_node.object);
-        let target_object = (target_node.object != 0).then_some(target_node.object);
         if source_key == target_key {
             reply.ok();
             return;
@@ -2233,6 +2231,11 @@ impl AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // Staged creates materialized by the flushes above adopt their
+        // committed objects; resolve both identities now so a cross-writer
+        // replace landing between flush and exchange is rejected.
+        let source_object = self.object_for_key(&source_key);
+        let target_object = self.object_for_key(&target_key);
         // Subtree inode bookkeeping below needs every descendant
         // materialized, not just the placeholder roots.
         if self.materialize_subtree(source_ino).is_err()
@@ -3435,14 +3438,10 @@ impl Filesystem for AgentFuse {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        let Some((kind, key, object)) = self
-            .node(ino)
-            .map(|node| (node.kind, node.key.clone(), node.object))
-        else {
+        let Some((kind, key)) = self.node(ino).map(|node| (node.kind, node.key.clone())) else {
             reply.error(libc::ENOENT);
             return;
         };
-        let object = (object != 0).then_some(object);
         if kind == NodeKind::File && self.is_native_key(&key) {
             let Some(path) = self.cache_path(&key) else {
                 reply.error(libc::ENOENT);
@@ -3493,6 +3492,9 @@ impl Filesystem for AgentFuse {
                             reply.error(libc::EIO);
                             return;
                         }
+                        // The flush materializes staged creates and adopts
+                        // their objects; resolve the identity afterwards.
+                        let object = self.object_for_key(&key);
                         let tx = match self.volume.truncate_file_object_qualified(
                             &self.worldline,
                             &key,
@@ -3642,14 +3644,10 @@ impl Filesystem for AgentFuse {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        let Some((key, kind, object)) = self
-            .node(ino)
-            .map(|node| (node.key.clone(), node.kind, node.object))
-        else {
+        let Some((key, kind)) = self.node(ino).map(|node| (node.key.clone(), node.kind)) else {
             reply.error(libc::ENOENT);
             return;
         };
-        let object = (object != 0).then_some(object);
         if size.is_some() && kind != NodeKind::File {
             reply.error(libc::EISDIR);
             return;
@@ -3749,6 +3747,10 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EIO);
                     return;
                 }
+                // The flushes above materialize staged creates and adopt
+                // their committed objects; resolve the identity now so a
+                // cross-writer replacement after the flush is rejected.
+                let object = self.object_for_key(&key);
                 let tx = match self.volume.truncate_file_object_qualified(
                     &self.worldline,
                     &key,
@@ -3788,6 +3790,9 @@ impl Filesystem for AgentFuse {
                 reply.error(libc::EIO);
                 return;
             }
+            // Resolved after the materializing flush: a staged create's
+            // object only exists once the flush commit adopts it.
+            let object = self.object_for_key(&key);
             if let Err(error) = self.volume.update_file_attrs_object_qualified(
                 &self.worldline,
                 &key,
@@ -4369,8 +4374,6 @@ impl Filesystem for AgentFuse {
         };
         let source_kind = source_node.kind;
         let source_key = source_node.key.clone();
-        let source_object = (source_node.object != 0).then_some(source_node.object);
-        let mut target_object = None;
         let mut replaced_target_ino = None;
         if flags & libc::RENAME_NOREPLACE != 0
             && self.rename_noreplace_target_exists(newparent, newname)
@@ -4392,7 +4395,6 @@ impl Filesystem for AgentFuse {
             }
         }
         if let Some((target_ino, target_node)) = self.child(newparent, newname) {
-            target_object = (target_node.object != 0).then_some(target_node.object);
             match (source_kind, target_node.kind) {
                 (
                     NodeKind::File
@@ -4470,6 +4472,11 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // Staged creates materialized by the flushes above adopt their
+        // committed objects; resolve both identities now so a cross-writer
+        // replace landing between flush and rename is rejected.
+        let source_object = self.object_for_key(&source_key);
+        let target_object = self.object_for_key(&target_key);
         let target_orphan = if self.has_open_handles(&target_key) {
             Some(self.allocate_orphan_key())
         } else {
@@ -4829,12 +4836,6 @@ impl Filesystem for AgentFuse {
             return;
         }
         let exists = existing_kind.is_some();
-        // Object identity of the pre-existing file at this name, when any:
-        // O_TRUNC on an existing file compare-and-swaps against it.
-        let existing_object = self
-            .child(parent, name)
-            .map(|(_, node)| node.object)
-            .filter(|object| *object != 0);
         if self.is_native_key(&key) {
             if !self.writable {
                 reply.error(libc::EROFS);
@@ -4928,12 +4929,15 @@ impl Filesystem for AgentFuse {
                     reply.error(libc::EIO);
                     return;
                 }
+                // The flush materializes a staged create at this path and
+                // adopts its object; resolve the identity afterwards so the
+                // truncate binds the object it actually truncates.
                 if let Err(error) = self.volume.truncate_file_object_qualified(
                     &self.worldline,
                     &key,
                     0,
                     Default::default(),
-                    existing_object,
+                    self.object_for_key(&key),
                 ) {
                     reply.error(crate_errno(&error));
                     return;
@@ -4958,7 +4962,7 @@ impl Filesystem for AgentFuse {
                     &self.worldline,
                     &key,
                     changes.clone(),
-                    existing_object,
+                    self.object_for_key(&key),
                 );
             }
             self.update_object_attrs(&key, &changes);
@@ -5227,7 +5231,6 @@ impl Filesystem for AgentFuse {
         };
         let key = node.key.clone();
         let node_kind = node.kind;
-        let object = (node.object != 0).then_some(node.object);
         let xattr_exists = node.attrs.contains_key(&storage_key);
         if node_kind == NodeKind::Directory && !self.is_native_key(&key) && !key.is_empty() {
             if let Err(error) = self.ensure_implicit_directory(ino) {
@@ -5282,6 +5285,9 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // Resolved after the materializing flush: a staged create's
+        // object only exists once the flush commit adopts it.
+        let object = self.object_for_key(&key);
         if let Err(error) =
             self.volume
                 .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
@@ -5458,7 +5464,6 @@ impl Filesystem for AgentFuse {
             reply.error(libc::ENOENT);
             return;
         };
-        let object = (node.object != 0).then_some(node.object);
         if self.is_native_key(&node.key) {
             let key = node.key.clone();
             let Some(path) = self.cache_path(&key) else {
@@ -5504,6 +5509,9 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // Resolved after the materializing flush: a staged create's
+        // object only exists once the flush commit adopts it.
+        let object = self.object_for_key(&key);
         if let Err(error) =
             self.volume
                 .update_file_attrs_object_qualified(&self.worldline, &key, changes, object)
@@ -5568,6 +5576,10 @@ impl Filesystem for AgentFuse {
             reply.error(libc::EIO);
             return;
         }
+        // A destination opened on a staged create only binds its object
+        // when the flush above commits the create; re-resolve so the clone
+        // and byte-copy paths compare-and-swap against it.
+        let dst_object = self.handle_object(ino_out, fh_out);
         let src_committed = self.committed_file_size(&src_key);
         let dst_committed = self.committed_file_size(&dst_key);
         let offset_in = offset_in as u64;
@@ -6092,6 +6104,54 @@ mod tests {
             "swapped generation must reject with StaleObject, got {result:?}"
         );
         assert_eq!(volume.get("main", "victim").unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn post_flush_resolution_binds_adopted_object() {
+        // The capture-before-flush class: a staged create carries object 0,
+        // so any expectation captured before the materializing flush is
+        // absent. The flush adopts the committed object into the inode
+        // table; resolving afterwards must yield it, and a mutation
+        // qualified with it must reject after a cross-writer replace
+        // instead of landing on the replacement.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        Volume::create(&root).unwrap();
+        let volume = Volume::open(&root).unwrap();
+        let mut fs = AgentFuse::writable_snapshot(std::sync::Arc::new(volume), "main").unwrap();
+        fs.stage_pending_create(1, "victim", &create_attrs("640"))
+            .unwrap();
+        // Pre-materialization the resolution primitive sees nothing.
+        assert_eq!(fs.object_for_key("victim"), None);
+        fs.flush_pending_for("victim").unwrap();
+        let adopted = fs
+            .object_for_key("victim")
+            .expect("flush must adopt the committed object into the table");
+        assert_ne!(adopted, 0);
+        // Qualified with the adopted identity, a mutation commits.
+        let changes =
+            BTreeMap::from([(super::POSIX_MODE_ATTR.to_string(), Some("600".to_string()))]);
+        fs.volume
+            .update_file_attrs_object_qualified("main", "victim", changes.clone(), Some(adopted))
+            .expect("matching object must commit");
+        // A cross-writer replace underneath: delete + recreate swaps the
+        // object generation at the same path.
+        fs.volume
+            .delete_batch("main", &["victim".to_string()])
+            .unwrap();
+        fs.volume
+            .put("main", "victim", b"replacement".to_vec())
+            .unwrap();
+        let result =
+            fs.volume
+                .update_file_attrs_object_qualified("main", "victim", changes, Some(adopted));
+        assert!(
+            matches!(result, Err(crate::Error::StaleObject { .. })),
+            "the captured-then-swapped identity must reject, got {result:?}"
+        );
+        // The unqualified capture (None) — the pre-fix behavior — would have
+        // committed onto the replacement instead; the fix is precisely that
+        // the post-flush resolution above is Some.
     }
 
     #[test]
