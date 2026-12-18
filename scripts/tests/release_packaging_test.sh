@@ -177,7 +177,7 @@ paths = {entry["path"] for entry in manifest["contents"]}
 required = {
     "banyan", "banyan-engine", "worldlined", "banyan-mcp", "banyan-remote",
     "worldline", "worldline-mcp", "worldline-remote", ".worldline-bundle",
-    "dashboard/index.html", "INSTALL.md",
+    "dashboard/index.html", "INSTALL.md", "LICENSE-MIT", "LICENSE-APACHE",
     "wl_install.py", "wl_project.py", "wl_race.py", "wl_sandbox.py",
     "wl_dashboard.py", "wl_backup.py", "wl_recovery.py",
 }
@@ -356,6 +356,59 @@ expect_success "verify_release checks signature + binary + bundle tarball" \
   --binary "$work/extract/banyan-linux/banyan-engine" --bundle "$signed_tar"
 check_grep "bundle verification is reported" "$work/last.out" \
   "bundle: contents verified"
+
+# ------------------------------------------------- extracted-bundle install
+# Regression: installing from an extracted signed bundle must stage the
+# bundle's own engine as banyan-engine. In that layout wl_install's HERE
+# is the bundle root, where plain `banyan` is the Python CLI and the real
+# engine is `banyan-engine`; bundle() used to copy the CLI over the
+# engine, discarding it. Load the extracted copy of wl_install.py with
+# importlib (so HERE is the bundle root, exactly as for
+# `./banyan-linux/banyan install`), monkeypatch diagnostics to avoid
+# FUSE/root requirements, and assert the staged engine bytes.
+reinstall_extract="$work/reinstall-extract"
+mkdir -p "$reinstall_extract"
+tar -xzf "$signed_tar" -C "$reinstall_extract"
+extracted_bundle="$reinstall_extract/banyan-linux"
+if python3 - "$extracted_bundle" "$work/reinstall-prefix" "$repo" <<'PY' >"$work/last.out" 2>&1
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+extracted = Path(sys.argv[1])
+prefix = Path(sys.argv[2])
+repo = Path(sys.argv[3])
+os.environ.pop("BANYAN_BIN_DIR", None)
+os.environ.pop("WORLDLINE_BIN_DIR", None)
+spec = importlib.util.spec_from_file_location(
+    "extracted_wl_install", extracted / "wl_install.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert module.HERE == extracted.resolve(), (module.HERE, extracted)
+module.diagnostics = lambda: {
+    "linux": True, "python_3_10": True, "git": "git",
+    "fusermount3": "fusermount3", "fuse_device": True,
+}
+result = module.install(prefix, False)
+release = Path(result["installed"])
+original_engine = (extracted / "banyan-engine").read_bytes()
+extracted_cli = (extracted / "banyan").read_bytes()
+assert (release / "banyan-engine").read_bytes() == original_engine, \
+    "staged banyan-engine is not the extracted bundle's engine"
+assert (release / "banyan-engine").read_bytes() != extracted_cli, \
+    "staged banyan-engine is the Python CLI"
+assert (release / "banyan").read_bytes() == extracted_cli, \
+    "staged banyan CLI does not match the extracted bundle's CLI"
+for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+    assert (extracted / name).read_bytes() == (repo / name).read_bytes(), name
+PY
+then
+  ok "installing from the extracted bundle stages its real engine as banyan-engine"
+else
+  bad "installing from the extracted bundle stages its real engine as banyan-engine"
+  sed 's/^/    /' "$work/last.out" >&2
+fi
 
 expect_failure "verify_release rejects a tampered bundle tarball" \
   "$repo/scripts/verify_release.sh" "$signed_manifest" \
