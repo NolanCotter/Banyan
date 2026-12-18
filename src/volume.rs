@@ -4460,6 +4460,16 @@ impl Volume {
         self.state.read().expect("state lock poisoned").last_tx
     }
 
+    /// Number of entries in the chunk index. Grows with every slab or
+    /// backfill insertion — including orphaned appends from streamed
+    /// writes that fail before their commit advances the head — and
+    /// shrinks only inside garbage collection, so alongside `head_tx`
+    /// it lets maintenance distinguish "nothing new to collect" from
+    /// "garbage exists but no transaction ever landed".
+    pub fn chunk_index_len(&self) -> usize {
+        self.chunks.read().expect("chunks lock poisoned").len()
+    }
+
     /// Canonical digest of the logical namespace state replayed by this
     /// handle. Divergent writers that coincidentally reach the same
     /// transaction height produce different digests, allowing replication

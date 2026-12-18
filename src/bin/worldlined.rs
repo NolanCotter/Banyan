@@ -194,6 +194,7 @@ struct Engine {
     root: PathBuf,
     last_gc_unixtime: AtomicU64,
     last_gc_tx: AtomicU64,
+    last_gc_chunk_len: AtomicU64,
 }
 
 impl Engine {
@@ -222,6 +223,8 @@ impl Engine {
             self.last_gc_unixtime.store(now, Ordering::Release);
             self.last_gc_tx
                 .store(self.volume.head_tx(), Ordering::Release);
+            self.last_gc_chunk_len
+                .store(self.volume.chunk_index_len() as u64, Ordering::Release);
             trim_heap();
         }
         self.maintain_memory()?;
@@ -257,7 +260,17 @@ impl Engine {
         // than retried every minute.
         self.last_gc_unixtime.store(now, Ordering::Release);
         let head = self.volume.head_tx();
-        if head == self.last_gc_tx.load(Ordering::Acquire) && last_run != 0 {
+        let chunk_len = self.volume.chunk_index_len() as u64;
+        // The skip needs both stamps to match: a streamed write can
+        // append slab chunks and then fail before its commit advances
+        // the head, leaving orphaned index entries the head comparison
+        // alone would never notice on an otherwise-idle volume. The
+        // index length grows on exactly those appends and shrinks only
+        // inside collection, so an unchanged pair means no new garbage.
+        if head == self.last_gc_tx.load(Ordering::Acquire)
+            && chunk_len == self.last_gc_chunk_len.load(Ordering::Acquire)
+            && last_run != 0
+        {
             return Ok(());
         }
         // The transaction stamp follows the collection: had it been
@@ -266,9 +279,23 @@ impl Engine {
         // never retry. Stamping only on success means the next interval
         // re-runs the collection; the unixtime stamp above already
         // rate-limits the retry cadence.
-        self.volume.collect_garbage()?;
+        let report = self.volume.collect_garbage()?;
         self.last_gc_tx.store(head, Ordering::Release);
+        self.last_gc_chunk_len
+            .store(self.volume.chunk_index_len() as u64, Ordering::Release);
         trim_heap();
+        // The maintenance loop is otherwise silent: without this line the
+        // only evidence of collection is RSS shape in an external observer.
+        eprintln!(
+            "memory maintenance: collected {} dead chunks ({} bytes), copied {} ({} bytes), deferred {}, slabs {}->{}",
+            report.dead_chunks,
+            report.dead_bytes,
+            report.copied_chunks,
+            report.copied_bytes,
+            report.deferred_chunks,
+            report.slabs_before,
+            report.slabs_after,
+        );
         Ok(())
     }
 
@@ -808,6 +835,7 @@ fn main() -> Result<()> {
         root,
         last_gc_unixtime: AtomicU64::new(0),
         last_gc_tx: AtomicU64::new(0),
+        last_gc_chunk_len: AtomicU64::new(0),
     };
     std::thread::scope(|scope| {
         let maintenance = scope.spawn(|| {
@@ -859,6 +887,7 @@ mod tests {
             root: temp.path().to_owned(),
             last_gc_unixtime: AtomicU64::new(0),
             last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         engine.configure("fresh", &BranchLimits::default()).unwrap();
         assert!(!temp.path().join("policies").exists());
@@ -884,6 +913,7 @@ mod tests {
             root: temp.path().to_owned(),
             last_gc_unixtime: AtomicU64::new(0),
             last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         engine.volume.put("main", "a", vec![42]).unwrap();
         engine
@@ -930,6 +960,7 @@ mod tests {
             root: temp.path().to_owned(),
             last_gc_unixtime: AtomicU64::new(0),
             last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         let payload: Vec<u8> = (0..=255).collect();
         engine
