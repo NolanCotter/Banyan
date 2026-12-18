@@ -787,11 +787,11 @@
                         }
                         path = try validatedBackingPath(for: item)
                         var removalKeys: [String] = []
-                        if attrs.attrs[storageKey] != nil {
-                            removalKeys.append(storageKey)
-                        }
                         if let legacyKey = PosixXattr.legacyStorageKey(forName: xattrName), attrs.attrs[legacyKey] != nil {
                             removalKeys.append(legacyKey)
+                        }
+                        if attrs.attrs[storageKey] != nil {
+                            removalKeys.append(storageKey)
                         }
                         for removalKey in removalKeys {
                             try backend.removeAttribute(worldline: worldline, path: path, key: removalKey)
@@ -809,7 +809,11 @@
                             value: PosixXattr.encode(value)
                         )
                         if let legacyKey = PosixXattr.legacyStorageKey(forName: xattrName), attrs.attrs[legacyKey] != nil {
-                            try backend.removeAttribute(worldline: worldline, path: path, key: legacyKey)
+                            // Best effort: the committed current-namespace value
+                            // already shadows a stranded legacy twin, and making
+                            // the purge failure the operation result would falsely
+                            // report that the write did not happen.
+                            _ = try? backend.removeAttribute(worldline: worldline, path: path, key: legacyKey)
                         }
                     }
                     invalidateStatisticsCache()
@@ -1394,7 +1398,7 @@
                 guard case .fileNotFound = error else { throw error }
                 let prefix = path + "/"
                 let entries = try backend.list(worldline: worldline, prefix: prefix)
-                if entries.contains(where: { $0.path.hasPrefix(prefix) }) {
+                if entries.contains(where: { $0.path.hasPrefix(prefix) && !WorldlinePath.isInternal($0.path) }) {
                     return internedItem(WorldlineItem(
                         path: path, isDirectory: true,
                         objectID: syntheticDirectoryObjectID(for: path),

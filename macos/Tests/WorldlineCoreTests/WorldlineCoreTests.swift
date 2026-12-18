@@ -64,6 +64,7 @@ final class WorldlinePathTests: XCTestCase {
 
     func testInternalOrphanPrefix() {
         XCTAssertTrue(WorldlinePath.isInternal("\u{1}banyan/orphan/object"))
+        XCTAssertTrue(WorldlinePath.isInternal("\u{1}agentfs/orphan/object"))
         XCTAssertFalse(WorldlinePath.isInternal("banyan/orphan/object"))
     }
 }
