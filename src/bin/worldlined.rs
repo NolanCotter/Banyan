@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -192,6 +192,9 @@ struct Engine {
     volume: Arc<Volume>,
     mounts: Mutex<HashMap<String, Projection>>,
     root: PathBuf,
+    last_gc_unixtime: AtomicU64,
+    last_gc_tx: AtomicU64,
+    last_gc_chunk_len: AtomicU64,
 }
 
 impl Engine {
@@ -209,8 +212,236 @@ impl Engine {
             }
         }
         if changed {
-            self.volume.collect_garbage()?;
+            let report = self.volume.collect_garbage()?;
+            // The branch-retirement collection already did this cycle's
+            // memory maintenance work; stamp the state so the interval
+            // gate below does not immediately run a second pass.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            self.last_gc_unixtime.store(now, Ordering::Release);
+            self.last_gc_tx
+                .store(self.volume.head_tx(), Ordering::Release);
+            self.last_gc_chunk_len
+                .store(report.index_len_after as u64, Ordering::Release);
+            trim_heap();
         }
+        self.maintain_memory()?;
+        Ok(())
+    }
+
+    /// Periodic memory maintenance. Dead chunk-index entries are pruned
+    /// only inside garbage collection, and the glibc allocator never
+    /// returns fragmented heap to the kernel without an explicit trim,
+    /// so write/delete churn otherwise accumulates in RSS for the whole
+    /// daemon lifetime. Graded collection copies only slabs fragmented
+    /// past the live-ratio threshold, and with no commits since the last
+    /// pass there is no new garbage at all, so both halves of the skip
+    /// test keep an idle or mostly-live volume cheap. The trim is what
+    /// actually returns the collector's freed bytes: collection drops the
+    /// live-set references, the allocator's free lists grow, and
+    /// `malloc_trim` releases the freeable pages.
+    ///
+    /// History retention is explicit: collection runs with the default
+    /// `reclaim_history=false`, so every chunk reachable from retained
+    /// journal segments and checkpoint manifests is pinned as live —
+    /// overwrite/delete churn is reclaimable only once its history is
+    /// pruned. `BANYAN_HISTORY_RETENTION_TX` (default 0, disabled) sets
+    /// how many head transactions of history to keep: when nonzero and
+    /// the watermark lags `head - retention`, maintenance checkpoints as
+    /// the head advances, prunes the journal segments covered by the
+    /// newest checkpoint at or below `head - retention`, and only then
+    /// collects, so superseded versions outside the window become
+    /// reclaimable in the same pass. The watermark always lands exactly
+    /// on a checkpoint so every transaction it advertises stays
+    /// replayable; the effective window is therefore a superset of the
+    /// configured one, ratcheting forward as checkpoints become eligible. Pruning intentionally destroys time-travel and
+    /// merge-ancestry before the watermark (merges with ancestors at or
+    /// after it are unaffected); the disabled default preserves the
+    /// retain-everything semantics exactly, at the cost of unbounded
+    /// history pinning for churn workloads. Journal pruning also drops
+    /// checkpoint manifests strictly below the watermark — keeping only
+    /// the newest of them as a time-travel base — so the checkpoint
+    /// cadence pruning requires cannot accumulate unbounded manifests,
+    /// each of which otherwise pins its namespace snapshot in the
+    /// collector's live set.
+    fn maintain_memory(&self) -> Result<()> {
+        let interval = std::env::var("BANYAN_GC_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(600);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let last_run = self.last_gc_unixtime.load(Ordering::Acquire);
+        if now.saturating_sub(last_run) < interval {
+            return Ok(());
+        }
+        // Stamp the attempt before any early return so a persistently
+        // failing or idle volume is revisited one interval later rather
+        // than retried every minute.
+        self.last_gc_unixtime.store(now, Ordering::Release);
+        let head = self.volume.head_tx();
+        // Bounded history retention, when enabled, runs before the skip
+        // test: a volume that idles after heavy churn shows an unchanged
+        // head, yet the first pass after retention is enabled still has
+        // a watermark to advance. A prune that removed segments forces
+        // the collection below — the newly unpinned chunks are exactly
+        // the garbage the unchanged-pair skip cannot see.
+        let mut pruned_segments = 0usize;
+        let retention = std::env::var("BANYAN_HISTORY_RETENTION_TX")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if retention > 0 {
+            let target = head.saturating_sub(retention);
+            // No target > watermark gate: the watermark is durable-first
+            // by design, so segments can strand beneath it after a crash
+            // or a backfill-pending .journal2 — and when the watermark
+            // catches up exactly (watermark == target), gating would skip
+            // the backfill and the primitive's same-watermark deletion
+            // retry forever on an idle volume. Running every interval
+            // costs only a no-op backfill and a journal scan when fully
+            // pruned.
+            // The watermark must land exactly on a checkpoint
+            // manifest: open_at inside the retained window replays
+            // from the newest manifest at-or-before the asked
+            // transaction plus later journal records, and journal
+            // records below the watermark are gone — a watermark
+            // between checkpoints strands that replay base and makes
+            // an in-window transaction unreconstructible. The prune
+            // target is therefore the newest checkpoint at or below
+            // head - retention, so the effective window is a superset
+            // of the configured one and ratchets forward as new
+            // checkpoints become eligible.
+            //
+            // Checkpointing here seeds that eligibility — but only
+            // when the head advanced past the newest manifest, since
+            // an unchanged head would just rewrite the same manifest
+            // every interval. All failures degrade to skipping the
+            // prune for this pass; the next interval retries.
+            match self.volume.newest_checkpoint_tx() {
+                Ok(newest) => {
+                    if newest.is_none_or(|tx| head > tx) {
+                        if let Err(error) = self.volume.checkpoint() {
+                            eprintln!(
+                                "memory maintenance: checkpoint before prune failed: {error}"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("memory maintenance: checkpoint scan failed: {error}")
+                }
+            }
+            let eligible = match self.volume.newest_checkpoint_at_or_before(target) {
+                Ok(eligible) => eligible,
+                Err(error) => {
+                    eprintln!("memory maintenance: checkpoint scan failed: {error}");
+                    None
+                }
+            };
+            if let Some(eligible) = eligible {
+                // No eligible > watermark guard: the watermark leads
+                // deletion by design (durable-first), so segments can
+                // strand underneath it after a crash or a backfill-
+                // pending .journal2 — the primitive now finishes such
+                // deletion even when the watermark cannot advance,
+                // and costs only a journal scan when fully pruned.
+                //
+                // Covered .journal2 segments only delete once their
+                // payloads are backfilled to slabs, so drain the WAL
+                // first and deletion can complete in this pass; a
+                // backfill failure degrades to a partial prune and
+                // the next interval retries.
+                if let Err(error) = self.volume.backfill_journal() {
+                    eprintln!("memory maintenance: WAL backfill before prune failed: {error}");
+                }
+                match self.volume.prune_journal_before(eligible) {
+                    Ok(removed) => {
+                        pruned_segments = removed;
+                        if removed > 0 {
+                            // Invalidate the collection skip stamps, not
+                            // just this pass's skip test: pruning unpinning
+                            // chunks is new garbage the unchanged-pair skip
+                            // cannot see, and the pass-local count only
+                            // forces the collection below — if that
+                            // collection is interrupted or its retry state
+                            // is lost, a coincidentally matching stamp pair
+                            // on an idle volume would skip collection
+                            // forever with the unpinned chunks stranded.
+                            self.last_gc_tx.store(0, Ordering::Release);
+                            self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
+                            eprintln!(
+                                "memory maintenance: pruned {removed} journal segments before tx {eligible} (retention {retention})"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("memory maintenance: journal prune refused: {error}")
+                    }
+                }
+            }
+        }
+        let chunk_len = self.volume.chunk_index_len() as u64;
+        // The skip needs both stamps to match: a streamed write can
+        // append slab chunks and then fail before its commit advances
+        // the head, leaving orphaned index entries the head comparison
+        // alone would never notice on an otherwise-idle volume. The
+        // index length grows on exactly those appends and shrinks only
+        // inside collection, so an unchanged pair means no new garbage.
+        if head == self.last_gc_tx.load(Ordering::Acquire)
+            && chunk_len == self.last_gc_chunk_len.load(Ordering::Acquire)
+            && last_run != 0
+            && pruned_segments == 0
+        {
+            return Ok(());
+        }
+        // The transaction stamp follows the collection: had it been
+        // recorded first, a transiently failing pass on a volume that
+        // then idles would match the unchanged-head skip forever and
+        // never retry. Stamping only on success means the next interval
+        // re-runs the collection; the unixtime stamp above already
+        // rate-limits the retry cadence.
+        let report = match self.volume.collect_garbage() {
+            Ok(report) => report,
+            Err(error) => {
+                // Invalidate the skip stamps: a failed pass scanned
+                // nothing, yet the stamps can still hold a coincidentally
+                // matching pair from an earlier success (for example
+                // branch-retirement GC). Left intact on an idle volume,
+                // the unchanged-pair skip would match forever and never
+                // retry — stranding chunks a prune in this very pass may
+                // just have unpinned.
+                self.last_gc_tx.store(0, Ordering::Release);
+                self.last_gc_chunk_len.store(u64::MAX, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        self.last_gc_tx.store(head, Ordering::Release);
+        // The length stamp must describe exactly the state this pass
+        // scanned: anything appended after the collector released its
+        // write guard — including orphan chunks from writes that go on
+        // to fail before committing — must count as uncollected work,
+        // or the unchanged-pair skip could match forever while orphans
+        // linger. The report measures inside the collection epoch.
+        self.last_gc_chunk_len
+            .store(report.index_len_after as u64, Ordering::Release);
+        trim_heap();
+        // The maintenance loop is otherwise silent: without this line the
+        // only evidence of collection is RSS shape in an external observer.
+        eprintln!(
+            "memory maintenance: collected {} dead chunks ({} bytes), copied {} ({} bytes), deferred {}, slabs {}->{}",
+            report.dead_chunks,
+            report.dead_bytes,
+            report.copied_chunks,
+            report.copied_bytes,
+            report.deferred_chunks,
+            report.slabs_before,
+            report.slabs_after,
+        );
         Ok(())
     }
 
@@ -690,6 +921,17 @@ impl Engine {
     }
 }
 
+/// Return freeable heap pages to the kernel. glibc-only; other
+/// allocators either reclaim eagerly or expose no such hook, and the
+/// collection above still bounds their live set.
+#[cfg(target_env = "gnu")]
+fn trim_heap() {
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_heap() {}
+
 fn main() -> Result<()> {
     // Opt-in offline operation: `worldlined import-git DRIVE REPO COMMIT`.
     // Plain `worldlined PRIVATE_DIRECTORY` daemon startup is unchanged.
@@ -737,6 +979,9 @@ fn main() -> Result<()> {
         volume,
         mounts: Mutex::default(),
         root,
+        last_gc_unixtime: AtomicU64::new(0),
+        last_gc_tx: AtomicU64::new(0),
+        last_gc_chunk_len: AtomicU64::new(0),
     };
     std::thread::scope(|scope| {
         let maintenance = scope.spawn(|| {
@@ -786,6 +1031,9 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         engine.configure("fresh", &BranchLimits::default()).unwrap();
         assert!(!temp.path().join("policies").exists());
@@ -809,6 +1057,9 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         engine.volume.put("main", "a", vec![42]).unwrap();
         engine
@@ -853,6 +1104,9 @@ mod tests {
             volume: Arc::new(Volume::create(temp.path().join("volume")).unwrap()),
             mounts: Mutex::default(),
             root: temp.path().to_owned(),
+            last_gc_unixtime: AtomicU64::new(0),
+            last_gc_tx: AtomicU64::new(0),
+            last_gc_chunk_len: AtomicU64::new(0),
         };
         let payload: Vec<u8> = (0..=255).collect();
         engine

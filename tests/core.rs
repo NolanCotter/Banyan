@@ -5398,6 +5398,167 @@ fn prune_journal_before_discards_covered_segments_safely() {
 }
 
 #[test]
+fn prune_bounds_manifests_below_watermark_keeping_best_base() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=4 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        volume.checkpoint().unwrap(); // manifest at tx 1..=4
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+    let manifest_count = |root: &Path| {
+        std::fs::read_dir(root.join("manifests"))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_file())
+            .count()
+    };
+    assert_eq!(manifest_count(&root), 4);
+
+    // Prune to tx 3: manifests strictly below the watermark are M@1 and
+    // M@2. Only the newest of them (M@2) may survive as a time-travel
+    // base; M@1 is strictly useless and must be dropped so checkpoint
+    // cadence cannot accumulate unbounded pinning manifests.
+    volume.prune_journal_before(3).unwrap();
+    assert_eq!(
+        manifest_count(&root),
+        3,
+        "M@1 must be pruned; M@2 (best below-watermark base), M@3, M@4 stay"
+    );
+
+    // Rolling the watermark forward must roll the cleanup with it:
+    // below tx 4 the candidates are M@2 and M@3 — M@2 is dropped, M@3
+    // becomes the retained best base.
+    volume.prune_journal_before(4).unwrap();
+    assert_eq!(
+        manifest_count(&root),
+        2,
+        "rolling prune drops M@2; M@3 (best base) and M@4 (at watermark) stay"
+    );
+    drop(volume);
+
+    // Replay at the watermark and at head still converges after the
+    // cleanup, and below the watermark stays loudly refused.
+    assert_eq!(
+        Volume::open_at(&root, 4).unwrap().get("main", "a").unwrap(),
+        b"4"
+    );
+    assert!(matches!(
+        Volume::open_at(&root, 2),
+        Err(Error::InvalidInput(_))
+    ));
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"4");
+}
+
+#[test]
+fn retention_watermark_lands_on_checkpoint_and_window_replays() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=6 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        if generation % 2 == 0 {
+            volume.checkpoint().unwrap(); // manifests at tx 2, 4, 6
+        }
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+
+    // The retention primitive picks the exact checkpoint a
+    // reconstructible watermark must land on.
+    assert_eq!(volume.newest_checkpoint_at_or_before(5).unwrap(), Some(4));
+    assert_eq!(volume.newest_checkpoint_at_or_before(4).unwrap(), Some(4));
+    assert_eq!(volume.newest_checkpoint_at_or_before(1).unwrap(), None);
+    assert_eq!(volume.newest_checkpoint_tx().unwrap(), Some(6));
+
+    // Pruning to the checkpoint-exact target must leave every
+    // transaction inside the retained window replayable: the watermark
+    // itself replays from its exact manifest, later transactions replay
+    // from it plus the retained journal suffix.
+    volume.prune_journal_before(4).unwrap();
+    drop(volume);
+    for tx in 4..=6u64 {
+        let replayed = Volume::open_at(&root, tx).unwrap();
+        assert_eq!(
+            replayed.get("main", "a").unwrap(),
+            tx.to_string().into_bytes().as_slice(),
+            "open_at({tx}) inside the retained window must reconstruct"
+        );
+    }
+    assert!(matches!(
+        Volume::open_at(&root, 3),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn prune_retries_stranded_segments_below_the_watermark() {
+    let (_temp, volume) = new_volume();
+    volume.put("main", "a", b"1".to_vec()).unwrap();
+    volume.put("main", "a", b"2".to_vec()).unwrap();
+    assert_eq!(volume.checkpoint().unwrap(), 2);
+    volume.put("main", "a", b"3".to_vec()).unwrap();
+    let root = _temp.path().join("volume");
+    let journal_dir = root.join("journal");
+    let segment_count = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| is_journal_segment_path(&entry.as_ref().unwrap().path()))
+            .count()
+    };
+
+    // Prune without backfilling first: the watermark durably advances to
+    // 2, but journal2 segments whose payloads are still journal-resident
+    // cannot delete — they strand underneath the watermark (the same
+    // state a crash after the watermark rename leaves).
+    let first = volume.prune_journal_before(2).unwrap();
+    let count_after_first = segment_count(&journal_dir);
+    // The retry is the whole point: before watermark-driven deletion, a
+    // repeat prune at the same tx early-returned Ok(0) and the stranded
+    // segments stayed pinned forever on an idle volume. Now the same-tx
+    // retry after backfill must finish the deletion the first pass could
+    // not.
+    volume.backfill_journal().unwrap();
+    let retry = volume.prune_journal_before(2).unwrap();
+    let count_after_retry = segment_count(&journal_dir);
+    assert!(
+        first + retry >= 1,
+        "some segment must delete across the two passes"
+    );
+    assert!(
+        count_after_retry <= count_after_first,
+        "retry must never resurrect segments"
+    );
+    if first == 0 {
+        assert!(
+            retry >= 1,
+            "stranded segments must delete on the same-tx retry after backfill, got {retry}"
+        );
+        assert!(
+            count_after_retry < count_after_first,
+            "the stranded segment count must shrink"
+        );
+    }
+    drop(volume);
+
+    // Replay invariants are untouched: head converges, the watermark
+    // transaction replays, below the watermark refuses loudly.
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"3");
+    drop(volume);
+    assert_eq!(
+        Volume::open_at(&root, 2).unwrap().get("main", "a").unwrap(),
+        b"2"
+    );
+    assert!(matches!(
+        Volume::open_at(&root, 1),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
     std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();
