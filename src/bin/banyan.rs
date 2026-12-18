@@ -9772,8 +9772,8 @@ fn erasure_seniority_scan(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
     quorum: usize,
-    lease: &ErasureLease,
-    intent: Option<&ErasureIntent>,
+    lease: &mut ErasureLease,
+    mut intent: Option<&mut ErasureIntent>,
     planned: &[(String, serde_json::Value)],
     expect_own_manifests: bool,
     tracker: &mut DeadlineTracker,
@@ -9843,6 +9843,18 @@ fn erasure_seniority_scan(
             }
         }
         views.push((site_name, manifest_scan, lease_names, intent_names, leases));
+        erasure_fault("arbitrate-scan-site");
+        // Renew intra-pass, not just between passes: one pass is four
+        // round trips per site, so a pass over several sites on slow or
+        // starved transports can itself outlast the TTL even though the
+        // arbitration loop extends before every pass. The lapse check at
+        // pass entry only judges the deadline reached THEN; without an
+        // intra-pass renewal the scan's own latency manufactures the gap
+        // it would then refuse for. Cadence matches the commit loop's —
+        // renew once a third of the published window remains.
+        if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
+            extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
+        }
     }
     // Pass 2: the per-site checks, in the same order as the listings.
     for (site_index, (site_name, manifest_scan, lease_names, intent_names, lease_scan)) in
@@ -9969,7 +9981,7 @@ fn erasure_seniority_scan(
                 ))),
             }
         }
-        if let Some(intent) = intent {
+        if let Some(intent) = intent.as_deref() {
             let intent_rel = erasure_intent_rel(lease.epoch, &opts.writer);
             let intent_visible = intent_names.contains(&intent_rel)
                 && site
@@ -10163,7 +10175,7 @@ fn erasure_arbitrate(
             opts,
             quorum,
             lease,
-            intent.as_deref(),
+            intent.as_deref_mut(),
             planned,
             expect_own_manifests,
             tracker,
@@ -16289,6 +16301,59 @@ mod tests {
             assert_eq!(
                 std::fs::read(input.join(relative)).unwrap(),
                 std::fs::read(output.join(relative)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn erasure_arbitration_renews_intra_pass_under_slow_scans() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
+            let input = erasure_fault_fixture(&root);
+            let sites = erasure_fault_local_sites(&root);
+            // 3s TTL with a 1.2s pause after every scan-site listing: each
+            // iteration stays inside the window, but the pass as a whole
+            // (5 sites x pause plus listings, several passes across the
+            // pre-commit scan and the multi-pass post-commit confirm)
+            // outlasts it many times over. Before intra-pass renewal the
+            // lease lapsed inside the scan that was trying to judge it —
+            // the documented "lapsed before arbitration" forfeit class.
+            let opts = super::ErasureSpreadOptions {
+                writer: "w-slowscan".to_string(),
+                lease_ttl_ms: 3_000,
+                lease_wait_ms: 30_000,
+            };
+            super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(stable_child_exe())
+            .args([
+                "tests::erasure_arbitration_renews_intra_pass_under_slow_scans",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", temp.path())
+            .env("BANYAN_ERASURE_FAULT", "arbitrate-scan-site-slow")
+            .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "1200")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "slow-scan child must complete the spread: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Converged state: byte-identical restore.
+        let input = erasure_fault_fixture(temp.path());
+        let restored = temp.path().join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(temp.path()), &restored).unwrap();
+        for relative in ["a.txt", "sub/b.bin"] {
+            assert_eq!(
+                std::fs::read(input.join(relative)).unwrap(),
+                std::fs::read(restored.join(relative)).unwrap()
             );
         }
     }
