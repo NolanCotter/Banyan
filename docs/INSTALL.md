@@ -26,9 +26,10 @@ marked releases, preserving workspaces and unmarked legacy builds.
 Maintainers can build the two binaries with
 `forge build --locked --release --bin banyan --bin worldlined` and run
 `scripts/package-banyan banyan-linux.tar.gz`. The archive includes the
-engine (`banyan`, `worldlined`), daemon, CLI, MCP and remote helpers, project
-modules, dashboard, Worldline alias symlinks, this install guide and a
-`BUNDLE-MANIFEST.json` listing the SHA-256 of every payload file.
+engine (`banyan-engine`), daemon (`worldlined`), Python CLI (`banyan`), MCP
+and remote helpers, project modules, dashboard, Worldline alias symlinks,
+this install guide and a `BUNDLE-MANIFEST.json` listing the SHA-256 of every
+payload file.
 `BANYAN_BIN_DIR` selects prebuilt binaries for a private installation
 test.
 
@@ -47,7 +48,7 @@ The canonical signed pipeline is `scripts/release_gate.sh`. With
 `BANYAN_RELEASE_MODE=signed-release` plus `BANYAN_RELEASE_KEY`,
 `BANYAN_RELEASE_ALLOWED_SIGNERS` and `BANYAN_RELEASE_IDENTITY` set, the
 gate builds, composes the bundle with `package-banyan --mode
-signed-release`, writes `banyan-build-manifest.json` (legacy `banyan` hash
+signed-release`, writes `banyan-build-manifest.json` (legacy engine hash
 plus `artifact.sha256`, `bundle.contents`, `binaries` and `macos` fields),
 signs it, verifies the bundle against it, and only then — with
 `BANYAN_RELEASE_PUBLISH=github` — publishes the complete bundle tarball.
