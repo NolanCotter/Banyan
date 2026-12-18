@@ -5379,6 +5379,61 @@ fn prune_journal_before_discards_covered_segments_safely() {
 }
 
 #[test]
+fn prune_bounds_manifests_below_watermark_keeping_best_base() {
+    let (_temp, volume) = new_volume();
+    for generation in 1u8..=4 {
+        volume
+            .put("main", "a", generation.to_string().into_bytes())
+            .unwrap();
+        volume.checkpoint().unwrap(); // manifest at tx 1..=4
+    }
+    volume.backfill_journal().unwrap();
+    let root = _temp.path().join("volume");
+    let manifest_count = |root: &Path| {
+        std::fs::read_dir(root.join("manifests"))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_file())
+            .count()
+    };
+    assert_eq!(manifest_count(&root), 4);
+
+    // Prune to tx 3: manifests strictly below the watermark are M@1 and
+    // M@2. Only the newest of them (M@2) may survive as a time-travel
+    // base; M@1 is strictly useless and must be dropped so checkpoint
+    // cadence cannot accumulate unbounded pinning manifests.
+    volume.prune_journal_before(3).unwrap();
+    assert_eq!(
+        manifest_count(&root),
+        3,
+        "M@1 must be pruned; M@2 (best below-watermark base), M@3, M@4 stay"
+    );
+
+    // Rolling the watermark forward must roll the cleanup with it:
+    // below tx 4 the candidates are M@2 and M@3 — M@2 is dropped, M@3
+    // becomes the retained best base.
+    volume.prune_journal_before(4).unwrap();
+    assert_eq!(
+        manifest_count(&root),
+        2,
+        "rolling prune drops M@2; M@3 (best base) and M@4 (at watermark) stay"
+    );
+    drop(volume);
+
+    // Replay at the watermark and at head still converges after the
+    // cleanup, and below the watermark stays loudly refused.
+    assert_eq!(
+        Volume::open_at(&root, 4).unwrap().get("main", "a").unwrap(),
+        b"4"
+    );
+    assert!(matches!(
+        Volume::open_at(&root, 2),
+        Err(Error::InvalidInput(_))
+    ));
+    let volume = Volume::open(&root).unwrap();
+    assert_eq!(volume.get("main", "a").unwrap(), b"4");
+}
+
+#[test]
 fn journal_transaction_gap_fails_closed_on_replay() {
     std::env::set_var("BANYAN_JOURNAL_SEGMENT_BYTES", "4096");
     let result = journal_gap_inner();

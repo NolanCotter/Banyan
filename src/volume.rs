@@ -4470,6 +4470,14 @@ impl Volume {
         self.chunks.read().expect("chunks lock poisoned").len()
     }
 
+    /// Durable prune watermark: journal segments before this transaction
+    /// have been intentionally discarded (0 means nothing was pruned).
+    /// Maintenance compares a retention target against it so checkpointing
+    /// and pruning happen only when the watermark still lags.
+    pub fn journal_prune_watermark(&self) -> Result<u64> {
+        prune_watermark(&self.root)
+    }
+
     /// Canonical digest of the logical namespace state replayed by this
     /// handle. Divergent writers that coincidentally reach the same
     /// transaction height produce different digests, allowing replication
@@ -6163,6 +6171,30 @@ impl Volume {
             }
         }
         sync_directory(&self.root.join("journal"))?;
+        // Bounded manifests: a checkpoint manifest strictly below the new
+        // watermark can never serve head replay, and serving time-travel
+        // into the retained window requires only the newest of them — a
+        // straddling journal segment can carry its events forward, but an
+        // older below-watermark manifest is strictly useless because the
+        // newer one is always a better base. Dropping everything older
+        // keeps prune/checkpoint cadence from accumulating unbounded
+        // manifests, each of which would otherwise pin its namespace
+        // snapshot in the collector's live set forever. Removal happens
+        // only after the watermark is durable, so a crash can only
+        // over-retain, never corrupt.
+        {
+            let mut below: Vec<(u64, PathBuf)> = manifest_segments(&self.root.join("manifests"))?
+                .into_iter()
+                .filter(|(manifest_tx, _)| *manifest_tx < tx)
+                .collect();
+            below.sort_by_key(|(manifest_tx, _)| *manifest_tx);
+            if below.len() > 1 {
+                for (_, path) in below.iter().take(below.len() - 1) {
+                    std::fs::remove_file(path)?;
+                }
+                sync_directory(&self.root.join("manifests"))?;
+            }
+        }
         // Retained history changed under the same head tx: drop the cached
         // ancestry index so the next merge rebuilds from retained segments.
         *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
