@@ -2478,8 +2478,8 @@ impl AgentFuse {
             POSIX_CTIME_ATTR,
             POSIX_BTIME_ATTR,
         ] {
-            if let Some(value) = node.attrs.get(key) {
-                attrs.insert(key.to_string(), value.clone());
+            if let Some(value) = posix_attr_get(&node.attrs, key) {
+                attrs.insert(key.to_string(), value.to_string());
             }
         }
         let mut write = WriteFile::new(key.clone(), Vec::new());
@@ -2512,8 +2512,8 @@ impl AgentFuse {
             POSIX_CTIME_ATTR,
             POSIX_BTIME_ATTR,
         ] {
-            if let Some(value) = node.attrs.get(key) {
-                attrs.insert(key.to_string(), value.clone());
+            if let Some(value) = posix_attr_get(&node.attrs, key) {
+                attrs.insert(key.to_string(), value.to_string());
             }
         }
         attrs
@@ -7033,6 +7033,39 @@ mod tests {
         let files = vec![info("a"), info("a/b")];
         let fs = AgentFuse::from_files(std::sync::Arc::new(volume), "main".into(), &files);
         assert_eq!(fs.omitted_conflicts(), 1);
+    }
+
+    #[test]
+    fn legacy_posix_attrs_feed_numeric_and_directory_preservation() {
+        let mut file = info("legacydir");
+        file.attrs
+            .insert("agentfs.posix.type".to_string(), "dir".to_string());
+        file.attrs
+            .insert("agentfs.posix.mode".to_string(), "2755".to_string());
+        file.attrs
+            .insert("agentfs.posix.gid".to_string(), "1234".to_string());
+        let (nodes, _, _) = super::build_nodes(&[file], &mut super::InodeAllocator::new(), false);
+        let node = nodes
+            .iter()
+            .find(|node| node.key == "legacydir")
+            .expect("legacy directory node");
+        assert_eq!(
+            AgentFuse::numeric_attr(node, super::POSIX_MODE_ATTR, 0o755, 8),
+            0o2755
+        );
+        assert_eq!(
+            AgentFuse::numeric_attr(node, super::POSIX_GID_ATTR, 0, 10),
+            1234
+        );
+        let preserved = AgentFuse::preserved_dir_attrs(node);
+        assert_eq!(
+            preserved.get(super::POSIX_MODE_ATTR).map(String::as_str),
+            Some("2755")
+        );
+        assert_eq!(
+            preserved.get(super::POSIX_GID_ATTR).map(String::as_str),
+            Some("1234")
+        );
     }
 
     #[test]
