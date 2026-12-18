@@ -49,10 +49,9 @@ Highlights:
   mutation validated against one object generation could commit onto
   another; stale generations reject with ESTALE instead of corrupting
   replacements.
-- Daemon memory maintenance: graded garbage collection on the minute
-  maintenance loop with malloc_trim heap return, ending the unbounded RSS
-  growth that failed endurance-soak criteria.
-- Daemon memory maintenance also prunes explicit history-retention state.
+- Daemon memory maintenance: graded garbage collection, malloc_trim heap
+  return and explicit history-retention pruning on the minute maintenance
+  loop, ending the unbounded RSS growth that failed endurance-soak criteria.
 - Release packaging and verification hardening: bundle contents are hashed,
   the build manifest is signed, and publishing an engine-only artifact is
   refused unless explicitly overridden for legacy compatibility.
