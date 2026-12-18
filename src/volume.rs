@@ -285,8 +285,8 @@ use crate::slab::{
 use crate::types::{
     BackupReport, ChunkDesc, CommitBatchData, DagExecutionRecord, DiffEntry, DiffKind,
     DoctorReport, Durability, Event, FileInfo, FileMeta, ForkPoint, GcOptions, GcReport, Hash,
-    MergePreference, MergeReport, PhysicalUsage, PromotionReport, Provenance, QueryFilter,
-    QueryHit, RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk,
+    MergePreference, MergeReport, PhysicalUsage, PromotionReport, Provenance, PruneReport,
+    QueryFilter, QueryHit, RepairOptions, RepairReport, ReplicationApplyReport, ReplicationChunk,
     ReplicationCoordinator, ReplicationFrame, ReplicationReport, StreamingWorldlineBatch,
     StreamingWrite, VerifyReport, VolumeStats, WorldlineBatch, WriteFile, WriteOptions, CHUNK_SIZE,
     MAX_CHUNK_SIZE, REPLICATION_FRAME_VERSION,
@@ -4424,7 +4424,17 @@ impl Volume {
         expected: u64,
     ) -> Result<Vec<u8>> {
         let snap = self.read_snap.load();
-        let meta = Self::borrow_meta(&snap, worldline, path)?;
+        let meta = match Self::borrow_meta(&snap, worldline, path) {
+            Ok(meta) => meta,
+            Err(Error::FileNotFound(_, _)) => {
+                return Err(Error::StaleObject {
+                    path: normalize_path(path)?,
+                    expected,
+                    actual: None,
+                })
+            }
+            Err(error) => return Err(error),
+        };
         if meta.object != expected {
             return Err(Error::StaleObject {
                 path: normalize_path(path)?,
@@ -4909,9 +4919,10 @@ impl Volume {
         let manifests = manifest_segments(&self.root.join("manifests"))?;
         Ok(manifests
             .iter()
+            .rev()
             .filter(|(t, _)| *t <= tx)
-            .map(|(t, _)| *t)
-            .next_back())
+            .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
+            .map(|entry| entry.0))
     }
 
     /// Newest checkpoint manifest transaction overall, if any. Retention
@@ -6531,6 +6542,17 @@ impl Volume {
     /// before `tx`; head state and merges with ancestors at/after `tx` are
     /// unaffected.
     pub fn prune_journal_before(&self, tx: u64) -> Result<usize> {
+        Ok(self
+            .prune_journal_before_report(tx)?
+            .journal_segments_removed)
+    }
+
+    /// Detailed form of [`Self::prune_journal_before`]. Callers that
+    /// maintain garbage-collection skip state need the manifest count too:
+    /// deleting below-watermark manifests can unpin chunks even when no
+    /// journal segment was removable in this pass (for example while a
+    /// covered `.journal2` segment still waits on backfill).
+    pub fn prune_journal_before_report(&self, tx: u64) -> Result<PruneReport> {
         self.ensure_writable()?;
         if self
             .replication_coordinator
@@ -6548,7 +6570,12 @@ impl Volume {
             // The checkpoint precondition guards watermark advancement:
             // replay at the watermark needs a manifest at or after it.
             let manifests = manifest_segments(&self.root.join("manifests"))?;
-            let newest_manifest_tx = manifests.last().map(|(t, _)| *t).unwrap_or(0);
+            let newest_manifest_tx = manifests
+                .iter()
+                .rev()
+                .find(|entry| usable_manifest(entry.0, &entry.1).is_some())
+                .map(|entry| entry.0)
+                .unwrap_or(0);
             if newest_manifest_tx < tx {
                 return Err(Error::InvalidInput(format!(
                     "cannot prune before tx {tx}: newest checkpoint is at tx {newest_manifest_tx}; checkpoint first"
@@ -6641,6 +6668,7 @@ impl Volume {
         // snapshot in the collector's live set forever. Removal happens
         // only after the watermark is durable, so a crash can only
         // over-retain, never corrupt.
+        let mut manifests_removed = 0usize;
         {
             let mut below: Vec<(u64, PathBuf)> = manifest_segments(&self.root.join("manifests"))?
                 .into_iter()
@@ -6650,6 +6678,7 @@ impl Volume {
             if below.len() > 1 {
                 for (_, path) in below.iter().take(below.len() - 1) {
                     std::fs::remove_file(path)?;
+                    manifests_removed += 1;
                 }
                 sync_directory(&self.root.join("manifests"))?;
             }
@@ -6657,7 +6686,11 @@ impl Volume {
         // Retained history changed under the same head tx: drop the cached
         // ancestry index so the next merge rebuilds from retained segments.
         *self.ancestry_cache.lock().expect("ancestry cache poisoned") = None;
-        Ok(removed)
+        Ok(PruneReport {
+            journal_segments_removed: removed,
+            manifests_removed,
+            watermark: effective_watermark,
+        })
     }
 
     /// Repair rebuildable/derived state that `doctor` reports as damaged.
@@ -11695,6 +11728,13 @@ mod tests {
         volume
             .delete_batch("main", &["file".to_string()])
             .expect("delete file");
+        let stale = volume
+            .read_range_object_qualified("main", "file", 0, 5, object)
+            .expect_err("read pinned to a vacated path must fail");
+        assert!(
+            matches!(stale, Error::StaleObject { expected: seen, actual: None, .. } if seen == object),
+            "vacated pinned read reports StaleObject with no actual: {stale:?}"
+        );
         let stale = volume
             .truncate_file_object_qualified(
                 "main",
