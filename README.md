@@ -1,15 +1,66 @@
 # Banyan
 
-A Linux filesystem for running coding agents in parallel. Mount a branch as
-a directory, edit it with ordinary tools, then review and merge the changes.
-Branches share unchanged file data.
+Copy-on-write workspace infrastructure for parallel AI coding agents.
 
-Banyan is the developer interface to this repository's Banyan storage
-engine. It is not Turso's Banyan. The Rust crate, storage format and `banyan`
-maintenance commands keep their existing names. The signed v0.1.161 release
-contained the engine only; the release pipeline now produces a complete
-signed bundle. Source builds bundle the Banyan CLI, daemon and MCP
-server alongside it.
+Banyan gives each agent a separate writable branch of a project, shares
+unchanged file data across branches, and freezes evaluated results for
+review, benchmarking, merging or export. It is built for developers and
+AI-infrastructure teams evaluating many agent-generated changes at once,
+where ordinary Git worktrees multiply checkout overhead and ad-hoc branch
+scripts leave lifecycle, quota, provenance and containment-policy problems
+to the operator.
+
+Banyan is the developer interface to the copy-on-write storage engine in
+this repository. It is not Turso's AgentFS. The Rust crate, storage format
+and `banyan` maintenance commands use the Banyan name. The signed
+v0.1.161 release contained the engine only; the release pipeline now
+produces a complete signed bundle. Source builds bundle the Banyan CLI,
+daemon and MCP server alongside it.
+
+## Who it is for
+
+- **AI coding power users** who race several agents or models against the
+  same task and need a reliable way to compare, accept and export one result.
+- **Developer-tool builders** who need a workspace primitive for agent
+  runners, evaluation harnesses or CI systems rather than another coding model.
+- **Platform teams** managing concurrent automated patches with quotas,
+  retention, protected paths, network policy and reproducible review
+  boundaries.
+
+Banyan interoperates with Git checkouts; it does not replace Git hosting,
+code review or a complete security sandbox. Same-user host processes remain
+outside the race isolation boundary, and untrusted code still needs an
+independent sandbox.
+
+## What makes it different
+
+- **Copy-on-write branches.** Workspaces share unchanged file data instead
+  of copying the full checkout for every agent.
+- **Frozen review results.** An evaluated branch can be inspected, merged
+  or exported without worrying that a later edit changed the approved bytes.
+- **Workspace policy.** Branches can carry storage, file-count, rate,
+  protected-path and expiration limits.
+- **Explicit containment controls.** Race providers use Landlock filesystem
+  policy and can run in separate network namespaces with egress disabled,
+  limited to loopback, or proxied only to an allowlisted set of
+  destinations. Requested isolation fails closed rather than silently
+  downgrading to the host network.
+- **Agent-native access.** Use the Linux FUSE mount with ordinary tools,
+  the CLI for automation, the MCP server for agent clients or the Rust
+  storage engine directly.
+- **Measured trade-offs.** Benchmarks document where Banyan saves disk and
+  coordination cost, and where a simple Git worktree remains the better tool
+  for a single short-lived workspace.
+
+## Product direction
+
+The initial wedge is a local Linux control plane for parallel coding-agent
+workspaces. The near-term roadmap is public beta readiness, external
+design-partner validation, hardening of the race containment boundary and a
+decision on the macOS companion's scope. See the
+[product roadmap](docs/ROADMAP.md).
+
+## Quick start
 
 ```sh
 scripts/install-banyan
@@ -134,7 +185,14 @@ complete Banyan installation artifact.
 
 | Goal | Guide |
 | --- | --- |
+| Understand the target customers and validation plan | [Product roadmap](docs/ROADMAP.md) |
 | Mount a volume, search files or merge branches | [CLI examples](REFERENCE.md#cli-quick-start) |
 | Understand durability and v1 compatibility | [Format contract](docs/FORMAT.md) |
 | Back up or recover a volume | [Operations runbook](docs/OPERATIONS.md) |
 | Review measured performance and limits | [Benchmarks](REFERENCE.md#benchmark-evidence) · [Readiness audit](docs/PRODUCTION_READINESS.md) |
+
+## License
+
+Banyan and its storage engine are available under either the
+[MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE),
+at your option.
