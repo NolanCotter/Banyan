@@ -94,7 +94,7 @@ Median seconds, three runs, 100 modules, no Forge shared store:
 | Mounted source, native target | 0.649 | 0.583 | 0.262 |
 | Mounted source and target | 3.857 | 3.846 | 0.794 |
 
-A separate comparison ran Turso Banyan v0.6.4 then this checkout, three
+A separate comparison ran Turso AgentFS v0.6.4 then this checkout, three
 times. Median edit times (native target / mounted target): Turso 1.190 /
 2.404 seconds, this checkout 0.998 / 3.665 seconds. Native control edits
 ranged from 0.494 to 4.098 seconds. Turso reported directory cleanup
