@@ -3251,6 +3251,13 @@ impl AgentFuse {
                     // zero-progress failure keeps the read errno (including
                     // ESTALE from a replaced pinned volume source).
                     if copied > 0 {
+                        if target_native {
+                            if let Some(file) = &target_file {
+                                if let Ok(metadata) = file.metadata() {
+                                    self.refresh_native_node_from_metadata(target, &metadata);
+                                }
+                            }
+                        }
                         return Ok(copied);
                     }
                     return Err(error);
@@ -3274,6 +3281,13 @@ impl AgentFuse {
             };
             if let Err(error) = write_result {
                 if copied > 0 {
+                    if target_native {
+                        if let Some(file) = &target_file {
+                            if let Ok(metadata) = file.metadata() {
+                                self.refresh_native_node_from_metadata(target, &metadata);
+                            }
+                        }
+                    }
                     return Ok(copied);
                 }
                 return Err(error);

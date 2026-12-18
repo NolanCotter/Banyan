@@ -5605,6 +5605,7 @@ fn retention_checkpoint_selection_skips_unusable_manifests() {
     // tx 2 and pruning to the corrupt tx 4 boundary is refused fail-closed.
     assert_eq!(volume.newest_checkpoint_at_or_before(5).unwrap(), Some(2));
     assert_eq!(volume.newest_checkpoint_at_or_before(4).unwrap(), Some(2));
+    assert_eq!(volume.newest_checkpoint_tx().unwrap(), Some(2));
     assert!(matches!(
         volume.prune_journal_before(4),
         Err(Error::InvalidInput(_))
