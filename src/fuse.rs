@@ -3114,6 +3114,14 @@ impl AgentFuse {
         std::fs::rename(&source_path, &target_path)
     }
 
+    fn refresh_native_copy_target(&mut self, target: &str, target_file: &Option<std::fs::File>) {
+        if let Some(file) = target_file {
+            if let Ok(metadata) = file.metadata() {
+                self.refresh_native_node_from_metadata(target, &metadata);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn copy_range_mixed(
         &mut self,
@@ -3200,12 +3208,12 @@ impl AgentFuse {
             }
             let want = (len - copied).min(1024 * 1024).min(avail) as usize;
             let mut buffer = vec![0u8; want];
-            let read: std::result::Result<usize, i32> = match &source_file {
+            let read_result: std::result::Result<usize, i32> = match &source_file {
                 Some(file) => file
                     .read_at(&mut buffer, offset_in + copied)
-                    .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO)),
+                    .map_err(|error| errno_of(&error)),
                 None => {
-                    let data = match source_bound {
+                    let data_result = match source_bound {
                         Some(bound) => self.read_with_dirty_qualified(
                             source,
                             offset_in + copied,
@@ -3220,42 +3228,37 @@ impl AgentFuse {
                             source_committed,
                         ),
                     };
-                    match data {
-                        Ok(data) => {
+                    data_result
+                        .map(|data| {
                             buffer[..data.len()].copy_from_slice(&data);
-                            Ok(data.len())
-                        }
-                        Err(error) => Err(crate_errno(&error)),
-                    }
+                            data.len()
+                        })
+                        .map_err(|error| crate_errno(&error))
                 }
             };
-            let read = match read {
+            // POSIX partial-progress semantics, same as the volume-to-
+            // volume loop: chunks already written to the target are a
+            // copied prefix the caller is entitled to — only a
+            // zero-progress failure is an error.
+            let read = match read_result {
                 Ok(read) => read,
-                Err(error) => {
-                    // POSIX partial-progress semantics: bytes already copied
-                    // are a prefix the caller is entitled to hear about. A
-                    // zero-progress failure keeps the read errno (including
-                    // ESTALE from a replaced pinned volume source).
+                Err(errno) => {
                     if copied > 0 {
                         if target_native {
-                            if let Some(file) = &target_file {
-                                if let Ok(metadata) = file.metadata() {
-                                    self.refresh_native_node_from_metadata(target, &metadata);
-                                }
-                            }
+                            self.refresh_native_copy_target(target, &target_file);
                         }
                         return Ok(copied);
                     }
-                    return Err(error);
+                    return Err(errno);
                 }
             };
             if read == 0 {
                 break;
             }
-            let write_result = match &target_file {
+            let write_result: std::result::Result<(), i32> = match &target_file {
                 Some(file) => file
                     .write_all_at(&buffer[..read], offset_out + copied)
-                    .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO)),
+                    .map_err(|error| errno_of(&error)),
                 None => self
                     .queue_write(
                         target.to_string(),
@@ -3265,27 +3268,19 @@ impl AgentFuse {
                     )
                     .map_err(|error| crate_errno(&error)),
             };
-            if let Err(error) = write_result {
+            if let Err(errno) = write_result {
                 if copied > 0 {
                     if target_native {
-                        if let Some(file) = &target_file {
-                            if let Ok(metadata) = file.metadata() {
-                                self.refresh_native_node_from_metadata(target, &metadata);
-                            }
-                        }
+                        self.refresh_native_copy_target(target, &target_file);
                     }
                     return Ok(copied);
                 }
-                return Err(error);
+                return Err(errno);
             }
             copied += read as u64;
         }
         if target_native {
-            if let Some(file) = &target_file {
-                if let Ok(metadata) = file.metadata() {
-                    self.refresh_native_node_from_metadata(target, &metadata);
-                }
-            }
+            self.refresh_native_copy_target(target, &target_file);
         } else {
             self.flush_dirty(target)
                 .map_err(|error| crate_errno(&error))?;
