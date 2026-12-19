@@ -9502,14 +9502,33 @@ fn extend_lease_deadline(
         if let Ok(Some(existing)) =
             site.read_object_bounded(&erasure_lease_rel(&opts.writer), MAX_COORD_OBJECT_BYTES)
         {
-            if let Ok(existing) = serde_json::from_slice::<ErasureLease>(&existing) {
-                if existing.nonce != lease.nonce {
+            match serde_json::from_slice::<ErasureLease>(&existing) {
+                Ok(existing) if existing.nonce != lease.nonce => {
                     return Err(ErasureSiteError::new(
                         ErasureSiteErrorKind::Fenced,
                         &site.describe(),
                         format!(
                             "writer name {} superseded by a newer incarnation (nonce {:#x}); aborting",
                             opts.writer, existing.nonce
+                        ),
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                // A present-but-unjudgeable body may be the survivor's
+                // lease: overwriting it would destroy exactly the evidence
+                // the fencing model scans for. Absent objects and
+                // transport-read errors proceed — nothing there to
+                // clobber, and a dead transport fails the write on its
+                // own — but positive unverifiable evidence refuses,
+                // consistent with how the scan treats the same shape.
+                Err(_) => {
+                    return Err(ErasureSiteError::new(
+                        ErasureSiteErrorKind::Fenced,
+                        &site.describe(),
+                        format!(
+                            "incumbent lease for writer {} is present but unparseable; refusing rather than destroying unverifiable evidence",
+                            opts.writer
                         ),
                     )
                     .into());
@@ -9639,6 +9658,70 @@ fn release_coordination(
 /// fencing check: a senior's live lease there is evidence the scan
 /// itself must judge (refuse a divergent senior, wait for an unresolved
 /// one, or converge past a same-content winner), not a reason to abort.
+/// Write the intent object to every site under the same incarnation
+/// guard the lease renewal carries: a present body naming a different
+/// nonce is a survivor incarnation's evidence — overwriting it
+/// intent-first is exactly the zombie-clobbering sequence the nonce
+/// machinery exists to prevent. Absent objects proceed (the rewrite is
+/// the repair path for a publish that never landed on this site);
+/// unparseable bodies refuse as unverifiable evidence; transport-read
+/// errors proceed because a dead transport fails the write on its own.
+/// The per-site half of the intent incarnation guard, factored so the
+/// publish loop can run it inline without giving up its fault point and
+/// coordination marking. Incumbent intents are epoch-namespaced, so a
+/// foreign nonce here means a same-epoch incarnation race — the zombie
+/// collision class — never normal operation.
+fn check_intent_incumbent(
+    site: &ErasureSite,
+    opts: &ErasureSpreadOptions,
+    epoch: u64,
+    nonce: u64,
+) -> Result<()> {
+    let rel = erasure_intent_rel(epoch, &opts.writer);
+    if let Ok(Some(existing)) = site.read_object_bounded(&rel, MAX_COORD_OBJECT_BYTES) {
+        match serde_json::from_slice::<ErasureIntent>(&existing) {
+            Ok(existing) if existing.nonce != nonce => {
+                return Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    &site.describe(),
+                    format!(
+                        "writer name {} superseded by a newer incarnation's intent (nonce {:#x}); aborting",
+                        opts.writer, existing.nonce
+                    ),
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(ErasureSiteError::new(
+                    ErasureSiteErrorKind::Fenced,
+                    &site.describe(),
+                    format!(
+                        "incumbent intent for writer {} is present but unparseable; refusing rather than destroying unverifiable evidence",
+                        opts.writer
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_intent_guarded(
+    sites: &[ErasureSite],
+    opts: &ErasureSpreadOptions,
+    epoch: u64,
+    nonce: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    for site in sites {
+        check_intent_incumbent(site, opts, epoch, nonce)?;
+        site.write_object_atomic(&opts.writer, &erasure_intent_rel(epoch, &opts.writer), bytes)?;
+    }
+    Ok(())
+}
+
 fn extend_coordination(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
@@ -9649,13 +9732,7 @@ fn extend_coordination(
     if let Some(intent) = intent {
         intent.deadline_unix_ms = lease.deadline_unix_ms;
         let bytes = serde_json::to_vec(intent)?;
-        for site in sites {
-            site.write_object_atomic(
-                &opts.writer,
-                &erasure_intent_rel(lease.epoch, &opts.writer),
-                &bytes,
-            )?;
-        }
+        write_intent_guarded(sites, opts, lease.epoch, intent.nonce, &bytes)?;
     }
     Ok(())
 }
@@ -9673,13 +9750,7 @@ fn renew_coordination(
     if let Some(intent) = intent {
         intent.deadline_unix_ms = lease.deadline_unix_ms;
         let bytes = serde_json::to_vec(intent)?;
-        for site in sites {
-            site.write_object_atomic(
-                &opts.writer,
-                &erasure_intent_rel(lease.epoch, &opts.writer),
-                &bytes,
-            )?;
-        }
+        write_intent_guarded(sites, opts, lease.epoch, intent.nonce, &bytes)?;
     }
     Ok(())
 }
@@ -10564,6 +10635,8 @@ fn erasure_spread_inner(
         // Mark before the first write: even an ambiguous transport error
         // may have persisted the intent remotely.
         *coordination_published = true;
+        check_intent_incumbent(site, opts, lease.epoch, intent.nonce)
+            .with_context(|| format!("announcing intent on {}", site.describe()))?;
         site.write_object_atomic(
             &opts.writer,
             &erasure_intent_rel(lease.epoch, &opts.writer),
