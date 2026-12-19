@@ -8488,10 +8488,19 @@ struct SiteManifestScan {
 /// are corrupt and skipped with a warning. A named-but-unreadable object
 /// stays in the listing with `unreadable` set — its fencing metadata is
 /// real evidence even though its content cannot be judged.
-fn list_site_manifests(site: &ErasureSite) -> Result<SiteManifestScan> {
+fn list_site_manifests(
+    site: &ErasureSite,
+    mut ckpt: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<SiteManifestScan> {
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     for name in site.list_objects("manifest")? {
+        // Per-object cadence checkpoint: a mature store can carry enough
+        // manifests that reading every body outlasts the writer lease TTL
+        // inside this single call, so the scan threads a renewal hook in.
+        if let Some(c) = &mut ckpt {
+            c()?;
+        }
         let Some((rel_guess, epoch, writer)) = erasure_parse_manifest_name(&name) else {
             continue;
         };
@@ -8932,10 +8941,17 @@ struct SiteLeaseScan {
 
 /// Every `lease-*.json` object on a site: (writer, lease). Malformed
 /// entries are skipped; expired entries still floor the next epoch.
-fn list_site_leases(site: &ErasureSite) -> Result<SiteLeaseScan> {
+fn list_site_leases(
+    site: &ErasureSite,
+    mut ckpt: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<SiteLeaseScan> {
     let mut leases = Vec::new();
     let mut unreadable = Vec::new();
     for name in site.list_lease_names()? {
+        // Same per-object cadence checkpoint as the manifest listing.
+        if let Some(c) = &mut ckpt {
+            c()?;
+        }
         if erasure_holder_epoch(&name).is_some() {
             continue;
         }
@@ -9059,7 +9075,7 @@ fn claim_lease_set(
                         corroboration.observe(site_index, epoch, Some(&writer));
                     }
                 }
-                let scan = list_site_leases(site)?;
+                let scan = list_site_leases(site, None)?;
                 for name in &scan.unreadable {
                     if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
                         unresolvable.push(format!("{}:{name}", site.describe()));
@@ -9112,7 +9128,7 @@ fn claim_lease_set(
                         persistent = persistent.max(epoch);
                     }
                 }
-                let manifest_scan = list_site_manifests(site)?;
+                let manifest_scan = list_site_manifests(site, None)?;
                 for name in &manifest_scan.unreadable {
                     if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
                         unresolvable.push(format!("{}:{name}", site.describe()));
@@ -9242,7 +9258,7 @@ fn claim_lease_set(
                 let mut superseded = false;
                 let mut invisible: Option<String> = None;
                 for (site_index, site) in sites.iter().enumerate() {
-                    let scan = list_site_leases(site)?;
+                    let scan = list_site_leases(site, None)?;
                     for name in &scan.unreadable {
                         if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead
                         {
@@ -9542,7 +9558,7 @@ fn renew_lease_set(
     extend_lease_deadline(sites, opts, lease)?;
     let now = erasure_now_unix_ms();
     for (site_index, site) in sites.iter().enumerate() {
-        let scan = list_site_leases(site)?;
+        let scan = list_site_leases(site, None)?;
         for name in &scan.unreadable {
             if observe_unreadable(tracker, site_index, name, now) != DeadlineState::Dead {
                 return Err(ErasureSiteError::new(
@@ -9821,11 +9837,33 @@ fn erasure_seniority_scan(
     let mut views: Vec<SiteScanView> = Vec::with_capacity(sites.len());
     for (site_index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
-        let manifest_scan = list_site_manifests(site)
-            .with_context(|| format!("arbitration scan on {site_name}"))?;
+        // Per-object renewal hooks: a mature store's listings can outlast
+        // the TTL inside a single call — the per-site checkpoint after the
+        // listings would already be too late. The closure is rebuilt for
+        // each call so the lease/intent reborrows end between phases.
+        let manifest_scan = {
+            let mut ckpt = || -> Result<()> {
+                erasure_fault("arbitrate-scan-manifest-read");
+                if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
+                    extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
+                }
+                Ok(())
+            };
+            list_site_manifests(site, Some(&mut ckpt))
+                .with_context(|| format!("arbitration scan on {site_name}"))?
+        };
         let lease_names = site.list_lease_names()?;
         let intent_names = site.list_intent_names()?;
-        let leases = list_site_leases(site)?;
+        let leases = {
+            let mut ckpt = || -> Result<()> {
+                erasure_fault("arbitrate-scan-lease-read");
+                if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
+                    extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
+                }
+                Ok(())
+            };
+            list_site_leases(site, Some(&mut ckpt))?
+        };
         for entry in &manifest_scan.entries {
             corroboration.observe(site_index, entry.epoch, entry.writer.as_deref());
         }
@@ -10022,6 +10060,13 @@ fn erasure_seniority_scan(
                 || !corroboration.admitted(quorum, epoch, Some(&writer))
             {
                 continue;
+            }
+            // Every iteration past the filters costs a round trip, and the
+            // count of corroborated senior intents is unbounded — renew on
+            // the same cadence rather than letting the reads eat the TTL.
+            erasure_fault("arbitrate-scan-senior-read");
+            if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
+                extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
             }
             let bytes = match site.read_object_bounded(name, MAX_COORD_OBJECT_BYTES) {
                 Ok(Some(bytes)) => bytes,
@@ -10372,8 +10417,18 @@ fn erasure_spread_inner(
     // pre-parsed manifest; legacy entries are read lazily below.
     let mut site_manifests: Vec<SiteManifestScan> = Vec::new();
     for site in sites {
+        // Same intra-call exposure as the arbitration scan: one site
+        // carrying many manifests can burn the TTL before the phase-end
+        // renewal below is ever reached.
+        let mut ckpt = || -> Result<()> {
+            if erasure_now_unix_ms() >= next_renew_ms {
+                renew_lease_set(sites, opts, lease, tracker)?;
+                next_renew_ms = next_renewal_at(lease, opts);
+            }
+            Ok(())
+        };
         site_manifests.push(
-            list_site_manifests(site)
+            list_site_manifests(site, Some(&mut ckpt))
                 .with_context(|| format!("listing manifests on {}", site.describe()))?,
         );
     }
@@ -10732,7 +10787,7 @@ fn gather_manifest_names(sites: &[Option<(usize, ErasureSite)>]) -> Result<Gathe
         let Some((index, site)) = slot else {
             continue;
         };
-        match list_site_manifests(site) {
+        match list_site_manifests(site, None) {
             Ok(scan) => {
                 for entry in scan.entries {
                     found.entry(entry.relative.clone()).or_default().push((
@@ -10799,7 +10854,7 @@ fn erasure_prune_scan(
     let mut by_rel: BTreeMap<String, Vec<(usize, SiteManifestEntry)>> = BTreeMap::new();
     for (index, site) in sites.iter().enumerate() {
         let site_name = site.describe();
-        let manifest_scan = match list_site_manifests(site) {
+        let manifest_scan = match list_site_manifests(site, None) {
             Ok(scan) => scan,
             Err(_) => {
                 unreachable.push(site_name.clone());
@@ -10827,7 +10882,7 @@ fn erasure_prune_scan(
         // failure is not "no evidence" — it is unverifiable evidence, so
         // the site joins unreachable and `--apply` refuses below rather
         // than deleting state an in-flight writer may still need.
-        let scan = match list_site_leases(site) {
+        let scan = match list_site_leases(site, None) {
             Ok(scan) => scan,
             Err(_) => {
                 unreachable.push(site_name.clone());
@@ -16378,6 +16433,82 @@ mod tests {
                     std::fs::read(restored.join(relative)).unwrap()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn erasure_arbitration_renews_intra_listing_under_slow_reads() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
+            // Ten tiny files: big enough that a mature listing outlives the
+            // TTL under per-read latency, small enough that real IO is not
+            // what is being measured.
+            let input = root.join("tree");
+            std::fs::create_dir_all(&input).unwrap();
+            for index in 0..10u32 {
+                std::fs::write(input.join(format!("f{index}.txt")), format!("tiny-{index}"))
+                    .unwrap();
+            }
+            let sites = erasure_fault_local_sites(&root);
+            let opts = super::ErasureSpreadOptions {
+                writer: "w-slowreads".to_string(),
+                lease_ttl_ms: 3_000,
+                lease_wait_ms: 30_000,
+            };
+            // First spread populates ten manifests per site. Its pre-commit
+            // scan still sees a near-empty store, but its post-commit
+            // confirm passes already list ten bodies per site under the
+            // armed fault — that is where a reverted tree forfeit first
+            // (same scan, same closure); the second spread below extends
+            // the coverage to the pre-commit path of a mature store.
+            super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+            // One new file forces the second spread to do real commit work;
+            // its scans read ten manifest bodies per site with a 400ms
+            // pause on every object — 4s inside a single list call against
+            // a 3s TTL. Without the in-loop checkpoints the lease lapses
+            // inside list_site_manifests and the spread forfeits with the
+            // documented lapse signature; with them the renewal rides the
+            // per-object cadence and the spread completes. Discrimination
+            // is against a surgical revert that keeps the fault point while
+            // deleting the renewal — a whole-commit revert removes the
+            // fault too and passes vacuously.
+            std::fs::write(input.join("f10.txt"), b"tiny-10").unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("case");
+        std::fs::create_dir_all(&root).unwrap();
+        // ~110s of fault sleeps alone; cap at 300s so a genuinely deadlocked
+        // child cannot stall the serialized suite indefinitely.
+        let child = std::process::Command::new(stable_child_exe())
+            .args([
+                "tests::erasure_arbitration_renews_intra_listing_under_slow_reads",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", &root)
+            .env("BANYAN_ERASURE_FAULT", "arbitrate-scan-manifest-read-slow")
+            .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "400")
+            .spawn()
+            .unwrap();
+        let output = erasure_wait_bounded(child, std::time::Duration::from_secs(300));
+        assert!(
+            output.status.success(),
+            "slow-read child must complete both spreads: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Converged state: byte-identical restore of the final tree.
+        let restored = root.join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &restored).unwrap();
+        for index in 0..11u32 {
+            assert_eq!(
+                format!("tiny-{index}").into_bytes(),
+                std::fs::read(restored.join(format!("f{index}.txt"))).unwrap()
+            );
         }
     }
 
