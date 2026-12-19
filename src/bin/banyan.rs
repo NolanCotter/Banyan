@@ -9713,7 +9713,11 @@ fn write_intent_guarded(
 ) -> Result<()> {
     for site in sites {
         check_intent_incumbent(site, opts, epoch, nonce)?;
-        site.write_object_atomic(&opts.writer, &erasure_intent_rel(epoch, &opts.writer), bytes)?;
+        site.write_object_atomic(
+            &opts.writer,
+            &erasure_intent_rel(epoch, &opts.writer),
+            bytes,
+        )?;
     }
     Ok(())
 }
@@ -16516,10 +16520,12 @@ mod tests {
             loop {
                 let published = (0..5).all(|index| {
                     std::fs::read_dir(root.join(format!("s{index}")))
-                        .map(|mut entries| entries.any(|e| {
-                            e.map(|e| e.file_name().to_string_lossy().starts_with("intent-e"))
-                                .unwrap_or(false)
-                        }))
+                        .map(|mut entries| {
+                            entries.any(|e| {
+                                e.map(|e| e.file_name().to_string_lossy().starts_with("intent-e"))
+                                    .unwrap_or(false)
+                            })
+                        })
                         .unwrap_or(false)
                 });
                 if published {
@@ -16548,7 +16554,8 @@ mod tests {
                     };
                     let bytes = serde_json::to_vec(&foreign).unwrap();
                     for site in &sites {
-                        site.write_object_atomic("w-zed", &lease_rel, &bytes).unwrap();
+                        site.write_object_atomic("w-zed", &lease_rel, &bytes)
+                            .unwrap();
                     }
                 }
                 "intent" => {
