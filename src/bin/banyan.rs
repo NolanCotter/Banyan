@@ -16454,17 +16454,23 @@ mod tests {
                 lease_ttl_ms: 3_000,
                 lease_wait_ms: 30_000,
             };
-            // First spread populates ten manifests per site. The scans it
-            // runs still see a near-empty store, so they stay fast even
-            // under the armed fault.
+            // First spread populates ten manifests per site. Its pre-commit
+            // scan still sees a near-empty store, but its post-commit
+            // confirm passes already list ten bodies per site under the
+            // armed fault — that is where a reverted tree forfeit first
+            // (same scan, same closure); the second spread below extends
+            // the coverage to the pre-commit path of a mature store.
             super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
             // One new file forces the second spread to do real commit work;
-            // its scans now read ten manifest bodies per site with a 400ms
+            // its scans read ten manifest bodies per site with a 400ms
             // pause on every object — 4s inside a single list call against
             // a 3s TTL. Without the in-loop checkpoints the lease lapses
             // inside list_site_manifests and the spread forfeits with the
             // documented lapse signature; with them the renewal rides the
-            // per-object cadence and the spread completes.
+            // per-object cadence and the spread completes. Discrimination
+            // is against a surgical revert that keeps the fault point while
+            // deleting the renewal — a whole-commit revert removes the
+            // fault too and passes vacuously.
             std::fs::write(input.join("f10.txt"), b"tiny-10").unwrap();
             super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
             std::process::exit(0);
@@ -16472,7 +16478,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("case");
         std::fs::create_dir_all(&root).unwrap();
-        let output = std::process::Command::new(stable_child_exe())
+        // ~110s of fault sleeps alone; cap at 300s so a genuinely deadlocked
+        // child cannot stall the serialized suite indefinitely.
+        let child = std::process::Command::new(stable_child_exe())
             .args([
                 "tests::erasure_arbitration_renews_intra_listing_under_slow_reads",
                 "--exact",
@@ -16483,8 +16491,9 @@ mod tests {
             .env("BANYAN_FAULT_ROOT", &root)
             .env("BANYAN_ERASURE_FAULT", "arbitrate-scan-manifest-read-slow")
             .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "400")
-            .output()
+            .spawn()
             .unwrap();
+        let output = erasure_wait_bounded(child, std::time::Duration::from_secs(300));
         assert!(
             output.status.success(),
             "slow-read child must complete both spreads: status {} stderr {}",
