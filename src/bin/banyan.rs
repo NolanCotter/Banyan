@@ -16458,6 +16458,144 @@ mod tests {
     }
 
     #[test]
+    fn erasure_zombie_incarnation_guard_preserves_survivor_evidence() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            erasure_coord_child(false);
+        }
+        // A writer frozen past its proof-of-death window can be superseded
+        // by a fresh incarnation of the same writer name while its own
+        // lease is still wall-clock live — the ratchet rule ignores frozen
+        // evidence regardless of the deadline it prints. When the zombie
+        // wakes its renewal must refuse on the foreign nonce instead of
+        // clobbering the survivor's objects: clobbering fences BOTH writers
+        // (the survivor's own-evidence scan no longer shows its nonce), so
+        // the guard is what keeps one writer's death from costing two.
+        // Rather than orchestrating two live writers on a timer, the parent
+        // plants the post-supersession state directly while the child sleeps
+        // at intent-settle — a foreign-nonce body over the child's lease or
+        // intent object — then checks the refusal and, critically, that the
+        // foreign evidence survives the zombie's renewal attempt untouched.
+        for (case, target) in ["lease", "intent"].iter().enumerate() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join(format!("case{case}"));
+            std::fs::create_dir_all(&root).unwrap();
+            erasure_fault_fixture(&root);
+            let sites = erasure_fault_local_sites(&root);
+            let child = erasure_spawn_child(
+                "erasure_zombie_incarnation_guard_preserves_survivor_evidence",
+                &root,
+                &[
+                    ("BANYAN_CHILD_WRITER", "w-zed"),
+                    ("BANYAN_CHILD_INPUT", "a"),
+                    // 30s TTL: the zombie's lease is comfortably wall-clock
+                    // live when it wakes at the 8s settle, so the lapse
+                    // check passes and the nonce guard is what fires.
+                    ("BANYAN_CHILD_TTL_MS", "30_000"),
+                    ("BANYAN_CHILD_WAIT_MS", "5_000"),
+                    ("BANYAN_ERASURE_FAULT", "intent-settle-slow"),
+                    ("BANYAN_ERASURE_FAULT_SLEEP_MS", "8_000"),
+                ],
+            );
+            // Wait for the claim/publish to land, then plant the survivor's
+            // incarnation evidence while the child sleeps.
+            let lease_rel = super::erasure_lease_rel("w-zed");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if std::fs::metadata(root.join("s0").join(&lease_rel)).is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child never published its lease on s0"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let foreign_nonce = 0xbeef_cafe_u64;
+            match target {
+                "lease" => {
+                    // Same epoch as the child's own claim — read back from
+                    // the object the child just wrote — so every epoch-based
+                    // fence skips it and only the nonce guard can fire:
+                    // exactly the same-epoch incarnation collision class.
+                    let own = std::fs::read(root.join("s0").join(&lease_rel)).unwrap();
+                    let own: super::ErasureLease = serde_json::from_slice(&own).unwrap();
+                    let foreign = super::ErasureLease {
+                        writer: "w-zed".to_string(),
+                        epoch: own.epoch,
+                        deadline_unix_ms: super::erasure_now_unix_ms() + 60_000,
+                        nonce: foreign_nonce,
+                    };
+                    let bytes = serde_json::to_vec(&foreign).unwrap();
+                    for site in &sites {
+                        site.write_object_atomic("w-zed", &lease_rel, &bytes).unwrap();
+                    }
+                }
+                "intent" => {
+                    // Flip the nonce on the intent the child just published:
+                    // epoch/writer/files stay the child's own, so only the
+                    // incarnation token is foreign — the narrowest possible
+                    // discrimination of the intent guard.
+                    let s0 = root.join("s0");
+                    let name = std::fs::read_dir(&s0)
+                        .unwrap()
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .find(|n| n.starts_with("intent-e") && n.contains("w-zed"))
+                        .expect("child published its intent on s0");
+                    let body = std::fs::read(s0.join(&name)).unwrap();
+                    let mut intent: super::ErasureIntent = serde_json::from_slice(&body).unwrap();
+                    intent.nonce = foreign_nonce;
+                    let bytes = serde_json::to_vec(&intent).unwrap();
+                    for site in &sites {
+                        site.write_object_atomic("w-zed", &name, &bytes).unwrap();
+                    }
+                }
+                other => panic!("unknown case {other}"),
+            }
+            let out = erasure_wait_bounded(child, std::time::Duration::from_secs(120));
+            assert!(
+                !out.status.success(),
+                "zombie must not complete its spread over foreign evidence ({target})"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                erasure_is_typed_refusal(&stderr) && stderr.contains("superseded"),
+                "zombie must fence typed on the foreign incarnation ({target}), got: {stderr}"
+            );
+            // The availability assertion: the survivor's evidence was NOT
+            // clobbered by the zombie's renewal — in the unguarded world
+            // the zombie's stale nonce sits where the survivor's scan
+            // expects its own, fencing both writers.
+            match target {
+                "lease" => {
+                    let body = std::fs::read(root.join("s0").join(&lease_rel)).unwrap();
+                    let incumbent: super::ErasureLease = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        incumbent.nonce, foreign_nonce,
+                        "survivor lease evidence must survive the zombie's renewal"
+                    );
+                }
+                "intent" => {
+                    let s0 = root.join("s0");
+                    let name = std::fs::read_dir(&s0)
+                        .unwrap()
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .find(|n| n.starts_with("intent-e") && n.contains("w-zed"))
+                        .unwrap();
+                    let body = std::fs::read(s0.join(&name)).unwrap();
+                    let incumbent: super::ErasureIntent = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        incumbent.nonce, foreign_nonce,
+                        "survivor intent evidence must survive the zombie's renewal"
+                    );
+                }
+                other => panic!("unknown case {other}"),
+            }
+        }
+    }
+
+    #[test]
     fn erasure_stale_temps_ignored_and_cleaned() {
         use super::erasure_gather_sites;
         let temp = tempfile::tempdir().unwrap();
