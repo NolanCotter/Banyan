@@ -9844,14 +9844,15 @@ fn erasure_seniority_scan(
         }
         views.push((site_name, manifest_scan, lease_names, intent_names, leases));
         erasure_fault("arbitrate-scan-site");
-        // Renew intra-pass, not just between passes: one pass is four
-        // round trips per site, so a pass over several sites on slow or
-        // starved transports can itself outlast the TTL even though the
+        // Renew intra-pass, not just between passes: one pass costs at
+        // least four round trips per site (more when listings carry many
+        // objects), so a pass over several sites on slow or starved
+        // transports can itself outlast the TTL even though the
         // arbitration loop extends before every pass. The lapse check at
         // pass entry only judges the deadline reached THEN; without an
         // intra-pass renewal the scan's own latency manufactures the gap
         // it would then refuse for. Cadence matches the commit loop's —
-        // renew once a third of the published window remains.
+        // renew once a third of the published window has elapsed.
         if erasure_now_unix_ms() >= next_renewal_at(lease, opts) {
             extend_coordination(sites, opts, lease, intent.as_deref_mut())?;
         }
