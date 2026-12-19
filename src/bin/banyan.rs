@@ -16530,7 +16530,14 @@ mod tests {
         // at intent-settle — a foreign-nonce body over the child's lease or
         // intent object — then checks the refusal and, critically, that the
         // foreign evidence survives the zombie's renewal attempt untouched.
-        for (case, target) in ["lease", "intent"].iter().enumerate() {
+        for (case, (target, expect)) in [
+            ("lease", "superseded"),
+            ("intent", "superseded"),
+            ("lease-unparseable", "unparseable"),
+        ]
+        .iter()
+        .enumerate()
+        {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join(format!("case{case}"));
             std::fs::create_dir_all(&root).unwrap();
@@ -16551,17 +16558,31 @@ mod tests {
                     ("BANYAN_ERASURE_FAULT_SLEEP_MS", "8_000"),
                 ],
             );
-            // Wait for the claim/publish to land, then plant the survivor's
-            // incarnation evidence while the child sleeps.
+            // Sync on the intent being published on ALL sites: the publish
+            // loop writes s0..s4 in order and nothing rewrites coordination
+            // objects between the loop and the renewal, so a complete intent
+            // set means the claim is fully finished, the child is inside the
+            // 8s settle sleep, and the plant cannot be overwritten by
+            // in-flight claim/publish writes. (Syncing on the lease instead
+            // races the claim's own settle rescan — the foreign body would
+            // fence the child at claim time, before the renewal under test.)
             let lease_rel = super::erasure_lease_rel("w-zed");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
-                if std::fs::metadata(root.join("s0").join(&lease_rel)).is_ok() {
+                let published = (0..5).all(|index| {
+                    std::fs::read_dir(root.join(format!("s{index}")))
+                        .map(|mut entries| entries.any(|e| {
+                            e.map(|e| e.file_name().to_string_lossy().starts_with("intent-e"))
+                                .unwrap_or(false)
+                        }))
+                        .unwrap_or(false)
+                });
+                if published {
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "child never published its lease on s0"
+                    "child never published its intent on every site"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -16605,6 +16626,18 @@ mod tests {
                         site.write_object_atomic("w-zed", &name, &bytes).unwrap();
                     }
                 }
+                "lease-unparseable" => {
+                    // Garbage bytes where the lease should be: positive
+                    // unverifiable evidence. The pre-84ede70 guard skipped
+                    // parse failures and overwrote them; the hardened guard
+                    // refuses — this case is what discriminates the lease
+                    // side of THIS diff (the foreign-nonce lease case above
+                    // exercises the older guard end-to-end).
+                    for site in &sites {
+                        site.write_object_atomic("w-zed", &lease_rel, b"not a lease body")
+                            .unwrap();
+                    }
+                }
                 other => panic!("unknown case {other}"),
             }
             let out = erasure_wait_bounded(child, std::time::Duration::from_secs(120));
@@ -16614,7 +16647,7 @@ mod tests {
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
-                erasure_is_typed_refusal(&stderr) && stderr.contains("superseded"),
+                erasure_is_typed_refusal(&stderr) && stderr.contains(expect),
                 "zombie must fence typed on the foreign incarnation ({target}), got: {stderr}"
             );
             // The availability assertion: the survivor's evidence was NOT
@@ -16643,6 +16676,13 @@ mod tests {
                     assert_eq!(
                         incumbent.nonce, foreign_nonce,
                         "survivor intent evidence must survive the zombie's renewal"
+                    );
+                }
+                "lease-unparseable" => {
+                    let body = std::fs::read(root.join("s0").join(&lease_rel)).unwrap();
+                    assert_eq!(
+                        body, b"not a lease body",
+                        "unverifiable evidence must survive the zombie's renewal"
                     );
                 }
                 other => panic!("unknown case {other}"),
