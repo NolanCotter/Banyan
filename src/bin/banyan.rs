@@ -9670,18 +9670,6 @@ fn release_coordination(
     }
 }
 
-/// Extend the lease and intent deadlines inside arbitration — no
-/// fencing check: a senior's live lease there is evidence the scan
-/// itself must judge (refuse a divergent senior, wait for an unresolved
-/// one, or converge past a same-content winner), not a reason to abort.
-/// Write the intent object to every site under the same incarnation
-/// guard the lease renewal carries: a present body naming a different
-/// nonce is a survivor incarnation's evidence — overwriting it
-/// intent-first is exactly the zombie-clobbering sequence the nonce
-/// machinery exists to prevent. Absent objects proceed (the rewrite is
-/// the repair path for a publish that never landed on this site);
-/// unparseable bodies refuse as unverifiable evidence; transport-read
-/// errors proceed because a dead transport fails the write on its own.
 /// The per-site half of the intent incarnation guard, factored so the
 /// publish loop can run it inline without giving up its fault point and
 /// coordination marking. Incumbent intents are epoch-namespaced, so a
@@ -9724,6 +9712,14 @@ fn check_intent_incumbent(
     Ok(())
 }
 
+/// Write the intent object to every site under the same incarnation
+/// guard the lease renewal carries: a present body naming a different
+/// nonce is a survivor incarnation's evidence — overwriting it
+/// intent-first is exactly the zombie-clobbering sequence the nonce
+/// machinery exists to prevent. Absent objects proceed (the rewrite is
+/// the repair path for a publish that never landed on this site);
+/// unparseable bodies refuse as unverifiable evidence; transport-read
+/// errors proceed because a dead transport fails the write on its own.
 fn write_intent_guarded(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
@@ -9738,6 +9734,13 @@ fn write_intent_guarded(
     Ok(())
 }
 
+/// Extend the lease and intent deadlines inside arbitration — no
+/// seniority fencing check: a senior's live lease there is evidence the
+/// scan itself must judge (refuse a divergent senior, wait for an
+/// unresolved one, or converge past a same-content winner), not a reason
+/// to abort. The intent rewrite still carries the incarnation guard —
+/// a same-name zombie's stale nonce is not seniority evidence, just
+/// clobbering.
 fn extend_coordination(
     sites: &[ErasureSite],
     opts: &ErasureSpreadOptions,
