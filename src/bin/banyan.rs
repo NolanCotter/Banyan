@@ -16437,6 +16437,72 @@ mod tests {
     }
 
     #[test]
+    fn erasure_arbitration_renews_intra_listing_under_slow_reads() {
+        if std::env::var("BANYAN_FAULT_CHILD").is_ok() {
+            let root = std::path::PathBuf::from(std::env::var("BANYAN_FAULT_ROOT").unwrap());
+            // Ten tiny files: big enough that a mature listing outlives the
+            // TTL under per-read latency, small enough that real IO is not
+            // what is being measured.
+            let input = root.join("tree");
+            std::fs::create_dir_all(&input).unwrap();
+            for index in 0..10u32 {
+                std::fs::write(input.join(format!("f{index}.txt")), format!("tiny-{index}")).unwrap();
+            }
+            let sites = erasure_fault_local_sites(&root);
+            let opts = super::ErasureSpreadOptions {
+                writer: "w-slowreads".to_string(),
+                lease_ttl_ms: 3_000,
+                lease_wait_ms: 30_000,
+            };
+            // First spread populates ten manifests per site. The scans it
+            // runs still see a near-empty store, so they stay fast even
+            // under the armed fault.
+            super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+            // One new file forces the second spread to do real commit work;
+            // its scans now read ten manifest bodies per site with a 400ms
+            // pause on every object — 4s inside a single list call against
+            // a 3s TTL. Without the in-loop checkpoints the lease lapses
+            // inside list_site_manifests and the spread forfeits with the
+            // documented lapse signature; with them the renewal rides the
+            // per-object cadence and the spread completes.
+            std::fs::write(input.join("f10.txt"), b"tiny-10").unwrap();
+            super::erasure_spread_opts(&input, &sites, 3, 2, &opts).unwrap();
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("case");
+        std::fs::create_dir_all(&root).unwrap();
+        let output = std::process::Command::new(stable_child_exe())
+            .args([
+                "tests::erasure_arbitration_renews_intra_listing_under_slow_reads",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("BANYAN_FAULT_CHILD", "1")
+            .env("BANYAN_FAULT_ROOT", &root)
+            .env("BANYAN_ERASURE_FAULT", "arbitrate-scan-manifest-read-slow")
+            .env("BANYAN_ERASURE_FAULT_SLEEP_MS", "400")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "slow-read child must complete both spreads: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Converged state: byte-identical restore of the final tree.
+        let restored = root.join("restored");
+        super::erasure_gather_sites(&erasure_fault_mapped_sites(&root), &restored).unwrap();
+        for index in 0..11u32 {
+            assert_eq!(
+                format!("tiny-{index}").into_bytes(),
+                std::fs::read(restored.join(format!("f{index}.txt"))).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn erasure_stale_temps_ignored_and_cleaned() {
         use super::erasure_gather_sites;
         let temp = tempfile::tempdir().unwrap();
