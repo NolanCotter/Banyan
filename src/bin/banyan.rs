@@ -16593,7 +16593,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let foreign_nonce = 0xbeef_cafe_u64;
-            match target {
+            match *target {
                 "lease" => {
                     // Same epoch as the child's own claim — read back from
                     // the object the child just wrote — so every epoch-based
@@ -16661,7 +16661,7 @@ mod tests {
             // clobbered by the zombie's renewal — in the unguarded world
             // the zombie's stale nonce sits where the survivor's scan
             // expects its own, fencing both writers.
-            match target {
+            match *target {
                 "lease" => {
                     let body = std::fs::read(root.join("s0").join(&lease_rel)).unwrap();
                     let incumbent: super::ErasureLease = serde_json::from_slice(&body).unwrap();
