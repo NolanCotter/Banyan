@@ -16446,7 +16446,8 @@ mod tests {
             let input = root.join("tree");
             std::fs::create_dir_all(&input).unwrap();
             for index in 0..10u32 {
-                std::fs::write(input.join(format!("f{index}.txt")), format!("tiny-{index}")).unwrap();
+                std::fs::write(input.join(format!("f{index}.txt")), format!("tiny-{index}"))
+                    .unwrap();
             }
             let sites = erasure_fault_local_sites(&root);
             let opts = super::ErasureSpreadOptions {
